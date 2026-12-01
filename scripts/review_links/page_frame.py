@@ -354,6 +354,12 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 })();</script>"""
 
 
+# Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+                    "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
+                    "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
+
+
 def icon_svg(name: str) -> str:
     """Read a vendored Lucide icon without a path outside the icon folder."""
     if not re.fullmatch(r"[a-z][a-z-]*", name):

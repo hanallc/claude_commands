@@ -495,6 +495,21 @@ On success, the gate pushes the merge branch.
 With `--promote`, it also advances `~/.claude` main and the Mac.
 On failure, it undoes the merge and prints the failed suites' output.
 
+**Managed test processes.** `scripts/lib/process_supervisor.py` gives each managed test process a guardian. It starts cleanup when the owner's pipe closes, including after SIGKILL.
+Linux guardians adopt orphaned descendants, including descendants in new sessions.
+The guardian waits up to 10 ms on the owner pipe between checks for exited children.
+It reaps exited children while the owner pipe stays open, even after the workload exits.
+When the owner pipe closes, the guardian kills and reaps its remaining children until none remain.
+macOS guardians rescan their session for a bounded time. A detached session needs a registered guardian to take part in cleanup.
+Each registered macOS guardian reports its result through a private pipe. A launch that fails before the guardian starts reports cancellation.
+One deadline covers all cleanup steps. The guardian reports failure if it reaches the deadline.
+`launch` takes `pass_fds` and `bufsize` as `subprocess.Popen` does. `run` starts a managed process, waits up to its timeout, and returns a `CompletedProcess` with text output.
+`ManagedProcess.wait` is safe in two threads, as `subprocess.Popen.wait` is: one thread reads the status, and the other gets the saved status.
+`ManagedProcess.stop(grace)` sends SIGTERM to the workload group, waits up to `grace` seconds, then closes the guardian.
+`ManagedProcess.exit_watch()` opens an exit watch on the running workload. A workload that the guardian reaps first gives a watch that returns at once.
+`process_group.watch_process_exit(pid, command)` gives the pidfd or kqueue watch for any PID; `watch_group_leader_exit` uses it for a `Popen`.
+The AST test checks isolated launches in test files and their support files. Each exception names one call and gives its cleanup reason.
+
 **Build-hold guard tests.** `scripts/hooks/test_build_hold_guard.py` calls the real Python hook entry point in-process for command parsing and hold decisions, restoring stdin, environment and import paths for each call. `build_hold_guard_test_support.py` copies the existing hold fixture's class seed into a private case directory at the same path for each test. Real subprocess tests retain the shell front's no-Python fast paths, byte-for-byte stdin/output/status relay, lazy imports, malformed input, and shell-to-reader integration. No production hook or hold decision is replaced, and no clock or wait budget is shortened.
 
 **Build-hold tests.** `scripts/build_hold/test_build_hold.py` uses a class fixture seed copied into the same private path for each test. `build_hold_test_support.py` invokes the real argument parser and command handlers in-process for holder-state checks, while shell wait status, detached recording, lock ownership and child reaping retain real processes. Record assertions wait for recorder threads and the child-lifetime FIFO to finish instead of polling log files. Real recorder output and every original assertion remain covered.
@@ -1094,7 +1109,7 @@ The daily rule removes these jobs from default gates.
 2. Verify that the promotion checkout uses main and has an eligible recorded tip.
 3. Verify the settings blob and ancestry of `origin/<merge branch>`.
 4. Check edited paths against the target through `promotion_edit_conflict(repo, target)`.
-5. Check live stored state with the target code through `live_state_refusal(repo, target)`.
+5. Check live stored state with the target code through `check_promotion(repo, target)`.
 6. Record the exact source commit and base for push recovery.
 7. Fast-forward local main and push it.
 8. Fast-forward the Mac through SSH and inspect its printed `ff_rc=` result.
@@ -1104,13 +1119,14 @@ A private index exposes edits hidden by `assume-unchanged` or `skip-worktree`.
 The live index and edits stay unchanged; untracked files do not count.
 Local, Mac, and checkpoint promotion use this function.
 
-`live_state_refusal` exports the target tree and reads `live_state_checks` from its `config/gate.conf`.
+`check_promotion` exports the target tree with `export_tree`.
+An export failure raises `PromotionExportFailed`. The checkpoint then stops with "check that the tip exists in the source repository, then rerun this checkpoint".
+`live_state_refusal(tree, target)` reads `live_state_checks` from that tree's `config/gate.conf`.
 It runs each listed module from that tree as `python3 -m <module> state-check`, within `live_state_check_seconds`.
 A listed module that the tree does not have refuses the promotion, so a rename or deletion cannot stop a check without notice. A tree without `config/gate.conf` or without the `live_state_checks` key has no checks.
 A nonzero exit refuses the promotion before main moves, and names the module and its last error line.
 The checks only read live state. Local and checkpoint promotion run them; the Mac promotion does not.
-The first check is `scripts.build_queue.admission_service`, which reads admission `state.json` as `serve` does.
-It exists because the Phase 44 re-land on 2026-11-14 promoted a strict reader over old-shape rows and stopped the service.
+
 A retry can push its recorded local commit when origin/main remains its ancestor and the source still contains it.
 Tree equality alone does not authorize that push.
 The Mac command has a 25-second limit and must print exactly one successful `ff_rc=0` result.

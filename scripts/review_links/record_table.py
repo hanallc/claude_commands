@@ -94,11 +94,16 @@ OWNER_QUERY_KEYS = ("owner", "showrunner")
 LIST_QUERY_FIELDS = ("show", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
 
 
-def identity_attribute(value: str) -> str:
-    """Preserve identity characters that the HTML parser changes."""
+def identity_value(value: str) -> str:
+    """Encode the identity characters that the HTML parser changes."""
     if "%" in value or "\r" in value or "\0" in value:
         value = value.replace("%", "%25").replace("\r", "%0D").replace("\0", "%00")
-    return html.escape(value, quote=True)
+    return value
+
+
+def identity_attribute(value: str) -> str:
+    """Preserve identity characters that the HTML parser changes."""
+    return html.escape(identity_value(value), quote=True)
 
 
 def chip_row(name: str, chips: Iterable[Chip], selected: str, *, encode_values: bool = False,
@@ -1457,6 +1462,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
  const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ // A page can count rows that it has not read yet; they show when they arrive.
+ if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});

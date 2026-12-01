@@ -320,7 +320,7 @@ class ListPageDeliveryTests(ListPageFixture):
         with (patch.object(change_page, "send_to_staff", side_effect=send),
               patch.object(change_page, "review_alert_showrunners", return_value=(OWNER.id,)),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=questions")
+            self.open_studio_review_fixture(origin, "#show=needs-me")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
@@ -353,7 +353,7 @@ class ListPageDeliveryTests(ListPageFixture):
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
               patch.object(change_page, "review_alert_showrunners", return_value=()),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=questions")
+            self.open_studio_review_fixture(origin, "#show=needs-me")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
@@ -566,7 +566,7 @@ class ListPageDeliveryTests(ListPageFixture):
                     send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_waiting_item_shows_the_park_actions_and_unread_delivery_uses_needs_me(self) -> None:
+    def test_waiting_item_shows_the_park_actions_and_unread_delivery_uses_delivered(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Wait for an answer during delivery", number=1)
@@ -591,7 +591,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.assertIn('data-list-review-card="" aria-haspopup="dialog">C1</a>', pending)
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
             after = self.render_card_fixture(root, include_counts=False, status=status).decode()
-            self.assertRegex(after, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
+            self.assertRegex(after, r'data-filter-value="delivered"[^>]*data-filter-count="1"')
         setup = "<script>window.fetch=()=>Promise.reject(new Error('Fixture does not send requests'));</script>"
         self.browser_actions(before, setup, r"""<script>
 const failures=[];
@@ -607,13 +607,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.browser_actions(after, setup, r"""<script>
 const failures=[];
 const row=document.querySelector('[data-number="1"]');
-document.getElementById('filter-show-needs-me').click();
-if(row.hidden || !row.querySelector('.list-dot')) failures.push('Needs me shows the unread delivery');
+document.getElementById('filter-show-delivered').click();
+if(row.hidden || !row.querySelector('.list-dot')) failures.push('Delivered shows the unread delivery');
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
-document.getElementById('filter-show-producer-answering').click();
-if(!row.hidden) failures.push('Producer answering excludes the unread delivery');
+document.getElementById('filter-show-working').click();
+if(!row.hidden) failures.push('Working excludes the unread delivery');
 const result=document.createElement('p');result.id='probe-results';
 result.textContent=JSON.stringify(failures);document.body.append(result);
 </script>""", reduced_motion=True)
@@ -666,11 +666,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     working = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.WORKING}, source="dwight")
                 self.assertEqual((working.state, working.state_entered),
                                  (the_list.ItemState.WORKING, NOW + timedelta(minutes=1)))
-                with self.assertRaisesRegex(the_list.ListError, "Use Works or Not fixed"):
+                with self.assertRaisesRegex(the_list.ListError, "Set --next-step"):
                     _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="dwight")
                 instructions = "Open the menu and count the choices."
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
-                    repaired = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.REPAIRED,
+                    repaired = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
                                                 "next_step": instructions}, source="dwight")
                 page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
                 self.assertIn(f'<strong>{native.title}</strong>', page)
@@ -687,7 +687,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                                "The image shows the chooser.", image_id="000000000001", approved=True)
                 after_image = the_list.load(MORTY.id, item.id)
                 self.assertEqual((after_image.state, after_image.next_step, after_image.repair_revision),
-                                 (the_list.ItemState.REPAIRED, instructions, revision))
+                                 (the_list.ItemState.DELIVERED, instructions, revision))
                 words = "The last two choices still disappear."
                 rejected = self.fields(repaired, "not works", words=f"\x85 {words}\x1c\u3000")
                 with patch.object(change_page, "send_to_staff") as send:
@@ -711,24 +711,24 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(panel.get("next_step_html"), "<p>Check the menu code.</p>")
 
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=3)):
-                    repaired_again = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.REPAIRED,
+                    repaired_again = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
                                                       "next_step": instructions}, source="dwight")
                 with self.assertRaisesRegex(the_list.ListError, "The repair changed"):
                     _ = list_page.submit(root, urlencode(stale))
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=4)):
                     _ = list_page.submit(root, urlencode(self.fields(repaired_again, "works")))
                 delivered = the_list.load(MORTY.id, item.id)
-                self.assertEqual((delivered.state, delivered.state_entered),
-                                 (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
-                self.assertEqual((delivered.next_step, delivered.eta),
-                                 (the_list.NOTHING_OPEN, the_list.EtaStatus.DELIVERED))
+                self.assertEqual((delivered.state, delivered.state_entered, delivered.closed, delivered.closing_words),
+                                 (the_list.ItemState.CLOSED, NOW + timedelta(minutes=4), NOW + timedelta(minutes=4),
+                                  the_list.WORKS_CLOSING_WORDS))
+                self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
                 live = shown_time(NOW + timedelta(minutes=3), labeled=True)
                 pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
                 self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
                                  + f"Proof: nate pressed Works on {pressed}.")
-                self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
-                    "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
-                    "next_step": the_list.NOTHING_OPEN, "eta": the_list.EtaStatus.DELIVERED}))
+                self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Closed", {
+                    "closing_words": the_list.WORKS_CLOSING_WORDS, "latest_status": delivered.latest_status,
+                    "next_step": the_list.NOTHING_OPEN}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")
@@ -738,11 +738,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIn(f'<p><span>Proof</span><span>nate pressed Works on {pressed}.</span></p>', detail)
                 self.assertNotIn('class="list-field-latest_status"', detail)
                 done_page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
-                row = re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>', done_page)
-                self.assertIsNotNone(row)
-                assert row is not None
-                self.assertIn(" hidden", row[0])
-                _ = the_list.close(MORTY.id, item.id, "Test finished.", source="nate")
+                # Works closes the item, so the open List has no row for it.
+                self.assertIsNone(re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>',
+                                            done_page))
 
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
@@ -756,7 +754,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                                    unit="", source="nate")
                 identity = f"L{destination.number}"
                 _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="dwight")
-                repaired = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.REPAIRED,
+                repaired = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.DELIVERED,
                             "next_step": "Open the menu."}, source="dwight")
                 fields = self.fields(repaired, "not works", words=words)
                 delivery = list_page.submit(root, urlencode(fields))
@@ -877,7 +875,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_mark_read_on_a_waiting_item_with_an_open_question_sends_no_message(self) -> None:
         root = self.root / "reviews"
-        item = self.add("Answer the waiting question", the_list.ItemState.WAITING_FOR_NATE)
+        item = self.add("Answer the waiting question", the_list.ItemState.NEEDS_ME)
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Did it pass?"))))
@@ -887,7 +885,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             list_page.deliver(delivery)
             send.assert_not_called()
         assert state is not None
-        self.assertEqual((state["item_state"], state["open_question"]), ("Waiting for nate", "true"))
+        self.assertEqual((state["item_state"], state["open_question"]), ("Needs me", "true"))
         self.assertIsInstance(delivery, change_page.NoMessageDelivery)
 
     def test_remove_closes_before_delivery_and_repeated_requests_do_nothing(self) -> None:
@@ -1479,7 +1477,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_not_fixed_moves_the_repaired_row_to_working(self) -> None:
         item = self.file_repaired_report("The menu hides two choices")
-        _ = self.add("Another item needs attention", the_list.ItemState.WAITING_FOR_NATE)
+        _ = self.add("Another item needs attention", the_list.ItemState.NEEDS_ME)
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=2\n")
         root = self.root / "reviews"
         row = f'document.querySelector(\'[data-number="{item.number}"]\')'
@@ -1489,7 +1487,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Does the menu fit?"))))
             self.answer_studio_question(item)
             with self.studio_review_server() as origin:
-                self.open_studio_review_fixture(origin, "?show=answers")
+                self.open_studio_review_fixture(origin, "?show=needs-me")
                 self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
                 self.studio_click(f'{row}.querySelector(".list-toggle")')
                 self.studio_wait(form)
@@ -1700,7 +1698,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                       patch.object(change_page, "alert_delivery_failures", return_value=False),
                       self.studio_review_server() as origin):
                     try:
-                        self.open_not_fixed_probe(origin, item, show="needs-me")
+                        self.open_not_fixed_probe(origin, item, show="delivered")
                         self.studio_click("repairButton()")
                         # The row shows Working at Undo end; the pending status follows with the server reply.
                         pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
@@ -1731,7 +1729,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
               patch.object(change_page, "alert_delivery_failures", return_value=False),
               self.studio_review_server() as origin):
             try:
-                self.open_not_fixed_probe(origin, item, show="needs-me")
+                self.open_not_fixed_probe(origin, item, show="delivered")
                 self.studio_click("repairButton()")
                 self.studio_wait("repairRow().hasAttribute('data-send-held')")
                 self.studio_click(other_toggle)
@@ -1841,8 +1839,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const text=REPAIR_WORDS;
  const reject=form.querySelector('[value="not works"]');
  const toast=()=>document.querySelector('[data-send-undo]:has(button)');
- show('needs-me');
- check(row.getClientRects().length && recordIsOpen(row),'Needs me contains the open Repaired item.');
+ // Item 941: a Delivered repair shows under Delivered.
+ show('delivered');
+ check(row.getClientRects().length && recordIsOpen(row),'Delivered contains the open Repaired item.');
  check(recordDetails(row).textContent.includes('Open the menu and count all six choices.'),'The panel shows how to try it.');
  check(!reject.disabled,'Not fixed accepts an empty box.');
  for(const action of ['tell','question']){
@@ -1874,20 +1873,22 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   check(!form.querySelector('[data-send-status]').textContent.startsWith('Undone.'),'The card reports uncertainty.');
  }else{
   await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the draft.');
-  check(row.dataset.state==='Repaired' && words.value===text && undos===1,'Undo keeps the Repaired state and words.');
+  check(row.dataset.state==='Delivered' && words.value===text && undos===1,'Undo keeps the Repaired state and words.');
   check(!Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/')),
    'Undo before acceptance removes the request from storage.');
   submit('works');
   await until(toast,'Works did not show the Undo toast.');
-  check(toast().textContent.includes('Saved.') && row.dataset.state==='Repaired',
+  check(toast().textContent.includes('Saved.') && row.dataset.state==='Delivered',
    'Works offers Undo before it changes the state.');
   toast().querySelector('button').click();
   await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the repair.');
-  check(row.dataset.state==='Repaired' && undos===2,'Undo keeps the repair in Needs me.');
+  check(row.dataset.state==='Delivered' && undos===2,'Undo keeps the repair in Delivered.');
   submit('works');
   await until(toast,'Works did not offer Undo again.');
   toast().getAnimations()[0].finish();
-  await until(()=>row.dataset.state==='Delivered' && row.hidden,'Works did not leave Needs me.');
+  // Item 941: Works keeps the Delivered item under Delivered, with its saved Delivered time.
+  await until(()=>row.dataset.state==='Delivered' && !row.hidden &&
+   row.querySelector('[data-list-state-time]')?.textContent==='13:00','Works did not save the Delivered item.');
   show('all');
   check(row.getClientRects().length && row.dataset.state==='Delivered','All shows the Delivered item.');
   check(row.querySelector('[data-list-state-time]').textContent==='13:00','The row shows the Delivered time.');
@@ -2135,13 +2136,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
    await new Promise(resolve=>requestAnimationFrame(resolve));
   }
  };
- show('needs-me');
+ show('delivered');
  const text='The last choice is missing.', words=form.elements.words;
  words.value=text;words.dispatchEvent(new Event('input'));
  const first=submit('not works');
  const receipt=state=>({not_fixed_receipt:{request:first.id,state}});
  finishPost({...result,...receipt(expected ? 'delivered' : 'accepted')});
- await until(()=>row.dataset.state==='Working' && row.hidden,'The saved item did not leave Needs me.');
+ await until(()=>row.dataset.state==='Working' && row.hidden,'The saved item did not leave Delivered.');
  show('working');
  row.querySelector('.list-toggle').click();
  await until(()=>recordDetails(row)?.querySelector('[data-feedback-form]'),'Working did not open the saved card.');
@@ -2452,7 +2453,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
                                             ("offline", True), ("offline", False), ("uncertain", False)):
                     with self.subTest(action=action, box=box, transport=transport, alert_ok=alert_ok):
-                        state = the_list.ItemState.WAITING_FOR_NATE if action == "read" else the_list.ItemState.WORKING
+                        state = the_list.ItemState.NEEDS_ME if action == "read" else the_list.ItemState.WORKING
                         item = self.add("Check the existing notice", state)
                         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
                         if action == "unpark":

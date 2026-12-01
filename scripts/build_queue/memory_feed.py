@@ -48,6 +48,7 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
+from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
@@ -1291,6 +1292,8 @@ class CloudWorkRow(RowQueueNotes, NamedQueueRow):
     progress: RowProgress | NoProgress
     stale: bool
     late_age: str
+    # nate's words for a run outside the daily limit; absent on a counted run.
+    outside_daily_limit: NotRequired[str]
 
 
 class CloudRunRow(CloudWorkRow, RunFolderField):
@@ -4307,12 +4310,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 information.modules if isinstance(cloud.counter, progress.ProgressCounter) else "", chart_status)))
             reported_stage = cloud.progress.stage if isinstance(cloud.progress, cloud_progress.CloudProgress) else ""
             activity = reported_stage or ("testing" if isinstance(cloud.counter, progress.ProgressCounter) else information.state)
+            owner_arguments = live_process_arguments(PROC / str(cloud.owner.pid), cloud.owner.start_time)
             values: CloudWorkRow = {"kind": "cloud", **queue_row_labels(title_step, display_name, unit=unit, caller=caller),
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                 **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,
                              "" if isinstance(cloud.identity.verify, admission_records.VerifyCall)
-                             else recorded_process_call(cloud.owner.pid, cloud.owner.start_time)),
+                             or not isinstance(owner_arguments, list) else build_command_call(owner_arguments)),
                 "detail": identity.unit, "machine": "" if isinstance(cloud.wait, wire.CloudSlotWait) else "aws",
                 "vcpus": information.vcpus,
                 "state": information.state, "status": status, "chart_status": chart_status,
@@ -4327,6 +4331,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     if isinstance(information.update, queue_view.CloudUpdateLate)
                     and not isinstance(cloud.wait, wire.CloudSlotWait) else "",
                 **job_notes(job, names, step=cloud.identity.step, verify=cloud.identity.verify)}
+            daily_limit = command_daily_limit(owner_arguments) if isinstance(owner_arguments, list) else None
+            if isinstance(daily_limit, OutsideDailyLimit):
+                values["outside_daily_limit"] = daily_limit.words
             limit_cloud_names[cloud.owner] = values["name"]
             gate_reasons = (gate_target_reasons(cloud.identity.gate_targets, (), ("aws",))
                 if cloud.identity.gate_targets is not None or old_claude_gate(cloud.identity.step, cloud.identity.folder)

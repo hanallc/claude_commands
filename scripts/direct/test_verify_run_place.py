@@ -25,6 +25,7 @@ from scripts.lib import conf
 from scripts.lib.process_start import Started, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.production import staff
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -111,7 +112,7 @@ fi
         return script
 
     def start(self, script: Path, name: str, *words: str,
-              **changes: str) -> subprocess.Popen[str]:
+              **changes: str) -> ManagedProcess[str]:
         repository = script.parents[2] / "repository"
         repository.mkdir()
         _ = (repository / "Cargo.toml").write_text("[workspace]\n")
@@ -119,18 +120,18 @@ fi
         _ = subprocess.run(["git", "init", "--quiet"], cwd=repository, env=environment, check=True,
                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         environment.update({"IN_NIX_SHELL": "fixture", "HOME": str(script.parents[2]), **changes})
-        process = subprocess.Popen(["bash", str(script), name, *words], cwd=repository, env=environment,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, start_new_session=True)
+        process = self.enterContext(launch(["bash", str(script), name, *words], cwd=repository, env=environment,
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True))
         self.addCleanup(self.stop, process)
         return process
 
-    def stop(self, process: subprocess.Popen[str]) -> None:
+    def stop(self, process: ManagedProcess[str]) -> None:
         if process.poll() is None:
             send_process_group(process.pid, signal.SIGKILL)
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def probe(self, process: subprocess.Popen[str]) -> RunProbe:
+    def probe(self, process: ManagedProcess[str]) -> RunProbe:
         assert process.stdout is not None
         self.assertTrue(select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
                         "verify startup did not reach the probe")
@@ -138,12 +139,12 @@ fi
         self.assertTrue(line, "verify startup exited before the probe")
         return cast(RunProbe, json.loads(line))
 
-    def proceed(self, process: subprocess.Popen[str]) -> None:
+    def proceed(self, process: ManagedProcess[str]) -> None:
         assert process.stdin is not None
         _ = process.stdin.write("continue\n")
         process.stdin.flush()
 
-    def verb_status(self, process: subprocess.Popen[str], status: int) -> None:
+    def verb_status(self, process: ManagedProcess[str], status: int) -> None:
         assert process.stdin is not None
         _ = process.stdin.write(f"{status}\n")
         process.stdin.flush()

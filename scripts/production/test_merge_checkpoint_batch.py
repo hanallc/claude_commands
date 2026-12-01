@@ -1207,6 +1207,26 @@ raise SystemExit(1)
         self.assert_rolled_back(start)
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
+    def test_a_stop_signal_in_the_module_probes_resets_the_checkout_to_the_pushed_tip(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        gate = self.row_drop_gate([])
+
+        def stop(command: list[str], folder: Path, *, merge_head: str = "",
+                 raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+            if "--module" in command:
+                handler = signal.getsignal(signal.SIGTERM)
+                if not callable(handler):
+                    self.fail("the batch run has no stop handler")
+                # The bugU stop sent SIGTERM while the module probes ran.
+                handler(signal.SIGTERM, None)
+            return gate(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
+
+        with self.mock_row_drop_gate(stop):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("batch: stopped — the batch run was stopped", result.stdout)
+        self.assert_rolled_back(start)
+
     def test_a_stop_signal_in_a_resumed_batch_resets_the_checkout_to_the_pushed_tip(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()

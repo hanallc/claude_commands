@@ -27,7 +27,6 @@ from xml.etree import ElementTree
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
-from scripts.lib.process_group import group_leader_has_exited
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -54,17 +53,15 @@ OTHER = staff.StaffRow(staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"), "s
 DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "producer", "dwight", staff.StaffRoot(),
                         current_session=staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"))
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
-CHIP_AFTER_ANSWER = {
-    the_list.ItemState.NEW: list_page.ListChip.WORKING,
+STATE_CHIPS = {
+    the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERS,
-    the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
+    the_list.ItemState.ANSWERED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
-    the_list.ItemState.WAITING_FOR_NATE: list_page.ListChip.NEEDS_ME,
-    the_list.ItemState.REPAIRED: list_page.ListChip.NEEDS_ME,
-    the_list.ItemState.DELIVERED: list_page.ListChip.NEEDS_ME,
-    the_list.ItemState.DONE: list_page.ListChip.ALL,
-    the_list.ItemState.PAUSED: list_page.ListChip.BLOCKED,
+    the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
+    the_list.ItemState.PAUSED: list_page.ListChip.PAUSED,
 }
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
@@ -230,7 +227,7 @@ class ListPageFixture(unittest.TestCase):
         cls._firefox = None
         config = cls.browser_root / "config"
         config.mkdir()
-        _ = (config / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n")
+        _ = (config / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
@@ -279,7 +276,7 @@ class ListPageFixture(unittest.TestCase):
     def chrome(self) -> Chrome:
         cls = type(self)
         browser = cls._chrome
-        if browser is None or browser.closed or group_leader_has_exited(browser.process):
+        if browser is None or browser.closed or browser.process.poll() is not None:
             if browser is not None:
                 browser.close()
             root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="chrome-"))
@@ -676,8 +673,9 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   if(lost && (reads!==1 || (!noReceipt && recordIsOpen(row))))
    failures.push('The Remove receipt confirms the action and closes the panel.');
   if(testCase==='last-run-state' && (row.dataset.state!=='Closed' ||
-      row.querySelector('.list-state').textContent!=='Closed' || !row.hidden || form().elements.words.value!==draft))
-   failures.push('The Closed reply updates the reopened row and keeps its draft.');
+      row.querySelector('.list-state').textContent!=='Closed' || form().elements.words.value!==draft ||
+      row.hidden===['all','closed'].includes(document.querySelector('[data-filter-row="show"] [aria-pressed="true"]').dataset.filterValue)))
+   failures.push('The Closed reply updates the reopened row and keeps its draft; All and Closed show the row.');
   if(noReceipt){
    const notice=document.querySelector('[data-hidden-action-status]');
    if(row.dataset.state!=='Closed' || form().elements.words.value!==draft ||
@@ -769,7 +767,8 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
    return;
   }
   restore(new Response(FRESH_PAGE));
-  await studioUntil(()=>!row.isConnected,'Studio applies the snapshot.');
+  // Item 941: All keeps the closed row, so the snapshot moves it into the new table.
+  await studioUntil(()=>!row.isConnected || row.hasAttribute('data-closed-row'),'Studio applies the snapshot.');
   const link=band().querySelector('.list-top-link');
   if(testCase==='replacement'){
    if(!link?.textContent.includes('#265 Current priority') ||
@@ -781,7 +780,8 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   }else if(link || !band().textContent.includes('No top priority item')){
    failures.push('The snapshot shows the empty band.');
   }
-  if(document.querySelector('[data-number="264"]')) failures.push('The closed item leaves Studio.');
+  const closedRow=document.querySelector('[data-number="264"]');
+  if(closedRow && !closedRow.hasAttribute('data-closed-row')) failures.push('The closed item stays in Studio only as a Closed row.');
  }catch(error){failures.push(String(error));}
  finally{await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 })();
@@ -1402,7 +1402,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number);
  };
  const itemRead=()=>row(1).querySelector('[data-feedback-form] [value="read"]');
- const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answers"]');
+ const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const refreshList=async()=>{
   const fetchList=window.fetch;
@@ -1765,7 +1765,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         answer = "All controls fit on mobile."
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=answers")
+            self.open_studio_review_fixture(origin, "#show=needs-me")
             self.studio_review_check(r"""
  const item=row(1);
  const form=(await openRow(item)).querySelector('[data-question-read]');
@@ -1909,8 +1909,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
         removed = self.add("Removed task", number=54)
-        waiting = self.add("Remove the mesh code", the_list.ItemState.WAITING_FOR_NATE, number=58)
-        done = self.add("Read the delivered page", the_list.ItemState.DONE, number=63)
+        waiting = self.add("Remove the mesh code", the_list.ItemState.NEEDS_ME, number=58)
+        done = self.add("Read the delivered page", the_list.ItemState.DELIVERED, number=63)
         status = self.add("Console status", number=105, owner=OTHER.id, next_check=NOW - timedelta(minutes=10))
         latest = self.add("The List in the console Straße", number=106, next_check=NOW + timedelta(hours=1))
         items = [waiting, status, latest, paused, done, removed]
@@ -1929,7 +1929,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
-        item = self.add("Read the waiting result", the_list.ItemState.WAITING_FOR_NATE, number=107)
+        item = self.add("Read the waiting result", the_list.ItemState.NEEDS_ME, number=107)
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         return item, self.fields(item, "read")
 
@@ -1962,7 +1962,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 
     def browser_waiting_parking_refresh(self, *, unpark: bool, active_park: bool = False,
                                         lost: bool = False) -> None:
-        item = self.add("Keep a draft while waiting", the_list.ItemState.WAITING_FOR_NATE, number=3)
+        item = self.add("Keep a draft while waiting", the_list.ItemState.NEEDS_ME, number=3)
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         if unpark:
@@ -2157,7 +2157,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                                            unit="", source="nate")
         identity = f"L{destination.number}"
         _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="dwight")
-        return the_list.update(MORTY.id, identity, {"state": the_list.ItemState.REPAIRED, "next_step": instructions},
+        return the_list.update(MORTY.id, identity, {"state": the_list.ItemState.DELIVERED, "next_step": instructions},
                                source="dwight")
 
     def studio_evaluate(self, expression: str) -> object:
@@ -2207,7 +2207,15 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--keeper", MORTY.id,
                                             "--text", "The check passed."]), 0)
 
-    def held_action_steps(self, item: the_list.ListItem, action: str, words: str, before: str) -> list[str]:
+    def answered_item(self, title: str) -> the_list.ListItem:
+        item = self.add(title)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None)):
+            list_page.deliver(list_page.submit(self.root / "reviews", urlencode(self.fields(item, "question", words="Is it ready?"))))
+        self.answer_studio_question(item)
+        return the_list.load(MORTY.id, item.id)
+
+    def held_action_steps(self, item: the_list.ListItem, action: str, words: str, before: str, show: str) -> list[str]:
         """Sample the row every 25 ms after the action; return each step at which it shows again."""
         selector = json.dumps(f'[data-number="{item.number}"]')
         delivered = threading.Event()
@@ -2218,7 +2226,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 
         with patch.object(change_page, "send_to_staff", side_effect=send), self.studio_review_server() as origin:
             try:
-                self.open_studio_review_fixture(origin, "?show=needs-me")
+                self.open_studio_review_fixture(origin, "?show=" + show)
                 self.studio_click(f"document.querySelector({selector}).querySelector('.list-toggle')")
                 # An opened row reads its details from the server, so the test waits for the loaded form.
                 self.studio_wait(f"recordDetails(document.querySelector({selector})).querySelector('[data-feedback-form]')")
@@ -2575,7 +2583,8 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
 
     def browser_action_sequence(self, steps: str, *, reduced_motion: bool = False, add_item: bool = True,
                                 window_size: tuple[int, int] | None = None, in_frame: bool = False,
-                                markup: str | None = None, open_number: int = 1) -> None:
+                                markup: str | None = None, open_number: int = 1,
+                                closed_rows: str | None = None) -> None:
         if add_item:
             _ = self.add("Test List action retries", number=1)
         if markup is None:
@@ -2587,9 +2596,15 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
 const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
+let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
 window.fetch=async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
+  if(query.has('closed-rows')){
+   closedRowReads++;
+   if(closedRowsMarkup===undefined) throw new Error('Fixture closed rows refused');
+   return {ok:true,text:async()=>closedRowsMarkup};
+  }
   if(query.get('detail')==='1'){
    const key=query.get('item');
    const snapshot=refreshMarkup && new DOMParser().parseFromString(refreshMarkup,'text/html');
@@ -3189,10 +3204,11 @@ try{
   check(document.querySelector('[data-sort="'+column+'"]').parentElement.getAttribute('aria-sort')==='ascending','sort column '+column);
   if(column===1) await refreshOrder('Rows with equal Owner values keep their order after a refresh.');
  }
- show('needs-me');check(visible().length===1 && visible()[0].dataset.number==='58','Needs me');
+ show('needs-me');check(visible().map(row=>row.dataset.number).join()==='58','Needs me shows the Needs me row.');
+ show('delivered');check(visible().map(row=>row.dataset.number).join()==='63','Delivered shows the Delivered row.');
  show('parked');check(visible().length===1 && visible()[0].dataset.number==='41','Parked');
- check(!chip('closed'),'Show has no Closed chip.');
- show('all');check(visible().length===5 && count('all')===5,'All shows and counts every open row.');
+ check(chip('closed') && count('closed')===0,'Closed has its own chip and no closed row here.');
+ show('all');check(visible().length===5 && count('all')===5,'All shows and counts every row.');
  show('working');
  const showRow=chip('working').closest('[data-filter-row]');
  const showValues=filterControl.buttons(showRow).map(button=>button.dataset.filterValue);
@@ -3395,7 +3411,9 @@ try{
   if(action==='remove' || action==='park'){
    check(!recordIsOpen(row) && row.querySelector('[data-detail]').hidden,
     'The saved action collapses the row: '+action);
-   if(action==='remove') check(row.hidden,'Remove hides the item after the save.');
+   // Item 941: All keeps a removed item as Closed; every other Show chip hides it.
+   if(action==='remove') check(selectedShow()==='all' ? !row.hidden : row.hidden,
+    'Remove hides the item after the save, except in All.');
   }else check(recordIsOpen(row) &&
    !recordIsOpen(rows().find(row=>row.dataset.number==='105')),
    'Feedback keeps item 106 open and item 105 closed.');
@@ -3415,11 +3433,9 @@ try{
  await replaced;
  realFeedback=false;failRefresh=true;
  location.hash=new URLSearchParams({show:'closed',sort:'#',dir:'desc'});await flush();
- check(visible().map(row=>row.dataset.number).join(',')==='106,105,63,58,41' && selectedShow()==='all',
-  'An old Closed address opens All in the requested sort order.');
+ check(visible().length===0 && selectedShow()==='closed','A Closed address opens Closed.');
  location.hash=new URLSearchParams({show:'done'});await flush();
- check(selectedShow()==='all' && visible().map(row=>row.dataset.number).sort().join()==='105,106,41,58,63',
-  'An old Done address opens All.');
+ check(visible().length===0 && selectedShow()==='closed','An old Done address opens Closed.');
  location.hash=new URLSearchParams({show:'all',producer:DWIGHT});await flush();
  check(selectedFilter('producer')==='staff:'+DWIGHT && visible().map(row=>row.dataset.number).join(',')==='105,41',
    'an address restores the producer filter');

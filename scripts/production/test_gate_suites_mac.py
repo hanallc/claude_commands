@@ -16,6 +16,8 @@ from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.aws_target import cloud_gate, ledger
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
+from scripts.aws_target.gate_pin import NO_PIN
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, progress_profile
@@ -154,7 +156,8 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_called_once_with(
             self.checkout, mode=SuiteMode.TARGETED, full=False,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=TreeSelection(paths, tree),
-            gate_job=gate_job, type_dirs=(), assignment=self.aws_assignment().assignment)
+            gate_job=gate_job, type_dirs=(), assignment=self.aws_assignment().assignment,
+            daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
 
     def checkout_source_key(self) -> execution_identity.SourceKeyKnown:
         key = treekey.tree_key(str(self.checkout))
@@ -1052,7 +1055,8 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_called_once_with(
             self.checkout, mode=SuiteMode.TARGETED, full=True,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=gate.ALL_MODULES,
-            gate_job=GATE_JOB_NOT_RECORDED, type_dirs=(), assignment=aws.assignment)
+            gate_job=GATE_JOB_NOT_RECORDED, type_dirs=(), assignment=aws.assignment,
+            daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
         self.assertEqual(self.module_events(), [])
 
     @gate_suites("lib")

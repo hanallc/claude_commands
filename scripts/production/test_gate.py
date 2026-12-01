@@ -42,6 +42,7 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
 from scripts.lib import build_folders, conf, process_group, scratch, testing_folders
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
 )
@@ -321,21 +322,18 @@ time.sleep(60)
 @unittest.skipUnless(Path("/proc/self/task").is_dir(), "The process tree reads /proc")
 class GateProcessTreeTests(unittest.TestCase):
     @contextmanager
-    def ready_process_tree(self, fixture: subprocess.Popen[bytes] | subprocess.Popen[str],
+    def ready_process_tree(self, fixture: ManagedProcess[bytes] | ManagedProcess[str],
                            ready: Path) -> Generator[None]:
-        try:
-            wait_until(lambda: ready.exists() or process_group.group_leader_has_exited(fixture),
-                       ready.parent, processes=(fixture,))
-            self.assertFalse(process_group.group_leader_has_exited(fixture), "The fixture exited before readiness.")
+        with fixture:
+            wait_until(lambda: ready.exists() or fixture.poll() is not None, ready.parent, processes=(fixture,))
+            self.assertIsNone(fixture.poll(), "The fixture exited before readiness.")
             yield
-        finally:
-            process_group.stop_process_group(fixture)
 
     def test_the_children_walk_finds_the_same_tree_as_the_full_scan(self) -> None:
         self.assertTrue(gate._children_files_exist())  # pyright: ignore[reportPrivateUsage]
         with tempfile.TemporaryDirectory() as temporary:
             ready = Path(temporary) / "ready"
-            fixture = subprocess.Popen([sys.executable, "-c", PROCESS_TREE_FIXTURE, str(ready)], start_new_session=True)
+            fixture = launch([sys.executable, "-c", PROCESS_TREE_FIXTURE, str(ready)])
             with self.ready_process_tree(fixture, ready):
                 roots = {os.getpid(), fixture.pid}
                 walked = gate.process_tree(roots)
@@ -355,9 +353,8 @@ sys.exit(7)
 """
         read_fd, write_fd = os.pipe()
         with tempfile.TemporaryDirectory() as temporary, os.fdopen(write_fd, "wb"), os.fdopen(read_fd, "rb") as stdin:
-            fixture = subprocess.Popen([sys.executable, "-c", command], stdin=stdin, stdout=subprocess.PIPE,
-                                       text=True, start_new_session=True)
-            self.addCleanup(process_group.stop_process_group, fixture)
+            fixture = launch([sys.executable, "-c", command], stdin=stdin, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(fixture.close)
             assert fixture.stdout is not None
             self.assertTrue(select.select([fixture.stdout], [], [], 10)[0], "The fixture did not report the child PID.")
             descriptor = os.pidfd_open(int(cast(str, fixture.stdout.readline())))
