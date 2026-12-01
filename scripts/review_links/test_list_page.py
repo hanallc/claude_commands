@@ -8066,10 +8066,10 @@ frame.addEventListener('load',async()=>{
  try{
   const doc=frame.contentDocument,win=frame.contentWindow;
   const row=id=>doc.querySelector('[data-number="'+id+'"]');
-  const closedRead=()=>win.performance.getEntriesByType('resource').some(entry=>entry.name.includes('closed-rows=1'));
-  for(let tries=0;tries<100 && !closedRead();tries++) await frames(win);
   await frames(win);
-  const source=row(1),target=row(number),search=doc.querySelector('#list-search');
+  // A closed target row loads only after the click, so the probe reads the target after it.
+  const source=row(1),search=doc.querySelector('#list-search');
+  let target=row(number);
   if(scenario==='open'){
    const address=new URL(location.href);
    const place=new URL(address.searchParams.get('at.studio'),location.href);
@@ -8131,6 +8131,9 @@ frame.addEventListener('load',async()=>{
    const timeout=setTimeout(done,1500);
   });
   win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
+  const rowExpected=number!=='99' && scenario!=='closed';
+  for(let tries=0;tries<100 && rowExpected && !row(number);tries++) await frames(win);
+  target=row(number);
   if(debounced){
    await debounced;
    check(!target.hidden && expanded(target) && search.value==='','the target stays open after the pending input settles');
@@ -15281,8 +15284,10 @@ document.body.append(result);
   'All and Closed count the closed item before its row loads: '+chip('all').dataset.filterCount);
  check(chip('needs-me').dataset.filterCount==='0','The closed question does not count under Needs me.');
  check(count()==='1 of 2 items shown · 0 need you','The total counts the closed item before its row loads: '+count());
+ // Under All the Closed rows load when the reader comes near the end of the open rows.
+ document.querySelector('[data-closed-rows-end]').scrollIntoView();
  for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
- check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The closed row loads after the first paint and shows under All.');
+ check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The closed row loads near the end of the open rows and shows under All.');
  check(count()==='2 of 2 items shown · 0 need you' && chip('closed').dataset.filterCount==='1','The counts stay the same after the load: '+count());
  for(const params of [{show:'closed'},{state:'Closed'},{show:'done'}]){
   await navigate(params);

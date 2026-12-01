@@ -5099,6 +5099,9 @@ function loadClosedRows(){
   const rows=document.createElement('template');
   rows.innerHTML='<table>'+markup+'</table>';
   const table=list.querySelector('.list-table table');
+  const linked=tableView.linkedItem;
+  // A link clicked before this read names a row that arrives now; the page goes to it.
+  const linkedArrives=Boolean(linked && closedKeys.has(linked) && !rowIn(list,linked));
   for(const row of rows.content.querySelectorAll('[data-list-item]')){
    if(row.dataset.key.includes('%')) row.dataset.key=decodeURIComponent(row.dataset.key);
    if(!closedKeys.has(row.dataset.key)) continue;
@@ -5110,9 +5113,9 @@ function loadClosedRows(){
   }
   closedPending=[];closedRowsLoaded=true;
   closedRowsVersion=list.dataset.closedVersion;
-  const linked=tableView.linkedItem;
   // A link that named a closed item before its row loaded opens the item now.
-  if(linked && closedKeys.has(linked) && !tableView.opened.has(linked)) tableView.followItemLink({inheritFilters:true});
+  if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
+   tableView.followItemLink({inheritFilters:true});
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
  })().finally(()=>{closedRowsRead=null;});
  return closedRowsRead;
@@ -5127,8 +5130,9 @@ function closedRowsShown(){
  return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
 }
 // Rows that the page read once stay current on each new version.
+// A row that closed on this page stays in place until the read replaces it.
 function loadClosedRowsWhenShown(){
- if(closedRowsLoaded || closedRowsShown()) void loadClosedRows();
+ if(closedRowsLoaded || content.querySelector('[data-closed-row]') || closedRowsShown()) void loadClosedRows();
 }
 const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
  if(!entries.some(entry=>entry.isIntersecting)) return;

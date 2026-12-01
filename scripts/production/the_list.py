@@ -2055,6 +2055,8 @@ def _validate(item: ListItem) -> None:
             and item.keyless_question_kind is NoQuestionItem.ORDINARY):
         raise ListError("Only a question can be Answered.")
     _ = _requester(item.requested_by)
+    if item.item_type is not NoItemType.ABSENT:
+        _ = _read_item_type(item.item_type)
     for moment in (item.opened, item.updated, item.unread_since, item.closed):
         _validate_time(moment)
     if not isinstance(item.parked_until, ParkUntilDelivered):

@@ -8090,8 +8090,10 @@ addEventListener('DOMContentLoaded', async () => {
   const openRow=()=>page.querySelector('[data-number="504"]');
   const visibleRows=()=>page.querySelectorAll('tbody[data-list-item]:not([hidden])');
   const producer=CSS.escape('staff:'+openRow().dataset.producer);
-  // All shows Closed items too; their rows load after the first paint.
+  // All shows Closed items too; their rows load when the reader comes near the end of the open rows.
+  page.querySelector('[data-closed-rows-end]').scrollIntoView();
   await until(()=>page.querySelector('[data-closed-row]'),'The Closed rows did not load.');
+  win.scrollTo(0,0);
   page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
   check(visibleRows().length===52,'The producer filter must show 52 items.');
   const tell=async(realm,item,words)=>{
