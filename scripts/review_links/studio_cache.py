@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import logging
+import math
 import os
 import sys
 import threading
@@ -96,13 +97,17 @@ class _QuerySlot:
     rendering: Future[StudioPage] | None = None
 
 
-def refresh_seconds() -> float:
-    """A page is current for one browser refresh period, so the time on it stays as new as before."""
-    return conf.read("review_links").number("page_refresh_seconds")
+# The query of the Studio page that opens without filters.
+START_QUERY = ""
 
 
-def warm_seconds() -> float:
-    return conf.read("review_links").number("studio_cache_warm_seconds")
+def clock_seconds() -> float:
+    """A kept page is rendered again in the background after this age, so its clock text stays this new."""
+    return conf.read("review_links").number("studio_cache_clock_seconds")
+
+
+def warm_minutes() -> float:
+    return conf.read("review_links").number("studio_cache_warm_minutes")
 
 
 @dataclass
@@ -115,11 +120,13 @@ class StudioPageCache:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _thread: threading.Thread = field(init=False)
+    _start_tried: float = field(default=-math.inf, init=False)
 
     def __post_init__(self) -> None:
         self._thread = threading.Thread(target=self._warm, name='studio-page', daemon=True)
 
     def start(self) -> None:
+        """Render the start query now, then keep each recently read query current."""
         self._thread.start()
 
     def close(self) -> None:
@@ -131,30 +138,48 @@ class StudioPageCache:
             self._slots.setdefault(query, _QuerySlot(time.monotonic())).read_at = time.monotonic()
         return self._page(query)
 
-    def _current(self, page: StudioPage, *, ahead: float = 0.0) -> bool:
-        # The age counts from the render start, because the render reads each input after that time.
-        return (time.monotonic() - page.rendered_at + ahead <= refresh_seconds() and page.inputs.same(self.inputs())
-                and all(record_store.file_stamp(path) == stamp for path, stamp in page.stamps.items()))
+    def current(self, page: StudioPage) -> bool:
+        """A page is current while its inputs and the stamps of the files it read stay the same."""
+        return page.inputs.same(self.inputs()) and all(
+            record_store.file_stamp(path) == stamp for path, stamp in page.stamps.items())
 
     def _page(self, query: str) -> StudioPage:
-        """Serve a current page, wait for a render in progress, or render. Each page is checked once."""
+        """Serve a current page, wait for a render in progress, or render. Each page is checked once.
+
+        A background render of a current page does not hold back a read: the read gets the kept page.
+        """
         checked: StudioPage | None = None
         while True:
-            owned: Future[StudioPage] = Future()
             with self._lock:
                 slot = self._slots.setdefault(query, _QuerySlot(time.monotonic()))
                 kept, pending = slot.page, slot.rendering
-                if pending is None and (kept is None or kept is checked):
-                    slot.rendering = owned
+            if kept is not None and kept is not checked:
+                if self.current(kept):
+                    return kept
+                checked = kept
             if pending is not None:
                 candidate = pending.result()
-            elif kept is None or kept is checked:
+                if candidate is not checked and self.current(candidate):
+                    return candidate
+                checked = candidate
+                continue
+            owned: Future[StudioPage] = Future()
+            with self._lock:
+                claimed = slot.rendering is None and slot.page is kept
+                if claimed:
+                    slot.rendering = owned
+            if claimed:
                 return self._publish(slot, query, owned)
-            else:
-                candidate = kept
-            if self._current(candidate):
-                return candidate
-            checked = candidate
+
+    def _render_again(self, query: str, page: StudioPage) -> None:
+        """Render a current page again for its clock text. Reads get the kept page until the new page is ready."""
+        owned: Future[StudioPage] = Future()
+        with self._lock:
+            slot = self._slots.get(query)
+            if slot is None or slot.page is not page or slot.rendering is not None:
+                return
+            slot.rendering = owned
+        _ = self._publish(slot, query, owned)
 
     def _publish(self, slot: _QuerySlot, query: str, owned: Future[StudioPage]) -> StudioPage:
         try:
@@ -176,26 +201,44 @@ class StudioPageCache:
         return page
 
     def _warm(self) -> None:
-        """Render each recently read query again before a reader needs it."""
+        """Render the start query, then render each recently read query again after a write or at its clock age."""
         last_failure = ''
-        while not self._stop.wait(self.interval):
+        first = True
+        while first or not self._stop.wait(self.interval):
             try:
-                window = warm_seconds()
-                now = time.monotonic()
-                with self._lock:
-                    for query in [query for query, slot in self._slots.items()
-                                  if now - slot.read_at > window and slot.rendering is None]:
-                        del self._slots[query]
-                    # A query without a page failed its last read, and its next read tries again.
-                    pages = [(query, page) for query, slot in self._slots.items()
-                             if slot.rendering is None and (page := slot.page) is not None]
-                for query, page in pages:
-                    # Start early enough that the new page is ready before the old page expires.
-                    if not self._current(page, ahead=page.render_seconds + self.interval):
-                        _ = self._page(query)
+                if first:
+                    first = False
+                    with self._lock:
+                        _ = self._slots.setdefault(START_QUERY, _QuerySlot(time.monotonic()))
+                self._warm_once()
                 last_failure = ''
             except Exception as error:
                 failure = ' '.join(str(error).splitlines())
                 if failure != last_failure:
                     logging.getLogger(__name__).warning('Studio page render: %s', failure)
                     last_failure = failure
+
+    def _warm_once(self) -> None:
+        window, clock = warm_minutes() * 60, clock_seconds()
+        now = time.monotonic()
+        with self._lock:
+            # The start query stays warm, so the first read after a quiet time finds its page.
+            for query in [query for query, slot in self._slots.items()
+                          if query != START_QUERY and now - slot.read_at > window and slot.rendering is None]:
+                del self._slots[query]
+            # A read query without a page failed its last read, and its next read tries again.
+            pages = [(query, slot.page) for query, slot in self._slots.items()
+                     if slot.rendering is None and (slot.page is not None or query == START_QUERY)]
+        for query, page in pages:
+            if self._stop.is_set():
+                return
+            if page is None:
+                # A failed start render tries again at the clock age, not on each pass.
+                if time.monotonic() - self._start_tried >= clock:
+                    self._start_tried = time.monotonic()
+                    _ = self._page(query)
+            elif not self.current(page):
+                _ = self._page(query)
+            # Start early enough that the new page is ready when the kept page reaches its clock age.
+            elif time.monotonic() - page.rendered_at + page.render_seconds + self.interval > clock:
+                self._render_again(query, page)
