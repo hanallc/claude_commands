@@ -683,7 +683,7 @@ const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
 const pendingFilterIds=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false;
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='';
 let placeHash=location.hash;
 let highlightedRow,highlightTimer;
 const opened=new Set(),filterNames=options.filters || [],filters={};
@@ -1169,6 +1169,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  const params=placeParams();
  const {key,pending}=recordItemLink(params,linkLookup);
  if(!key) return false;
+ const focusTarget=Boolean(params.get('jump')) || resolveStoredItem(key)===awaitedJump;
  const motion=rowMotion.size ? motionsByKey().get(key) : undefined;
  if(motion){
   const hash=location.hash;
@@ -1184,7 +1185,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  }
  const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
  readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
- jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved:pending});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending});
  return true;
 }
 function retryLinks(){
@@ -1532,6 +1533,8 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
+ // A clicked link to a row that loads later goes to that row when it arrives.
+ awaitedJump=!target && focusTarget ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){

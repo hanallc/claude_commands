@@ -42,7 +42,8 @@ def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
     key = investigation_record_key(bug)
     evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
     _ = the_list.add_review_item(keeper, bug.title, owner=keeper, producer=keeper, unit="", words=bug.question,
-                                 evidence=evidence, review_key=key, source="nate via Review", reservation=reservation)
+                                 evidence=evidence, review_key=key, source="nate via Review", reservation=reservation,
+                                 item_type=the_list.ItemType.BUG)
     return _save_bug_list_item(keeper, reservation)
 
 

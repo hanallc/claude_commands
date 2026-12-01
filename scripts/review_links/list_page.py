@@ -54,6 +54,7 @@ FIELD_LABELS = {
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
     "closing_words": "Closing words", "needs_me_sentence": "Needs me", "description": "Description",
+    "item_type": "Type",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
            *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Update")
@@ -642,29 +643,35 @@ class NoSignedPriority(Enum):
 type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSignedPriority
 
 
-def type_icon(kind: the_list.ItemType) -> str:
-    """Show the one type of an item as its icon before the title."""
+NO_TYPE = "no-type"
+
+
+def type_icon(kind: the_list.ItemType | the_list.NoItemType) -> str:
+    """Show the one type of an item as its icon before the title. An item with no type shows no icon."""
+    if isinstance(kind, the_list.NoItemType):
+        return ""
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
     return (f'<span class="list-type" role="img" aria-label="{kind.value}" title="{kind.value}" '
             + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>')
 
 
-def type_value(kind: the_list.ItemType) -> str:
+def type_value(kind: the_list.ItemType | the_list.NoItemType) -> str:
     """Name a type in the row data and the type query."""
-    return kind.value.lower()
+    return NO_TYPE if isinstance(kind, the_list.NoItemType) else kind.value.lower()
 
 
-TYPE_VALUES = frozenset(type_value(kind) for kind in the_list.ItemType)
+TYPE_VALUES = frozenset((*(type_value(kind) for kind in the_list.ItemType), NO_TYPE))
 
 
 def type_chips(counts: Counter[str]) -> list[record_table.Chip]:
-    """Show All, then each type with its icon and count."""
+    """Show All, then each type with its icon and count, then the items with no type."""
     chips = [record_table.Chip("all", "All", counts["all"])]
     for kind in the_list.ItemType:
         value = type_value(kind)
         icon, color = page_frame.ITEM_TYPE_STYLES[value]
         label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>' + kind.value
         chips.append(record_table.Chip(value, label, counts[value]))
+    chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
     return chips
 
 
@@ -4211,6 +4218,11 @@ border-radius:999px;overflow-wrap:anywhere;cursor:pointer}
 .list-tag-chip:hover{border-color:var(--ink-3)}
 .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink);
 color:var(--filter-selected-ink)}
+/* Item 941: a tag under the title is a small filled pill with a #, so it differs from the unit words. */
+.list-row-tags .list-tag-chip{min-height:22px;padding:1px 8px;font-size:12px;
+background:color-mix(in srgb,var(--accent) 12%,var(--card));border-color:transparent}
+.list-row-tags .list-tag-chip [data-tag-label]::before{content:"#";color:var(--ink-2);margin-right:1px}
+.list-row-tags .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink)}
 .list-tag-field{position:relative;max-width:100%}
 .list-tag-field input{width:8rem;min-height:26px;border-radius:8px}
 .list-tag-field input:is(:focus,:not(:placeholder-shown)){border-color:var(--accent)}
@@ -5044,6 +5056,8 @@ const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
 let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
+// Item 713: the page reads the Closed rows only when one can show; the last table filter tells which.
+let closedRowsSelection=null,closedRowsLoaded=false,closedRowsEndSeen=false;
 function pendingClosedRows(list){
  return closedFilterRows(list).filter(row=>!rowIn(list,row.key)).map(dataset=>({dataset}));
 }
@@ -5090,6 +5104,9 @@ function loadClosedRows(){
   const rows=document.createElement('template');
   rows.innerHTML='<table>'+markup+'</table>';
   const table=list.querySelector('.list-table table');
+  const linked=tableView.linkedItem;
+  // A link clicked before this read names a row that arrives now; the page goes to it.
+  const linkedArrives=Boolean(linked && closedKeys.has(linked) && !rowIn(list,linked));
   for(const row of rows.content.querySelectorAll('[data-list-item]')){
    if(row.dataset.key.includes('%')) row.dataset.key=decodeURIComponent(row.dataset.key);
    if(!closedKeys.has(row.dataset.key)) continue;
@@ -5099,14 +5116,44 @@ function loadClosedRows(){
    if(!existing) table.append(row);
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
   }
-  closedPending=[];
+  closedPending=[];closedRowsLoaded=true;
   closedRowsVersion=list.dataset.closedVersion;
-  const linked=tableView.linkedItem;
   // A link that named a closed item before its row loaded opens the item now.
-  if(linked && closedKeys.has(linked) && !tableView.opened.has(linked)) tableView.followItemLink({inheritFilters:true});
+  if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
+   tableView.followItemLink({inheritFilters:true});
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
  })().finally(()=>{closedRowsRead=null;});
  return closedRowsRead;
+}
+// A Closed row can show under the Closed chip, for a search or a link, when no open row matches,
+// or under All when the reader reaches the end of the open rows.
+function closedRowsShown(){
+ if(!closedRowsSelection || !closedPending.length) return false;
+ const {active,matches,count}=closedRowsSelection;
+ if(closedKeys.has(tableView.linkedItem) || [...active.keys].some(key=>closedKeys.has(key))) return true;
+ if(!closedPending.some(entry=>matches(entry,active))) return false;
+ return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
+}
+// Rows that the page read once stay current on each new version.
+// A row that closed on this page stays in place until the read replaces it.
+function loadClosedRowsWhenShown(){
+ if(closedRowsLoaded || content.querySelector('[data-closed-row]') || closedRowsShown()) void loadClosedRows();
+}
+const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
+ if(!entries.some(entry=>entry.isIntersecting)) return;
+ closedRowsEndSeen=true;
+ loadClosedRowsWhenShown();
+},{rootMargin:'0px 0px 100% 0px'}) : null;
+if(!closedRowsEnd) closedRowsEndSeen=true;
+// Watch a mark after the table, so the rows read before the reader sees the end.
+function watchClosedRowsEnd(){
+ const table=content.querySelector('.list-table');
+ if(!closedRowsEnd || !table) return;
+ closedRowsEnd.disconnect();
+ const end=document.createElement('div');
+ end.dataset.closedRowsEnd='';
+ table.after(end);
+ closedRowsEnd.observe(end);
 }
 // A refresh keeps each Closed row it already has, also a row that just closed; a new version reads them again.
 function keepClosedRows(fresh){
@@ -6075,7 +6122,9 @@ const tableView=createRecordTable({content:()=>content,
   if(closedKeys.has(key)) return closedRowsFailed ? 'Item #'+number+' is closed' : '';
   return 'Item #'+number+' is not on the List';
  },
- applied:(_items,active,{rows,matches})=>{
+ applied:(_items,active,{rows,matches,count})=>{
+  closedRowsSelection={active,matches,count};
+  queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
   showListTagSelection(active,[...rows,...closedPending],matches);
   mountTitleControls(tableView.openItem);
@@ -7851,7 +7900,7 @@ function applyListSnapshot(fresh){
   (button || row?.querySelector('.list-toggle') || content.querySelector('#list-search')).focus({preventScroll:true});
  }
  void loadListCounts();
- void loadClosedRows();
+ watchClosedRowsEnd();loadClosedRowsWhenShown();
 }
 const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
@@ -8629,7 +8678,7 @@ document.addEventListener('review-item-saved',refreshAfterNewItem);
 document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 void loadListCounts();
-void loadClosedRows();
+watchClosedRowsEnd();loadClosedRowsWhenShown();
 })();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
