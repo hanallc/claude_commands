@@ -1015,9 +1015,19 @@ def _observations(record: staff.StaffSnapshot, client: herdr.Herdr) -> RestartOb
     return RestartObservations(panes.codex, runs, owners, panes.names, panes.live_panes)
 
 
+CODE_MODE_REASON = "the unit runs in Code Mode, and a restart cannot resume it"
+
+
+def code_mode_reason(row: staff.StaffRow) -> str | None:
+    """Name why a Code Mode unit never restarts; None for any other row."""
+    return CODE_MODE_REASON if isinstance(row.code_mode, staff.CodeMode) else None
+
+
 def leaves_record(row: staff.StaffRow, record: staff.StaffSnapshot, *,
                   runs: dict[str, list[str]] | None = None) -> str | None:
     """Name why this row never restarts, so its id leaves the restart record; None when it can restart."""
+    if (reason := code_mode_reason(row)) is not None:
+        return reason
     if row.kind != "worker":
         return None
     worker = cast(WorkerRestore, cast(object, import_module("scripts.production.worker")))
@@ -1859,6 +1869,13 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if isinstance(reading, PartialLiveRows) and reading.registry_discovery_failed:
                 return 1
             selected = [row for row in reading.rows if row.id not in upkeep_blocked]
+            if after_stop is AfterStop.RESTART:
+                for row in [row for row in selected if code_mode_reason(row) is not None]:
+                    # A stop would end a Code Mode unit that the restart cannot bring back.
+                    selected.remove(row)
+                    if report is not None:
+                        report.track(row, record)
+                    _anomaly(row, CODE_MODE_REASON)
             if upkeep_blocked:
                 reading = PartialLiveRows(selected)
                 for identity, (before, error) in upkeep_blocked.items():
@@ -1904,7 +1921,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if row is None:
                 reason = "the producer is retired" if retired else "no staff row"
             else:
-                reason = None if select_only else leaves_record(row, record, runs=observed.runs)
+                reason = code_mode_reason(row) if select_only else leaves_record(row, record, runs=observed.runs)
             if row is None or reason is not None:
                 name = reference if row is None else row.name
                 if not dry_run:
