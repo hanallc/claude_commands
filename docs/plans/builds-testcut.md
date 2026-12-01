@@ -596,54 +596,24 @@ basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `re
 **Gotchas:**
 - Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and writes the port in a separate write call. A wait for the file alone reads `''`.
 
-### Phase 22 — Bug: copies.py imports no module that reaches back to it  · status: todo
+### Phase 22 — Bug: copies.py imports no module that reaches back to it  · status: done
 
-#### Work Order
-
-**Goal:** basedpyright reports no import cycle through `copies.py` and `nightly_run.py`, with `reportImportCycles` on and no check made weaker.
-
-**Spec:**
-1. `copies.run_type_check` imports `nightly_run`. `nightly_run.not_run_values` imports `pushover` for `phone_message_limit`. `pushover` imports `the_list`, and that chain reaches `worktrees`, `lint/sweep` and `mac_test/offload`, which import `copies`. This closes the cycle.
-2. `pushover` is the only `nightly_run` import that reaches `copies`.
-3. Move the phone footer layout (`MESSAGE_MAX`, `SESSION_SOURCE`, `FREE_TEXT`, `sender_name`, the footer and `phone_message_limit`) from `pushover.py` to a new low module `notify/phone_footer.py`. `pushover` and each caller import it from there. No `TYPE_CHECKING` import and no `import_module`.
-4. Each test and assert stays.
+#### As-built
+`nightly_run` imports no module that reaches `copies` again, so the cycle of 23 modules through `copies.py` is gone. The phone footer layout (`MESSAGE_MAX`, `SESSION_SOURCE`, `FREE_TEXT`, `sender_name`, `phone_footer` and `phone_message_limit`) is in `scripts/notify/phone_footer.py`, which imports only `scripts.lib.conf`. Each caller imports these names from it, with no `TYPE_CHECKING` import and no `import_module`.
 
 **Files:**
-- `scripts/notify/phone_footer.py`
-- `scripts/notify/pushover.py`
-- `scripts/notify/test_pushover.py`
-- `scripts/production/nightly_run.py`
-- `scripts/production/test_gate_suites_types.py`
-- `scripts/agents/stop_resume.py`
-- `scripts/agents/test_stop_resume.py`
+- `scripts/notify/phone_footer.py` — the phone footer layout
+- `scripts/notify/pushover.py`, `scripts/production/nightly_run.py`, `scripts/agents/stop_resume.py` — import the layout from `phone_footer`
+- `scripts/lib/config_form_exceptions_test_support.py` — the `MESSAGE_MAX` literal exception moves with the name
+- `scripts/notify/test_pushover.py`, `scripts/agents/test_stop_resume.py`, `scripts/production/test_gate_suites_types.py` — import from `phone_footer`
 
-**Workers:** none.
+**Gotchas:**
+- The `copies.py` edge to `nightly_run` stays. The `gate_pin` cycle in the same group is a separate fix of the aws unit.
 
-**Constraints from prior phases:**
-- builds 07:06 EST Dec 1: bug priority. Break the `copies` → `nightly_run` edge at its cause, by a plain move. Prove basedpyright 0 on the files. The `gate_pin` cycle is aws's fix (6e07655655).
-- nate's rule of 11-19: no type check on merges.
+### Phase 23 — List 643: a design that cuts the cost of tool starts, with a profile of the open 1604 CPU s  · status: done
 
-### Phase 23 — List 643: a design that cuts the cost of tool starts, with a profile of the open 1604 CPU s  · status: todo
-
-#### Work Order
-
-**Goal:** builds gets one design that cuts the CPU of Python process starts in tests and tools. A profile of the full AWS test run shows where the open 1604 CPU s of the List 643 gap go. No code before builds accepts the design.
-
-**Spec:**
-1. Profile: rank the gate modules by median AWS CPU now (`show.py top --host aws`). Compare each with its Nov 19 cost. Name the growers that make up the open gap.
-2. Find the share of each top module that goes to new process starts and to imports in each start. Use the existing records first. A new measure run goes through the queue, and only on bob's order.
-3. Design: the levers that cut start cost across many modules (for example a shared start helper, a forked server, lighter imports at start), each with its expected gain, its risk to each test and assert, and how an AWS pair proves it.
-4. Each test and assert stays. No config value changes without nate's go.
-
-**Files:**
-- `docs/plans/builds-testcut.md` — the design and the profile go in this phase
-
-**Workers:** none.
-
-**Constraints from prior phases:**
-- builds 09:13 EST Dec 1: send the time of the design first, today. The design comes to builds before any code.
-- nate's announce: runs only by bob or whom nate tells.
-- A gain counts only with its AWS pair (List 643 rules).
+#### As-built
+The design below profiles the full AWS test run and names the levers that cut the CPU of Python process starts. It holds no code. Levers A, B and C are the List 643 phases after it; a forked start server is ruled out.
 
 #### Design — profile and levers (to builds, Dec 1)
 
