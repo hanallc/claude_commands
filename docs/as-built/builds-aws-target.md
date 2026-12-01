@@ -945,9 +945,14 @@ The worker keeps AWS CLI call times in memory, including times for failed calls.
 The `started_at` field holds the wall-clock start time.
 The `ended_at` field adds the monotonic duration to that start time.
 Each existing launch reply or `finished` row can save those times in `aws_cli_calls`.
+Each of those rows also saves `attempt_started_at`, the wall-clock time at which the worker started the attempt (List 781).
+The time from `attempt_started_at` to the first call is the local work before the first AWS call.
 The worker discards times with no later row to save them.
 Examples include an upload failure before launch and a price read that ends after the final row.
 Only the offline reader returns those times.
+The worker writes the launch inputs (source, request, guest program and module times) to S3 at the same time.
+The box reads them only after `run-instances`, so their order does not matter.
+A failed write fails the start after all writes end.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
