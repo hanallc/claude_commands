@@ -4742,6 +4742,11 @@ async function readClosedRows(list){
 function loadClosedRows(){
  const list=content;
  if(!list.dataset.closedRowsUrl || closedRowsRead || list.dataset.closedVersion===closedRowsVersion) return closedRowsRead;
+ // A List with no Closed items has no rows to read.
+ if(!closedFilterRows(list).length){
+  closedRowsFailed=false;closedRowsVersion=list.dataset.closedVersion;
+  return null;
+ }
  closedRowsRead=(async()=>{
   const markup=await readClosedRows(list);
   // Add the rows after the first contentful paint, so that paint never waits for them.
@@ -4750,7 +4755,8 @@ function loadClosedRows(){
   closedRowsFailed=markup===undefined;
   if(closedRowsFailed){
    // A link to a closed item now shows its notice; the next refresh reads the rows again.
-   tableView.apply(false);
+   // Only that link needs the redraw, which stops each row motion.
+   if(closedKeys.has(tableView.linkedItem)) tableView.preserveRecordRowTop(()=>tableView.apply(false));
    return;
   }
   const rows=document.createElement('template');

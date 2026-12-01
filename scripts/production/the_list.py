@@ -2167,9 +2167,13 @@ def item_type(item: ListItem) -> ItemType:
     return ItemType.TASK
 
 
-# The item model allows 0 to 3 tags (item 941). Only a save checks it, so an older record stays readable.
-MAX_TAGS = 3
-TOO_MANY_TAGS = f"An item has at most {MAX_TAGS} tags. Remove a tag first."
+def _check_tag_count(tags: tuple[Tag, ...]) -> None:
+    """Item 941 caps the tags at max_tags. Only a save checks it, so an older record stays readable."""
+    if not tags:
+        return
+    limit = conf.read("the_list").whole("max_tags")
+    if len(tags) > limit:
+        raise ListError(f"An item has at most {limit} tags. Remove a tag first.")
 
 
 def _validate_tags(tags: tuple[Tag, ...]) -> None:
@@ -2747,8 +2751,7 @@ def _goal_status(item: ListItem) -> goal.ItemStatus:
 
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     _validate(item)
-    if len(item.tags) > MAX_TAGS:
-        raise ListError(TOO_MANY_TAGS)
+    _check_tag_count(item.tags)
     before = _folder_stamp(store.folder())
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
@@ -4747,10 +4750,16 @@ def _release_blocked(keeper: staff.StaffId, number: int, source: str) -> None:
     for path in sorted(store.folder().iterdir()):
         if path.suffix != ".md" or not store.valid_id(path.stem):
             continue
-        fields, _ = store.read(path.stem)
-        if (fields.get("state") == ItemState.BLOCKED.value
-                and any(entry.number == number
-                        for entry in _dependencies(cast(object, json.loads(fields.get("blocked_by", "[]")))))):
+        try:
+            fields, _ = store.read(path.stem)
+            waits = (fields.get("state") == ItemState.BLOCKED.value
+                     and any(entry.number == number
+                             for entry in _dependencies(cast(object, json.loads(fields.get("blocked_by", "[]"))))))
+        except (OSError, ValueError) as error:
+            # An unreadable record moves nowhere; the finished item still saves.
+            print(f"List item {keeper}/{path.stem}: {error}", file=sys.stderr)
+            continue
+        if waits:
             _ = _change(keeper, path.stem, release, FieldChange("Updated", {"state": ItemState.WORKING}), source)
 
 
