@@ -11893,7 +11893,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(current.native_question, item.native_question)
         answer, = the_list.unread_answer_ids(current)
         self.assertEqual(answer, the_list.ReturnedAnswerId(f"submission/question/{question.request_id}", "followup:1"))
-        page = self.request(f"{studio_page.PAGE_PATH}?show=needs-me")
+        page = self.request(f"{studio_page.PAGE_PATH}?show=answered")
         self.assertEqual(page.status, 200, page.body)
         summary = re.search(rb'<tbody data-list-item[^>]*data-state="Working"[^>]*>', page.body)
         assert summary is not None

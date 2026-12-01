@@ -1765,7 +1765,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         answer = "All controls fit on mobile."
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=answered")
             self.studio_review_check(r"""
  const item=row(1);
  const form=(await openRow(item)).querySelector('[data-question-read]');

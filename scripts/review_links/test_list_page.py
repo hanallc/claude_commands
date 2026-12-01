@@ -3787,7 +3787,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = self.studio_team_question()
         self.file_answered_studio_question()
         with self.studio_review_server() as origin:
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  const answer=row(2);
  const followUp=(await openRow(answer)).querySelector('[data-question-read] [value="question"]');
@@ -3806,7 +3806,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.file_answered_studio_question()
         with (patch.object(serve.ReviewLinksHandler, "deliver_review", return_value=change_page.DeliveryConfirmed()),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
  const answered=row(2);
@@ -3835,6 +3835,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(form.elements.feedback.value==='Use the wide layout.','The choice fills Your words.');
  check(!form.querySelector('[value="question"]').disabled,'Words enable Ask question.');
  check(form.querySelector('[data-later-toggle]').textContent.trim().startsWith('Later'),'The card has Later.');
+ show('needs-me').click();await paint();
  form.querySelector('[value="answer"]').click();
  await until(()=>row(1)?.hidden);
  check(!dialog.open,'Answer leaves Questions without opening a window.');
@@ -3863,7 +3864,7 @@ window.fetch=()=>new Promise(resolve=>{
         with (patch.object(change_page, "send_to_staff", return_value=None) as send,
               patch.object(list_page, "deliver_with_outcome", new=delivered),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
@@ -3904,7 +3905,7 @@ window.fetch=()=>new Promise(resolve=>{
         with (patch.object(change_page, "send_to_staff", return_value=None) as send,
               patch.object(list_page, "deliver_with_outcome", new=delivered),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
@@ -9241,7 +9242,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=False, open_followup=True), chips.WORKING)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.CLOSED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, unread_answer=True,
-                                          question_item=True), chips.NEEDS_ME)
+                                          question_item=True), chips.ANSWERED)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
             with self.subTest(parked_state=state):
                 self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.NEEDS_ME)
@@ -9305,8 +9306,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                     the_list.QuestionItemKind.FROM_NATE, "submission/question/chip-matrix"))
             # The producer has the next move before the answer, and nate after it.
             before_answer = list_page.ListChip.PARKED if parked else STATE_CHIPS[state]
+            # A question item shows its unread answer under Answered.
+            after_answer = (list_page.ListChip.ANSWERED if state is the_list.ItemState.ANSWERED
+                            else list_page.ListChip.NEEDS_ME)
             pending.append(len(rows) + 1)
-            for saved, chip in ((question, before_answer), (answered, list_page.ListChip.NEEDS_ME)):
+            for saved, chip in ((question, before_answer), (answered, after_answer)):
                 number = len(rows) + 1
                 row = replace(item, number=number, questions=(saved,))
                 if saved.answer is not None:
