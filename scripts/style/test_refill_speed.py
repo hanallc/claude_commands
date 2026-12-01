@@ -157,14 +157,13 @@ class RefillWaitTests(StylePlanFixture):
                       mock.patch.object(style_proposals, "ranked_work", return_value=style_proposals.RankedWork({})),
                       mock.patch.object(style_proposals, "ranked_below_unit", return_value=True),
                       mock.patch.object(style_plan, "unsynced_changes", return_value=unsynced),
+                      mock.patch.object(style_plan, "ranked_candidates", return_value=()),
                       mock.patch.object(ledger, "_declaration_reading", side_effect=AssertionError("blocked file requested site proof")),
                       redirect_stdout(io.StringIO())):
                     result = style_plan._select_phase(ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo,  # pyright: ignore[reportPrivateUsage]
                         self.doc, self.plan.read_text(), scope, busy, frozenset(), definitions,
-                        style_plan.MainChanges(self.tip), family="names", selection=style_plan.FamilySelection.COUNT)
-                self.assertIsInstance(result, style_plan.BuildableFindings)
-                if isinstance(result, style_plan.BuildableFindings):
-                    self.assertEqual(result.count, 0)
+                        style_plan.MainChanges(self.tip), family="names")
+                self.assertIsInstance(result, style_plan.NoAvailableWork)
                 self.assertEqual(ledger.proposal_findings(issue), findings)
 
     def test_changed_findings_share_one_file_wait(self) -> None:
