@@ -342,7 +342,17 @@ class GateProcessTreeTests(unittest.TestCase):
                 self.assertEqual(walked, scanned)
                 self.assertEqual(len(walked[fixture.pid]), 5)
                 self.assertLessEqual(walked[fixture.pid], walked[os.getpid()])
-                self.assertGreater(gate.process_memory_mib({fixture.pid})[fixture.pid], 0)
+                resident = gate.process_memory_mib({fixture.pid})[fixture.pid]
+                proportional = gate.proportional_memory_mib({fixture.pid})[fixture.pid]
+                self.assertGreater(proportional, 0)
+                self.assertLessEqual(proportional, resident)
+
+    def test_pss_of_a_process_this_user_cannot_read_is_its_resident_memory(self) -> None:
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError), \
+                mock.patch.object(gate, "resident_kib", return_value=2048.0):
+            self.assertEqual(gate.proportional_kib(os.getpid()), 2048.0)
+        self.assertEqual(gate.proportional_kib(2 ** 22 + 1), 0.0)
+
 
     def test_readiness_failure_stops_the_children_of_an_exited_fixture(self) -> None:
         command = """
@@ -367,6 +377,25 @@ sys.exit(7)
                 self.assertTrue(select.select([descriptor], [], [], 3)[0], "The fixture child survived cleanup.")
             finally:
                 os.close(descriptor)
+
+
+@final
+class ProportionalMemoryTests(unittest.TestCase):
+    def test_reads_pss_once_per_interval_and_counts_resident_growth_between_reads(self) -> None:
+        reads: list[set[int]] = []
+        pss = {1: 100.0, 2: 50.0, 3: 30.0}
+
+        def read(roots: set[int]) -> dict[int, float]:
+            reads.append(set(roots))
+            return {root: pss[root] for root in roots}
+
+        memory = gate.ProportionalMemory(read_seconds=1.0)
+        with mock.patch.object(gate, "proportional_memory_mib", side_effect=read):
+            self.assertEqual(memory.sample(10.0, {1: 180.0, 2: 90.0}), {1: 100.0, 2: 50.0})
+            self.assertEqual(memory.sample(10.5, {1: 200.0, 2: 70.0}), {1: 120.0, 2: 50.0})
+            self.assertEqual(memory.sample(10.75, {1: 200.0, 3: 60.0}), {1: 120.0, 3: 30.0})
+            self.assertEqual(memory.sample(11.0, {1: 200.0, 3: 60.0}), {1: 100.0, 3: 30.0})
+        self.assertEqual(reads, [{1, 2}, {3}, {1, 3}])
 
 
 class GateBytecodeTests(unittest.TestCase):
@@ -1722,7 +1751,7 @@ gate.run_gate_suites = fail_suites
         self.assertIsNotNone(peak, result.stdout)
         assert peak is not None
         self.assertGreater(float(peak.group(1)), 0)
-        self.assertRegex(result.stdout, r"(?m)^Largest module peak: [\d.]+ GiB \(sampled memory\); module: (?:\w+/test_\w+\.py|\(not sampled\))$")
+        self.assertRegex(result.stdout, r"(?m)^Largest module peak: [\d.]+ GiB \(PSS\); module: (?:\w+/test_\w+\.py|\(not sampled\))$")
         launches = [call for call in self.calls() if call["tool"] == "suite-python"]
         self.assertEqual(len(launches), self.module_count)
         runner = str(self.checkout / "scripts/test_times/module_run.py")

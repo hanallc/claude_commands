@@ -25,7 +25,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites
+from scripts.production.gate_test_support import (FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, fake_gate_memory,
+                                                   gate_suites)
 
 
 # Run the same fixture test in one child. The suite tests cover the full runner.
@@ -308,7 +309,7 @@ class MergeGateLedgerTests(MergeGateFixture):
         _ = cast(object, self.enterContext(mock.patch.object(gate, "push_nightly_result")))
         _ = cast(object, self.enterContext(mock.patch.object(gate, "_sweep_nightly_build_folders")))
         # The memory tests measure real processes. The ledger tests need only available capacity.
-        _ = self.enterContext(mock.patch.object(gate, "process_memory_mib", new=fixture_job_memory))
+        self.enterContext(fake_gate_memory(fixture_job_memory))
         completion = LedgerJobCompletion()
         clock = SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=completion.wait_for_exit)
         _ = self.enterContext(mock.patch.object(gate, "start_gate_job", new=completion.observe_start))

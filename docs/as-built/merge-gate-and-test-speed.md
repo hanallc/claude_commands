@@ -1053,10 +1053,15 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A second failure prints both outputs in attempt order.
   Suite verdicts and `GateRun` use the final status.
   Suite wall times and total time include reruns.
-- **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
+- **Runner governor** (`RecordedJobPeaks`, `SampledMemoryAdmission`, `ProportionalMemory`).
   `run_suites` reads `merge_gate_governor_gib` when the gate starts; the initial value is 4 GiB.
-  The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
+  The governor samples memory from `/proc` at intervals of at least 0.25 seconds.
   It measures the full job tree and each job's tree separately.
+  Admission, the peak records and the report lines count PSS: `Pss` plus `SwapPss` from `smaps_rollup` (List 1040).
+  A sum of resident memory counts a shared page once for each process; Firefox tests measured 1.7 times their PSS.
+  A full PSS read runs at most once in `PSS_READ_SECONDS` (1 second); a new job tree gets its own read at once.
+  Between reads, a tree counts its PSS at its read plus all resident growth since that read.
+  A process that the user cannot read counts its resident and swapped memory.
   Each job reserves its last recorded peak multiplied by `MEMORY_PEAK_MARGIN` (1.2), using records loaded before this run.
   `module_peak_mib.json` stores module peaks; `types_peak_mib.json` stores type-job peaks under the type directories.
   An unrecorded module reserves the largest recorded module peak multiplied by 1.2, or 640 MiB without module records.
@@ -1067,7 +1072,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Completed jobs update their peak records; jobs stopped at the time or memory limit do not.
   Samples do not change reservation sizes during the run.
   A test module above this limit stops, whether it runs alone or beside other jobs.
-  The sample includes resident and swapped memory for the module and its descendants.
+  This memory stop compares resident and swapped memory for the module and its descendants, not PSS.
   The type-check job has no memory stop.
   `memory_stop_reruns` in `config/gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.

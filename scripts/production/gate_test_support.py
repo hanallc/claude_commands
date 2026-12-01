@@ -71,6 +71,24 @@ MAC_GATE_TEST_SETTINGS = (
 )
 
 
+@contextlib.contextmanager
+def fake_gate_memory(resident: Callable[[set[int]], dict[int, float]]) -> Generator[None]:
+    """Patch the gate memory reads. The PSS of a root equals its fake resident memory in the same sample."""
+    latest: dict[int, float] = {}
+
+    def read_resident(roots: set[int]) -> dict[int, float]:
+        latest.clear()
+        latest.update(resident(roots))
+        return dict(latest)
+
+    def read_proportional(roots: set[int]) -> dict[int, float]:
+        return {root: latest.get(root, 0.0) for root in roots}
+
+    with mock.patch.object(gate, "process_memory_mib", side_effect=read_resident), \
+            mock.patch.object(gate, "proportional_memory_mib", side_effect=read_proportional):
+        yield
+
+
 def install_test_runner(checkout: Path) -> Path:
     """Install the runner, its bootstrap, and its descendant helper in the copy."""
     copy_test_runner(checkout)
@@ -537,7 +555,7 @@ class MergeGateFixture(unittest.TestCase):
             return result
 
         with mock.patch.object(gate, "start_gate_job", side_effect=start_held), \
-                mock.patch.object(gate, "process_memory_mib", side_effect=sample):
+                fake_gate_memory(sample):
             yield started
 
     def bind_fixture(self, root: Path) -> None:

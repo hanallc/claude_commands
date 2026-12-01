@@ -24,7 +24,7 @@ from contextlib import redirect_stdout
 from unittest import mock
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, wait_for_file
+from scripts.production.gate_test_support import SUITE_MODULE, fake_gate_memory, gate_suites, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -85,7 +85,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertEqual(events[-2]["module"], "test_first.py")
         peaks = gate.read_measures(self.state / "runner/module_peak_mib.json")
         self.assertEqual(peaks, {"lib/test_first.py": 64.0, "lib/test_second.py": 2048.0, "hooks/test_first.py": 32.0})
-        self.assertIn("peak memory 2.500 GiB exceeds the memory limit of 2 GiB", output.getvalue())
+        self.assertIn("resident memory 2.500 GiB exceeds the memory limit of 2 GiB", output.getvalue())
         messages = [call for call in self.calls() if call["tool"] == "send.py"]
         self.assertEqual(len(messages), 1)
         self.assertEqual(messages[0]["args"][:2], ["--to", "sdlc"])
@@ -499,7 +499,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment), \
                 mock.patch.object(gate, "start_gate_job", side_effect=start_blocked), \
-                mock.patch.object(gate, "process_memory_mib", side_effect=release_at_sample), \
+                fake_gate_memory(release_at_sample), \
                 redirect_stdout(output):
             run = gate.run_suites(self.checkout, max_running_jobs=2)
         self.assertTrue(run.passed, output.getvalue())
@@ -573,7 +573,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         with mock.patch.dict(os.environ, self.environment), \
                 mock.patch.object(queue_place, "in_builds_slice", return_value=False), \
                 mock.patch("scripts.production.gate.time.monotonic", side_effect=module_clock), \
-                mock.patch.object(gate, "process_memory_mib", side_effect=sample), \
+                fake_gate_memory(sample), \
                 mock.patch.object(gate, "kill_job_group", side_effect=kill_module), redirect_stdout(output):
             result = gate.run_suites(self.checkout)
         self.assertFalse(result.passed, output.getvalue())

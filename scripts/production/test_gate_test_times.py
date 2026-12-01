@@ -21,7 +21,7 @@ from scripts.build_hold import build_hold
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE, gate_suites
+from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE, fake_gate_memory, gate_suites
 from scripts.test_times import gate_record
 
 
@@ -404,7 +404,7 @@ store._write_all = arm_after_append
                              for row in full["modules"]))
 
     def test_record_write_and_config_failures_keep_the_output_and_verdict(self) -> None:
-        with mock.patch.object(gate, "process_memory_mib", return_value={os.getpid(): 16.0}), \
+        with fake_gate_memory(lambda _roots: {os.getpid(): 16.0}), \
                 mock.patch.object(gate, "one_minute_load", return_value=0.0):
             # A first passing run gives each compared run the same time limit history.
             history = self.run_gate("--tests-only", "--full")

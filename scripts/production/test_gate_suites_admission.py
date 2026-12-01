@@ -28,7 +28,7 @@ from scripts.build_queue.queue_fixture import fixture_reservation
 from scripts.build_queue.admission_test_support import only_admitted, FakeClock, wait_reply, snapshot_with_head_cause
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture, fake_memory_readings, write_config_fixture
-from scripts.production.gate_test_support import gate_suites, wait_for_file
+from scripts.production.gate_test_support import fake_gate_memory, gate_suites, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 
 
@@ -481,7 +481,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
         def sample(roots: set[int]) -> dict[int, float]:
             return {pid: 123.0 for pid in roots}
         with mock.patch.object(client, "admit", side_effect=acquire), \
-             mock.patch.object(gate, "process_memory_mib", side_effect=sample):
+             fake_gate_memory(sample):
             first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual((profiles[0].peak.bytes, profiles[0].peak.source), (512 * 1024 * 1024, "fallback"))
@@ -605,7 +605,7 @@ class MergeGateAdmissionTests(unittest.TestCase):
         self.assertGreater(sample[os.getpid()], 1024.0)
 
     def test_sampled_admission_counts_each_reservation_between_scans(self) -> None:
-        admission = gate.SampledRSSAdmission(512)
+        admission = gate.SampledMemoryAdmission(512)
         admission.reserve(1, 100.0)
         admission.reserve(2, 100.0)
         admission.observe(100.0, 300.0, {1: 100.0, 2: 30.0})
@@ -622,7 +622,7 @@ class MergeGateAdmissionTests(unittest.TestCase):
         self.assertTrue(admission.admits(1000.0))
 
     def test_starting_job_keeps_its_reservation_after_a_small_rss_sample(self) -> None:
-        admission = gate.SampledRSSAdmission(256)
+        admission = gate.SampledMemoryAdmission(256)
         admission.observe(100.0, 24.0, {})
         admission.reserve(1, 96.0)
         admission.reserve(2, 96.0)
@@ -640,7 +640,7 @@ class MergeGateAdmissionTests(unittest.TestCase):
         self.assertTrue(admission.admits(96.0))
 
     def test_a_larger_sample_does_not_change_other_jobs_reservations(self) -> None:
-        admission = gate.SampledRSSAdmission(512)
+        admission = gate.SampledMemoryAdmission(512)
         admission.reserve(1, 96.0)
         admission.reserve(2, 96.0)
         admission.observe(100.0, 280.0, {1: 240.0, 2: 16.0})
@@ -648,7 +648,7 @@ class MergeGateAdmissionTests(unittest.TestCase):
         self.assertTrue(admission.admits(96.0))
 
     def test_a_large_job_keeps_its_own_reservation_between_samples(self) -> None:
-        admission = gate.SampledRSSAdmission(4096)
+        admission = gate.SampledMemoryAdmission(4096)
         admission.observe(100.0, 0.0, {})
         admission.reserve(1, 3072.0)
         self.assertEqual(admission.reserved_mib, 3072.0)
@@ -666,7 +666,7 @@ class MergeGateAdmissionTests(unittest.TestCase):
         self.assertFalse(gate.slower_than_recorded(12.0, 1.0))
 
     def test_memory_scan_schedule_uses_controlled_quarter_second_clock(self) -> None:
-        admission = gate.SampledRSSAdmission(3072)
+        admission = gate.SampledMemoryAdmission(3072)
         self.assertTrue(admission.sample_due(10.0))
         admission.observe(10.0, 30.0, {})
         for tick in (10.05, 10.10, 10.15, 10.20):
@@ -699,7 +699,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         sampled_before_reservation: set[str] = set()
         concurrent_starts: list[set[str]] = []
         start = gate.start_gate_job
-        reserve = gate.SampledRSSAdmission.reserve
+        reserve = gate.SampledMemoryAdmission.reserve
 
         def key(job: gate.RunningGateJob) -> str:
             return f"{job.suite}/{job.module}"
@@ -714,7 +714,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
             concurrent_starts.append({key(active) for active in started.values() if active.process.poll() is None})
             return job
 
-        def record_reservation(admission: gate.SampledRSSAdmission, pid: int, expected_mib: float) -> None:
+        def record_reservation(admission: gate.SampledMemoryAdmission, pid: int, expected_mib: float) -> None:
             name = key(started[pid])
             reservations[name] = expected_mib
             if pid in sampled:
@@ -736,8 +736,8 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment), \
                 mock.patch.object(gate, "start_gate_job", side_effect=start_held), \
-                mock.patch.object(gate.SampledRSSAdmission, "reserve", autospec=True, side_effect=record_reservation), \
-                mock.patch.object(gate, "process_memory_mib", side_effect=sample_and_release), \
+                mock.patch.object(gate.SampledMemoryAdmission, "reserve", autospec=True, side_effect=record_reservation), \
+                fake_gate_memory(sample_and_release), \
                 redirect_stdout(output):
             run = gate.run_suites(self.checkout, type_dirs=type_dirs,
                                         max_running_jobs=2, full=True)
@@ -752,7 +752,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         self.assertEqual(observed.gate.peak_memory_mib, 8216.0)
         self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
                          {"hooks/test_first.py": 8192.0})
-        self.assertRegex(observed.report, r"(?m)^Gate tests: .*peak memory: 8\.023 GiB \(sampled memory\); full suite: --full$")
+        self.assertRegex(observed.report, r"(?m)^Gate tests: .*peak memory: 8\.023 GiB \(PSS\); full suite: --full$")
         self.assert_gate_released()
         row, = self.gate_history()
         self.assertEqual(row["anon_peak_bytes"], 8216 * 1024 * 1024)

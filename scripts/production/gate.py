@@ -162,6 +162,9 @@ MODULE_HISTORY_RUNS = 5
 # A failure inside a test has a Class.test row; an import failure is the class _FailedTest.
 RERUN_TEST_NAME = re.compile(r"(?!_FailedTest\.)[A-Za-z_]\w*\.[A-Za-z_]\w*")
 MEMORY_SAMPLE_SECONDS = 0.25
+# List 1040: a PSS read costs about 0.2 ms for a Python process and 1 to 3 ms for a Firefox process,
+# against about 0.01 ms for a resident read, so the gate reads PSS at most once in this interval.
+PSS_READ_SECONDS = 1.0
 # Restore dispositions and the mask in every child, including types. The runner
 # defers cancellation until the child is registered for cleanup.
 SUITE_BOOTSTRAP = """import ctypes, os, signal, sys
@@ -362,7 +365,7 @@ class RecordedJobPeaks:
 
 
 @dataclass
-class SampledRSSAdmission:
+class SampledMemoryAdmission:
     governor_mib: float
     latest_mib: float = 0.0
     job_memory_mib: dict[int, float] = field(default_factory=dict)
@@ -772,22 +775,86 @@ def resident_pages(pid: int) -> int:
         return 0
 
 
-def process_memory_mib(roots: set[int]) -> dict[int, float]:
-    """Sum resident and swapped memory of our child roots and descendants, never other jobs.
+def resident_kib(pid: int) -> float:
+    """Return the resident and swapped memory of one process in KiB.
 
     Swap counts: a job that leaks under memory pressure keeps its old pages swapped out, so its
     RSS alone stays low while it grows (2026-10-18: 10 GiB resident of 28 GiB held).
     """
-    page_kib = os.sysconf("SC_PAGE_SIZE") / 1024
-    pages: dict[int, int] = {}
-    swapped: dict[int, int] = {}
+    return resident_pages(pid) * os.sysconf("SC_PAGE_SIZE") / 1024 + swapped_kib(pid)
+
+
+def proportional_kib(pid: int) -> float:
+    """Return the proportional resident and swapped memory (Pss and SwapPss) of one process in KiB.
+
+    A page that several processes share counts once in their sum, not once for each process.
+    A process that this user cannot read counts its whole resident and swapped memory. A process that exited counts 0.
+    """
+    try:
+        text = Path(f"/proc/{pid}/smaps_rollup").read_text()
+    except PermissionError:
+        return resident_kib(pid)
+    except OSError:
+        return 0.0
+    total = 0
+    for line in text.splitlines():
+        name, _, value = line.partition(":")
+        if name in ("Pss", "SwapPss"):
+            total += int(value.split()[0])
+    return float(total)
+
+
+def tree_memory_mib(trees: dict[int, set[int]], memory_kib: Callable[[int], float]) -> dict[int, float]:
+    """Sum the memory of each tree, with one read of each process that two trees share."""
+    read: dict[int, float] = {}
     totals: dict[int, float] = {}
-    for root, owned in process_tree(roots).items():
-        for pid in owned - pages.keys():
-            pages[pid] = resident_pages(pid)
-            swapped[pid] = swapped_kib(pid)
-        totals[root] = sum(pages[pid] * page_kib + swapped[pid] for pid in owned) / 1024
+    for root, owned in trees.items():
+        for pid in owned - read.keys():
+            read[pid] = memory_kib(pid)
+        totals[root] = sum(read[pid] for pid in owned) / 1024
     return totals
+
+
+def process_memory_mib(roots: set[int]) -> dict[int, float]:
+    """Sum resident and swapped memory of our child roots and descendants, never other jobs."""
+    return tree_memory_mib(process_tree(roots), resident_kib)
+
+
+def proportional_memory_mib(roots: set[int]) -> dict[int, float]:
+    """Sum the proportional memory (PSS) of our child roots and descendants, never other jobs."""
+    return tree_memory_mib(process_tree(roots), proportional_kib)
+
+
+@dataclass
+class ProportionalMemory:
+    """Measure the memory of each root as the PSS sum of its process tree (List 1040).
+
+    The sum of resident memory counts a shared page once for each process: Firefox tests showed 1.7 times their PSS.
+    A full PSS read runs at most once in read_seconds, and a root new since the last read gets its own read at once.
+    Between reads, a root counts its PSS at its read plus all resident growth since that read.
+    Resident memory is at least PSS, so this count does not fall below the real value,
+    except for a short time after a process that shares pages exits.
+    """
+    read_seconds: float
+    next_read_at: float = 0.0
+    read_mib: dict[int, float] = field(default_factory=dict)
+    resident_at_read_mib: dict[int, float] = field(default_factory=dict)
+
+    def sample(self, now: float, resident: dict[int, float]) -> dict[int, float]:
+        """Return the PSS count of each root in the resident sample."""
+        roots = set(resident)
+        if now >= self.next_read_at:
+            self.read_mib.clear()
+            self.resident_at_read_mib.clear()
+            self.next_read_at = now + self.read_seconds
+        unread = roots - self.read_mib.keys()
+        if unread:
+            read = proportional_memory_mib(unread)
+            for root in unread:
+                self.read_mib[root] = read.get(root, 0.0)
+                self.resident_at_read_mib[root] = resident[root]
+        return {root: self.read_mib[root] + max(0.0, resident[root] - self.resident_at_read_mib[root])
+                for root in roots}
 
 
 def slower_than_recorded(seconds: float, recorded: float) -> bool:
@@ -2348,7 +2415,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     rerunning = False
     suite_started: dict[str, float] = {}
     suite_finished: dict[str, float] = {}
-    admission = SampledRSSAdmission(governor_gib * 1024) if shared else None
+    admission = SampledMemoryAdmission(governor_gib * 1024) if shared else None
+    proportional = ProportionalMemory(PSS_READ_SECONDS) if shared else None
     largest_module_peak_mib = 0.0
     largest_module = ""
     starting_load = one_minute_load()
@@ -2549,9 +2617,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                   flush=True)
                         executions.append(result)
                     pending.clear()
-                if admission is not None and admission.sample_due(now):
+                if admission is not None and proportional is not None and admission.sample_due(now):
                     maximum_load = max(maximum_load, one_minute_load())
-                    sample = process_memory_mib({os.getpid(), *(job.process.pid for job in running)})
+                    # List 1040: admission and the module record count PSS; the kill check still counts resident memory.
+                    resident = process_memory_mib({os.getpid(), *(job.process.pid for job in running)})
+                    sample = proportional.sample(now, resident)
                     admission.observe(time.monotonic(), sample.get(os.getpid(), 0.0),
                                       {job.process.pid: sample.get(job.process.pid, 0.0) for job in running})
                     if reservation is not None:
@@ -2562,10 +2632,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         if job.kind is GateJobKind.TEST_MODULE and measured > largest_module_peak_mib:
                             largest_module_peak_mib = measured
                             largest_module = f"{job.suite}/{job.module}"
+                        resident_mib = resident.get(job.process.pid, 0.0)
                         if (job.kind is GateJobKind.TEST_MODULE and not job.killed_for
-                                and measured > admission.governor_mib):
+                                and resident_mib > admission.governor_mib):
                             job.memory_stopped = True
-                            job.killed_for = (f"killed: peak memory {job.peak_memory_mib / 1024:.3f} GiB "
+                            job.killed_for = (f"killed: resident memory {resident_mib / 1024:.3f} GiB "
                                               f"exceeds the memory limit of {governor_gib:g} GiB")
                             print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                             stop_gate_jobs([job])
@@ -2704,8 +2775,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         print(f"Gate hold wait: {hold_seconds:.2f}s (excluded from Gate tests)", flush=True)
     full_reason = f"; full suite: {reason}" if reason else ""
     print(f"Gate tests: {elapsed:.2f}s; at most {max_running_jobs} modules at once; "
-          + f"peak memory: {peak_mib / 1024:.3f} GiB (sampled memory){full_reason}", flush=True)
-    print(f"Largest module peak: {largest_module_peak_mib / 1024:.3f} GiB (sampled memory); module: {largest_module or '(not sampled)'}", flush=True)
+          + f"peak memory: {peak_mib / 1024:.3f} GiB (PSS){full_reason}", flush=True)
+    print(f"Largest module peak: {largest_module_peak_mib / 1024:.3f} GiB (PSS); module: {largest_module or '(not sampled)'}", flush=True)
     most_cpu = sorted(run_cpu, key=lambda key: (-run_cpu[key], key))[:3]
     cpu_jobs = ", ".join(f"{run_cpu[key]:.2f} s {key}" for key in most_cpu) or "(none)"
     print(f"Most CPU: {cpu_jobs}; total {sum(run_cpu.values()):.2f} s", flush=True)
