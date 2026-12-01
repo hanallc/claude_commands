@@ -450,7 +450,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 - A partial rerun reads fewer files than the first attempt. A reader of the reads record joins the reads of all attempts, as `full_run_reads` does.
 - A subtest failure records under its parent test, so the parent test reruns.
 
-### Phase 16 — Round 15: test_list_page runs as three modules  · status: todo
+### Phase 16 — Round 15: test_list_page runs as three modules  · status: done
 
 #### Work Order
 
