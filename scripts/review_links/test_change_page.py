@@ -37,8 +37,9 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
-from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results,
-                                                        firefox_until_complete)
+from scripts.review_links.browser_test_support import (
+    UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+)
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, scratch, urgency
@@ -50,7 +51,7 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
-from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_submissions
+from scripts.review_links import new_item_dialog, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -703,10 +704,8 @@ class ChangePageTests(unittest.TestCase):
             assert isinstance(saved, change_page.OpenQuestion)
             self.assertEqual(saved.question_id, "new-question")
 
-        config = self.temporary / "notify.conf"
-        _ = config.write_text("review_timeout_seconds=113\n")
-        with (patch.object(review, "NOTIFY_CONFIG", config),
-              patch.object(remote, "local_machine", return_value="natedev"),
+        _ = write_config_fixture(conf.path("notify"), "review_timeout_seconds=113\n")
+        with (patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
               patch.object(remote, "this_machine", return_value="natedev"),
               patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
@@ -766,6 +765,97 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(words, source.read_text())
                 self.assertEqual(status.slots(page, row).question,
                                  change_page.AnsweredQuestion(original.question_id, original.text, words))
+
+    def test_answer_question_saves_without_reading_a_bad_unrelated_question(self) -> None:
+        key = self.file_user_question()
+        unrelated = self.file_user_question("Which other layout works?")
+        item = next(item for item in review_items.read(self.root) if item.key == key)
+        other = next(item for item in review_items.read(self.root) if item.key == unrelated)
+        assert isinstance(item.source, review_items.QuestionSource)
+        assert isinstance(other.source, review_items.QuestionSource)
+        path = other.source.record.path
+
+        status = change_page.DeliveryStatus(self.root)
+        question = "Which layout is ready?"
+        delivery, _ = review_actions.question_action(item, "question", question, status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        delivery = review_actions.track_question(delivery, key, question, status)
+        change_page.deliver(delivery, status)
+        slots = status.slots(delivery.page, delivery.row)
+        assert isinstance(slots.question, change_page.OpenQuestion)
+        broken = b"---\n\xff\n"
+        _ = path.write_bytes(broken)
+        answer = "The wide layout is ready."
+        with (patch.object(review, "review_question", return_value=review.QuestionAccepted(answer)),
+              self.assertNoLogs(review_items.__name__, level="WARNING")):
+            self.assertEqual(change_page.main([
+                "answer-question", "--item", key, "--question", slots.question.question_id, "--text", answer,
+            ]), 0)
+        self.assertIn(answer, item.source.record.path.read_text())
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.AnsweredQuestion(slots.question.question_id, question, answer))
+        self.assertEqual(path.read_bytes(), broken)
+
+    def test_answer_question_skips_a_bad_change_row_in_the_same_list(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        request = status.ask(self.page, "C1", "Which check passed?")
+        assert isinstance(request, change_page.QuestionDelivery)
+        original = self.review_list.read_text()
+        other = next(line for line in original.splitlines() if line.startswith("| C2 |"))
+        broken = "| C2 | Too few cells |"
+        _ = self.review_list.write_text(original.replace(other, broken))
+
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn("page-owner/C1", snapshot.records)
+        self.assertNotIn("page-owner/C2", snapshot.records)
+        self.assertTrue(any("C2" in notice for notice in snapshot.notices))
+        reply = "The first check passed."
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(reply)):
+            self.assertTrue(change_page.answer_item("page-owner/C1", reply, request.question_id, status))
+        self.assertIn(reply, self.review_list.read_text())
+        self.assertIn(broken, self.review_list.read_text())
+
+    def test_legacy_question_reply_saves_when_a_neighbor_hides_its_number(self) -> None:
+        key = self.file_user_question()
+        sibling = self.file_user_question("Which other layout works?")
+        items = {item.key: item for item in review_items.read(self.root)}
+        selected, other = items[key].source, items[sibling].source
+        assert isinstance(selected, review_items.QuestionSource)
+        assert isinstance(other, review_items.QuestionSource)
+        record = selected.record
+        record.item["followup"] = update_registration.PendingFollowup(
+            text="Which layout is ready?", sent="2026-11-12T12:01")
+        update_registration.write_question_record(record)
+        _ = other.record.path.write_bytes(b"---\n\xff\n")
+        answer = "The wide layout is ready."
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(answer)):
+            self.assertEqual(change_page.main(["answer-question", "--item", key, "--text", answer]), 0)
+        saved = update_registration.read_question_record(record.path, record.owner)
+        self.assertNotIn("review_id", saved.item)
+        self.assertNotIn("followup", saved.item)
+        self.assertEqual(saved.item.get("followups"), [{"followup": "Which layout is ready?", "reply": answer}])
+
+    def test_a_reply_written_before_a_join_finds_the_moved_row(self) -> None:
+        from scripts.lib.user_zone import user_zone
+        from scripts.production.issues import Issue, frontmatter
+
+        path = self.temporary / "proposal.md"
+        _ = path.write_text("---\nstatus: open\nstage: backlog\nreview_state: waiting\n---\nThe layout.\n")
+        owner = self.showrunner_id
+        moved = review_items.proposal_item("proposal", Issue(path, frontmatter(path)), owner, owner,
+                                           "The layout", datetime.now(user_zone()), staff.snapshot())
+
+        class Reached(Exception):
+            pass
+
+        status = change_page.DeliveryStatus(self.root)
+        with (patch.object(review_items, "read", side_effect=[[], [moved]]),
+              patch.object(change_review, "joined_key", return_value=moved.key) as joined,
+              patch.object(change_page.DeliveryStatus, "slots", side_effect=Reached)):
+            with self.assertRaises(Reached):
+                _ = change_page.answer_item("before/C1", "Use the new layout.", "Q1", status)
+        joined.assert_called_once_with("before/C1")
 
     def test_native_decision_replies_refuse_a_record_closed_during_review(self) -> None:
         from scripts.lib.user_zone import user_zone
@@ -1016,7 +1106,7 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "nix_env"):
+        for stem in ("change_review", "nix_env", "notify", "the_list"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
@@ -1027,6 +1117,9 @@ class ChangePageTests(unittest.TestCase):
         self.repo = self.temporary / "repo"
         if legacy_links:
             _ = shutil.copytree(repository_seed(), self.repo)
+        else:
+            _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.repo)],
+                               check=True, capture_output=True)
         self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "NEXT_STATE_DIR": str(self.temporary / "next"),
@@ -1050,11 +1143,10 @@ class ChangePageTests(unittest.TestCase):
         merged = self.git("rev-parse", "HEAD") if legacy_links else ""
         # A production file is configuration: neither a recipient nor a checkout
         # comes from the submitted form.
-        self.production = self.temporary / "demo.md"
+        self.production = self.repo / "demo.md"
         self.review_list = self.temporary / "change-review - page-owner.md"
         _ = self.production.write_text(f"""# Demo
 ## Production Context
-- **Showrunner checkout:** `{self.repo}`
 - **Showrunner session:** fallback-owner
 - **Change review:** `{self.review_list}`
 """, encoding="utf-8")
@@ -1068,7 +1160,8 @@ class ChangePageTests(unittest.TestCase):
             runner_id = staff.StaffId(fixture_runtime_id("showrunner::page-owner"))
             unit_id = staff.StaffId(fixture_runtime_id(f"unit:{runner_id}:builder-unit"))
             runner = staff.StaffRow(runner_id, "showrunner", "page-owner", staff.StaffRoot(),
-                                    doc=document, current_session=runner_id)
+                                    doc=document, showrunner_log=staff.ShowrunnerLog(Path("progress.log")),
+                                    current_session=runner_id)
             self.unit = staff.StaffRow(unit_id, "unit", "builder-unit", staff.ReportsTo(runner_id),
                                        worktree=worktree, current_session=unit_id, unit_type=staff.UnitDetails("direct"))
             _ = staff.record_path().write_text(staff.StaffSnapshot((runner, self.unit)).encode())
@@ -1574,7 +1667,8 @@ class ChangePageTests(unittest.TestCase):
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             change_page.recover_pending(restarted)
             change_page.recover_pending(restarted)
-        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key)
+        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key,
+                                     purpose="alert")
         self.assertEqual(restarted.closeout_fields(self.page, "C1").get("pending_alerts"), [])
 
     def test_submission_message_recovery_reuses_the_claim_and_receipt(self) -> None:
@@ -1611,7 +1705,7 @@ class ChangePageTests(unittest.TestCase):
                 change_page.recover_review_messages(restarted)
             change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
             send.assert_called_once_with(recipient.id, change_page.SENDER, sent_message,
-                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt), urgent=True)
+                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt))
         self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertNotIn(native.reply_token, status.closeout_path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertIsInstance(review_actions.prepare_submission_delivery(native, request.words, restarted),
@@ -1658,7 +1752,7 @@ class ChangePageTests(unittest.TestCase):
                       change_page.FailedDelivery(old, self.page.review_list, 'C1', 'old error'))
         self.assertEqual(status.failed_delivery(self.page, 'C1'), failed)
 
-    def test_queued_and_unconfirmed_sends_finish_without_an_alert(self) -> None:
+    def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         status = change_page.DeliveryStatus(self.root)
@@ -1667,17 +1761,80 @@ class ChangePageTests(unittest.TestCase):
                 result = subprocess.CompletedProcess([], code, output, "")
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(subprocess, "run", return_value=result) as run):
-                    failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 3, 0, key="review:fixture")
-                    self.assertEqual(failures, [])
-                    run.assert_called_once()
+                    pending: set[staff.StaffId] = set()
+                    self.assertEqual(change_page.send_with_retries(
+                        "fixture", (runner.id,), "Saved answer", 3, 0, key="review:fixture", pending_recipients=pending), [])
+                    self.assertEqual(pending, {runner.id})
                     run.reset_mock()
                     attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
                     delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt,
                                                           (runner.id,))
                     change_page.deliver(delivery, status)
-                    run.assert_called_once()
+                    # One pending send, then the kept alert to the only showrunner.
+                    self.assertEqual(run.call_count, 2)
                 self.assert_record_cleared()
-                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
+                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
+
+    def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        for header in (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
+                       send_result.OutcomeHeader("skipped", "key 'review:fixture' is already held for page-owner", "")):
+            with self.subTest(outcome=header.outcome):
+                kept = send_result.ConfirmedSendOutcome(header)
+                with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(unrouted_alert, "message_outcome", return_value=(kept, "")) as transport):
+                    failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
+                                                             key="review:fixture", confirm=True)
+                self.assertEqual(failures, [change_page.UnconfirmedDelivery(
+                    runner.id, "The sender has not confirmed delivery.")])
+                self.assertEqual(transport.call_count, 2)
+                self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
+
+    def test_a_refusal_before_transport_stays_a_failure_that_alerts(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=refused)):
+            failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
+        self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
+
+    def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        busy = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("retry", "key has a delivery in progress", ""))
+        for outcome in (busy, send_result.UnconfirmedSendOutcome()):
+            with (self.subTest(outcome=outcome), patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                  patch.object(unrouted_alert, "message_outcome", return_value=(outcome, ""))):
+                failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0,
+                                                         key="review:fixture", confirm=True)
+                self.assertEqual(failures, [change_page.UnconfirmedDelivery(
+                    runner.id, "The sender has not confirmed delivery.")])
+                with patch.object(change_page, "send_to_staff", return_value=None) as alert:
+                    self.assertTrue(change_page.alert_delivery_failures(
+                        failures, 1, source=self.review_list, row="C1", message="Saved answer",
+                        recipients=(staff.StaffId("another-showrunner"),), attempt="fixture"))
+                alert.assert_called_once()
+
+    def test_a_closeout_alert_that_stays_pending_is_sent_again(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        recipients = (staff.StaffId("another-showrunner"),)
+        with patch.object(change_page, "send_to_staff", side_effect=["pending", None]) as send:
+            with self.assertRaises(change_page.UnconfirmedSend):
+                status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
+            status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
+            status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+
+    def test_an_alert_that_stays_pending_has_not_reached_anyone(self) -> None:
+        failure = change_page.DeliveryFailure(staff.StaffId("page-owner"), "recipient is offline")
+        for result, reached in (("pending", False), (None, True)):
+            with self.subTest(result=result), patch.object(change_page, "send_to_staff", return_value=result):
+                self.assertEqual(change_page.alert_delivery_failures(
+                    [failure], 1, source=self.review_list, row="C1", message="Saved answer",
+                    recipients=(staff.StaffId("another-showrunner"),), attempt="fixture"), reached)
 
     def test_server_start_delivers_a_legacy_pending_verdict_without_page_context(self) -> None:
         self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
@@ -1733,8 +1890,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertIsInstance(status.slots(self.page, "C1").validation, change_page.ValidationRequested)
 
     def test_recovered_messages_use_the_same_owner_production_as_live_messages(self) -> None:
-        doc = self.temporary / "current-owner-production.md"
-        _ = doc.write_text(self.production.read_text())
+        doc = self.production_copy("current-owner")
         runner = fixture_member("showrunner", name="current-owner", doc=staff.LiveDoc(local_machine(), doc))
         _ = staff.move(self.unit.id, staff.ReportsTo(runner.id))
         status = change_page.DeliveryStatus(self.root)
@@ -2145,7 +2301,7 @@ class ChangePageTests(unittest.TestCase):
         """Write a legacy Question fixture without allocating an ID."""
         document = self.production.read_text()
         if "- **Merge branch:**" not in document:
-            _ = self.production.write_text(document + "- **Merge branch:** main\n- **Log:** progress.log\n")
+            _ = self.production.write_text(document + "- **Merge branch:** main\n")
         record = staff.snapshot()
         identities = update_registration.QuestionStaff.for_record(record)
         owner = next(row for row in record.rows if row.name == "page-owner")
@@ -2222,7 +2378,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertLess(without_role_colors(section).index('No showrunner owns this question.'), without_role_colors(section).index(footer))
 
     def production_copy(self, name: str) -> Path:
-        document = self.temporary / f"{name}-production.md"
+        document = self.repo / f"{name}-production.md"
         _ = shutil.copyfile(self.production, document)
         return document
 
@@ -2588,8 +2744,9 @@ class ChangePageTests(unittest.TestCase):
             "recipient": showrunner.id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}]
         status.write_closeout(path, fields)
 
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, purpose: str) -> None:
             self.assertEqual(key, "review:fixture-alert")
+            self.assertEqual(purpose, "alert")
             with (self.root / ".review-link-delivery.lock").open("a", encoding="utf-8") as contender:
                 fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 current = status.closeout_fields(self.page, "C1")
@@ -3678,8 +3835,8 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(f'data-refresh-seconds="{float(interval)}"', content)
                 self.assertIn('data-card-fade-out-ms="365" data-card-fade-in-ms="725"', content)
                 # An open page reloads, not updates, when the server's page script is newer than its own.
-                self.assertIn(f'data-script="{change_browser.SCRIPT_VERSION}"', content)
-                self.assertIn("if(fresh.dataset.script!==content.dataset.script){location.reload();return;}", content)
+                self.assertIn(f'data-script-version="{change_browser.SCRIPT_VERSION}"', content)
+                self.assertNotIn('data-script=', content)
         for interval in ("4", "301", "nan"):
             with self.subTest(page_refresh_seconds=interval, range="invalid"):
                 _ = write_config_fixture(settings, f"page_refresh_seconds={interval}\n")
@@ -3988,12 +4145,14 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
-        skipped = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("skipped", "Already received.", ""))
+        skipped = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
+            "skipped", "postmaster confirmed delivery of entry fixture", ""))
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
               patch.object(unrouted_alert, "message_outcome", return_value=(pending, pending.header.detail)) as transport):
             change_page.deliver(delivery, status)
             self.assertEqual(transport.call_count, 3 * len(delivery.recipients))
             sends = transport.call_args_list.copy()
+            self.assertTrue(all("--urgent" in call.args for call in sends))
             question = status.slots(delivery.page, delivery.row).question
             assert isinstance(question, change_page.OpenQuestion)
             self.assertIsInstance(question.delivery, change_page.DeliveryIntent)
@@ -4008,6 +4167,19 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(transport.call_args_list, sends[:len(delivery.recipients)])
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
                          replace(question, delivery=change_page.NoDelivery()))
+
+    def test_review_question_alerts_after_a_refusal_before_transport(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=refused),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            change_page.deliver(delivery, status)
+        failures = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
+        self.assertEqual({failure.error for failure in failures}, {"send.py: the roster entry cannot receive messages"})
+        self.assertFalse(status.has_deferred_questions())
 
     def test_review_question_configuration_refusal_releases_its_claim(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -4165,9 +4337,10 @@ class ChangePageTests(unittest.TestCase):
                          "details[open]", "field.setSelectionRange(...selection)", "window.scrollTo({left,top,behavior:'instant'})",
                          "row.dataset.key===current?.dataset.key", "ordered.slice(previous+1)"):
                 self.assertIn(rule, body)
-            # The one full reload is for a page whose script is older than the server's.
-            self.assertEqual(body.count('location.reload'), 1)
-            self.assertIn('if(fresh.dataset.script!==content.dataset.script){location.reload();return;}', body)
+            # Only the shared script reloads: reloadForNewScript, and reloadWhenHoldEnds after a held reload.
+            self.assertEqual(page_frame.REFRESH_SCRIPT.count('location.reload'), 2)
+            self.assertEqual(body.count('location.reload'), 2)
+            self.assertIn('const newer=reloadForNewScript(page,()=>activeSaves>0);', body)
         with self.subTest(refresh="one automatic load and a replacement load after saving"):
             self.assertIn("activeLoads && !supersede", body)
             self.assertIn("activeLoads=true", body)
@@ -4176,7 +4349,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertIn("if(request!==newestRequest || !current()) return", body)
             self.assertIn("if(!fresh) throw new Error('The page has no review list.')", body)
         with self.subTest(refresh="a visible tab replaces an active load"):
-            self.assertIn("async function refreshPage(supersede=false,current=()=>true)", body)
+            self.assertIn("async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{})", body)
             self.assertIn("document.addEventListener('visibilitychange',()=>{restart();void refresh(true);})", body)
             self.assertIn("if(hidden()){draw();return;}", body)
         with self.subTest(navigation="one kind and a showrunner menu"):
@@ -4217,6 +4390,54 @@ class ChangePageTests(unittest.TestCase):
             self.assertNotIn('<details', card)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
+        _ = write_config_fixture(self.temporary / "config/review_links.conf", "page_request_timeout_seconds=5\n")
+        for text in ("First question", "Second question", "Third question"):
+            _ = self.file_user_question(text, question="Pick one.\n\nChoices:\n1. Compact\n2. Wide")
+        _, _, body = self.browser("questions")
+        self.assertEqual(body.count(f'data-script-version="{change_browser.SCRIPT_VERSION}"'), 1)
+        newer = "(url,options)=>options?.cache==='no-store' ? Promise.resolve({ok:true,text:async()=>NEWER_PAGE}) : undefined"
+        newer = newer.replace("NEWER_PAGE", json.dumps(body.replace(change_browser.SCRIPT_VERSION, "newer-script"))
+                              .replace("</", "<\\/"))
+        second = "[...document.querySelectorAll('section[data-key]')][1].dataset.key"
+        placed = f"document.querySelector('section[data-key]:not([hidden])')?.dataset.key==={second}"
+        # The card switch fades out the old card first, so the probe waits until the second card shows.
+        place = (f"location.hash=new URLSearchParams({{showrunner:'',row:{second}}});"
+                 + f"check(await until(()=>{placed}),'the second card shows');scrollTo({{top:120,behavior:'instant'}});")
+        field = "document.querySelector('section[data-key]:not([hidden]) textarea')"
+        with self.subTest(hold="a visible draft"):
+            self.assertEqual(newer_script_reload_results(
+                body, newer=newer, place=place, placed=placed, start=f"type({field},'typed words');",
+                end=f"type({field},'');"), [[]])
+        with self.subTest(hold="none, for a draft on a card that is not shown"):
+            # The page keeps its own data refresh for this draft, but the draft does not hold a reload.
+            first = "document.querySelector('section[data-key]').querySelector('textarea')"
+            self.assertEqual(newer_script_reload_results(
+                body, newer=newer, place=place, placed=placed, holds=False,
+                start=f"check({first}.closest('section').hidden,'the draft card is not shown');type({first},'typed words');"),
+                [[]])
+        with self.subTest(hold="a selection that a hidden element ends"):
+            # The selection holds while it shows. When its element hides, the page reloads with no refresh call.
+            selected = ("const shown=document.querySelector('section[data-key]:not([hidden])');"
+                        + "const words=[...shown.querySelectorAll('*')].find(node=>node instanceof HTMLElement && !node.children.length"
+                        + " && node.textContent.trim() && node.getClientRects().length && !node.closest('form'));"
+                        + "getSelection().selectAllChildren(words);check(!getSelection().isCollapsed,'the probe selects text');")
+            self.assertEqual(newer_script_reload_results(
+                body, newer=newer, place=place, placed=placed, start=selected,
+                end="words.hidden=true;check(getSelection().getRangeAt(0).getClientRects().length===0,"
+                    + "'the selection does not show');"), [[]])
+        with self.subTest(hold="a Skip save that never answers"):
+            shown = "document.querySelector('section[data-key]:not([hidden])')?.dataset.key"
+            third = "[...document.querySelectorAll('section[data-key]')][2].dataset.key"
+            save = ("const form=document.querySelector('section[data-key]:not([hidden]) form');"
+                    + "form.requestSubmit(form.querySelector('[value=\"skip\"]'));"
+                    + f"check(await until(()=>{shown}==={third}),'Skip opens the next question');"
+                    + f"sessionStorage.setItem('reload-skip-place',{third});")
+            skip_place = f"{shown}===(sessionStorage.getItem('reload-skip-place') || {second})"
+            self.assertEqual(newer_script_reload_results(
+                body, newer=newer, place=place, placed=skip_place, start=save, saves=True), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_skip_save_and_empty_states_in_the_browser(self) -> None:
         settings = self.temporary / "config/review_links.conf"
         _ = write_config_fixture(settings, "card_fade_out_ms=25\ncard_fade_in_ms=35\n")
@@ -4224,7 +4445,7 @@ class ChangePageTests(unittest.TestCase):
             _ = self.file_user_question(text, question="Pick one.\n\nChoices:\n1. Compact\n2. Wide")
         other = self.temporary / "change-review - all.md"
         document = self.temporary / "all.md"
-        _ = document.write_text(f"# All\n- **Showrunner checkout:** `{self.repo}`\n- **Change review:** `{other}`\n")
+        _ = document.write_text(f"# All\n- **Change review:** `{other}`\n")
         owner = fixture_member("showrunner", name="all", doc=staff.LiveDoc(local_machine(), document))
         _ = change_review.append_rows(other, pictured_changes([change_review.Visible("Another production", "Read", "Proof")]),
                                       date(2026, 11, 2), "", self.production, producers=[owner.id], record=staff.snapshot())
@@ -5093,8 +5314,7 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome="not works", feedback="Keep these words")), status)
         self.assertIsInstance(delivery, change_page.MessageDelivery)
 
-        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "",
-                          **_options: bool) -> None:
+        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "", **_options: str) -> None:
             if "delivery needs attention" in message:
                 self.assertTrue(key)
                 raise SystemExit("server stopped")
@@ -5114,7 +5334,8 @@ class ChangePageTests(unittest.TestCase):
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             change_page.recover_pending(restarted)
             change_page.recover_pending(restarted)
-        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key)
+        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key,
+                                     purpose="alert")
 
     def test_the_showrunner_receives_its_first_attempt_before_the_unit_receives_its_second(self) -> None:
         events: list[str] = []

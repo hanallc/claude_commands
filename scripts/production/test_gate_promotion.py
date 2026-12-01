@@ -14,10 +14,11 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from typing import final, override
+from typing import cast, final, override
 from contextlib import redirect_stdout
 from unittest import mock
-from scripts.production import behavior_check, change_review, gate, promotion, showrunners
+from scripts.agents import remote
+from scripts.production import behavior_check, change_review, gate, promotion, showrunners, staff
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import MergeGateFixture, wait_for_file
@@ -263,12 +264,12 @@ sys.meta_path.insert(0, NoRepositoryModules())
         integration = self.root / "integration"
         _ = self.git(self.checkout, "worktree", "add", str(integration), "integration")
         doc = self.checkout / "docs/plans/cargo-liner-production-live.md"
-        legacy = (f"- **Showrunner checkout:** `{self.checkout}`\n"
-                  + "- **Merge branch:** `integration`\n- **Log:** `production.log`\n")
-        declared = legacy.replace(str(self.checkout), str(integration)) + f"- **Merge checkout:** `{self.checkout}`\n"
-        self.write(doc, declared if enrolled else legacy)
+        legacy = "# Cargo-liner production\n"
+        declared = legacy + f"- **Merge checkout:** `{integration}`\n"
+        current_doc = doc if enrolled else integration / doc.name
+        self.write(current_doc, declared if enrolled else legacy)
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
-            _ = recorded_showrunner("cargo-liner", doc)
+            _ = recorded_showrunner("cargo-liner", current_doc)
         return integration, doc, declared
 
     def test_promotion_retries_after_enrollment_and_requires_ci_for_the_new_tip(self) -> None:
@@ -293,6 +294,10 @@ sys.meta_path.insert(0, NoRepositoryModules())
                 self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
                 hook.unlink()
                 self.write(doc, declared)
+                if not enrolled:
+                    with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
+                        owner = showrunners.owner_for("cargo-liner")
+                        _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), doc))
 
                 self.write(integration / "next.txt", "next candidate\n")
                 latest = self.commit(integration, "new integration candidate")
@@ -324,7 +329,6 @@ sys.meta_path.insert(0, NoRepositoryModules())
     def test_a_legacy_production_can_publish_its_main_checkpoint_without_ci(self) -> None:
         _ = self.git(self.main, "switch", "--detach", "main")
         _ = self.git(self.checkout, "switch", "main")
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n")
         with mock.patch.object(behavior_check, "require_review", wraps=behavior_check.require_review) as check:
             result = self.run_gate("--promote", "--merge-branch", "main", "--main-repo", str(self.checkout))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -473,7 +477,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
             command = [sys.executable, str(Path(gate.__file__)), "--repo", str(self.checkout),
                        "--merge-branch", "integration", "--promote-only", "--main-repo", str(self.main),
                        "--ssh", str(self.bin / "ssh"), "--production", "quiet"]
-            _ = publish_after_contender(self, self.main, self.origin, command, self.environment, cwd=self.root)
+            result = publish_after_contender(self, self.main, self.origin, command, self.environment, cwd=self.root)
+            self.assertEqual(cast(list[str], result.args)[:2], [sys.executable, str(Path(gate.__file__))])
             self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
 
     def test_promote_only_promotes_the_pushed_merge_branch_without_a_gate(self) -> None:
@@ -606,8 +611,10 @@ sys.meta_path.insert(0, NoRepositoryModules())
         with self.subTest(config="merge_gate.conf"):
             _ = (self.unit / "config/gate.conf").rename(self.unit / "config/merge_gate.conf")
             older = self.commit(self.unit, "use the old gate config path")
+            with self.assertRaises(GateRefused) as refused:
+                gate.check_promotion(self.unit, older)
             self.assertIn("cannot read live state: state_reader: stderr: stored rows need conversion; run its conversion",
-                          gate.live_state_refusal(self.unit, older))
+                          str(refused.exception))
 
     def test_promotion_runs_the_target_tree_state_check(self) -> None:
         self.write(self.unit / "config/gate.conf",

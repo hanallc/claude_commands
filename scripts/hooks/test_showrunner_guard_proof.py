@@ -29,6 +29,8 @@ from scripts.hooks.test_showrunner_guard import (
     json_object,
 )
 from scripts.lib import build_folders
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import (
     add_showrunner, production_admission, production_doc, production_lifecycle, promote_showrunner,
     showrunners, staff, unit_lookup,
@@ -70,6 +72,37 @@ else:
         run_front()
 """
 
+RUN_LINKED_EDITS = """
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+
+from scripts.lib.fork_test_support import forked_main
+
+source, path, timeout = sys.argv[1:]
+front = compile(source, "<guard proof front>", "exec")
+arguments = ["-c", path, "PreToolUse", "", "pre_tool_use"]
+environment = os.environ.copy()
+folder = Path.cwd()
+importlib.import_module("scripts.hooks.hook_dispatch")
+importlib.import_module("scripts.hooks.showrunner_guard")
+importlib.import_module("scripts.production.production_doc")
+
+def run_case():
+    sys.stdin = io.StringIO(payload)
+    exec(front, {"__name__": "__main__"})
+
+results = []
+for case in json.load(sys.stdin)["edits"]:
+    payload = json.dumps(case)
+    result = forked_main(run_case, arguments, environment, folder, timeout=float(timeout))
+    results.append([result.returncode, result.stdout, result.stderr])
+print(json.dumps(results))
+"""
+
 CODEX_TOOLS = ("Bash", "apply_patch")
 OTHER_CLAUDE = guard_group("", CLAUDE_COMMANDS["PreToolUse"].replace("pre_tool_use", "stop"))
 OTHER_CODEX = guard_group("Bash", "fixture-other-hook")
@@ -96,8 +129,11 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         (self.state / self.owner_notes.name).mkdir(parents=True)
         self.account = self.home / ".claude2"
         self.account.mkdir()
-        staff_config = self.main / "config/staff.conf"
+        configuration = self.main / "config"
+        _ = (configuration / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
+        staff_config = configuration / "staff.conf"
         _ = staff_config.write_bytes((ROOT / "config/staff.conf").read_bytes())
+        _ = write_config_fixture(self.main / "config/user_zone.conf")
         self.environment.update({
             "CLAUDE_CONFIG_DIR": str(self.account),
             "SHOWRUNNER_STATE_DIR": str(self.state),
@@ -155,7 +191,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
     def make_document(self, doc: Path, branch: str, log: str) -> Path:
         checkout = self.root / branch
         _ = self.git("worktree", "add", "-qb", branch, str(checkout))
-        enrolled_document(doc, self.main, checkout, branch, log=log)
+        enrolled_document(doc, checkout)
         with (self.main / ".git/info/exclude").open("a") as stream:
             _ = stream.write(f"\n/{doc.name}\n/{log}\n")
         return checkout
@@ -167,12 +203,26 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         hooks = self.main / "scripts/hooks"
         path = hooks / ("hook_dispatch.py" if client == "Claude" else f"{prefix}-tool-use-showrunner-guard-codex.py")
         args = [f"{prefix}_tool_use"] if client == "Claude" else []
+        return self.run_fixture(["-c", RUN_FRONT, str(path), event, fault, *args],
+                                self.hook_payload(event, tool, inputs, cwd=cwd, session=session, call=call))
+
+    def hook_payload(self, event: str, tool: str, inputs: Mapping[str, object], *, cwd: Path | None = None,
+                     session: str = "", call: str = "") -> dict[str, object]:
         transcript = self.account / self.transcript.relative_to(self.main)
-        return self.run_fixture(["-c", RUN_FRONT, str(path), event, fault, *args], {
+        return {
             "session_id": session or self.session_id, "tool_use_id": call,
             "cwd": str(cwd or self.integration), "transcript_path": str(transcript),
             "tool_name": tool, "tool_input": inputs, "hook_event_name": event,
-        })
+        }
+
+    def linked_edits(self, paths: tuple[Path, ...]) -> list[CompletedProcess[str]]:
+        dispatcher = self.main / "scripts/hooks/hook_dispatch.py"
+        edits = [self.hook_payload("PreToolUse", "Edit", {"file_path": str(path)}) for path in paths]
+        arguments = ["-c", RUN_LINKED_EDITS, RUN_FRONT, str(dispatcher), str(TEST_HANG_GUARD_SECS)]
+        run = self.run_fixture(arguments, {"edits": edits})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        results = cast(list[tuple[int, str, str]], json.loads(run.stdout))
+        return [CompletedProcess(arguments, code, output, errors) for code, output, errors in results]
 
     def record_fixture_ready(self) -> None:
         result = self.run_fixture([str(self.main / "scripts/hooks/showrunner_guard.py"), "record-ready"])
@@ -200,7 +250,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         self.assertFalse(memory.exists())
         self.assert_allow(self.hook("Claude", "Write", {"file_path": str(memory)}))
         _ = memory.write_text("First memory.\n")
-        for path in (
+        paths = (
             self.owner_doc, self.main / "owner-LOG.md", self.owner_notes / "note.md", memory,
             self.account / "plans/fixture-plan.md", self.account / "todos" / f"{session}.json",
             self.account / "tasks" / session / "1.json", team / "config.json",
@@ -210,9 +260,10 @@ class LinkedGuardProofTests(GuardReadinessFixture):
             self.account / "session-env" / session / "env", self.account / "shell-snapshots/snapshot.sh",
             self.account / "paste-cache/paste.txt", self.account / "uploads/file.txt",
             self.main / "settings.local.json", self.integration / ".claude/settings.local.json",
-        ):
+        )
+        for path, result in zip(paths, self.linked_edits(paths), strict=True):
             with self.subTest(path=path):
-                self.assert_allow(self.hook("Claude", "Edit", {"file_path": str(path)}))
+                self.assert_allow(result)
         _ = memory.write_text("Updated memory.\n")
         self.assertEqual((self.project / "memory/new.md").read_text(), "Updated memory.\n")
 
@@ -280,7 +331,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
 
     def test_creation_routes_require_the_generated_proof_after_recovery(self) -> None:
         child = self.main / "child-production-live.md"
-        unit_checkout = self.make_document(child, "child", "child-LOG.md")
+        unit_checkout = self.make_document(child, "child", "child-log.md")
         _ = self.git("remote", "add", "origin", str(self.root / "fixture.git"))
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, self.environment, clear=True)))
         _ = self.enterContext(patch.object(production_doc, "GUARD_REPOSITORY", self.main))

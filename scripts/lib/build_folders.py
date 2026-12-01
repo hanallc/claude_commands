@@ -336,11 +336,12 @@ def configured_gate_root() -> Path:
     return Path(_settings().text("roots.gate"))
 
 
-def tmpfs_temporary_parent() -> Path:
-    """Keep nested work under the caller's tmpfs folder."""
-    root = configured_gate_root()
-    inherited = inherited_temporary_parent().resolve()
-    return inherited if inherited.is_relative_to(root) else root
+def configured_target_gate_root(target: str) -> Path:
+    """Read the gate root for the build target by its exact key."""
+    from scripts.lib import conf
+
+    return _settings().value(f"roots.gate.{target}", Path, recover_invalid=False,
+                             host_override=conf.HostOverride.IGNORED)
 
 
 def _parent(parent: BuildFolderParent) -> Path:
@@ -531,9 +532,26 @@ def _parse_number(name: str) -> int:
     return int(name)
 
 
+_selected_build_root: ContextVar[Path | UseConfiguredValue] = ContextVar(
+    "selected_build_root", default=UseConfiguredValue.CURRENT)
+
+
+@contextmanager
+def use_build_root(root: Path) -> Generator[None]:
+    """Use the same build root for the allocation and its consumer."""
+    token = _selected_build_root.set(root)
+    try:
+        yield
+    finally:
+        _selected_build_root.reset(token)
+
+
 def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
     """Return the configured root for the local build folders."""
     if isinstance(settings, UseConfiguredValue):
+        root = _selected_build_root.get()
+        if isinstance(root, Path):
+            return root
         settings = _settings()
     return Path(settings.text("roots.build")).expanduser()
 
@@ -763,12 +781,22 @@ def parse_resolved_form(path: Path, build_root: Path) -> ParsedFolder:
         return InvalidFolderComponents(str(error))
 
 
-def test_runs_parent(checkout: Path) -> Path:
-    """Select a test parent from the checkout output or the caller's private temporary folder."""
+# The parents that hold test runs, as folder names.
+TEST_RUNS_NAME = "test-runs"
+GATE_TEST_RUNS_NAME = "gate-test-runs"
+
+
+class TestRunPlacement(Enum):
+    DIRECT = "use the checkout output"
+    GATE = "use the build disk outside the checkout"
+
+
+def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPlacement.DIRECT) -> Path:
+    """Select the test parent for a modeled checkout or use the caller's temporary folder."""
     target = checkout / "target"
     output = None
     if isinstance(parse_form(checkout), BuildCopy):
-        if not target.is_symlink():
+        if placement is TestRunPlacement.GATE or not target.is_symlink():
             output = target
     elif target.is_symlink():
         with suppress(OSError, RuntimeError):
@@ -776,7 +804,14 @@ def test_runs_parent(checkout: Path) -> Path:
             if linked_output.is_dir() and isinstance(parse_form(linked_output), (WorktreeOutput, MainOutput)):
                 output = linked_output
     if output is not None:
-        parent = output / "test-runs"
+        if placement is TestRunPlacement.GATE:
+            root = build_root().resolve()
+            identity = (output.parent if output == target else output).resolve().relative_to(root)
+            parent = root / TEST_RUNS_NAME / identity
+            if parent.resolve() != parent:
+                raise InvalidFolderForm(f"{parent}: a model gate folder must not use a link")
+            return parent
+        parent = output / TEST_RUNS_NAME
         if parent.is_symlink():
             raise InvalidFolderForm(f"{parent}: a model test folder must not be a link")
         return parent
@@ -784,10 +819,14 @@ def test_runs_parent(checkout: Path) -> Path:
     from scripts.lib import session_folder, unit_runs
 
     inherited = inherited_temporary_parent().resolve()
-    parent = inherited.parent if str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV) else inherited / "test-runs"
+    temporary_root = inherited
+    if (str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV)
+            and inherited.parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)):
+        temporary_root = inherited.parent.parent
+    parent = temporary_root / (GATE_TEST_RUNS_NAME if placement is TestRunPlacement.GATE else TEST_RUNS_NAME)
     build = build_root().resolve()
     protected = (
-        build / "test-runs",
+        build / TEST_RUNS_NAME,
         session_folder.configured_root().resolve(),
         session_folder.former_root().resolve(),
         unit_runs.RUN_ROOT.resolve(),
@@ -799,13 +838,34 @@ def test_runs_parent(checkout: Path) -> Path:
     return parent
 
 
+def numbered_copy_gate_test_runs_parent(checkout: Path, root: Path) -> Path:
+    """Place the gate suites under a separate root with the copy's identity."""
+    base = build_root().resolve()
+    copy = checkout.resolve()
+    if not isinstance(parse_resolved_form(copy, base), BuildCopy):
+        raise InvalidFolderForm(f"{checkout}: the gate requires a numbered copy")
+    parent = root / "test-runs" / copy.relative_to(base)
+    if parent.resolve() != parent:
+        raise InvalidFolderForm(f"{parent}: the gate parent must be an absolute path without links")
+    return parent
+
+
+def gate_parent_in_checkout(parent: Path) -> bool:
+    """Check the gate parent or its first existing ancestor for a Git checkout."""
+    resolved = parent.resolve()
+    ancestor = next(path for path in (resolved, *resolved.parents) if path.is_dir())
+    try:
+        _ = git_files.locate(ancestor)
+    except git_files.NotACheckout:
+        return False
+    return True
+
+
 def repository_git_timeout() -> float:
     """Keep the copies Git deadline when the maker creates a numbered copy."""
     from scripts.lib import conf
 
-    path = os.environ.get("COPIES_CONFIG")
-    settings = conf.read(Path(path).expanduser()) if path else conf.read_or_repository("copies")
-    return settings.number("git_timeout_seconds")
+    return conf.read_or_repository("copies").number("git_timeout_seconds")
 
 
 def repository_key_for(name: str, identity: str) -> str:
@@ -2142,6 +2202,7 @@ class _TemporaryFolderRequest:
     """The temporary folder request retains its cleanup stack."""
     request: UniqueBuildFolder | BuildFolderSpec
     cleanup: ExitStack
+    keep_on_exit: Callable[[], bool] | Literal["remove"]
 
 
 def _request_spec(request: BuildFolderRequest | BuildFolderSpec | _TemporaryFolderRequest) -> BuildFolderSpec:
@@ -2359,7 +2420,8 @@ def _create_build_folder(request: BuildFolderRequest | BuildFolderSpec | _Tempor
                     _register_build_lock(descriptor, path)
                     if isinstance(request, _TemporaryFolderRequest):
                         _ = request.cleanup.callback(_finish_temporary, path, directory, allocated,
-                                                     descriptor=descriptor, temporary=not stable)
+                                                     descriptor=descriptor, temporary=not stable,
+                                                     keep_on_exit=request.keep_on_exit)
                     return path
                 except BaseException:
                     _forget_build_lock(descriptor)
@@ -3283,10 +3345,13 @@ class _ScratchBorrowerCheck(Protocol):
 
 
 def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
-                      descriptor: int, temporary: bool) -> None:
+                      descriptor: int, temporary: bool,
+                      keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove") -> None:
     if _locks.get(descriptor) != path:
         return
     _release_build_folder(path, descriptor=descriptor)
+    if callable(keep_on_exit) and keep_on_exit():
+        return
     with ExitStack() as claim:
         root = build_root().resolve()
         canonical = _temporary_claim_location(path, root)
@@ -3397,10 +3462,11 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
 
 
 @contextmanager
-def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec) -> Generator[Path]:
-    """Remove private work after the caller ends, including interrupted callers."""
+def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec, *,
+                           keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove") -> Generator[Path]:
+    """Remove private work on exit unless the caller keeps it for the next sweep."""
     with ExitStack() as cleanup:
-        yield create_build_folder(_TemporaryFolderRequest(request, cleanup))
+        yield create_build_folder(_TemporaryFolderRequest(request, cleanup, keep_on_exit))
 
 
 def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[BuildFolderSpec], Path], *,

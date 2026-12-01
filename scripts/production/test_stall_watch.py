@@ -17,7 +17,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from time import monotonic as wall_monotonic
 import unittest
@@ -27,7 +26,7 @@ from unittest import mock
 from datetime import datetime
 from pathlib import Path
 
-from typing import ClassVar, cast, override
+from typing import cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_record, detached_runs
@@ -35,6 +34,8 @@ from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
 from scripts.lib.test_models_registry import write_registry
+from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -55,7 +56,10 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.test_showrunners import stalled_session_reader
 from scripts.agents import pane_record
 from scripts.production import session_staff, unit_lookup
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
+from scripts.lib import conf_reads
+from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 
 SCRIPT = Path(__file__).with_name("stall_watch.py")
@@ -77,6 +81,9 @@ OUTSIDE_PROMPT = (" Bash command\n\n   Write the 212 enrolled state; confirm the
                   + "   rm -f deletes a path that resolves to\n"
                   + f"   {SAVED.replace('.claude1', '.claude')}/b1e4yc8b9.txt, which is outside the\n"
                   + "   allowed working directories.\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+# A full-screen view scrolled up: old transcript and the new messages bar, with the dialog out of view.
+SCROLLED_VIEW = ("● The gate run is green on the tip.\n\n● — holding: waiting on the affected gate\n\n"
+                 + "                               120 new messages\n")
 DELETE_CALL = {"command": f"rm -f {SAVED}/b1e4yc8b9.txt",
                "description": "Write the 212 enrolled state; confirm the prompt names the worktree"}
 
@@ -190,13 +197,6 @@ class FixtureProcessExit:
         return self.output, ""
 
 
-@dataclass(frozen=True)
-class ListeningPeer:
-    """A fixture listener that can serve another case before its deadline."""
-    process: subprocess.Popen[bytes]
-    deadline: float
-
-
 def stop_child(child: subprocess.Popen[bytes]) -> None:
     if child.stdin is not None:
         child.stdin.close()
@@ -214,21 +214,6 @@ def setUpModule() -> None:
 
 
 class StallWatchTests(unittest.TestCase):
-    listener_root: ClassVar[Path]
-    listeners: ClassVar[list[ListeningPeer]]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.listener_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="sw-peers-", dir="/tmp")))
-        cls.listeners = []
-        cls.addClassCleanup(cls.close_listeners)
-
-    @classmethod
-    def close_listeners(cls) -> None:
-        for listener in cls.listeners:
-            stop_child(listener.process)
-
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.root: Path = Path()
@@ -259,12 +244,10 @@ class StallWatchTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sw-", dir="/tmp")))
+        self.root = Path(self.enterContext(short_socket_directory("sw-")))
+        write_session_retries_fixture(self.root)
         _ = cast(object, self.enterContext(mock.patch.multiple(
             unit_runs, RUN_ROOT=self.root / "held", FORMER_RUN_ROOT=self.root / "former-held")))
-        defaults = self.root / "watch-defaults.conf"
-        _ = defaults.write_text(WATCH_DEFAULTS)
-        _ = self.enterContext(mock.patch.object(stall_watch, "WATCH_DEFAULTS", defaults))
         configuration = {
             "build_targets": "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n",
             "production": "# range: 0..\nprompt_alert_seconds=60\n",
@@ -275,8 +258,7 @@ class StallWatchTests(unittest.TestCase):
         }
         for name, contents in configuration.items():
             _ = (self.root / f"{name}.conf").write_text(contents)
-        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root),
-            "STAFF_CONFIG": str(self.root / "staff.conf"), "STALL_WATCH_CONFIG": str(self.root / "stall_watch.conf")}))
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
         self.environment["HERDR_PANE_RECORD_DIR"] = str(self.root / "pane-records")
         self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
         self.bin = self.root / "bin"
@@ -295,7 +277,8 @@ class StallWatchTests(unittest.TestCase):
         self.rca_log = self.root / "rca-sends.jsonl"
         self.fail_file = self.root / "fail-targets.json"
         _ = self.fail_file.write_text("[]")
-        _ = (self.root / "stall_watch.conf").write_text("prompt_grace_seconds=0\n")
+        _ = self.watch_settings()
+        _ = write_config_fixture(self.root / "user_zone.conf")
         self.config = self.root / "showrunners.conf"
         self.configure({"showrunner": ["unit-one"]})
         self.addCleanup(self.close_processes)
@@ -320,7 +303,6 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             "CODEX_HOME": str(self.root / "codex"),
             "HOME": str(self.root),
             "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
-            "SHOWRUNNERS_CONFIG": str(self.config),
             "NOTIFIER_STATE_DIR": str(self.notifier),
             "HERDR_PANE_RECORD_DIR": str(self.root / "pane-records"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
@@ -328,8 +310,6 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             "SHOWRUNNERS_SESSIONS": str(self.sessions_script),
             "STALL_WATCH_STATE_DIR": str(self.state),
             "BUILD_HOLD_DIR": str(self.root / "build-holders"),
-            "STALL_WATCH_CONFIG": str(self.root / "stall_watch.conf"),
-            "STALL_TEST_WATCH_DEFAULTS": str(defaults),
             "STALL_WATCH_SESSIONS": str(self.sessions_script),
             "STALL_WATCH_PROJECTS_DIR": str(self.projects),
             "STALL_WATCH_PS": "ps",
@@ -357,10 +337,16 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         _ = self.unit("unit-one")
 
     def watch_settings(self, **values: str) -> Path:
-        """Write only the test overrides; production supplies omitted status vocabulary."""
+        """Write the test settings and replace any earlier overrides."""
         path = self.root / "stall_watch.conf"
-        _ = path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+        overrides = {"prompt_grace_seconds": "0", **values}
+        _ = write_config_fixture(path, WATCH_DEFAULTS + "".join(f"{key}={value}\n" for key, value in overrides.items()))
         return path
+
+    def write_grace_fault(self, setting: str) -> None:
+        config = self.watch_settings(prompt_grace_seconds="invalid")
+        if setting == "missing":
+            _ = config.write_text(config.read_text().replace("prompt_grace_seconds=invalid\n", ""))
 
     def test_prompt_alert_seconds_reads_changed_config(self) -> None:
         path = self.root / "production.conf"
@@ -492,14 +478,7 @@ always=natedev
         check = f"CHECK=zsh /scripts/production/production_check.sh {owner.id}\n"
         _ = (directory / "conf").write_text(f"TARGET=session:{owner.id}\nPROMPT_FILE={prompt}\n{check}")
 
-    def unit_listener(self, slot: int, peer_path: Path) -> ListeningPeer:
-        reuse_slot = slot < len(self.listeners)
-        if reuse_slot:
-            previous = self.listeners[slot]
-            if wall_monotonic() < previous.deadline and previous.process.poll() is None:
-                return previous
-            stop_child(previous.process)
-            peer_path.unlink(missing_ok=True)
+    def unit_listener(self, peer_path: Path) -> ManagedProcess[bytes]:
         source = """import os, select, socket, sys, time
 path = sys.argv[1]
 deadline = float(sys.argv[2])
@@ -518,23 +497,18 @@ with socket.socket(socket.AF_UNIX) as sock:
         os.unlink(path)
 """
         deadline = wall_monotonic() + TEST_HANG_GUARD_SECS
-        child = subprocess.Popen([sys.executable, "-c", source, str(peer_path), str(deadline)],
-                                 env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL)
-        listener = ListeningPeer(child, deadline)
-        if reuse_slot:
-            self.listeners[slot] = listener
-        else:
-            self.listeners.append(listener)
+        child = self.enterContext(launch([sys.executable, "-c", source, str(peer_path), str(deadline)],
+                                        env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL))
         assert child.stdout is not None
         with child.stdout:
             self.assertEqual(child.stdout.readline(), b"listening\n")
-        return listener
+        return child
 
     def unit(self, name: str) -> tuple[int, Path]:
         socket_path = self.root / f"{unit_session(name)}.sock"
-        peer_path = self.listener_root / str(self.unit_count)
-        pid = self.unit_listener(self.unit_count, peer_path).process.pid
+        peer_path = self.root / f"peer-{self.unit_count}"
+        pid = self.unit_listener(peer_path).pid
         self.unit_count += 1
         socket_path.symlink_to(peer_path)
         pane_pid = 10_000 + len(self.panes)
@@ -640,17 +614,12 @@ with socket.socket(socket.AF_UNIX) as sock:
         environment = {**self.environment, "STALL_WATCH_NOW_EPOCH": str(at)}
         if subprocess_cli:
             checkout = SCRIPT.resolve().parents[2]
-            wrapper = """import os, runpy, sys
+            wrapper = """import runpy, sys
 from pathlib import Path
-from scripts.lib import conf_reads, unit_runs
+from scripts.lib import unit_runs
 unit_runs.RUN_ROOT = Path(sys.argv[1])
 unit_runs.FORMER_RUN_ROOT = Path(sys.argv[2])
 script = Path(sys.argv[3]).resolve()
-defaults = (script.parents[2] / 'config/stall_watch.conf').resolve()
-read_text = conf_reads.read_text
-conf_reads.read_text = lambda path: read_text(
-    os.environ['STALL_TEST_WATCH_DEFAULTS'] if Path(path).resolve() == defaults else path
-)
 runpy.run_path(str(script), run_name='__main__')
 """
             return subprocess.run([str(checkout / "scripts/lib/py"), "-c", wrapper, str(self.root / "held"),
@@ -668,10 +637,13 @@ runpy.run_path(str(script), run_name='__main__')
             exec(SESSION_LOOKUP_CODE, {})
             return 0
 
-        def start(command: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | FixtureProcessExit:
-            if not real_ps and command == ["ps", "-eo", "pid=,ppid=,args="]:
-                output = self.ps_file.read_text()
-                return FixtureProcessExit(command, output=output)
+        def start(command: list[str], *arguments: object,
+                  **options: object) -> subprocess.Popen[str] | ManagedProcess[str] | FixtureProcessExit:
+            if command == ["ps", "-eo", "pid=,ppid=,args="]:
+                if real_ps:
+                    self.assertIs(options["start_new_session"], True)
+                    return self.enterContext(launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                return FixtureProcessExit(command, output=self.ps_file.read_text())
             if command[:2] == [sys.executable, str(self.bin / "send.py")] and "STALL_TEST_SEND_BARRIER" not in environment:
                 with mock.patch.object(sys, "argv", command[1:]):
                     try:
@@ -926,8 +898,7 @@ runpy.run_path(str(script), run_name='__main__')
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(stall_watch, "STATE_DIR", self.state),
               mock.patch.object(stall_watch, "processes", return_value=[]),
-              mock.patch.multiple(showrunners, SESSIONS=reader, CONFIG=self.config,
-                                  NOTIFIER_STATE_DIR=self.notifier),
+              mock.patch.multiple(showrunners, SESSIONS=reader, NOTIFIER_STATE_DIR=self.notifier),
               mock.patch.object(unit_lookup, "read_run_states", return_value=unit_lookup.RunStates({})),
               redirect_stderr(errors)):
             _ = stall_watch.tick(START + 60, deadline=began + 0.15)
@@ -1246,8 +1217,7 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(len(self.prompt_notices()), 2)
 
     def test_a_prompt_tells_its_owner_once_then_alerts_only_after_the_configured_grace(self) -> None:
-        config = self.root / "stall_watch.conf"
-        _ = config.write_text("prompt_grace_seconds=120\n")
+        _ = self.watch_settings(prompt_grace_seconds="120")
         self.panes["unit-one"]["agent_status"] = "blocked"
         self.panes["unit-one"]["pane"] = EDIT_PROMPT
         self.assertEqual(self.tick(START).returncode, 0)
@@ -1329,7 +1299,7 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.prompt_followups(), [])
 
     def test_a_prompt_answered_during_the_owner_grace_never_pushes(self) -> None:
-        _ = (self.root / "stall_watch.conf").write_text("prompt_grace_seconds=120\n")
+        _ = self.watch_settings(prompt_grace_seconds="120")
         self.panes["unit-one"]["agent_status"] = "blocked"
         self.panes["unit-one"]["pane"] = EDIT_PROMPT
         _ = self.tick(START)
@@ -1343,8 +1313,7 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertFalse(self.prompt_state().exists())
 
     def test_the_grace_is_reread_from_the_person_edited_file(self) -> None:
-        config = self.root / "stall_watch.conf"
-        _ = config.write_text("prompt_grace_seconds=600\n")
+        _ = self.watch_settings(prompt_grace_seconds="600")
         self.panes["unit-one"]["agent_status"] = "blocked"
         self.panes["unit-one"]["pane"] = EDIT_PROMPT
         _ = self.tick(START)
@@ -1352,13 +1321,13 @@ runpy.run_path(str(script), run_name='__main__')
         told = START + 60
         self.assertEqual(self.tick(told + 120).returncode, 0)
         self.assertEqual(self.prompt_followups(), [])
-        _ = config.write_text("prompt_grace_seconds=120\n")
+        _ = self.watch_settings(prompt_grace_seconds="120")
         self.assertEqual(self.tick(told + 120).returncode, 0)
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertEqual(len(self.prompt_notices()), 1)
 
     def test_a_permanently_failed_owner_notice_cannot_delay_the_user_alert(self) -> None:
-        _ = (self.root / "stall_watch.conf").write_text("prompt_grace_seconds=120\n")
+        _ = self.watch_settings(prompt_grace_seconds="120")
         self.panes["unit-one"]["agent_status"] = "blocked"
         self.panes["unit-one"]["pane"] = EDIT_PROMPT
         _ = self.tick(START)
@@ -1378,15 +1347,11 @@ runpy.run_path(str(script), run_name='__main__')
     def test_invalid_or_missing_grace_alerts_a_still_blocked_prompt(self) -> None:
         self.panes["unit-one"]["agent_status"] = "blocked"
         self.panes["unit-one"]["pane"] = EDIT_PROMPT
-        for setting in ("prompt_grace_seconds=invalid\n", "missing"):
+        for setting in ("invalid", "missing"):
             with self.subTest(setting=setting):
                 self.prompt_state().unlink(missing_ok=True)
                 _ = self.tick(START)
-                config = self.root / "stall_watch.conf"
-                if setting == "missing":
-                    config.unlink(missing_ok=True)
-                else:
-                    _ = config.write_text(setting)
+                self.write_grace_fault(setting)
                 before = len(self.prompt_followups())
                 result = self.tick(START + 60)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1611,7 +1576,7 @@ runpy.run_path(str(script), run_name='__main__')
             self.assertEqual(len(list(self.state.glob("*.prompt.cancel.json"))), 2)
 
     def test_slow_inspection_does_not_move_the_prompts_escalation_deadline(self) -> None:
-        _ = (self.root / "stall_watch.conf").write_text("prompt_grace_seconds=120\n")
+        _ = self.watch_settings(prompt_grace_seconds="120")
         self.panes["unit-one"]["agent_status"] = "blocked"
         self.panes["unit-one"]["pane"] = EDIT_PROMPT
         _ = self.tick(START)
@@ -1646,13 +1611,9 @@ runpy.run_path(str(script), run_name='__main__')
             _ = self.tick(START + 60)
         self.panes["unit-one"]["agent_status"] = "idle"
         self.panes["unit-one"]["pane"] = "— done: answered\n"
-        for setting in ("prompt_grace_seconds=invalid\n", "missing"):
+        for setting in ("invalid", "missing"):
             with self.subTest(setting=setting):
-                config = self.root / "stall_watch.conf"
-                if setting == "missing":
-                    config.unlink()
-                else:
-                    _ = config.write_text(setting)
+                self.write_grace_fault(setting)
                 result = self.tick(START + 120)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("using zero prompt grace", result.stderr)
@@ -1765,6 +1726,30 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertFalse(any(item["key"].endswith(":bump") for item in self.sent()))
+
+    def test_a_prompt_in_a_scrolled_view_is_blocked_by_its_waiting_call(self) -> None:
+        """admin-console, Nov 25: its view was scrolled up, so the screen hid the dialog for 5 h."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Bash", DELETE_CALL, START - 3 * 3600))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        self.tell_prompt_owner(START)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
+        self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
+
+    def test_a_helper_call_in_an_idle_session_is_not_a_prompt(self) -> None:
+        """A helper in the background runs its tools while the session is idle."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Agent", {"prompt": "read"}, START - 600) + tool_result())
+        helpers = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee" / "subagents"
+        helpers.mkdir(parents=True)
+        _ = (helpers / "agent-one.jsonl").write_text(tool_call("Bash", DELETE_CALL, START - 300, "toolu_2"))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
 
     def prompt_state(self) -> Path:
         return self.watches["unit-one"].prompt_path
@@ -2009,10 +1994,11 @@ runpy.run_path(str(script), run_name='__main__')
                     path.unlink()
 
     def write_context_usage(self, tokens: int, *, window: int = 300_000) -> None:
-        """A local model registry, configured window and last billed context; no real settings."""
+        """Write the test config and the most recent usage record."""
+        _ = write_config_fixture(self.root / "context_usage.conf", "transcript.tail_bytes=524288\n")
         registry = self.root / "models.conf"
         _ = write_registry(registry, {"claude.context": {"default": str(window)}}, replace_sections=("claude.context",))
-        self.environment.update(MODELS_CONFIG_FILE=str(registry), CLAUDE_CODE_AUTO_COMPACT_WINDOW="400k")
+        self.environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "400k"
         transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
         entries = [{"type": "assistant", "message": {"model": "claude-test-1", "usage": usage}}
                    for usage in ({"input_tokens": 400_000},
@@ -2249,6 +2235,26 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.tick(START + 3600).returncode, 0)
         self.assertEqual(self.sent(), [])
 
+    def test_missing_watch_status_patterns_recover_from_committed_config(self) -> None:
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=git_environment, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(self.root, "Save the watch configuration", "stall_watch.conf", env=git_environment)
+        configuration = self.root / "stall_watch.conf"
+        missing = ("paused_status_pattern=", "external_wait_pattern=", "external_owner_pattern=")
+        _ = configuration.write_text("".join(
+            line for line in configuration.read_text().splitlines(keepends=True) if not line.startswith(missing)))
+        status = "holding: paused until the showrunner says resume"
+        with mock.patch.dict(os.environ, self.environment):
+            self.assertTrue(stall_watch.status_defers_bump(status, (), ()))
+            self.assertFalse(stall_watch.status_defers_bump("holding: waiting on tests", (), ()))
+        self.panes["unit-one"]["pane"] = status + "\n"
+        for at in (START, START + 3600):
+            result = self.tick(at)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("invalid status rule", result.stderr)
+        self.assertEqual(self.sent(), [])
+
     def test_an_invalid_status_rule_reports_the_problem_without_bumping(self) -> None:
         self.panes["unit-one"]["pane"] = "holding: paused until the showrunner says resume\n"
         _ = self.watch_settings(prompt_grace_seconds="0", paused_status_pattern="[")
@@ -2320,8 +2326,12 @@ runpy.run_path(str(script), run_name='__main__')
         self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
         pane = "● — blocked: my context is full; it compacts on the next turn\n"
         self.panes["unit-one"]["pane"] = pane
-        window = 283_800
+        window = 300_000
         self.write_context_usage(context_usage.handoff_threshold(window) - 1, window=window)
+        self.environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "250000"
+        self.write_panes()
+        cmdline = Path(self.environment["HERDR_PROC"]) / str(self.unit_one_pid) / "cmdline"
+        _ = cmdline.write_bytes(b"claude\0--autocompact\x00300000\0")
         self.state.mkdir(exist_ok=True)
         path = self.watches["unit-one"].stretch_path
         stretch = stall_watch.Stretch(pane_hash=hashlib.sha256(pane.strip().encode()).hexdigest(), since=START - 601,
@@ -3175,7 +3185,7 @@ runpy.run_path(str(script), run_name='__main__')
         original = stall_watch.tick
         for fault in ("timeout", "exit"):
             with self.subTest(fault=fault):
-                executable(self.bin / "ps", "#!/usr/bin/env python3\nimport signal\nsignal.pause()\n"
+                executable(self.bin / "ps", f"#!/usr/bin/env python3\nimport time\ntime.sleep({TEST_HANG_GUARD_SECS})\n"
                            if fault == "timeout" else "#!/bin/sh\nexit 7\n")
                 began = time.monotonic()
                 deadline = began + 1.5
@@ -3222,13 +3232,15 @@ runpy.run_path(str(script), run_name='__main__')
         _ = state.write_text("saved retire state\n")
         _ = self.watch_settings(sender_batch_seconds="0.4", sender_cleanup_seconds="0.4")
         errors = io.StringIO()
-        processes: list[subprocess.Popen[str]] = []
-        original = subprocess.Popen
+        command = [sys.executable, str(script), str(pid_file), str(lifeline)]
+        processes: list[ManagedProcess[str]] = []
+        real_start = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
 
-        def start(command: list[str], **keywords: object) -> subprocess.Popen[str]:
-            # Keep the actual process group and inherited pipes; only record the owned pid.
-            child = original(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=bool(keywords["start_new_session"]))
+        def start(argv: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | ManagedProcess[str]:
+            if argv != command:
+                return real_start(argv, *arguments, **options)
+            self.assertIs(options["start_new_session"], True)
+            child = self.enterContext(launch(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
             processes.append(child)
             self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
             return child
@@ -3241,8 +3253,7 @@ runpy.run_path(str(script), run_name='__main__')
             with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
                   mock.patch.object(subprocess, "Popen", side_effect=start),
                   mock.patch.object(stall_watch, "retry_cases")):
-                stall_watch.send_all([stall_watch.Delivery(state, "retire",
-                    [sys.executable, str(script), str(pid_file), str(lifeline)])], START, deadline=deadline)
+                stall_watch.send_all([stall_watch.Delivery(state, "retire", command)], START, deadline=deadline)
             self.assertLessEqual(time.monotonic(), deadline)
             self.assertEqual(errors.getvalue(), "stall-watch: retire: send timeout\n")
             self.assertEqual(state.read_text(), "saved retire state\n")
@@ -3263,7 +3274,14 @@ runpy.run_path(str(script), run_name='__main__')
             self.assertTrue(not status.stdout.strip() or status.stdout.strip().startswith("Z"), status.stdout)
             self.assertIsNotNone(processes[0].returncode)
 
-    def test_invalid_sender_limits_use_packaged_limits_and_deliver_pending_work(self) -> None:
+    def test_invalid_sender_limits_recover_and_deliver_pending_work(self) -> None:
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=git_environment, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(self.root, "Set sender limits", "stall_watch.conf", env=git_environment)
+        reads = self.root / "reads"
+        self.enterContext(conf_reads.record_reads(reads))
+        self.environment["CONF_READ_LOG"] = str(reads)
         for key in ("sender_cleanup_seconds", "sender_batch_seconds"):
             for value in ("oops", "nan", "0"):
                 with self.subTest(key=key, value=value):
@@ -3293,7 +3311,7 @@ runpy.run_path(str(script), run_name='__main__')
                                             wraps=stall_watch.sender_configuration) as configuration):
                         result = self.tick(START)
                     self.assertLessEqual(time.monotonic(), deadline)
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.returncode, 1)
                     self.assertEqual(configuration.call_count, 1)
                     self.assertEqual(result.stderr.count("stall-watch: sender config:"), 1, result.stderr)
                     self.assertIn(key, result.stderr)
@@ -3302,6 +3320,7 @@ runpy.run_path(str(script), run_name='__main__')
                     self.assertTrue(stall_watch.saved_stretch(relay)["bump_sent"])
                     self.assertEqual({item["key"] for item in self.sent()[before:]},
                                      {"old-alert", "pending-relay"})
+        self.assertIn("stall_watch", reads.read_text().splitlines())
 
     def test_sender_batch_and_cleanup_budgets_are_reread_from_config(self) -> None:
         for batch, cleanup, delivered in (("0.1", "0.1", False), ("1", "0.1", True),

@@ -13,7 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Timer
 import time
 from typing import cast, final, override
 import unittest
@@ -82,7 +82,8 @@ class MacRunTests(unittest.TestCase):
         _ = copies_config.write_text("# range: 5e-324..\ngit_timeout_seconds=5\n")
         _ = (self.root / "build_folders.conf").write_text("# whole: 1..\nnames.repository_key_length=8\n")
         self.enterContext(mock.patch.dict(os.environ, {
-            "CONF_DIR": str(self.root), "COPIES_CONFIG": str(copies_config),
+            "CONF_DIR": str(self.root),
+            "USER_ZONE": "UTC",
             "MAC_TEST_STATE_DIR": str(self.root / "state"),
         }))
         _ = self.enterContext(mock.patch.object(claim_state, "submitting_session", return_value=NoOwningSession()))
@@ -2109,6 +2110,21 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                 with mac_run.held(self.checkout, "mac", StepJob("test-affected"), GATE_JOB_NOT_RECORDED):
                     raise ValueError("guest failed")
         self.assertEqual(failed.exception.__notes__, [f"Mac claim release failed: {refused.reason}"])
+
+    def test_release_stops_its_provider_lock_wait_at_the_stop_limit(self) -> None:
+        _ = (self.root / "build_admission.conf").write_text("# range: 5e-324..\nprogram_stop_seconds=0.2\n")
+        self.paths.lock.parent.mkdir(parents=True)
+        with self.paths.lock.open("a+") as holder:
+            unlock = Timer(3, fcntl.flock, (holder.fileno(), fcntl.LOCK_UN))
+            self.addCleanup(unlock.cancel)
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "the claim release deadline expired"):
+                with mac_run.held(self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
+                    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+                    unlock.start()
+                    started = time.monotonic()
+            self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(len(claim_state.read_claims(self.paths)), 1)
 
     def test_mac_host_migration_holds_the_repository_claim_around_the_ssh_run(self) -> None:
         with (self.root / "mac_test.conf").open("a") as settings:

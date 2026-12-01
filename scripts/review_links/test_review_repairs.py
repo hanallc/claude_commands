@@ -113,7 +113,7 @@ class ReviewRepairsTests(unittest.TestCase):
         targets: list[staff.StaffId] = []
         keys: list[str] = []
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: bool) -> None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> None:
             calls.append(message)
             targets.append(recipient)
             keys.append(key)
@@ -290,7 +290,7 @@ class ReviewRepairsTests(unittest.TestCase):
 
     def test_automation_docs_name_review_and_only_answer_ready_counts(self) -> None:
         source = (Path(__file__).parents[2]/'docs/as-built/showrunner-automation.md').read_text()
-        self.assertIn('The status line counts only answer-ready investigations after questions.',source)
+        self.assertIn('The terminal footer shows no investigations count.', source)
         self.assertNotIn('The status line counts open and answer-ready investigations',source)
         self.assertNotIn('Questions page',source)
         self.assertNotIn('Investigations page',source)

@@ -207,7 +207,6 @@ SYSTEMD_STUB = r'''from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 root = Path(os.environ["MAC_TEST_STUB_DIR"])
@@ -216,16 +215,6 @@ with (root / "systemd-run.jsonl").open("a", encoding="utf-8") as output:
     output.write(json.dumps(arguments) + "\n")
 status_file = root / "systemd-status"
 status = int(status_file.read_text()) if status_file.exists() else 0
-if status == 0 and (root / "systemd-start").exists():
-    command = arguments[arguments.index("--") + 1:]
-    process = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    (root / "systemd-pid").write_text(str(process.pid), encoding="utf-8")
 raise SystemExit(status)
 '''
 
@@ -4398,6 +4387,21 @@ fi
         self.assertFalse(self.paths.run.exists())
         send.assert_not_called()
         self.assertIn("released", output)
+
+    def test_idle_release_frees_a_kept_legacy_claim_with_a_relative_worktree(self) -> None:
+        # A takeover refuses this claim (unknown cleanup scope); only the idle rule frees it (List 439).
+        idle_stamp = mac_test.timestamp(self.now - timedelta(minutes=15) + timedelta(seconds=1))
+        record = self.write_claim(worktree=".", pid=1073741824, proc_start="gone",
+                                  idle_since=idle_stamp, work_idle_since=idle_stamp)
+        with mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
+             mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \
+             mock.patch.object(mac_test, "send_message", return_value=True):
+            _ = self.watch_once()
+            self.assertEqual(self.read_claim(), record)
+            self.now += timedelta(seconds=1)
+            output = self.watch_once()
+        self.assertFalse(self.paths.run.exists())
+        self.assertIn("nothing ran on the Mac for 15 minutes", output)
 
     def test_failed_activity_check_keeps_claim_and_idle_time(self) -> None:
         for idle_recorded in (False, True):

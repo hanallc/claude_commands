@@ -51,11 +51,12 @@ It repeats the same explanation for an unresolved row and prints `unchanged` whe
 
 A new-name rename changes the staff name and sets the displays.
 It reads the folder from staff and the branch from Git.
-It uses `unit_names.swap_stem` for each name independently.
-It replaces the trailing `-<old name>` with `-<new name>`.
-The folder keeps its parent folder.
-A name without the suffix stays unchanged and prints one `anomaly:` line.
-The other name still changes when its suffix matches.
+The bare branch `<old name>` becomes `<new name>`.
+In the managed layout, the checkout keeps its short name under the new unit folder.
+The matching branch `<old name>-<short name>` becomes `<new name>-<short name>`.
+In the legacy layout, the command checks the folder and branch names separately.
+It replaces a trailing `-<old name>` with `-<new name>` and keeps the parent folder.
+An unmatched legacy name stays unchanged and prints one `anomaly:` line.
 
 A rename never stops or restarts the director, its workers, or their commands.
 It sends the director and each worker one message with the new director name.
@@ -104,8 +105,22 @@ It reports the path of a nonempty output that it must keep.
 Staff supplies the new folder for runs, panes, recovery, and resume.
 The managed move record supplies the new path for a saved launch folder.
 Claude transcripts and Codex threads keep their native IDs.
+The managed move renames Claude transcript and session temp folders to the project name for the new checkout.
+The temp roots are `<session root>/<shown name>/claude-<uid>` and `/tmp/claude-<uid>`.
+Each temp folder retains its session IDs, scratchpads, and task output.
+A unit rename keeps the session temp root for the shown name at its original path.
+Before the first rename, the move checks all destinations and checks for live sessions that can use the folders.
+It also checks for a working directory or an open file in an old temp folder.
+For a process that uses an old temp folder, the refusal gives the PID and path.
+The move refuses a real folder at the destination and replaces a destination link to the source.
+Earlier links at the source stay in place.
+A root with no old project folder needs no move.
+A failed rename reports the path and restores earlier renames and replaced links in reverse order.
 The shared restart path can resume a live unit without an older launch record.
-See `production-rename.md` for a showrunner folder move.
+
+For a showrunner folder move, staff supplies the document path and Git supplies its checkout.
+The move updates the staff document path and preserves the production document and the showrunner state folder.
+See `production-rename.md` for the showrunner move steps.
 
 ## Tests
 

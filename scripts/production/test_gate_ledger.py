@@ -113,7 +113,7 @@ gate_failure_log_kib=64
 # range: 0..
 slow_test_s=0.5
 # whole: 1..
-top_runs=5
+slowest.claude_commands.runs=5
 """,
     "build_steps": """names.gate=gate
 names.integrate=integrate
@@ -135,12 +135,11 @@ about.test-affected=Runs the test modules that the change affects
 about.test-nightly=Tests the {branch} branch each night and records a red result with its owner.
 changes.integrate={branch} branch
 changes.promote=main branch
-changes.default=no branch
 """,
 }
 
 
-def pin_ledger_settings(directory: Path, root: Path, gate: Path) -> None:
+def pin_ledger_settings(directory: Path, root: Path) -> None:
     """Give the gate and admission caller fixed settings in their private folders."""
     directory.mkdir(parents=True, exist_ok=True)
     for stem, contents in LEDGER_SETTINGS.items():
@@ -172,7 +171,6 @@ request_slow_seconds=0.25
     _ = (directory / "build_folders.conf").write_text(
         f"""roots.system=/tmp
 roots.temporary=${{TMPDIR}}/builds
-roots.gate={gate}
 roots.build={root / 'build'}
 roots.build.{conf.local_host_key_name()}={root / 'build'}
 roots.workspace={root / 'workspaces'}
@@ -265,12 +263,24 @@ class MergeGateLedgerTests(MergeGateFixture):
     @override
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
         environment = super().fixture_configuration(directory)
-        pin_ledger_settings(directory, directory, Path("/tmp").resolve())
-        return {**environment, "STAFF_CONFIG": str(directory / "staff.conf")}
+        pin_ledger_settings(directory, directory)
+        return environment
+
+    @classmethod
+    @override
+    def fixture_runs_parent(cls, configuration: Path) -> Path:
+        parent = configuration / "gate-test-runs"
+        parent.mkdir(mode=0o700)
+        return parent
 
     @override
     def install_fixture_runner(self) -> None:
         self.write(self.checkout / "scripts/test_times/module_run.py", LEDGER_RUNNER)
+
+    @override
+    def install_tool_runtime(self) -> None:
+        # The gate fixture installs the tool fakes in tools/bin.
+        self.bin.parent.mkdir()
 
     @override
     def bind_fixture(self, root: Path) -> None:
@@ -281,8 +291,8 @@ class MergeGateLedgerTests(MergeGateFixture):
     def restore_fixture(self, folders: tuple[str, ...]) -> None:
         super().restore_fixture(folders)
         # Keep the host override keys from the shared config templates out of the test.
-        pin_ledger_settings(self.root, self.root, self.root.parent)
-        pin_ledger_settings(self.root / "config", self.root, self.root.parent)
+        pin_ledger_settings(self.root, self.root)
+        pin_ledger_settings(self.root / "config", self.root)
 
     @override
     def build_fixture(self, root: Path) -> None:

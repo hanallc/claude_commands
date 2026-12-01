@@ -18,7 +18,7 @@ from scripts.message import session_send
 from scripts.message.send_result import SEND_RETRY_EXIT as SEND_RETRY_EXIT
 
 from scripts.notify.user_action import (ActionRequired, NoActionRequired, UserAction, NotificationSession,
-                         NoSessionLine, NO_SESSION_LINE, SessionLine, notification_message)
+                         NoSessionLine, NO_SESSION_LINE, SessionLine, notification_message, phone_message)
 
 Need = Literal["note", "decision", "blocked"]
 REVIEWED_FILE = Path(__file__).with_name("push_texts_reviewed.json")
@@ -107,6 +107,15 @@ class RenderedPush:
         if self.one_line:
             return self.title
         return notification_message(self.action, self.body, self.session, header=self.header)
+
+    @property
+    def phone_message(self) -> str:
+        """The message as the phone shows it, before the sender and template footer."""
+        if self.one_line:
+            return self.title
+        if not self.header:
+            return notification_message(self.action, self.body, self.session, header=False)
+        return phone_message(self.action, self.body, self.session)
 
 
 def catalog() -> tuple[PushText, ...]:
@@ -224,8 +233,8 @@ def shown(entry: PushText) -> str:
     example = entry.examples[0]
     filled = render_entry(entry, example.values)
     return (f"{entry.id}  {entry.purpose}\n\n"
-            + f"Template:\n{shown_title(template)}\n{template.message}\n\n"
-            + f"Example ({example.name}):\n{shown_title(filled)}\n{filled.message}")
+            + f"Template:\n{shown_title(template)}\n{template.phone_message}\n\n"
+            + f"Example ({example.name}):\n{shown_title(filled)}\n{filled.phone_message}")
 
 
 def shown_title(rendered: RenderedPush) -> str:
@@ -276,9 +285,10 @@ def send_user_push(rendered: RenderedPush, *, sender: str, key: str, clears_when
     return False
 
 
-def user_retire_argv(sender: str, key: str) -> list[str]:
+def user_retire_argv(sender: str, key: str, *,
+                     send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[str]:
     """The send.py argv that stops the repeats of the emergency push `user_send_argv` sent with `key`."""
-    return session_send.send_argv("retire", "--to", "user", "--from", sender, "--key", key)
+    return session_send.send_argv("retire", "--to", "user", "--from", sender, "--key", key, send_script=send_script)
 
 
 class FilledExampleRecord(TypedDict):

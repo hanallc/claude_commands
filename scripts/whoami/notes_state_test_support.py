@@ -3,21 +3,26 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+import os
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
+from scripts.accounts.home_test_support import scratch_accounts_config
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import agent_notes, codex_pacer, quota_alert, run_out
 
 
 @contextmanager
 def private_notes_state(root: Path) -> Generator[None]:
-    """Point the notes pass state files at root.
-
-    These modules fix their paths at import, so a changed HOME or XDG_STATE_HOME
-    does not move them. Without this, a test reads and writes the live state.
-    """
+    """Use private configuration and state files for the notes pass."""
     pacer = root / "codex-pacer"
     with ExitStack() as stack:
+        config = stack.enter_context(scratch_accounts_config())
+        _ = (config / "models.conf").write_text("[direct.options]\n", encoding="utf-8")
+        _ = write_config_fixture(config / "codex_pacer.conf")
+        _ = write_config_fixture(config / "machines.conf")
+        _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": ""})))
         for module, name, path in (
             (agent_notes, "READINGS_LOG", root / "readings.jsonl"),
             (run_out, "READINGS_LOG", root / "readings.jsonl"),
@@ -26,9 +31,7 @@ def private_notes_state(root: Path) -> Generator[None]:
             (codex_pacer, "STATE_FILE", pacer / "state.json"),
             (codex_pacer, "PLAN_FILE", pacer / "plan.json"),
             (codex_pacer, "TIER_FILE", pacer / "tier"),
-            # The pacer sources: the live rollouts, the live registry and the live Codex config.
             (codex_pacer, "SESSIONS", root / ".codex/sessions"),
-            (codex_pacer, "MODELS_CONF", root / "models.conf"),
             (codex_pacer, "CODEX_CONFIG", root / ".codex/config.toml"),
         ):
             _ = stack.enter_context(patch.object(module, name, path))

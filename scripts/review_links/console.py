@@ -1,7 +1,7 @@
 """Render one navigation shell for the administrative pages."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import html
 import importlib
@@ -9,7 +9,9 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Literal, TypedDict, cast
+from threading import Lock
+from time import monotonic
+from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from scripts.lib import atomic_file, conf, file_lock
@@ -50,14 +52,14 @@ ITEM_ERRORS = (*review_link.SNAPSHOT_ERRORS, ChangeReviewError, Refusal)
 
 
 class NewsRequest:
-    """One news request: the review root, and work that the items functions share within the request."""
+    """Supply the review root and share reads during one collection of item sets."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
         self.results: dict[Callable[[Path], object], object] = {}
 
     def shared[T](self, function: Callable[[Path], T]) -> T:
-        """Run a function of the root once per request; later calls take its first result."""
+        """Run a function of the root once per collection."""
         if function not in self.results:
             self.results[function] = function(self.root)
         return cast(T, self.results[function])
@@ -156,8 +158,67 @@ def resolve_items(key: str, reference: str) -> ItemsFunction:
     return cast(ItemsFunction, function)
 
 
+type NewsItemSets = Mapping[str, frozenset[str]]
+
+
+def read_news_items(root: Path, pages: tuple[ConsolePage, ...]) -> NewsItemSets:
+    """Collect the waiting item keys for each available page."""
+    request = NewsRequest(root)
+    item_sets: dict[str, frozenset[str]] = {}
+    for page in pages:
+        if page.items is None or not isinstance(page.destination, AvailablePage):
+            continue
+        try:
+            item_sets[page.identity] = page.items(request)
+        except ITEM_ERRORS as error:
+            print(f"review-links news: {page.identity}: {error}", file=sys.stderr)
+    return item_sets
+
+
+@dataclass(frozen=True)
+class NewsItemInterval:
+    """Retain one collection of item sets for the current refresh interval."""
+
+    pages: tuple[ConsolePage, ...]
+    finished_at: float
+    item_sets: NewsItemSets
+
+
+@dataclass(frozen=True)
+class NewsItemsUnread:
+    """No news request has collected item sets yet."""
+
+
+class NewsItemCache:
+    """Share item sets across the news requests of one server."""
+
+    def __init__(self, root: Path) -> None:
+        self._root: Path = root
+        self._lock: Lock = Lock()
+        self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+
+    def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
+               read_items: Callable[[], NewsItemSets]) -> tuple[str, ...]:
+        """Refresh the item sets when due and record what this tab has seen."""
+        seconds = conf.read("review_links").number("page_refresh_seconds")
+        with self._lock:
+            interval = self._interval
+            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+                    or monotonic() - interval.finished_at >= seconds):
+                item_sets = read_items()
+                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+            # Finish marking seen before a later collection can supply newer item sets.
+            return _record_news(self._root, pages, opened, interval.item_sets)
+
+
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
-    """Record the open page's items as seen, and name each page with an item added after its last open."""
+    """Collect the current item sets and record what the open page has seen."""
+    return _record_news(root, pages, opened, read_news_items(root, pages))
+
+
+def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
+                 item_sets: NewsItemSets) -> tuple[str, ...]:
+    """Record the open page's items and report new items on other pages."""
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
         try:
@@ -173,20 +234,12 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, 
         identities = {page.identity for page in pages}
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
-        request = NewsRequest(root)
-        for page in pages:
-            if page.items is None or not isinstance(page.destination, AvailablePage):
-                continue
-            try:
-                items = page.items(request)
-            except ITEM_ERRORS as error:
-                print(f"review-links news: {page.identity}: {error}", file=sys.stderr)
-                continue
-            # A page with no record starts from its present items, so a first visit marks nothing as new.
-            if page.identity == opened or page.identity not in updated:
-                updated[page.identity] = items
-            elif items - updated[page.identity]:
-                fresh.append(page.identity)
+        for identity, items in item_sets.items():
+            # A page with no record starts from its current item keys.
+            if identity == opened or identity not in updated:
+                updated[identity] = items
+            elif items - updated[identity]:
+                fresh.append(identity)
         if updated != seen:
             atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
                 {page: sorted(keys) for page, keys in updated.items()}, indent=1) + "\n")
@@ -219,20 +272,22 @@ class CompleteForYouCount(TypedDict):
     count: int
 
 
-class CompleteForYouPayload(CompleteForYouCount):
-    """The complete count and at most two short entries."""
+class VisibleForYouPayload(CompleteForYouCount):
+    """The count and entries confirmed by the sources that responded."""
 
     entries: list[ForYouEntry]
+    unavailable: NotRequired[list[str]]
 
 
 class UnavailableForYouPayload(TypedDict):
     """The console cannot give a complete action count."""
 
     available: Literal[False]
+    unavailable: NotRequired[list[str]]
 
 
 type ForYouCountPayload = CompleteForYouCount | UnavailableForYouPayload
-type ForYouPayload = CompleteForYouPayload | UnavailableForYouPayload
+type ForYouPayload = VisibleForYouPayload | UnavailableForYouPayload
 
 
 def for_you_count(snapshot: for_you.ForYouSnapshot) -> ForYouCountPayload:
@@ -258,10 +313,12 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
 
 def for_you_payload() -> ForYouPayload:
     """Read the shared action sources without changing their stores."""
-    snapshot = for_you.read()
-    count = for_you_count(snapshot)
-    if count["available"] is False:
-        return count
+    # The badge skips one bad action file and names it; the Review page files its Bug.
+    snapshot = for_you.read(skipped_action=lambda _path, _error: None)
+    count = snapshot.open_count
+    unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
+    if isinstance(count, for_you.UnavailableOpenCount) and not count.known_open:
+        return {"available": False, "unavailable": unavailable}
     entries: list[ForYouEntry] = []
     for row in (row for row in snapshot.rows if row.status == "open"):
         if len(entries) == 2:
@@ -269,7 +326,11 @@ def for_you_payload() -> ForYouPayload:
         place = review_place(row.key)
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
                         "machine": row.machine, "requested_by": row.requested_by, "href": place_query("review", place)})
-    return {**count, "entries": entries}
+    shown = count.value if isinstance(count, for_you.KnownOpenCount) else count.known_open
+    payload: VisibleForYouPayload = {"available": True, "count": shown, "entries": entries}
+    if unavailable:
+        payload["unavailable"] = unavailable
+    return payload
 
 
 @dataclass(frozen=True)
@@ -318,7 +379,11 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
         show_dialog |= owner.recipient is not page_frame.OwnerNewItem.UNAVAILABLE
     if not controls:
         return ""
-    dialog = new_item_dialog.render() if show_dialog else ""
+    try:
+        dialog = new_item_dialog.render() if show_dialog else ""
+    except conf.Unusable as error:
+        print(f"review-links New item limits: {error}", file=sys.stderr)
+        return ""
     return '<div class="unavailable-owners">' + "".join(controls) + "</div>" + dialog
 
 
@@ -340,7 +405,8 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                        + ('<span class="new-mark" hidden>' + new_mark + '</span>' if available
                           else '<span class="unavailable-dot" aria-hidden="true"></span>')
                        + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '') + '</a>')
-    content = DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries)).replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS)
+    content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
+               .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
     settings = conf.read("review_links")
     content = content.replace("<!-- REBUILDS -->", f'data-url="{html.escape(rebuilds_path, quote=True)}"')
@@ -426,7 +492,7 @@ function createForYouNotifier(openCard){
  const entries=panel.querySelector('[data-for-you-entries]');
  const failure=panel.querySelector('[data-for-you-failure]'),empty=panel.querySelector('[data-for-you-empty]');
  const summary=panel.querySelector('[data-for-you-summary]');
- let last=null,stale=false,reading=false,completionPending=false,opener=null,displayed='';
+ let last=null,stale=false,reading=false,completionPending=false,opener=null,displayed='',unavailableSources=[];
  function selectionIntersects(node){
   const selection=getSelection();
   if(!selection || selection.isCollapsed) return false;
@@ -456,7 +522,7 @@ function createForYouNotifier(openCard){
    article.querySelector('strong').textContent=item.title;
    article.querySelector('[data-entry-rebuild]').hidden=item.kind!=='rebuild';
    article.querySelector('[data-entry-action]').hidden=item.kind==='rebuild';
-   article.querySelector('[data-entry-machine]').textContent=item.machine+' · '+item.requested_by;
+   article.querySelector('[data-entry-machine]').textContent=[item.machine,item.requested_by].filter(Boolean).join(' · ');
    article.querySelector('code').textContent=item.command;
    article.querySelector('a').href=actionURL(item.href).href;
    return article;
@@ -467,13 +533,16 @@ function createForYouNotifier(openCard){
   if(selectionIntersects(panel)) return;
   const heading=panel.querySelector('[data-panel-count]');
   if(heading.textContent!==count) heading.textContent=count;
-  showActionFailure(failure,!last ? 'The action count is unavailable.' : stale ? 'Stale. The action read failed.' : '');
+  const unavailable=last?.unavailable ?? unavailableSources;
+  const sourceNotice=unavailable.length ? 'Unavailable sources · '+unavailable.join(', ')+'.' : '';
+  showActionFailure(failure,stale ? 'Stale. The action read failed.' : sourceNotice || (!last ? 'The action count is unavailable.' : ''));
+  panel.querySelector('[data-for-you-retry]').hidden=Boolean(last && !stale && !sourceNotice);
   empty.hidden=!last || stale || last.count!==0;
   summary.hidden=!last || stale || last.count===0;
   showEntries(last?.entries ?? []);
  }
  function draw(){
-  const state=last ? stale ? 'stale' : last.count===0 ? 'quiet' : 'ready' : 'unavailable';
+  const state=last ? stale || last.unavailable?.length ? 'stale' : last.count===0 ? 'quiet' : 'ready' : 'unavailable';
   const count=last ? String(last.count) : '?';
   for(const button of triggers){
    button.dataset.state=state;
@@ -502,6 +571,7 @@ function createForYouNotifier(openCard){
    const response=await fetch('/console/for-you.json'+(quota ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);
+   unavailableSources=Array.isArray(value?.unavailable) ? value.unavailable : [];
    if(value?.available===false){last=null;stale=false;return;}
    if(!response.ok || value?.available!==true || !Number.isInteger(value.count) || value.count<0 || !Array.isArray(value.entries)) throw Error('Invalid action count.');
    last=value;stale=false;
@@ -522,6 +592,7 @@ function createForYouNotifier(openCard){
   opener=button;syncLinks();panel.hidden=false;triggers.forEach(item=>item.setAttribute('aria-expanded','true'));refresh();
  }));
  document.getElementById('close-actions').addEventListener('click',close);
+ panel.querySelector('[data-for-you-retry]').addEventListener('click',refresh);
  function escape(event){
   if(event.key!=='Escape' || panel.hidden) return;
   if(event.target.matches?.('[data-filter-words]') && event.target.value) return;
@@ -549,6 +620,14 @@ function createForYouNotifier(openCard){
 }
 '''
 
+_SHELL_LIGHT = ("--nav:#f8f9fc;--page:#fff;--text:#192339;--muted:#525c6e;--border:#e1e5ed;--active:#e8edfd;--accent:#2849a3;"
+                "--hover:#edf0f6;--notice:#fdf1dc;--notice-text:#7a4300;--notice-hover:#fae6c3")
+_SHELL_DARK = ("--nav:#141b28;--page:#10151e;--text:#e4eaf4;--muted:#a4afc2;--border:#2d3748;--active:#253758;--accent:#c2d4ff;"
+               "--hover:#202b3c;--notice:#3a2b12;--notice-text:#ffd28f;--notice-hover:#4a3718")
+_SHELL_CONTRAST = ("--nav:#000000;--page:#000000;--text:#ffffff;--muted:#dedede;--border:#7c7c7c;--active:#1c1c1c;--accent:#8cd2ff;"
+                   "--hover:#1c1c1c;--notice:#2a2000;--notice-text:#ffe08a;--notice-hover:#3a2d00")
+SHELL_TOKENS = console_theme.palette(_SHELL_LIGHT, _SHELL_DARK, _SHELL_CONTRAST, scheme=True)
+
 DOCUMENT = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -556,12 +635,9 @@ DOCUMENT = """<!doctype html>
 <title>Hana console</title>
 <style>
 /* Quota tokens. */
-:root{color-scheme:light dark;font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
---nav:#f8f9fc;--page:#fff;--text:#192339;--muted:#525c6e;--border:#e1e5ed;--active:#e8edfd;--accent:#2849a3;--hover:#edf0f6;
---notice:#fdf1dc;--notice-text:#7a4300;--notice-hover:#fae6c3;
+/* Shell tokens. */
+:root{font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
 --bg:var(--page);--card:var(--nav);--line:var(--border);--ink:var(--text);--ink-2:var(--muted);--ink-3:var(--muted)}
-@media(prefers-color-scheme:dark){:root{--nav:#141b28;--page:#10151e;--text:#e4eaf4;--muted:#a4afc2;
---border:#2d3748;--active:#253758;--accent:#c2d4ff;--hover:#202b3c;--notice:#3a2b12;--notice-text:#ffd28f;--notice-hover:#4a3718}}
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);overflow:hidden}
 .shell{display:grid;grid-template-columns:244px minmax(0,1fr);height:100vh;height:100dvh}
 .shell.collapsed{grid-template-columns:72px minmax(0,1fr)}
@@ -651,6 +727,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <section id="action-popover" aria-label="For you actions" hidden>
 <header><strong>For you <span data-panel-count>?</span></strong><button type="button" id="close-actions" aria-label="Close actions">×</button></header>
 <p class="panel-note" role="status" data-for-you-failure>The action count is unavailable.</p>
+<button type="button" data-for-you-retry hidden>Retry</button>
 <p class="panel-note" role="status" data-for-you-empty hidden>No actions required.</p>
 <p class="panel-note" data-for-you-summary hidden>These actions require you now.</p>
 <div data-for-you-entries></div>

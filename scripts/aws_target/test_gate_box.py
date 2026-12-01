@@ -27,7 +27,7 @@ from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
-from scripts.test_times import gate_record
+from scripts.test_times import gate_record, module_run
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -519,7 +519,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 if failure == 'boot error record':
                     box.mkdir()
                     _ = (box / 'boot-error.json').write_text('{"verdict":"error","error":"previous boot"}')
-                for name in ('scripts', 'scripts/production', 'scripts/aws_target', 'scripts/lib', 'config'):
+                for name in ('scripts', 'scripts/production', 'scripts/aws_target', 'scripts/lib', 'scripts/test_times', 'config'):
                     folder = repo / name
                     folder.mkdir(parents=True, exist_ok=True)
                     if name != 'config':
@@ -530,16 +530,24 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 _ = (library / 'cancellation.py').write_bytes((ROOT / 'scripts/lib/cancellation.py').read_bytes())
                 for name in ('conf.py', 'conf_reads.py'):
                     _ = (library / name).write_bytes((ROOT / 'scripts/lib' / name).read_bytes())
+                _ = (library / 'build_folders.py').write_text(
+                    'from pathlib import Path\ndef configured_gate_root(): return Path("/fixture/gate-root")\n')
                 _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
+                _ = (repo / 'scripts/test_times/module_run.py').write_text(
+                    f'RECORD_USED_READS = {module_run.RECORD_USED_READS!r}\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
-                    + 'WholeMachine = lambda times: times\nSelectedModules = tuple\n'
+                    + 'WholeMachine = lambda times: times\nSelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
+                    + 'def box_type_dirs(requested, checker): return (*requested, checker)\n'
                     + 'def run_suites(*args, **kwargs):\n'
                     + '    if os.environ["FAIL_STAGE"] == "tests start": raise RuntimeError("fixture tests start failure")\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-types", "w") as output: output.write(" ".join(args[1]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-limit", "w") as output: output.write(str(kwargs["time_limit"]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-mode", "w") as output: output.write(kwargs["mode"].value)\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-location", "w") as output: output.write(kwargs["suite_location"])\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-record", "w") as output: output.write(os.environ.get("RECORD_USED_READS", ""))\n'
                     + '    return SimpleNamespace(passed=True, jobs=(), seconds=1, peak_memory_mib=0)\n')
                 _ = (repo / 'scripts/aws_target/gate_box.py').write_text(
                     'import json\nfrom pathlib import Path\nfrom typing import cast\n'
@@ -574,8 +582,10 @@ def run_guest(root, links, result):
                                  if failure == 'source rejection upload' else {})
                 _ = (root / 'request.json').write_text(json.dumps({
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
-                    'mode': request_mode,
-                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
+                    'mode': request_mode, 'type_dirs': ['scripts'], 'type_checker': 'basedpyright==1.39.10',
+                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields,
+                    # Only a merge gate request asks the box to record used reads.
+                    **({'record_used_reads': True} if mode is gate.SuiteMode.GATE else {})}))
                 # Isolated mode, no site import and late imports keep each stub start small.
                 stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
@@ -870,6 +880,12 @@ elif name == 'runuser':
                     else:
                         self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
+                    self.assertEqual((root / 'received-location').read_text(), 'box /fixture/gate-root')
+                    recording = mode is gate.SuiteMode.GATE
+                    self.assertEqual((root / 'received-record').read_text(), '1' if recording else '')
+                    self.assertEqual('used reads: recorded for 0 of 0 modules' in (box / 'gate.log').read_text(), recording)
+                    # The box gives the requested type dirs and type checker to its own install step.
+                    self.assertEqual((root / 'received-types').read_text(), 'scripts basedpyright==1.39.10')
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
                     result = results[-1]
                     self.assertGreaterEqual(float(str(result['nix_ready_at'])), int(str(result['user_data_started_at'])))
@@ -1054,6 +1070,22 @@ elif name == 'runuser':
         self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
+
+    def test_a_production_box_writes_the_spot_notice_once(self) -> None:
+        self.assertNotIn('read_spot_notice', gate_box.log_push_loop({}, 5))
+        box = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = box / 'bin'
+        tools.mkdir()
+        curl = tools / 'curl'
+        _ = curl.write_text('#!/bin/sh\necho call >> "$box_dir/calls"\nprintf \'{"action": "terminate"}\'\n')
+        curl.chmod(0o700)
+        script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\n' + gate_box.spot_notice_read()
+                  + 'read_spot_notice\nread_spot_notice\n')
+        _ = subprocess.run(['bash', '-c', script], check=True, timeout=TEST_HANG_GUARD_SECS,
+                           env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual((box / 'timeline.log').read_text(), gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate"}\n')
+        self.assertEqual((box / 'calls').read_text().split(), ['call', 'call'])
+        self.assertIn('        read_spot_notice\n', gate_box.log_push_loop({'production': 'true'}, 5))
 
     def test_boot_failure_waits_for_the_log_upload_that_runs(self) -> None:
         # Before this wait, the log upload that ran at the failure lived on after the boot script ended.

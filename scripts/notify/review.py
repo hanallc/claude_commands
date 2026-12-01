@@ -27,7 +27,7 @@ import time
 import threading
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -38,12 +38,12 @@ from uuid import uuid4
 from scripts.notify import push_reference, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
-from scripts.lib import conf_reads, installed_tools, models_registry, nix_env
+from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
 from scripts.notify.user_action import (LEGACY_NO_ACTION_LINE, ActionRequired, NoActionRequired, UserAction,
-                         action_conflicts, notification_body, notification_header, notification_message, parse_user_action, read_notification,
+                         action_conflicts, notification_body, notification_header, notification_message, parse_user_action, phone_message, read_notification,
                          NotificationSession, NO_SESSION_LINE, SessionLine, split_session)
 
 if TYPE_CHECKING:
@@ -52,11 +52,12 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = Path.home() / ".local/state/notify"
 GUIDE = Path.home() / "rust/nate_style/message"
-LOADER = Path.home() / ".claude/scripts/ux_style/load-ux-style.sh"
+LOADER = ((ROOT if os.environ.get("VERIFY_SCRIPT_PIN") == str(ROOT) else Path.home() / ".claude")
+          / "scripts/ux_style/load-ux-style.sh")
 PROMPT_FILE = Path(__file__).with_name("reviewer_prompt.md")
 CONSOLE_STANDARD = ROOT / "docs/console_text_standard.md"
 CONSOLE_PROMPT_HEADING = "\n## Console text\n"
-NOTIFY_CONFIG = ROOT / "config/notify.conf"
+NOTIFY_CONFIG = conf.repository_root() / "config/notify.conf"
 HOLD_SECONDS = 300
 # Minimum age; the configured review and post budgets may require more time.
 CLAIM_STALE_SECONDS = 120
@@ -65,21 +66,8 @@ EXPIRY_KEYS_FILE = Path.home() / ".config/pushover/env"
 
 
 def review_timeout_seconds() -> float:
-    """Read the reviewer limit once; configuration faults use the 60 s default."""
-    try:
-        contents = conf_reads.read_text(NOTIFY_CONFIG)
-        for line in contents.splitlines():
-            key, separator, value = line.partition("#")[0].partition("=")
-            if separator and key.strip() == "review_timeout_seconds":
-                values = conf_reads.trace_values(NOTIFY_CONFIG, contents, {"review_timeout_seconds": value.strip()})
-                seconds = float(values["review_timeout_seconds"])
-                if not math.isfinite(seconds) or seconds <= 0:
-                    raise ValueError("review_timeout_seconds must be positive and finite")
-                return seconds
-        raise ValueError("missing review_timeout_seconds")
-    except (OSError, ValueError) as error:
-        print(f"review: {NOTIFY_CONFIG}: {error}; using review_timeout_seconds=60", file=sys.stderr)
-        return 60.0
+    """Read the current reviewer time limit."""
+    return conf.read("notify").number("review_timeout_seconds")
 
 
 @dataclass(frozen=True)
@@ -162,9 +150,12 @@ class ReviewerNotResolved:
 
 
 def reviewer_binary() -> ResolvedReviewerBinary | MissingReviewerBinary:
-    if (found := installed_tools.installed_tool("claude")) is not None:
-        return ResolvedReviewerBinary(found.absolute())
-    return MissingReviewerBinary(("PATH: claude", *map(str, installed_tools.profile_tool_paths("claude"))))
+    candidates = installed_tools.profile_tool_paths("claude")
+    path = os.pathsep.join((os.environ.get("PATH", os.defpath), *(str(candidate.parent) for candidate in candidates)))
+    try:
+        return ResolvedReviewerBinary(Path(agent_program.resolve_program("claude", environment={**os.environ, "PATH": path})).absolute())
+    except FileNotFoundError:
+        return MissingReviewerBinary(("PATH: claude", *map(str, candidates)))
 
 
 @dataclass(frozen=True)
@@ -241,6 +232,11 @@ Verdict = Approved | Rewritten | Questions | Failed | Withheld
 
 
 @dataclass(frozen=True)
+class QuestionTitleChange:
+    former_title: str
+
+
+@dataclass(frozen=True)
 class QuestionKey:
     name: str
     text: str
@@ -248,13 +244,15 @@ class QuestionKey:
     # The source draft selects an approval within the request's verdict record.
     console_draft_digest: str = field(default="", compare=False, repr=False)
     console_title: str = field(default="", compare=False, repr=False)
+    title_change: QuestionTitleChange | Literal["keep title"] = field(default="keep title", compare=False, repr=False)
 
     @property
     def digest(self) -> str:
         return hashlib.sha256((self.name + self.text).encode()).hexdigest()[:16]
 
 
-type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves"]
+type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves",
+                             "sequence of images"]
 
 
 @dataclass(frozen=True)
@@ -463,8 +461,9 @@ class ProcessRunner(Protocol):
 
 def run_process(argv: list[str], *, timeout: float,
                 env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    pass_fds = env.pass_fds if isinstance(env, session_folder.ClaudeLaunchEnvironment) else ()
     return subprocess.run(argv, capture_output=True, text=True, check=False,
-                          timeout=timeout, env=env)
+                          timeout=timeout, env=env, pass_fds=pass_fds)
 
 
 @dataclass(frozen=True)
@@ -534,7 +533,10 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
                "--json-schema", json.dumps(schema), "--output-format", "json",
                "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
     try:
-        result = runner(command, timeout=max(0.001, deadline - time.monotonic()), env=environment)
+        launch = session_folder.claude_launch(command[1:])
+        with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
+            result = runner([command[0], *launch.arguments], timeout=max(0.001, deadline - time.monotonic()),
+                            env=folder)
     except subprocess.TimeoutExpired:
         return StructuredCall(model, ModelTimeout())
     except (OSError, ValueError) as error:
@@ -642,7 +644,7 @@ def length_failures(draft: Draft) -> list[str]:
     failures: list[str] = []
     if len(draft.title) >= 45:
         failures.append("push-title-under-45")
-    if len(notification_message(draft.action, draft.body, draft.session)) >= 500:
+    if len(phone_message(draft.action, draft.body, draft.session)) >= 500:
         failures.append("push-body-under-500")
     return failures
 
@@ -654,7 +656,7 @@ CODE_RULES = ("push-title-under-45", "push-body-under-500", ONE_ACTION_RULE)
 
 def code_failures(draft: Draft) -> list[RuleFailure]:
     """The length failures, and push-one-action when the body gives a second action."""
-    message = notification_message(draft.action, draft.body, draft.session)
+    message = phone_message(draft.action, draft.body, draft.session)
     failures = [RuleFailure(rule, draft.title if rule == "push-title-under-45" else message)
                 for rule in length_failures(draft)]
     conflicts = action_conflicts(draft.action, draft.body)
@@ -742,7 +744,7 @@ def validate(value: object, draft: Draft, revision: bool,
                 body = remaining_body.removeprefix("\n")
         if not content_only and len(title) > 250:
             raise ValueError("title exceeds 250")
-        if not content_only and len(notification_message(action, body, session)) > 1024:
+        if not content_only and len(phone_message(action, body, session)) > 1024:
             raise ValueError("message exceeds 1024")
         questions = _strings(record.get("questions"), "questions")
         if not console:
@@ -1162,6 +1164,10 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
         scope = (*scope, context.console_kind)
     folder = state_path() / "question-verdicts"
     path = folder / f"{question_part_digest(scope)}.json"
+    former_path = path
+    if question and not key.request_key and isinstance(key.title_change, QuestionTitleChange):
+        former_scope = (key.name, "title", key.title_change.former_title)
+        former_path = folder / f"{question_part_digest(former_scope)}.json"
     rules = question_part_digest((prompt, fingerprint_schema, CODE_RULES, PART_RULES, review_date_and_zone))
     line_rules = question_part_digest((system_prompt, part_system_prompt, SCHEMA, LEGACY_PART_REVIEW_SCHEMA,
                                       CODE_RULES, PART_RULES, review_date_and_zone, context.caption_layout,
@@ -1173,7 +1179,14 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                      for number, part in enumerate(parts, 1)} if question else {})
 
     try:
-        with lock_question_verdicts(path, deadline):
+        with ExitStack() as locks:
+            for record_path in sorted({path, former_path}):
+                locks.enter_context(lock_question_verdicts(record_path, deadline))
+            if former_path != path:
+                try:
+                    _ = former_path.replace(path)
+                except FileNotFoundError:
+                    pass
             try:
                 saved = _object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
             except FileNotFoundError:
@@ -1662,7 +1675,7 @@ def _read_hold(path: Path) -> HoldLookup:
                 != isinstance(held.best_version.action, ActionRequired)):
             raise ValueError("hold action form changed")
         version = held.best_version
-        if len(version.title) > 250 or len(notification_message(version.action, version.body, version.session)) > 1024:
+        if len(version.title) > 250 or len(phone_message(version.action, version.body, version.session)) > 1024:
             raise ValueError("hold transport limits")
         if not 1 <= len(held.questions) <= 3 or any(not question.strip() for question in held.questions):
             raise ValueError("hold questions")

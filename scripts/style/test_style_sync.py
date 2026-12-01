@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
 import fcntl
 import io
 import json
@@ -293,10 +294,9 @@ class StyleSyncTests(unittest.TestCase):
                               capture_output=True, text=True, check=True).stdout.strip()
 
     def production(self, branch: str = "main") -> None:
-        _ = self.git("worktree", "add", "-q", "--detach", str(self.style))
+        _ = self.git("worktree", "add", "-qb", "style/main", str(self.style))
         self.doc.parent.mkdir(parents=True)
-        _ = self.doc.write_text(f"# Style\n- **Kind:** style\n- **Branch point:** {branch}\n" +
-                                f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.style}\n")
+        _ = self.doc.write_text(f"# Style\n- **Kind:** style\n- **Branch point:** {branch}\n")
         write_style_units(self.doc)
         owner = next(row for row in staff.snapshot().find(kind="showrunner") if row.name == "sample-style")
         assert isinstance(owner.doc, staff.LiveDoc)
@@ -304,9 +304,9 @@ class StyleSyncTests(unittest.TestCase):
         _ = recorded_showrunner(owner.name, self.doc)
 
     def direct_production(self) -> None:
-        self.doc = self.repo / ".git/style-production.md"
+        self.doc = self.repo / ".fixture-style-production.md"
         _ = self.doc.write_text(
-            f"# Production\n- **Kind:** product\n- **Merge branch:** main\n- **Showrunner checkout:** {self.repo}\n")
+            "# Production\n- **Kind:** product\n- **Merge branch:** main\n")
         assignments = (StyleUnitAssignment("names", ("names", "values")),
                        StyleUnitAssignment("types", ("types", "modules")))
         write_style_units(self.doc, assignments)
@@ -328,7 +328,6 @@ class StyleSyncTests(unittest.TestCase):
         _ = (self.root / "nate_style/rust/read-modules.md").write_text(
             "---\ntier: C\nfamily: modules\ninput_scope: file\n---\n# Modules\nReview module names.\n"
         )
-        _ = self.git("branch", "style/main")
         if not on_style_branch:
             _ = (self.repo / "src/lib.rs").write_text("fn changed() {}\n")
             _ = self.git("commit", "-qam", "Unit checkpoint")
@@ -695,9 +694,9 @@ class StyleSyncTests(unittest.TestCase):
         self.assertEqual([arguments[1] for arguments in self.recorded_wakes()], ["session:fake-names", "session:fake-types", "session:fake-names"])
 
     def test_merge_without_waiters_or_a_standing_production_sends_nothing(self) -> None:
+        self.production()
         self.checkpoint_for_wake()
         self.waiting_units()
-        self.production()
         self.wake_sender()
         self.assertEqual(self.merge_for_wake(), (0, "", ""))
         self.doc.unlink()
@@ -788,8 +787,7 @@ class StyleSyncTests(unittest.TestCase):
                 if retired:
                     doc = self.repo / "retired-production.md"
                     _ = doc.write_text(
-                        f"# Production\n- **Kind:** product\n- **Merge branch:** main\n"
-                        + f"- **Showrunner checkout:** {self.repo}\n")
+                        "# Production\n- **Kind:** product\n- **Merge branch:** main\n")
                     write_style_units(doc, (StyleUnitAssignment(
                         "sample (retired 2026-11-09)", ("names", "values", "types", "modules"), 0),))
                     _ = recorded_showrunner("sample-parent", doc)
@@ -1201,7 +1199,7 @@ with tree.with_name(tree.name + '.lock').open('r+') as lock:
             self.assertEqual(connection.execute("SELECT passed FROM lint_runs").fetchall(), [(0,), (0,), (0,)])
 
     def running_group(self) -> int:
-        group = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        group = self.enterContext(launch_process(["sleep", "60"]))
         self.addCleanup(group.wait)
         self.addCleanup(group.kill)
         return group.pid

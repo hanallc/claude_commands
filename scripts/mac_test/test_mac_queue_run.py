@@ -1,7 +1,8 @@
 """Exercise placement return and SSH routing with executable stand-ins."""
 from __future__ import annotations
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process, run as managed_run
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 import io
 import json
@@ -30,7 +31,7 @@ from scripts.build_hold import override_guard
 from scripts.build_hold.test_override_guard import installed_script
 from scripts.lint import tmp_sweep
 from scripts.lint import sweep
-from scripts.mac_test import floor_claims, mac_queue_run, mac_test, mac_transport
+from scripts.mac_test import eligibility, floor_claims, mac_queue_run, mac_test, mac_transport
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -233,16 +234,15 @@ def run_in_process(command: list[str], environment: dict[str, str]) -> subproces
     return subprocess.CompletedProcess(command, status, output[0], output[1])
 
 
-def end_queue_fixture(process: subprocess.Popen[str] | subprocess.Popen[bytes], caller: BinaryIO,
-                      *, queue_group: bool = False) -> None:
-    """Close the caller pipe so the queue can stop and reap its watcher."""
+def end_queue_fixture(process: ManagedProcess[str] | ManagedProcess[bytes] | subprocess.Popen[str] | subprocess.Popen[bytes],
+                      caller: BinaryIO) -> None:
+    """Close the caller pipe so the queue can stop and reap its watcher; a managed queue loses its whole group."""
     caller.close()
     try:
         _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
     except subprocess.TimeoutExpired:
-        if queue_group:
-            with suppress(ProcessLookupError):
-                send_process_group(process.pid, signal.SIGKILL)
+        if isinstance(process, ManagedProcess):
+            process.send_group_signal(signal.SIGKILL)
         else:
             process.kill()
         _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -250,10 +250,42 @@ def end_queue_fixture(process: subprocess.Popen[str] | subprocess.Popen[bytes], 
 
 
 class QueueRunTests(unittest.TestCase):
+    def test_stop_remote_fails_when_ssh_stalls(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stalled_stop = SSH.replace("    echo mac_stopped=4567\n", "    exec sleep 2\n")
+            environment = queue_fixture(root, stalled_stop)
+            _ = write_config_fixture(root / "config/mac_gate.conf", "terminate_grace_seconds=0.2\n")
+            _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.3\n")
+            placement = mac_transport.MacPlacement("fake-mac", "episode", "attempt")
+            remote = mac_transport.RemoteRun(mac_transport.RemoteState.LIVE, 4567)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertFalse(mac_transport.stop_remote(placement, remote))
+            self.assertIn("signal_group TERM", (root / "stop").read_text())
+
+    def test_remote_run_exits_when_the_mac_stops_answering(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lost_link = SSH.replace(SSH_REMOTE_LINE + "echo mac_group=4567\n", SSH_REMOTE_LINE
+                + 'case " $* " in *" ServerAliveInterval=15 "*) exit 255;; esac\n' + "echo mac_group=4567\n")
+            environment = queue_fixture(root, lost_link)
+            result = subprocess.run(self.command(root), env=environment, capture_output=True,
+                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
+            self.assertIn("the Mac returned no exit status", result.stderr)
+            self.assertIn("the queue ends it when this run ends", result.stderr)
+            self.assertEqual([event[0] for event in self.events(root)], ["place-step"])
+
     def command(self, root: Path, kind: str = "shot") -> list[str]:
         return [sys.executable, "-m", "scripts.mac_test.mac_queue_run", "--what", "camera shot", "--kind", kind,
                 "--package", "hana", "--worktree", str(root), "--cwd", "/Mac scratch/checkout", "--",
                 "/bin/zsh", "-c", "cargo build -p hana; printf '%s' 'quoted value'"]
+
+    def command_with_caller_pipe(self, root: Path) -> list[str]:
+        """Move the input pipe to the descriptor the queue passes to its watcher."""
+        command = self.command(root)
+        command[3:3] = ["--caller-fd", "3"]
+        return ["sh", "-c", 'exec 3<&0 0</dev/null; exec "$@"', "queue-fixture", *command]
 
     def events(self, root: Path) -> list[list[str]]:
         return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
@@ -657,8 +689,8 @@ with Path(sys.argv[2]).open() as lock:
         command.extend((sys.executable, "-c", work, str(started), str(group), str(workdir)))
         with ExitStack() as floor:
             self.assertTrue(floor.enter_context(sweep.mac_floor_mirror_leases({mirror})))
-            with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  bufsize=0, start_new_session=True) as process:
+            with launch_process(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                bufsize=0) as process:
                 try:
                     assert process.stdout is not None
                     stdout = cast(BinaryIO, process.stdout)
@@ -672,7 +704,7 @@ with Path(sys.argv[2]).open() as lock:
                     self.assertEqual(process.returncode, 0, output.decode())
                 finally:
                     if process.poll() is None:
-                        send_process_group(process.pid, signal.SIGKILL)
+                        process.send_group_signal(signal.SIGKILL)
         self.assertTrue(started.is_file())
 
     def test_a_cwd_outside_the_mirror_does_not_wait_for_the_worktrees_lease(self) -> None:
@@ -723,6 +755,8 @@ with Path(sys.argv[2]).open() as lock:
         self.assertIn("--once", placed)
         self.assertIn("--wait-events", placed)
         self.assertEqual(placed[placed.index("--target") + 1], "mac")
+        # The mark that tells List 845 this is the Mac queue route, not a caller's machine choice.
+        self.assertIn("--mac-queue", placed)
         self.assertEqual(placed[placed.index("--kind") + 1], kind)
         self.assertEqual(released[released.index("--episode") + 1], placed[placed.index("--episode") + 1])
         self.assertEqual(released[released.index("--pid") + 1], placed[placed.index("--pid") + 1])
@@ -782,14 +816,13 @@ with Path(sys.argv[2]).open() as lock:
             reader, writer = os.pipe()
             os.close(writer)
             try:
-                command = self.command(root)
-                command[3:3] = ["--caller-fd", str(reader)]
-                result = subprocess.run(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                with launch_process(self.command_with_caller_pipe(root), env=environment, stdin=reader, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True) as queue:
+                    output, errors = queue.communicate(timeout=TEST_HANG_GUARD_SECS)
             finally:
                 os.close(reader)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("caller watch did not start", result.stderr)
+            self.assertEqual(queue.returncode, 2, output + errors)
+            self.assertIn("caller watch did not start", errors)
             self.assertFalse((root / "events").exists())
 
     def test_caller_watch_ends_a_watcher_without_a_complete_ready_line(self) -> None:
@@ -811,8 +844,7 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                     command = [sys.executable, "-c", queue_program, str(watcher), "--caller-fd", str(reader),
                                *self.command(root)[3:]]
                     # The watcher holds stderr open until it ends. Keep its caller pipe open.
-                    result = subprocess.run(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                    result = managed_run(command, env=environment, pass_fds=(reader,), timeout=TEST_HANG_GUARD_SECS)
                 finally:
                     os.close(reader)
                     os.close(writer)
@@ -829,8 +861,8 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                 with os.fdopen(writer, "wb") as caller:
                     command = [sys.executable, str(queue_with_ready_event(root)), "--caller-fd", str(reader),
                                *self.command(root)[3:]]
-                    queue = subprocess.Popen(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    queue = self.enterContext(launch_process(command, env=environment, pass_fds=(reader,),
+                                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
                     assert queue.stdout is not None and queue.stderr is not None
                     queue_output = cast(TextIO, queue.stdout)
                     try:
@@ -851,7 +883,7 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                                 os.kill(watchers[0], signal.SIGKILL)
                             output, errors = queue.communicate(timeout=10)
                     finally:
-                        end_queue_fixture(queue, caller, queue_group=True)
+                        end_queue_fixture(queue, caller)
                 self.assertEqual(queue.returncode, -signal.SIGTERM, output + errors)
                 self.assertIn("caller watch ended unexpectedly", errors)
                 self.assertEqual([event[0] for event in self.events(root)], ["place-step", "cancel-placement"])
@@ -882,9 +914,9 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
 """
             reader, writer = os.pipe()
             try:
-                with subprocess.Popen([sys.executable, "-c", queue_program, str(watcher), str(reader)],
-                                      env=environment, start_new_session=True, pass_fds=(reader,),
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as queue:
+                with launch_process([sys.executable, "-c", queue_program, str(watcher), str(reader)],
+                                    env=environment, pass_fds=(reader,),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as queue:
                     try:
                         assert queue.stderr is not None
                         self.assertTrue(select.select([queue.stderr], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -902,7 +934,7 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 os.close(reader)
                 os.close(writer)
 
-    def test_ended_gate_uses_the_installed_script_with_an_old_or_missing_callback(self) -> None:
+    def test_ended_run_uses_the_installed_script_with_an_old_or_missing_callback(self) -> None:
         for old_exists in (False, True):
             with self.subTest(old_exists=old_exists), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -913,20 +945,20 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 receipt = root / mac_queue_run.RECEIPTS / "stale.json"
                 receipt.parent.mkdir(parents=True)
                 _ = receipt.write_text("{}")
-                old = root / "old worktree/mac_gate.py"
+                old = root / "old worktree/mac_run.sh"
                 if old_exists:
                     old.parent.mkdir()
                     write_stdlib_tool(old, "raise SystemExit('The queue used the old callback')\n")
-                installed = root / ".claude/scripts/mac_test/mac_gate.py"
+                installed = root / ".claude" / mac_queue_run.MAC_RUN_SCRIPT
                 installed.parent.mkdir(parents=True)
                 write_stdlib_tool(installed, "import os, sys\nprint(os.environ['MAC_QUEUE_HOST'], *sys.argv[1:])\n")
-                attempt = root / "mac-gate-fixture"
+                attempt = root / "mac-run-fixture"
                 _ = (stale / "run.json").write_text(json.dumps({"lifecycle_script": str(old),
                     "arguments": [str(attempt), "1"], "host": "saved-mac"}))
                 result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
                                         text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(f"saved-mac cleanup-ended {stale / 'argv.json'} {attempt} 1", result.stdout)
+                self.assertIn(f"saved-mac cleanup {stale / 'argv.json'} {attempt} 1", result.stdout)
                 self.assertNotIn("cleanup of an ended run failed", result.stderr)
                 self.assertFalse(stale.exists())
                 self.assertFalse(receipt.exists())
@@ -947,11 +979,8 @@ else:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             environment = queue_fixture(root)
-            callback = root / "mac_gate.py"
-            installed = root / ".claude/scripts/mac_test/mac_gate.py"
-            installed.parent.mkdir(parents=True)
-            for script in (callback, installed):
-                write_stdlib_tool(script, lifecycle)
+            callback = root / "lifecycle_callback"
+            write_stdlib_tool(callback, lifecycle)
             command = self.command(root, "run")
             command[command.index("--"):command.index("--")] = ["--lifecycle-script", str(callback)]
             result = subprocess.run(command, env={**environment, "FAKE_CLEANUP_STATUS": "19"},
@@ -963,7 +992,7 @@ else:
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             called = str(saved.with_name("argv.json"))
             self.assertEqual((root / "cleanup_calls").read_text().splitlines(),
-                             [f"{callback} cleanup {called}", f"{installed} cleanup-ended {called}"])
+                             [f"{callback} cleanup {called}", f"{callback} cleanup {called}"])
             self.assertFalse(saved.exists())
 
     def test_each_worker_action_starts_through_the_script_without_the_queue_client(self) -> None:
@@ -1132,7 +1161,9 @@ else:
             self.assertIn("mac_exit=0", result.stdout.splitlines())
             self.assertTrue((root / "status-read").exists())
             ssh_arguments = cast(list[str], json.loads((root / "smoke-ssh.json").read_text()))
-            self.assertEqual(ssh_arguments[:-1], ["-o", "BatchMode=yes", "fake-mac"])
+            with mock.patch.dict(os.environ, environment, clear=True):
+                options = eligibility.mac_ssh_options()
+            self.assertEqual(ssh_arguments[:-1], [*options, "fake-mac"])
             remote_command = shlex.split(ssh_arguments[-1])
             self.assertEqual(remote_command[:-1], ["/bin/zsh", "-f", "-c"])
             self.assertIn("smoke-copy", shlex.split(remote_command[-1]))
@@ -1300,6 +1331,10 @@ esac
             write_stdlib_tool(py, """
 import json, os, sys
 from pathlib import Path
+if sys.argv[1] == "-c":
+    # The SSH option loader of mac_run.sh.
+    print("-o\\nBatchMode=yes")
+    sys.exit(0)
 root = Path(os.environ["FAKE_QUEUE_STATE"])
 with (root / "legacy-actions").open("a") as stream:
     print(json.dumps([Path(sys.argv[1]).name, *sys.argv[2:]]), file=stream)
@@ -1397,6 +1432,36 @@ if sys.argv[2] == "stop-checkout":
                     self.assertFalse(keep.exists())
                     self.assertEqual(status_file.read_text(), f"{int(disconnected)}\n")
 
+    def test_ended_run_recovery_waits_for_slow_cleanup_and_retains_stalled_records(self) -> None:
+        for link_lost in (True, False):
+            with self.subTest(link_lost=link_lost), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                environment = {**queue_fixture(root), "MAC_LINK_LOST": str(int(link_lost))}
+                _ = write_config_fixture(root / "config/mac_gate.conf", "terminate_grace_seconds=0.2\n")
+                _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.25\n")
+                stale = root / mac_queue_run.RUNS / "stale"
+                stale.mkdir(parents=True)
+                (stale / "lock").touch()
+                record = stale / "run.json"
+                _ = record.write_text(json.dumps({"lifecycle_script": "mac_run.sh", "host": "fake-mac",
+                                                  "arguments": [str(root / 'mac-run-fixture'), '1']}))
+                installed = root / ".claude" / mac_queue_run.MAC_RUN_SCRIPT
+                installed.parent.mkdir(parents=True)
+                write_stdlib_tool(installed, """\
+import os, select
+
+if os.environ['MAC_LINK_LOST'] == '1':
+    select.select([], [], [], 0.1)
+    raise SystemExit(1)
+select.select([], [], [], 0.9)
+""")
+                with (mock.patch.dict(os.environ, environment, clear=True),
+                      redirect_stderr(io.StringIO()) as errors):
+                    mac_queue_run.clean_ended_runs(environment)
+                self.assertEqual(record.exists(), link_lost)
+                if link_lost:
+                    self.assertIn("cleanup of an ended run failed (1)", errors.getvalue())
+
     def test_ended_custom_callback_uses_its_saved_path(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1420,8 +1485,8 @@ if sys.argv[2] == "stop-checkout":
             with self.subTest(waiting=waiting, signum=signum), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 environment = {**queue_fixture(root), "FAKE_QUEUE_WAIT": "1" if waiting else "0", "FAKE_SSH_HOLD": "1"}
-                with subprocess.Popen(self.command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      text=True, env=environment, start_new_session=True) as process:
+                with launch_process(self.command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=environment) as process:
                     try:
                         if waiting:
                             wait_until((root / "waiting").exists, root, processes=(process,))
@@ -1439,7 +1504,7 @@ if sys.argv[2] == "stop-checkout":
                         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     finally:
                         if process.poll() is None:
-                            send_process_group(process.pid, signal.SIGKILL)
+                            process.send_group_signal(signal.SIGKILL)
                             _ = process.communicate()
                 self.assertEqual(process.returncode, -signum, output + errors)
                 events = [event[0] for event in self.events(root)]
@@ -1484,8 +1549,8 @@ if sys.argv[2] == "stop-checkout":
                             + f" || print ended > {root}/order; kill -TERM $(<{root}/app)")
                 wrapper = mac_transport.remote_wrapper(work, on_close, 20).replace("/bin/zsh", zsh)
                 # Its own session stands in for the SSH session on the Mac.
-                with subprocess.Popen([zsh, "-c", wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      text=True, start_new_session=True) as process:
+                with launch_process([zsh, "-c", wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True) as process:
                     try:
                         assert process.stdout is not None and process.stdin is not None
                         self.assertEqual(process.stdout.readline(), f"mac_group={process.pid}\n")
@@ -1512,7 +1577,7 @@ if sys.argv[2] == "stop-checkout":
                             self.assertFalse(select.select([app_end], [], [], 0)[0])
                     finally:
                         if process.poll() is None:
-                            send_process_group(process.pid, signal.SIGKILL)
+                            process.send_group_signal(signal.SIGKILL)
                             _ = process.wait()
 
     def test_callers_have_no_plain_ssh_build_path(self) -> None:

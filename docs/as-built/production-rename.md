@@ -16,9 +16,16 @@ An unavailable display produces an anomaly line and a successful exit.
 
 ## Optional document and branch move
 
-Showrunners require the paired `--to-doc <path>` and `--to-branch <name>` options.
+Use `--to-doc <path>` and `--to-branch <name>` to confirm a showrunner document and branch move.
+Without these options, the command checks the document file name and merge branch for the current showrunner name.
+It replaces whole name parts bounded by the start, the end, `-`, `_`, or `.`.
+A match prints the suggested document path, branch, and command. Exit 3 means the command made no changes.
+Without a match, the command renames the showrunner and keeps both names.
+Run the printed command on the document's machine after the user confirms with `yes`.
+On `no`, stop without changes.
 The target document must remain inside the current Git checkout.
-The command reads the checkout and current branch from Git.
+The command reads the current branch from the checkout that holds a legacy document.
+For an enrolled document, it reads the merge branch from the production document and checks the integration checkout.
 It reads the document path from staff.
 It creates no rename journal.
 It does not read or change legacy `rename.json` or `rename_unit.json` files.
@@ -92,20 +99,25 @@ Use `unit_move.py move-folder --unit <staff id> --to <path>` for a linked showru
 The destination is `~/worktrees/<repo>/<name>/worktree`.
 The command refuses an enrolled showrunner because it launches from the main checkout.
 The command also refuses run paths inside the old checkout.
+The command finds the old checkout from the production document path in staff.
 
 1. Stop the native session through the shared restart code.
-2. Disable the showrunner's timers for the move.
-3. Move the linked checkout with Git.
-4. Update the production document, timer configuration, and paths in the showrunner's state folder.
-5. Publish the new document path through `staff.set_doc`.
-6. Resume the same native session on the same account.
-7. Restore the prior timer state.
+2. Disable the timers that match the showrunner by name or target.
+3. Rename the Claude transcript and session temp folders to the project name for the new checkout.
+4. Prepare to rebind the admission receipt if it exists.
+5. Move the linked checkout with Git.
+6. Publish the new document path through `staff.set_doc`.
+7. Complete the admission receipt rebind if one was prepared.
+8. Resume the same native session on the same account.
+9. Restore the prior timer state.
 
-The moved document supplies the checkout and log paths.
-The shared restart code reads the launch folder from that document.
-Claude keeps access to its existing transcript from the moved checkout.
+The production document moves with the checkout and keeps the same bytes.
+The command preserves the files and links in the showrunner state folder.
+The command preserves the timer configuration.
+The shared restart code finds the launch folder from the document path in staff.
 The old checkout path is absent after a successful move.
-On failure, the command restores the checkout and records and resumes the session in the old folder.
+On failure, the command restores the checkout, project folders, and records.
+The command then resumes the session in the old folder.
 The command reports the records it restores.
 
 ## Workers

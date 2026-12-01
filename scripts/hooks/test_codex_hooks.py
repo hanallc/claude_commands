@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from scripts.lint.memory_test_support import write_config_fixture
-
 import base64
 import hashlib
 import io
@@ -28,26 +26,31 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 from scripts.hooks import codex_hooks
 from scripts.hooks.test_showrunner_guard import GuardFixture, STUB as BASE_STUB
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 
 
 INSTALLER = Path(__file__).with_name("codex_hooks.py")
-# Run the registered policy script once for many payloads. The script is the
-# copy_guard module, so the driver imports it once and runs each payload in a forked child.
+# The driver has one fixture environment and one working folder for the batch.
 POLICY_DRIVER = r"""
 import io, json, os, sys
 from pathlib import Path
+from unittest.mock import patch
 from scripts.copies import copy_guard
-from scripts.lib.fork_test_support import forked_main
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.cli_fixture import invoke_cli
+
+def main():
+    copy_guard.main()
+    return 0
+
 script = sys.argv[1]
 assert Path(script).resolve() == Path(copy_guard.__file__).resolve(), script
+environment = dict(os.environ)
+cwd = Path.cwd()
 results = []
 for payload in json.load(sys.stdin):
-    def payload_input(text=payload):
-        sys.stdin = io.StringIO(text)
-    result = forked_main(copy_guard.main, [script], dict(os.environ), Path.cwd(), timeout=TEST_HANG_GUARD_SECS,
-                         prepare=payload_input)
+    with patch.object(sys, 'stdin', io.StringIO(payload)):
+        result = invoke_cli(copy_guard, main, [], environment, cwd)
     results.append([result.returncode, result.stdout, result.stderr])
 print(json.dumps(results))
 """
@@ -147,17 +150,18 @@ elif stop_point in registry_stop:
 else:
     atomic_file.write_text_atomic = write_then_stop
 
+# run_module reads the installer bytecode; run_path compiles the source again in each child.
 sys.argv = installer
-runpy.run_path(installer[0], run_name="__main__")
+runpy.run_module("scripts.hooks.codex_hooks", run_name="__main__", alter_sys=True)
 """
 
 STUB = BASE_STUB.replace(
-    '    user_config = str(hooks_file.with_name("config.toml"))',
+    '    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")',
     '''    for key in state.get("disabled", []):
         config["hooks"]["state"].setdefault(key, {})["enabled"] = False
     for key, fields in state.get("extra_settings", {}).items():
         config["hooks"]["state"].setdefault(key, {}).update(fields)
-    user_config = str(hooks_file.with_name("config.toml"))''',
+    user_config = os.path.join(os.path.dirname(hooks_file), "config.toml")''',
 ).replace(
     '            else:\n                state["trust"][key] = value["trusted_hash"]',
     '''            elif "trusted_hash" in value:
@@ -236,7 +240,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         }
         copies_config = self.root / "fixture-config/copies.conf"
         _ = write_config_fixture(copies_config, "guard_timeout_seconds=10\n")
-        self.environment["COPIES_CONFIG"] = str(copies_config)
+        self.environment["CONF_DIR"] = str(copies_config.parent)
         _ = self.environment.pop("CODEX_BIN", None)
         _ = self.environment.pop("STUB_DISABLED", None)
         _ = self.environment.pop("STUB_DISABLED_COMMAND", None)
@@ -266,15 +270,16 @@ class CodexHookInstallerTests(unittest.TestCase):
             capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
 
     def run_bash_policies(self, commands: Sequence[str | list[str]]) -> list[subprocess.CompletedProcess[str]]:
-        """Run the registered policy script for each command in one driver process."""
+        """Run the first command through the launcher and batch the policy checks."""
+        first = self.run_bash_policy(commands[0])
         script = self.bash_policy_script()
         result = subprocess.run([str(INSTALLER.parents[1] / "lib/py"), "-c", POLICY_DRIVER, script],
-            input=json.dumps([self.bash_payload(command) for command in commands]),
+            input=json.dumps([self.bash_payload(command) for command in commands[1:]]),
             env={**self.environment, "PATH": os.environ["PATH"]}, text=True,
             capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         outcomes = cast(list[tuple[int, str, str]], json.loads(result.stdout))
-        return [subprocess.CompletedProcess([script], code, stdout, stderr) for code, stdout, stderr in outcomes]
+        return [first, *(subprocess.CompletedProcess([script], code, stdout, stderr) for code, stdout, stderr in outcomes)]
 
     def test_registered_bash_policy_refuses_clones_and_allows_the_checkout_service(self) -> None:
         hook = next(hook for hook in codex_hooks.HOOKS if hook.name == "scratch-guard")
@@ -561,6 +566,8 @@ class CodexHookInstallerTests(unittest.TestCase):
                          ("preToolUse", "Bash", "trusted", True))
 
     def test_cleanup_preserves_trusted_custom_handlers_at_new_keys(self) -> None:
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.root / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         installed = self.run_installer("install")
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         installed_registry = self.hooks_file.read_bytes()
@@ -1173,6 +1180,25 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         self.assertEqual(self.state()["codex_home"], str(self.codex_home))
 
+    def test_binary_override_refuses_a_symlink_to_the_account_launcher(self) -> None:
+        alias = self.root / "codex-alias"
+        alias.symlink_to(INSTALLER.resolve().parents[1] / "accounts/bin/codex")
+        self.environment["CODEX_BIN"] = str(alias)
+        result = self.run_installer("install")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr.splitlines(), [f"codex hooks: install: CODEX_BIN points to a launcher: {alias}"])
+        self.assertFalse(self.hooks_file.exists())
+
+    def test_installer_refuses_when_the_only_installed_codex_is_a_launcher(self) -> None:
+        installed = self.home / ".local/bin/codex"
+        installed.parent.mkdir(parents=True)
+        installed.symlink_to(INSTALLER.resolve().parents[1] / "accounts/bin/codex")
+        self.environment["PATH"] = str(self.home)
+        result = self.run_installer("install")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr.splitlines(), [f"codex hooks: install: codex program not found (looked in PATH and {installed})"])
+        self.assertFalse(self.hooks_file.exists())
+
     def test_trusted_later_copy_wins_without_retrusting_first(self) -> None:
         """A trusted duplicate satisfies check and install without a write."""
         duplicate = {"matcher": "apply_patch", "hooks": [FN_HANDLER]}
@@ -1214,7 +1240,7 @@ class CodexHookInstallerTests(unittest.TestCase):
     def test_install_repairs_managed_and_unmanaged_float_timeouts(self) -> None:
         directory = self.root / "config"
         directory.mkdir()
-        self.environment["COPIES_CONFIG"] = str(directory / "copies.conf")
+        self.environment["CONF_DIR"] = str(directory)
         for seconds, expected, user_seconds, user_expected, retire in (
             (10.0, 10, 5.0, 5, False), (10.25, 11, 5.25, 6, False), (10.25, 11, 5.25, 6, True),
         ):

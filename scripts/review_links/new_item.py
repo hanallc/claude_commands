@@ -28,7 +28,7 @@ from scripts.lib import atomic_file, conf, main_publish
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
-from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list, unrouted_alert
+from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
 
 SOURCE = "nate via /new_item"
@@ -55,7 +55,8 @@ def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
     evidence = review_page.PAGE_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
     return the_list.add_review_item(owner.id, bug.title, owner=owner.id, producer=owner.id,
                                     unit="", words=bug.question, evidence=evidence, review_key=key,
-                                    source="nate via Review", reservation=review_submissions.list_filing_reservation(origin))
+                                    source="nate via Review", reservation=review_submissions.list_filing_reservation(origin),
+                                    item_type=the_list.ItemType.BUG)
 
 
 class ItemType(StrEnum):
@@ -64,21 +65,19 @@ class ItemType(StrEnum):
     INVESTIGATION = "investigation"
     PROPOSAL = "proposal"
     EFFICIENCY = "efficiency"
-    FEEDBACK = "feedback"
     ENHANCEMENT = "enhancement"
 
 
 type _NewItemRequestKind = new_item_dialog.SubmissionKind | Literal["enhancement"]
 
 
-# The server files Feedback, Efficiency and Enhancement as investigations.
+# The server files Efficiency as an investigation.
 FILED_KINDS: dict[ItemType, _NewItemRequestKind] = {
     ItemType.BUG: new_item_dialog.SubmissionKind.BUG,
     ItemType.QUESTION: new_item_dialog.SubmissionKind.QUESTION,
     ItemType.INVESTIGATION: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.PROPOSAL: new_item_dialog.SubmissionKind.PROPOSAL,
     ItemType.EFFICIENCY: new_item_dialog.SubmissionKind.INVESTIGATION,
-    ItemType.FEEDBACK: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.ENHANCEMENT: "enhancement",
 }
 
@@ -465,7 +464,16 @@ def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId
         "recipient_id": recipient, "words": words, "evidence": {"kind": "none"}, "images": [],
         "page": "list", "page_recipient": routing,
         ("assignee_id" if routing == new_item_dialog.PageRecipient.PRODUCER else "list_assignee"): assignee,
+        **({"mockup_first": mockup_first(words)} if item_type in (ItemType.BUG, ItemType.ENHANCEMENT) else {}),
     }).encode()
+
+
+_NO_MOCKUP = re.compile(r"\bno mockup\b", re.IGNORECASE)
+
+
+def mockup_first(words: str) -> bool:
+    """A Bug or Enhancement asks for a mockup first unless nate's words say "no mockup"."""
+    return _NO_MOCKUP.search(words) is None
 
 
 @dataclass(frozen=True)
@@ -648,7 +656,7 @@ class ScheduledFiling:
              before_save: Callable[[int], None] | None = None) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
             "state": the_list.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
-            "unit": self.member.name if self.member.kind == "unit" else "",
+            "unit": self.member.name if self.member.kind == "unit" else "", "item_type": the_list.ItemType.TASK,
         }
         return the_list.add(self.keeper, self.title, owner=self.member.id, source=SOURCE, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
@@ -720,14 +728,15 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
 def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, identity: str, key: str) -> bool:
     message = _assignment_message(notice, identity)
     try:
-        outcome, error = unrouted_alert.message_outcome(
-            notice.recipient, "morty", message, "--recipient-kind", notice.role,
-            *change_page.review_send_options(key, notice.recipient, urgent=True))
+        outcome, error = change_page.console_words_outcome(
+            notice.recipient, "morty", message, key, notice.recipient, "--recipient-kind", notice.role)
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
         error = str(failure)
     else:
-        if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
-                "sent", "kept", "queued", "skipped"}:
+        if isinstance(outcome, change_page.UnprovedDelivery):
+            error = outcome.reason
+        elif isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
+                "sent", "queued", "skipped"}:
             return True
     print(f"new_item: {identity} notice to {notice.recipient}: {error}", file=sys.stderr)
     return False
@@ -741,7 +750,8 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
-def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_submissions.ListItemDestination:
+def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
+                     live_words_limit: int) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
     fields: list[object] = [request.page, request.recipient_id, request.words]
     if request.producer_route:
@@ -750,6 +760,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
+        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
@@ -757,7 +768,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
-            filing = prepare_scheduled(owner, request.words, members, producer=producer)
+            filing = prepare_scheduled(owner, words, members, producer=producer)
             notices, warning = _assignment_notices(
                 filing.title, filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))

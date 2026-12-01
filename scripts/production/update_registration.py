@@ -30,15 +30,18 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 from zoneinfo import ZoneInfo
 
+if __name__ == "__main__":
+    # The CLI and its readers must use the same QuestionRecord class.
+    sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
+
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
-from scripts.production.production_admission import require_admission
 
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
-from scripts.production import record_store
+from scripts.production import production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -48,7 +51,6 @@ from scripts.lib.git_exclude import require_untracked_ignored
 from scripts.lib.user_zone import user_zone
 
 from scripts.review_links import new_item_dialog, question_path, reply_proofs, reply_tokens, review_events
-from scripts.usage import agents_log
 
 from scripts.lib import conf, names
 from scripts.lib.process_failure import failure_detail
@@ -879,6 +881,9 @@ def status_line(lines: list[str]) -> re.Match[str] | None:
 
 
 def register(production: Production) -> None:
+    from scripts.production.production_admission import require_admission
+    from scripts.usage import agents_log
+
     session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not session_id:
         raise RegistrationFailure("register", "CLAUDE_CODE_SESSION_ID is required")
@@ -1253,12 +1258,15 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         path = issue.path
         try:
             raw = cast(object, json.loads(issue.value("registration")))
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
         if not isinstance(raw, dict):
             raise RegistrationFailure("questions", f"{path}: invalid question registration")
         fields = cast(dict[str, object], raw)
-        parsed, = parse_outstanding_entries([fields], path)
+        try:
+            parsed, = parse_outstanding_entries([fields], path)
+        except (InputError, ValueError) as error:
+            raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
         item = cast(OutstandingItem, cast(object, fields))
         asker = item.get("asked_by", "")
         if not asker or asker != issue.value("asked_by"):
@@ -1289,14 +1297,14 @@ def wrap_question_locks(*owners: staff.StaffId, existing_only: bool = False) -> 
 def close_questions(document: Path, identities: QuestionStaff) -> None:
     """Close the production's questions and retain their records for history."""
     owner = identities.owner(document).id
-    with outstanding_lock(outstanding_file(owner, identities=identities)), _question_number_lock(owner), ExitStack() as rollback:
+    with outstanding_lock(outstanding_file(owner, identities=identities)), _question_number_lock(owner):
         closing = [replace(record, status="closed") for record in question_records_for_document(document, identities, strict=True)
                    if record.status == "open" and not pending_review_reply(record)]
         texts = [_question_text(record) for record in closing]
-        with question_numbers() as numbers:
+        with _committed_question_writes() as closed, question_numbers() as numbers, ExitStack() as rollback:
             for record, text in zip(closing, texts, strict=True):
                 _ = rollback.enter_context(record_store.keep_file_on_error(record.path))
-                _write_question_text(record, text, numbers)
+                _write_question_text(record, text, numbers, closed=closed)
 
 
 def _question_fields(path: Path, owner: staff.StaffId) -> Issue | None:
@@ -1339,25 +1347,42 @@ def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False) 
                             existing_only=existing_only)
 
 
-def _seed_question_id(path: Path) -> str:
-    fields = record_store.number_fields(path, frozenset(("record_type", "registration")))
-    return _stored_question_id(fields) if fields.value("record_type") == "question" else ""
+class UnreadableQuestionNumber(OSError):
+    """An unreadable record prevents a safe Question ID allocation."""
+
+
+def question_number_at(path: Path) -> str:
+    """Read the ID of a Question from its header."""
+    try:
+        fields = record_store.number_fields(path, frozenset(("record_type", "registration")))
+        return _stored_question_id(fields) if fields.value("record_type") == "question" else ""
+    except (OSError, RecursionError) as error:
+        raise UnreadableQuestionNumber(str(error)) from error
 
 
 def question_numbers(*, existing_only: bool = False) -> AbstractContextManager[record_store.LockedRecordNumbers]:
-    return record_store.record_numbers(record_store.RecordKind.QUESTION, _seed_question_id,
+    return record_store.record_numbers(record_store.RecordKind.QUESTION, question_number_at,
                                        existing_only=existing_only)
 
 
-def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None) -> str:
+def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None,
+                      allow_unnumbered_reply: bool = False) -> str:
     """Save the record and assign an ID if this is its first numbered write."""
-    with question_numbers() as numbers:
-        identity = _numbered_question_id(record) or numbers.next_id(record.path.parent)
+    with _committed_question_writes() as closed, question_numbers() as numbers:
+        identity = _numbered_question_id(record)
+        if not identity:
+            try:
+                identity = numbers.next_id(record.path.parent)
+            except UnreadableQuestionNumber:
+                if not allow_unnumbered_reply:
+                    raise
+                _write_question_text(record, _question_text(record), numbers, closed=closed)
+                return ""
         numbered = replace(record, item={**record.item, "review_id": identity})
         text = _question_text(numbered)
         if record_history is not None:
             record_history()
-        _write_question_text(numbered, text, numbers)
+        _write_question_text(numbered, text, numbers, closed=closed)
         record.item["review_id"] = identity
         return identity
 
@@ -1429,20 +1454,38 @@ def write_question_record(record: QuestionRecord, *, assign_id: bool = False,
     _write_question_text(record, text)
 
 
+@contextmanager
+def _committed_question_writes() -> Generator[list[Path]]:
+    """Retire pushes after publication and rollback contexts exit successfully."""
+    closed: list[Path] = []
+    yield closed
+    if closed:
+        from scripts.notify import question_pushes
+
+        for path in closed:
+            question_pushes.answer_saved(path)
+
+
 def _write_question_text(record: QuestionRecord, text: str | None,
                          numbers: record_store.LockedRecordNumbers | None = None, *,
-                         write: Callable[[Path, str], None] = write_text_atomic, preview: bool = False) -> None:
+                         write: Callable[[Path, str], None] | None = None, preview: bool = False,
+                         closed: list[Path] | None = None) -> None:
     if text is None:
         return
-    identity = _numbered_question_id(record)
-    if not identity:
-        if not preview:
-            write(record.path, text)
-        return
-    sequence = nullcontext(numbers) if numbers is not None else question_numbers(existing_only=preview)
-    with sequence as locked, locked.write(record.path, identity, record.owner, preview=preview):
-        if not preview:
-            write(record.path, text)
+    write = write_text_atomic if write is None else write
+    with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
+        if identity := _numbered_question_id(record):
+            sequence = nullcontext(numbers) if numbers is not None else question_numbers(existing_only=preview)
+            with sequence as locked, locked.write(record.path, identity, record.owner, preview=preview):
+                if not preview:
+                    write(record.path, text)
+        elif not preview:
+            publication = (record_store.record_number_lock(record_store.RecordKind.QUESTION)
+                           if numbers is None else nullcontext())
+            with publication, record_store.keep_file_on_error(record.path):
+                write(record.path, text)
+        if not preview and record.status == "closed":
+            committed.append(record.path)
 
 
 def _question_text(record: QuestionRecord, *, new_record: bool = False) -> str | None:
@@ -1556,7 +1599,7 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner
             proofs.append((_staff_question_identity(record), reply_proofs.NoteProof(request=removal.proof.request)))
         return run.apply(path, text, removal, proofs,
                          lambda changed: _write_question_text(record, changed, write=write_locked_atomic,
-                                                              preview=run.dry_run),
+                                                              preview=run.dry_run, closed=[]),
                          open_item=record.status == "open")
 
 
@@ -1603,6 +1646,7 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
     legacy = {(record.asker, record.item['text']): record for record in existing
               if record.status == 'open' and 'review_id' not in record.item}
     with (_question_number_lock(owner),
+          _committed_question_writes() as closed,
           question_numbers() as numbers,
           ExitStack() as rollback):
         retained: set[Path] = set()
@@ -1648,7 +1692,7 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
         def write(record: QuestionRecord, text: str | None) -> None:
             if text is not None:
                 _ = rollback.enter_context(record_store.keep_file_on_error(record.path))
-                _write_question_text(record, text, numbers)
+                _write_question_text(record, text, numbers, closed=closed)
 
         for record, text in plans:
             write(record, text)
@@ -2043,7 +2087,7 @@ class QuestionFromReview:
 
 @dataclass(frozen=True)
 class QuestionFromStaff:
-    pass
+    title_change: review.QuestionTitleChange | Literal["keep title"] = "keep title"
 
 
 @dataclass(frozen=True)
@@ -2128,10 +2172,22 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
     if not isinstance(outgoing, KeyedStaffQuestion) and any(
             entry["text"] == text for entry in open_entries(production, identities)):
         raise RegistrationFailure("ask", f"{text}: an item with this text is already open")
+    from scripts.notify import review
+
+    if isinstance(outgoing, KeyedStaffQuestion):
+        key = review.QuestionKey(production.name, f"{text} [{outgoing.request_key}]", request_key=outgoing.request_key)
+    else:
+        key = review.QuestionKey(production.name, text, title_change=outgoing.title_change)
     # The review can take a minute, so it runs before the lock: `questions` is not held up by it.
-    accepted = review_open_question(production.name, QuestionForReview(text, "", question, rank), outgoing=outgoing)
+    accepted = review_open_question(key, QuestionForReview(text, "", question, rank))
     if isinstance(accepted, HeldRegistrationQuestion):
-        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.details}")
+        retry = ""
+        if isinstance(outgoing, QuestionFromStaff):
+            quoted_title = shlex.quote(text)
+            if quoted_title == text:
+                quoted_title = f"'{text}'"
+            retry = f"\nTo change the title on a retry, pass --revise-title {quoted_title}."
+        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.details}{retry}")
     now = datetime.now(production.zone)
     entry = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=text, question=question,
                             asked_by=asker.id, parts=parts)
@@ -2634,7 +2690,15 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
 def _native_reply_target(record: QuestionRecord, text: str, question_id: str
                          ) -> tuple[QuestionRecord, delivery_state.NoQuestion | delivery_state.OpenQuestion |
                                     delivery_state.AnsweredQuestion]:
-    current = current_open_question(record, "reply")
+    identity = _numbered_question_id(record)
+    if identity:
+        current = read_question_record(record.path, record.owner)
+        if current.owner != record.owner or _numbered_question_id(current) != identity:
+            raise RegistrationFailure("reply", f"{record.path}: The selected Question changed.")
+    else:
+        current = _current_legacy_question(record)
+    if current.status != "open":
+        raise RegistrationFailure("reply", f"{record.owner}/{identity or record.path.name}: no longer open")
     delivery = change_routing.delivery_path(change_routing.review_root(), current.path, current.path.stem)
     if "review_submission" in current.item:
         raise RegistrationFailure("reply", "Use the scoped reply from the Review item.")
@@ -2665,7 +2729,7 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
             record_followup_reply(current.item, text, who, review_unavailable=unavailable)
-            _ = _publish_question(current)
+            _ = _publish_question(current, allow_unnumbered_reply=True)
         _file_list_exchange(current, identities.record)
         report("reply", "ok", f"{scope.name}: {current.item['text']}: back on the open-questions list with the reply")
 
@@ -2682,41 +2746,31 @@ def reply(production: QuestionScope, words: str | ByQuestionKey, text: str, *,
 
 
 def state_block(production: Production, state: ShowrunnerState, timestamp: str) -> str:
-    from scripts.production.merge_checkpoint import merged_checkpoints
-
-    judgments = {unit.unit: unit for unit in state.units}
-    unit_lines: list[str] = []
-    record = staff.snapshot()
-    checkpoints = {entry.unit: entry for entry in merged_checkpoints(production, record=record)}
-    for row in record.find(kind="unit", parent=production.owner.id):
-        name = row.name
-        judgment = judgments.get(row.id)
-        entry = checkpoints.get(name)
-        last = f"phase {entry.phase} ({entry.commit[:7]})" if entry is not None else "none"
-        phase = judgment.phase if judgment is not None else "not stated"
-        wait = judgment.wait if judgment is not None else "not stated"
-        unit_lines.append(f"{name}: {phase}; last merged {last}; waits on {wait}")
-    held_lines = ", ".join(state.merges_held)
     open_lines = ", ".join(item.reference_text if isinstance(item, SentOutstandingQuestion) else item.text
                            for item in read_open_items(outstanding_path(production), production=production))
-    return "\n".join([f"### STATE {timestamp}", *unit_lines, f"Merges accepted but held: {held_lines or 'none'}",
-                      f"Open for the user: {open_lines or 'none'}", f"Next: {'; '.join(state.owed) or 'none'}", ""])
+    fields = (", ".join(state.merges_held), open_lines, "; ".join(state.owed))
+    return production_log.format_state(f"### STATE {timestamp}", fields)
 
 
-def append_log(production: Production, event: str, path: Path | None, before_compaction: bool) -> None:
-    if "\n" in event or not event.strip():
+def append_log(production: Production, event: str, path: Path | None, before_compaction: bool, *,
+               check_length: bool = False) -> None:
+    timestamp = production_time(production, datetime.now(production.zone).isoformat())
+    line = f"- {timestamp}: {event}"
+    empty = not event.strip()
+    if check_length:
+        limit = conf.read_or_repository("production", missing_keys_from_repository=True).whole("log_event_max_chars")
+        if empty or has_line_break(event) or len(line) > limit:
+            raise RegistrationFailure("log", f"Use one line of at most {limit} characters for one event. "
+                                      + "Include the time and the actor. The command adds the time.")
+    elif empty or "\n" in event:
         raise RegistrationFailure("log", "event must be one nonempty line")
     state = judgment_state(path, "log")
-    timestamp = production_time(production, datetime.now(production.zone).isoformat())
-    previous = production.log.read_text(encoding="utf-8") if production.log.exists() else ""
-    count = sum(bool(re.match(r"^- \d\d:\d\d \S+: ", line)) for line in previous.split("\n")) + 1
-    block = state_block(production, state, timestamp) if count % 10 == 0 or before_compaction else ""
-    production.log.parent.mkdir(parents=True, exist_ok=True)
-    with production.log.open("a", encoding="utf-8") as output:
-        _ = output.write(f"- {timestamp}: {event}\n")
-        if block:
-            _ = output.write(block)
-    report("log", "ok", f"event {count}" + (" with STATE" if block else ""))
+
+    def refresh(count: int) -> str:
+        return state_block(production, state, timestamp) if count % 10 == 0 or before_compaction else ""
+
+    count, refreshed = production_log.append_lines(production.log, (line,), refresh_state=refresh)
+    report("log", "ok", f"event {count}" + (" with STATE" if refreshed else ""))
 
 
 def record_question_history(outstanding: Path, items: list[OutstandingItem], now: datetime, *, withdrawn: bool = False) -> None:
@@ -2822,17 +2876,11 @@ class ReviewUnavailableQuestion(NamedTuple):
 AcceptedQuestion = ReviewedQuestion | ReviewUnavailableQuestion
 
 
-def review_open_question(name: str, item: QuestionForReview, *,
-                         outgoing: QuestionFromStaff | KeyedStaffQuestion = _QUESTION_FROM_STAFF
-                         ) -> AcceptedQuestion | HeldRegistrationQuestion:
+def review_open_question(key: review.QuestionKey, item: QuestionForReview) -> AcceptedQuestion | HeldRegistrationQuestion:
     # Import the reviewer only when the command files a full question.
     from scripts.console_text import check as console_text
     from scripts.notify import review
 
-    if isinstance(outgoing, KeyedStaffQuestion):
-        key = review.QuestionKey(name, f"{item.text} [{outgoing.request_key}]", request_key=outgoing.request_key)
-    else:
-        key = review.QuestionKey(name, item.text)
     outcome = console_text.check(item.question, "question", key=key, title=item.text)
     if isinstance(outcome, review.QuestionAccepted):
         return ReviewedQuestion(item.text, outcome.question)
@@ -2844,7 +2892,10 @@ def review_open_question(name: str, item: QuestionForReview, *,
 def question_review_details(outcome: review.QuestionAwaitingFacts | review.QuestionReviewFailed) -> str:
     from scripts.notify import review
     details = outcome.questions if isinstance(outcome, review.QuestionAwaitingFacts) else outcome.details
-    return "; ".join((*details, *(f"{failure.rule}: {failure.quote}" for failure in outcome.failures)))
+    reason = "; ".join((*details, *(f"{failure.rule}: {failure.quote}" for failure in outcome.failures)))
+    if any(failure.rule == "omit-file-path" for failure in outcome.failures):
+        reason += ". Put any path that Nate must type in the backticked command after `Run this command:`."
+    return reason
 
 
 def review_console_reply(record: QuestionRecord, text: str, exchange: str) -> str | None:
@@ -2922,7 +2973,9 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
             if item.text in stored:
                 keep_layout_fields(entry, stored[item.text])
         elif isinstance(item, QuestionForReview):
-            accepted = review_open_question(production.name, item)
+            from scripts.notify import review
+
+            accepted = review_open_question(review.QuestionKey(production.name, item.text), item)
             if isinstance(accepted, ReviewedQuestion):
                 entry["question"], entry["reviewed"] = item.question, accepted.reviewed
                 pending.append(accepted)
@@ -2957,8 +3010,8 @@ def main() -> int:
     for action in ("prompt", "delivery"):
         delivery = commands.add_parser(action)
         _ = delivery.add_argument("--owner", required=True)
-    for action in ("register", "time", "log", "questions", "open", "next", "mark-important", "ask", "answer", "withdraw",
-                   "reply", "questions-table", "migrate-questions"):
+    for action in ("register", "time", "log", "log-compact", "questions", "open", "next", "mark-important",
+                   "ask", "answer", "withdraw", "reply", "questions-table", "migrate-questions"):
         subcommand = commands.add_parser(action, description=ASK_DESCRIPTION if action == "ask" else None)
         _ = subcommand.add_argument("--production", type=str,
                                     required=action not in ("ask", "answer", "withdraw", "questions-table"))
@@ -2980,6 +3033,7 @@ def main() -> int:
             if action == "reply":
                 _ = subcommand.add_argument("--text", required=True, help="your reply to the user's follow-up")
         elif action == "ask":
+            _ = subcommand.add_argument("--revise-title", default="", help="keep the review record from this former title")
             _ = subcommand.add_argument("--text", default="",
                                         help="the one-line item the count and lists name, at most question_title_max_chars characters (config/production.conf); the default is --ask")
             _ = subcommand.add_argument("--ask", required=True,
@@ -3033,8 +3087,13 @@ def main() -> int:
             asked = cast(str, args.ask)
             parts = QuestionParts(ask=asked, context=cast(str, args.context), items=cast(list[str], args.items),
                                   recommend=cast(str, args.recommend), choices=cast(list[str], args.choices))
+            outgoing = _QUESTION_FROM_STAFF
+            if former_title := cast(str, args.revise_title):
+                from scripts.notify import review
+
+                outgoing = QuestionFromStaff(review.QuestionTitleChange(former_title))
             ask(scope, cast(str, args.text) or asked, parts, cast(str, args.unit), Ranking(level),
-                identities=identities)
+                identities=identities, outgoing=outgoing)
             if isinstance(scope, Production):
                 for line in adopt_moved_state(scope, record=identities.record):
                     report("state-dir", "ok", line)
@@ -3061,6 +3120,9 @@ def main() -> int:
         if action == "register":
             register(production)
             return 0
+        if action == "log-compact":
+            print(f"Log backup {production_log.compact(production.log)}")
+            return 0
         if action == "questions":
             questions(production, cast(Path | None, args.state), identities=identities)
             for line in adopt_moved_state(production):
@@ -3071,7 +3133,8 @@ def main() -> int:
         if action == "time":
             report("time", "ok", production_time(production, cast(str, args.stamp)))
         elif action == "log":
-            append_log(production, cast(str, args.event), cast(Path | None, args.state), cast(bool, args.before_compaction))
+            append_log(production, cast(str, args.event), cast(Path | None, args.state),
+                       cast(bool, args.before_compaction), check_length=True)
         elif action == "open":
             open_items(production)
         elif action == "next":

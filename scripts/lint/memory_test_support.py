@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import atomic_file, conf, conf_fixture, conf_reads
+from scripts.lib import build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
@@ -50,9 +50,18 @@ def _template(name: str) -> Path:
     return _CONFIG_ROOT / name
 
 
-# Every SSH route reads this build target registry key. 45 seconds gives an SSH keepalive count of 3.
+# Every SSH route reads these build target registry keys: the unreachable wait, and for an rsync copy
+# the stall limit. 45 seconds gives an SSH keepalive count of 3.
 UNREACHABLE_WAIT_FIXTURE_SECONDS = 45
-UNREACHABLE_WAIT_FIXTURE = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+UNREACHABLE_WAIT_LINES = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+
+
+def stall_timeout_lines(seconds: int = 120) -> str:
+    """The copy stall key of a fixture build_targets.conf, with its limit line."""
+    return f"# whole: 1..2147483647\nstall_timeout_seconds={seconds}\n"
+
+
+UNREACHABLE_WAIT_FIXTURE = UNREACHABLE_WAIT_LINES + stall_timeout_lines()
 
 
 def fixture_config_lines(source: Path, existing: str, overrides: str) -> list[str]:
@@ -230,7 +239,8 @@ def write_private_build_roots(path: Path, build_root: Path, *, hosts: tuple[str,
         separator = "\n\n" if lines and lines[-1].lstrip().startswith(conf_fixture.LIMIT_PREFIXES) else "\n"
         updated = updated.rstrip("\n") + separator + "\n".join(missing) + "\n"
     if updated != source:
-        atomic_file.write_text_atomic(path, updated)
+        # A fixture reader sees the old or the new file; a disposable fixture needs no fsync.
+        atomic_sample(path, updated)
 
 
 def _has_private_build_roots(path: Path, owner: Path) -> bool:
@@ -255,6 +265,9 @@ def _has_private_build_roots(path: Path, owner: Path) -> bool:
 def _private_fixture_directory(folder: Path) -> Path:
     """Find the private temporary directory that contains the configuration."""
     temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm")}
+    # A test-run parent on the build disk holds private test folders as a temporary root does.
+    temporary_roots.update(parent for parent in folder.parents
+                           if parent.name in (build_folders.TEST_RUNS_NAME, build_folders.GATE_TEST_RUNS_NAME))
     for parent in (folder, *folder.parents):
         if not any(parent != base and parent.is_relative_to(base) for base in temporary_roots):
             break
@@ -289,7 +302,8 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
             if not resolved.is_relative_to(owner) or resolved == owner:
                 raise ConfigFixtureRefused(f"{default_root} resolves outside the fixture")
             write_private_build_roots(Path(path), default_root)
-    return {"CONF_DIR": str(folder), "BUILD_TARGETS_CONFIG": str(folder / "build_targets.conf")}
+    # An empty pin clears the caller's pin when this overlay updates an environment.
+    return {"CONF_DIR": str(folder), "MODELS_CONFIG_FILE": ""}
 
 
 def memory_gate_shell_environment() -> dict[str, str]:

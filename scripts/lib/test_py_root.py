@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from typing import cast
 
+from scripts.lib import conf
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -79,8 +81,15 @@ _ = record_path.write_text(json.dumps(dict(
     director_dir=str(root), done_message_file=str(root / 'done.md'))))
 # Simulate a supervisor that inherited the root from an older launcher.
 os.environ['PYTHONPATH'] = str(Path(__file__).parent)
+
+def deliver_result(path):
+    record = json.loads(path.read_text())
+    record['delivery'] = 'sent: private fixture'
+    path.write_text(json.dumps(record))
+    return 0
+
 with (mock.patch.object(detached_runs, '_finish_record'),
-      mock.patch.object(detached_runs, 'deliver_in_fresh_process', return_value=0)):
+      mock.patch.object(detached_runs, 'deliver_in_fresh_process', side_effect=deliver_result)):
     status = detached_runs.main(['supervise', str(record_path)])
 record = json.loads(record_path.read_text())
 print(Path(record['log']).read_text())
@@ -400,6 +409,7 @@ class PythonRootTests(unittest.TestCase):
                 _ = shutil.copytree(repository / "scripts", checkout / "scripts")
                 _ = (checkout / "scripts/build_targets/test_copy_imports.py").write_text(COPY_IMPORT_TEST)
             _ = shutil.copytree(repository / "config", selected / "config")
+            write_private_build_roots(selected / "config/build_folders.conf", base, conf.local_host_key_name())
             wrapper = selected / "targeted_probe.py"
             _ = wrapper.write_text(COPY_TARGETED_RUN)
             detached = other / "detached_probe.py"

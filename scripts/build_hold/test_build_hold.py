@@ -463,7 +463,8 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
         config = self.scratch / "configuration"
         config.mkdir()
         path = config / "build_targets.conf"
-        _ = path.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n")
+        _ = path.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n"
+                            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
             self.assertEqual(target_config.command_target_name(None), "natedev")
             _ = path.write_text(path.read_text().replace("default_target=natedev", "default_target=all"))
@@ -1499,13 +1500,13 @@ class HoldRecordingTests(PrivateReleaseBroadcastTest):
         release.mkdir()
         _ = (release / "current").write_text("damaged")
         with mock.patch.object(build_hold, "read_cycle", side_effect=AssertionError("no files need no cycle")):
-            self.assertEqual(build_hold.natedev_holds(self.scratch / "holders"), build_hold.NatedevHolds(()))
+            self.assertEqual(build_hold.home_holds(self.scratch / "holders"), build_hold.HomeHolds(()))
 
     def test_holder_file_without_a_cycle_is_in_force(self) -> None:
         folder = self.scratch / "holders"
         folder.mkdir()
         _ = write_holder(folder, "session-id", "2026-10-12T10:00:00+00:00", "render checks")
-        result = build_hold.natedev_holds(folder)
+        result = build_hold.home_holds(folder)
         self.assertEqual([holder.key for holder in result.in_force], ["session-id"])
 
     def test_released_at_with_matching_since_does_not_end_a_present_hold(self) -> None:
@@ -1515,14 +1516,14 @@ class HoldRecordingTests(PrivateReleaseBroadcastTest):
         cycle["holders"]["session-id"]["released_at"] = datetime.now(timezone.utc).isoformat()
         build_hold.save_cycle(cycle)
         with mock.patch.object(build_hold, "read_holders", wraps=build_hold.read_holders) as read:
-            result = build_hold.natedev_holds(folder)
+            result = build_hold.home_holds(folder)
         self.assertEqual(read.call_count, 1)
         self.assertEqual([holder.key for holder in result.in_force], ["session-id"])
 
     def test_present_holder_and_damaged_cycle_stay_in_force(self) -> None:
         folder = self.begin()
         _ = (self.scratch / "release" / "current").write_text("damaged")
-        self.assertEqual([holder.key for holder in build_hold.natedev_holds(folder).in_force], ["session-id"])
+        self.assertEqual([holder.key for holder in build_hold.home_holds(folder).in_force], ["session-id"])
 
     def test_repeated_hold_and_renamed_release_keep_one_begin_and_the_file_key(self) -> None:
         folder = self.begin("unsafe name", "old name")
@@ -1839,7 +1840,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         config = self.scratch / "release-config"
         config.mkdir()
         _ = (config / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         member = fixture_member("showrunner", name="staffed")
         codex_member = fixture_member("showrunner", name="staffed Codex")
@@ -2512,7 +2514,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         cycle["release_started_at"] = self.now.isoformat()
         build_hold.save_cycle(cycle)
         config = self.scratch / "build_targets.conf"
-        _ = config.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+        _ = config.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                              + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         events: list[str] = []
 
         def remove_on_wait(_seconds: float) -> None:
@@ -2579,7 +2582,7 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.assertEqual(self.cycle()["release_started_at"], "")
         self.assertEqual(self.cycle()["holders"]["holder"]["released_at"], "")
         self.assertIn("wait for release", build_hold.register_wait("waiter"))
-        holder, = build_hold.natedev_holds(self.scratch / "holders").in_force
+        holder, = build_hold.home_holds(self.scratch / "holders").in_force
         self.assertEqual(holder.keep, (build_hold.ProcessIdentity(10, "100"), build_hold.ProcessIdentity(20, "200")))
         proc = self.scratch / "proc"
         (proc / "10").mkdir(parents=True)
@@ -2773,7 +2776,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
                 _ = path.write_bytes(data)
 
     def builds(self) -> tuple[build_hold.AuditedBuild, ...]:
-        return build_hold.audit_builds(self.proc, build_hold.natedev_holds(self.holders).in_force)
+        return build_hold.audit_builds(self.proc, build_hold.home_holds(self.holders).in_force)
 
     def rows(self) -> list[dict[str, object]]:
         self.reap_recorders()
@@ -2788,7 +2791,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
 
     def enforce_builds(self) -> tuple[list[tuple[int, int]], tuple[hold_enforcer.BuildDecision, ...]]:
         table = hold_enforcer.read_processes(self.proc, os.getuid(), self.scratch / "cgroup")
-        holders = build_hold.natedev_holds(self.holders).in_force
+        holders = build_hold.home_holds(self.holders).in_force
         decisions = hold_enforcer.decide_builds(table, holders, os.getuid(), 999, self.claimed)
         signals: list[tuple[int, int]] = []
         stopper = hold_enforcer.StopBuildsAndTests(
@@ -2861,7 +2864,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
                     self.assertEqual([ancestor.identity.pid for ancestor in
                                       build_hold.audit_ancestors(table[20], table)], [10])
                     self.assertNotIn("BUILDLOG_CALL_ID", table[20].environment)
-                    holders = build_hold.natedev_holds(self.holders).in_force
+                    holders = build_hold.home_holds(self.holders).in_force
                     before = hold_enforcer.decide_builds(table, holders, os.getuid(), 999, self.claimed)
                     self.assertEqual([decision.process.identity.pid for decision in before], [10, 20])
                     for decision in before:
@@ -2872,7 +2875,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
                         "app test", build_hold.NoReleaseEta(), datetime.now(timezone.utc),
                         (build_hold.ProcessIdentity(kept_pid, str(kept_pid * 10)),),
                     )
-                    holders = build_hold.natedev_holds(self.holders).in_force
+                    holders = build_hold.home_holds(self.holders).in_force
                     kept = hold_enforcer.decide_builds(table, holders, os.getuid(), 999, self.claimed)
                     self.assertEqual([decision.process.identity.pid for decision in kept], [10, 20])
                     for decision in kept:
@@ -3066,7 +3069,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
             self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "app test",
                                              "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                                              "--proc-root", str(self.proc), "--keep", "999"]), 1)
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         self.assertEqual(holder.keep, (build_hold.ProcessIdentity(10, "100"), build_hold.ProcessIdentity(20, "200")))
         self.assertIn("kept: other, pid 10", output.getvalue())
         self.assertIn("--keep 20", output.getvalue())

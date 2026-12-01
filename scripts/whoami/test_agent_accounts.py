@@ -26,7 +26,9 @@ from unittest.mock import patch
 from scripts.whoami import agent_accounts, usage_store
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.whoami.account_test_support import FABLE_LIMIT
 from scripts.whoami.agent_accounts import command_json
+from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES
 
 
 def folder_service(folder: Path) -> str:
@@ -244,6 +246,144 @@ class SharedUsageReadTests(unittest.TestCase):
                 urllib.request.Request("https://example.invalid"), timeout=15)) as request:
             self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
         self.assertEqual(request.call_args.kwargs["timeout"], 23)
+
+    def test_claude_credit_usage_comes_from_the_same_response_as_weekly_usage(self) -> None:
+        for case in CLAUDE_CREDIT_CASES:
+            with self.subTest(case=case.name):
+                self.now += timedelta(minutes=2)
+                payload = {**case.response, "seven_day": {"utilization": 25, "resets_at": "2026-10-25T12:00:00Z"}}
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+                    report = self.read()
+                request.assert_called_once()
+                self.assertEqual(report.claude_credits, case.credit_usage)
+                self.assertEqual(report.weekly_remaining, 75)
+                stored, = usage_store.load().values()
+                assert "claude_credits" in stored
+                self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), case.credit_usage)
+
+    def test_claude_credit_omission_replaces_a_reading_and_request_failure_keeps_it(self) -> None:
+        with patch.object(urllib.request, "urlopen",
+                          return_value=io.BytesIO(b'{"spend":{"enabled":true,"currency":"USD","balance":42}}')):
+            self.assertEqual(self.read().claude_credits,
+                             agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, balance_usd=42))
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(b"{}")):
+            unknown = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
+            self.assertEqual(self.read().claude_credits, unknown)
+        stored, = usage_store.load().values()
+        self.assertEqual(stored.get("claude_credits"), {
+            "provider_use": "unknown", "credits_can_pay": "unknown", "at": self.now.isoformat(),
+        })
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("fixture request failed")):
+            self.assertEqual(self.read().claude_credits, agent_accounts.NoClaudeCreditReading())
+        after, = usage_store.load().values()
+        self.assertEqual(after.get("claude_credits"), stored.get("claude_credits"))
+
+    def test_unrecognized_credit_payment_values_are_unknown(self) -> None:
+        values: tuple[object, ...] = (None, 0, 1, "YES", "false", "", [], {})
+        for value in values:
+            with self.subTest(value=value):
+                usage = agent_accounts.claude_credit_usage({"extra_usage": {"is_enabled": True, "credits_can_pay": value}})
+                self.assertEqual(usage, agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED))
+
+    def test_claude_credit_amounts_refuse_bad_values(self) -> None:
+        for invalid in (True, -1, "100", float("inf"), float("nan"), 10 ** 999,
+                        {"amount_minor": 100, "currency": "USD", "exponent": True},
+                        {"amount_minor": 100, "currency": "USD", "exponent": -2},
+                        {"amount_minor": 100, "currency": "EUR", "exponent": 2}):
+            with self.subTest(value=invalid):
+                self.assertEqual(agent_accounts.claude_credit_usage({"spend": {"balance": invalid}}),
+                                 agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN))
+        non_usd = {"spend": {"balance": 100}, "extra_usage": {"currency": "EUR"}}
+        self.assertEqual(agent_accounts.claude_credit_usage(non_usd),
+                         agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN))
+
+    def test_malformed_usage_response_records_a_failed_read(self) -> None:
+        with patch.object(urllib.request, "urlopen", side_effect=self.response):
+            self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+        observed = self.now.isoformat(timespec="seconds")
+        for payload in (b"[]", b"null", b'{"seven_day":[]}', b'{"seven_day":{"utilization":"25"}}',
+                        b'{"seven_day":{"utilization":50},"five_hour":{"resets_at":1e100}}'):
+            with self.subTest(payload=payload):
+                self.now += timedelta(minutes=2)
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+                    report = self.read()
+                self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.ERROR)
+                self.assertEqual(report.quotas, [])
+                stored, = usage_store.load().values()
+                self.assertEqual(stored.get("attempt_outcome"), agent_accounts.UsageReadOutcome.ERROR)
+                assert "weekly" in stored
+                self.assertEqual((stored["weekly"]["at"], stored["weekly"]["left"]), (observed, 75))
+
+    def test_usage_read_ignores_optional_weekly_fields_that_are_not_windows(self) -> None:
+        payload = (b'{"seven_day":{"utilization":25,"resets_at":"2026-10-25T12:00:00Z"},'
+                   b'"seven_day_metadata":42,"seven_day_other_metadata":{"resets_at":"garbled"},'
+                   b'"seven_day_opus":{"utilization":50,"resets_at":null}}')
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+            report = self.read()
+        self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+        self.assertEqual([quota.label for quota in report.quotas], ["Weekly", "Weekly opus"])
+        self.assertEqual(report.weekly_remaining, 75)
+
+    def test_fable_window_comes_from_the_fable_entry_of_the_limits_list(self) -> None:
+        weekly_all: dict[str, object] = {**FABLE_LIMIT, "kind": "weekly_all", "percent": 59, "scope": None, "is_active": True}
+        other_model: dict[str, object] = {**FABLE_LIMIT, "percent": 90, "scope": {"model": {"id": None, "display_name": "Opus"}}}
+        fable = agent_accounts.claude_fable_weekly({"limits": [weekly_all, other_model, {**FABLE_LIMIT, "percent": 31}]})
+        assert isinstance(fable, agent_accounts.Quota)
+        self.assertEqual(fable.used_percent, 31)
+        for limits in ([weekly_all, other_model], {"weekly_scoped": FABLE_LIMIT}, None):
+            with self.subTest(limits=limits):
+                self.assertIsInstance(agent_accounts.claude_fable_weekly({"limits": limits}), agent_accounts.NoFableQuota)
+
+    def test_usage_read_preserves_saved_resets_when_a_window_has_an_invalid_reset(self) -> None:
+        good_reset = "2026-10-25T12:00:00+00:00"
+        weekly: dict[str, object] = {"utilization": 25, "resets_at": good_reset}
+        fable: dict[str, object] = {**FABLE_LIMIT, "percent": 35, "resets_at": good_reset}
+        good = {"seven_day": weekly, "limits": [fable]}
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(good).encode())):
+            self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+        before, = usage_store.load().values()
+        self.assertIn("weekly_fable", before)
+        for invalid in (
+            {**good, "seven_day": {**weekly, "resets_at": "garbled"}},
+            {**good, "seven_day": {**weekly, "resets_at": "2026-10-26T12:00:00"}},
+            {**good, "seven_day_opus": {**weekly, "resets_at": ""}},
+            {**good, "five_hour": {**weekly, "resets_at": False}},
+            {**good, "limits": [{**fable, "resets_at": "garbled"}]},
+            {**good, "limits": [{**fable, "percent": None, "resets_at": "garbled"}]},
+        ):
+            with self.subTest(response=invalid):
+                self.now += timedelta(minutes=2)
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(invalid).encode())):
+                    report = self.read()
+                self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.ERROR)
+                self.assertEqual(report.quotas, [])
+                stored, = usage_store.load().values()
+                self.assertEqual(stored.get("attempt_outcome"), agent_accounts.UsageReadOutcome.ERROR)
+                self.assertEqual(stored.get("weekly"), before.get("weekly"))
+                self.assertEqual(stored.get("weekly_fable"), before.get("weekly_fable"))
+
+    def test_checked_usage_account_rejects_a_changed_sign_in_before_claiming_a_read(self) -> None:
+        folder = self.home / ".claude2"
+        folder.mkdir()
+        expected = agent_accounts.NumberedAccount("claude2", folder, "shared@example.invalid")
+        identity_file = folder / ".claude.json"
+        _ = identity_file.write_text(json.dumps({"oauthAccount": {"emailAddress": "other@example.invalid"}}))
+        with (patch.object(agent_accounts, "claude_credentials", return_value={
+                  "claudeAiOauth": {"accessToken": "fixture", "subscriptionType": "max"}}),
+              patch.object(agent_accounts, "command_json", side_effect=AssertionError("unexpected CLI call")),
+              patch.object(urllib.request, "urlopen", side_effect=self.response) as read):
+            rejected = agent_accounts.claude_live(expected)
+            self.assertEqual(rejected.usage_read_outcome, agent_accounts.UsageReadOutcome.CREDENTIALS_UNAVAILABLE)
+            self.assertIsNone(rejected.email)
+            self.assertEqual(usage_store.load(), {})
+            read.assert_not_called()
+            _ = identity_file.write_text(json.dumps({"oauthAccount": {"emailAddress": expected.login.upper()}}))
+            accepted = agent_accounts.claude_live(expected)
+        read.assert_called_once()
+        self.assertEqual(accepted.usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+        self.assertEqual(accepted.source, agent_accounts.ClaudeDirectorySource(folder))
 
     def test_signed_out_cli_exit_preserves_the_last_good_reading(self) -> None:
         folder = self.home / ".claude2"

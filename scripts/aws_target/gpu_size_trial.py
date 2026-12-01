@@ -34,7 +34,7 @@ from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_comm
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
 from scripts.build_targets import target_config
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -44,7 +44,6 @@ SYSTEM_MODULE = ROOT / 'docs/plans/builds-aws/gpu-trial.nix'
 WRAPPER = Path(__file__).with_name('gpu_trial_wrapper.py')
 ARCHIVE_PROFILE = 'gpu-size-trial-archive'
 NEXTEST_INFRASTRUCTURE_EXIT = 125
-NEXTEST_LOG_TAIL_BYTES = 1024 * 1024
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
 # Use the upper limits for expiry_schedule_minutes and expiry_timeout_s in cloud_gate.conf.
 MAX_GATE_EXPIRY_INTERVAL_MINUTES = 60
@@ -665,11 +664,12 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
 
 def nextest_log_tail(path: Path) -> str:
     """Read up to 200 final lines within a fixed byte limit."""
+    limit = conf.read("cloud_gate").whole("gpu_size_trial.nextest_log_tail_bytes")
     chunks: list[bytes] = []
     newlines = 0
     with path.open('rb') as content:
         position = content.seek(0, os.SEEK_END)
-        remaining = min(position, NEXTEST_LOG_TAIL_BYTES)
+        remaining = min(position, limit)
         while remaining and newlines <= 200:
             size = min(remaining, NEXTEST_LOG_TAIL_CHUNK_BYTES)
             position -= size
@@ -695,7 +695,7 @@ def append_failed_nextest_logs(folder: Path) -> None:
             _ = output.write('\nNextest diagnostic: ' + str(diagnostic.relative_to(folder)) + ' (last 200 lines)\n')
             try:
                 _ = output.write(nextest_log_tail(diagnostic) + '\n')
-            except OSError as error:
+            except (OSError, conf.Unusable) as error:
                 _ = output.write('Could not read the nextest diagnostic: ' + str(error) + '\n')
 
 
@@ -1220,7 +1220,7 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
 def stop_assigned_gpu_service(trial: str) -> int:
     if not assigned_gpu_cleanup_pending(trial) or assigned_gpu_cleanup_confirmed(trial):
         return 0
-    return subprocess.run(['systemctl', '--user', 'stop', gpu_service_name(trial)]).returncode
+    return cloud_gate.run_user_service(['systemctl', '--user', 'stop', gpu_service_name(trial)])
 
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
@@ -2133,7 +2133,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuNextestRequest, *,
         def service(command: Sequence[str]) -> int:
             if isinstance(launch, AssignedHanaGpuLaunch):
                 launch.before_service()
-            return subprocess.run(command, stdout=sys.stderr).returncode
+            return subprocess.run(command, stdout=sys.stderr, env=process_stop.user_systemd_environment()).returncode
 
         directory = target_config.ssh_target_state_directory('aws')
         settings = conf.path('aws_target')

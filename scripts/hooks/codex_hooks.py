@@ -27,7 +27,6 @@ import os
 import re
 import selectors
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -38,6 +37,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, NamedTuple, NewType, NoReturn, TypedDict, cast
 
+from scripts.lib.agent_program import resolve_program
 
 RETIRED_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-mul-add.py"'
 
@@ -201,10 +201,7 @@ def known_codex_homes() -> list[Path]:
 
 def _command_binary() -> str:
     configured = os.environ.get("CODEX_BIN")
-    if configured:
-        return os.path.abspath(configured)
-    found = shutil.which("codex")
-    return os.path.abspath(found) if found else os.path.join(_home(), ".local", "bin", "codex")
+    return resolve_program("codex", override=os.path.abspath(configured) if configured else "")
 
 
 def _managed_handlers(group: object, hook: CodexHook) -> list[dict[str, object]]:

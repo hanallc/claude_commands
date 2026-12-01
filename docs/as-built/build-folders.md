@@ -34,7 +34,9 @@ The unit word names the unit. Use a unit word for only one active unit. A new un
 
 A short name is one nonempty path component. It must contain a character other than an ASCII digit. The tool refuses `.`, `..`, slashes, and NUL characters. A short name must be free within its repo and unit. A copy number is a positive decimal integer without leading zeroes.
 
-A new unit or style production uses `worktree` as its main short name. The branch is `<unit>-worktree`.
+A new unit uses `worktree` as its main short name and the unit name as its main branch.
+Existing units keep their recorded branches.
+A style production uses `worktree` as its main short name and `<style>-worktree` as its standalone branch.
 
 ## Worktree commands
 
@@ -58,7 +60,12 @@ A new unit or style production uses `worktree` as its main short name. The branc
   It reports the path of a nonempty output that it cannot move.
   It removes the original lease and lock files for each name that it clears.
   A resume can use the staff worktree or follow the move journal to the new path.
-  Claude can still read its transcripts through the link under its projects folder.
+  The move renames the Claude transcript and session temp folders to the project name for the new checkout.
+  It refuses an occupied project destination unless it is a link to the source.
+  It leaves previous links at the source in place.
+  It refuses a live session that can use a project folder.
+  It also refuses a working directory or an open file in an old session temp folder.
+  A failed publication restores the project folders and replaced links.
   A retry resumes from the move record.
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
@@ -373,6 +380,18 @@ Each row shows the place, the machine, the size when measured, and the result of
 On natedev it also reads the Mac list over SSH. When SSH fails, the command shows the first error line if available.
 The Mac slot folder is list-only. Bob handles its removal by hand.
 `/build/sccache` is a shared tool cache from the system configuration. The cleanup lists it and keeps it.
+
+Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
+Worktrees use their output name in place of the copy number.
+The main checkout uses `<build root>/test-runs/<repo>/main`.
+The Mac Linux guest gate uses `/build/test-runs/<repo>/<unit>/<copy>`.
+The guest runner reads `roots.gate.mac-linux` by its exact key. Bubblewrap binds the parent at the same path.
+Direct tests on a guest numbered copy use `<copy>/target/test-runs`.
+A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
+Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
+The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
+The gate keeps the folders and recovery records of earlier runs.
+The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).
 
 The command lists each direct entry under `roots.gate`.
 The list shows `t-` and `targeted-test-` rows first.

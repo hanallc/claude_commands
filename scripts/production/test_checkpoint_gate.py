@@ -25,8 +25,10 @@ from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.queue_place import queue_place
-from scripts.build_queue.placement_test_support import PlacementFixture
-from scripts.build_targets.target_config import PinnedTarget
+from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate
+from scripts.build_targets import target_config
+from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
+from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process
@@ -137,7 +139,7 @@ class CheckpointGateTests(unittest.TestCase):
                 run.assert_called_once()
                 argv = cast(list[str], run.call_args.args[0])
                 self.assertEqual(run.call_args.args[1:], (folder, (descriptor,)))
-                self.assertEqual(argv[2:], ["gate-step", "--repo", str(folder), "--targets", "natedev,mac-linux",
+                self.assertEqual(argv[2:], ["gate-step", "--repo", str(folder),
                     "--lease-fd", str(descriptor), "--", *GATE])
 
             process = folder / "42"
@@ -146,14 +148,17 @@ class CheckpointGateTests(unittest.TestCase):
             self.assertEqual(gate_job_from_process("gate", process, start_time="123"), StepJob("test-all"))
 
             write_gate(folder, GATE, 0, lease_fd=descriptor)
-            with mock.patch.object(first_step, "admitted_run") as place:
+            # gate-step reads the caller's names from the environment it inherits (List 845).
+            with (mock.patch.object(first_step, "admitted_run") as place,
+                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,mac-linux"})):
                 handoff = mock.Mock()
                 admitted = mock.Mock(spec=first_step.FirstStepAdmission, handoff=handoff,
                                      grant=first_step.HandedOff())
                 place.return_value = nullcontext(admitted)
                 result = run_gate_step(self, argv[2:])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                place.assert_called_once_with(list(GATE), folder, targets=("natedev", "mac-linux"))
+                place.assert_called_once_with(list(GATE), folder, targets=placement.GateTargets(
+                    ("natedev", "mac-linux"), (("aws", placement.GATE_CALLER_EXCLUSION),), caller_supplied=True))
                 handoff.assert_called_once_with(folder)
 
     def test_gate_without_targets_starts_directly(self) -> None:
@@ -246,16 +251,44 @@ class CheckpointGateTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev\nenabled.natedev=on\n")
             _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
-            with (mock.patch.dict(os.environ),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude"),
-                  mock.patch.object(checkpoint_gate, "run_gate_step_command",
-                      return_value=subprocess.CompletedProcess(GATE, 0, "", "")) as run):
-                _ = os.environ.pop("BUILDLOG_GATE_TARGETS", None)
-                result = checkpoint_gate.run_test_command(list(GATE), fixture.root)
-            self.assertEqual(result.returncode, 0)
-            run.assert_called_once()
-            self.assertEqual(run.call_args.args[0][2:],
-                             ["gate-step", "--repo", str(fixture.root), "--targets", "natedev", "--", *GATE])
+            write_gate(fixture.root, GATE, 0)
+            local = local_candidate(fixture)
+            # The checkpoint passes no names (List 845): gate-step reads the config default, or the
+            # caller's own BUILDLOG_GATE_TARGETS, which stays a caller choice.
+            expected = {
+                "": placement.GateTargets(("natedev",), (("mac-linux", TARGET_NOT_CONFIGURED),
+                                                         ("aws", TARGET_NOT_CONFIGURED))),
+                "natedev": placement.GateTargets(("natedev",), (("mac-linux", placement.GATE_CALLER_EXCLUSION),
+                    ("aws", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True),
+            }
+            requested = ""
+
+            def grant(request: admission_wire.PlacementRequest) -> admission_wire.Assignment:
+                self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
+                self.assertEqual(request.constraints.candidates, (local,))
+                self.assertEqual(request.identity.gate_targets, expected[requested])
+                return admission_wire.Assignment(placement.PlacementAssignment(request.episode, "attempt",
+                    local.destination, request.constraints.source_key, request.owner, request.constraints.session,
+                    request.since))
+
+            for requested in ("", "natedev"):
+                with (self.subTest(requested=requested),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": requested}),
+                      mock.patch.object(build_folders, "repo_word", return_value="claude"),
+                      mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                      mock.patch.object(treekey, "tree_key", return_value="fixture-source"),
+                      mock.patch.object(first_step, "_placement_grant", side_effect=grant) as place,
+                      mock.patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
+                      mock.patch.object(checkpoint_gate, "run_gate_step_command",
+                          return_value=subprocess.CompletedProcess(GATE, 0, "", "")) as run):
+                    result = checkpoint_gate.run_test_command(list(GATE), fixture.root)
+                    self.assertEqual(result.returncode, 0)
+                    run.assert_called_once()
+                    argv = cast(list[str], run.call_args.args[0])
+                    self.assertEqual(argv[2:], ["gate-step", "--repo", str(fixture.root), "--", *GATE])
+                    gate_result = run_gate_step(self, argv[2:])
+                    self.assertEqual(gate_result.returncode, 0, gate_result.stderr)
+                    place.assert_called_once()
 
     def test_named_module_gate_keeps_the_parent_reservation(self) -> None:
         with PlacementFixture() as fixture:
@@ -429,7 +462,7 @@ RED_OUTPUT = "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructu
 
 
 class BatchProbeTests(GateSuitesFixture):
-    def test_configured_merge_commands_probe_on_natedev_only(self) -> None:
+    def test_configured_merge_commands_probe_on_the_gate_targets(self) -> None:
         self.check_configured_merge_commands(under_parent=False)
 
     def test_configured_merge_commands_probe_under_the_parent_reservation(self) -> None:
@@ -475,7 +508,7 @@ class BatchProbeTests(GateSuitesFixture):
         with mock.patch.dict(os.environ, self.probe_environment(), clear=True):
             try:
                 with self.assertRaises(KeyboardInterrupt):
-                    _ = merge_checkpoint.run_batch_probe(batch)
+                    _ = merge_checkpoint.run_batch_probes(batch, ("",))
                 self.assertEqual(list(build_folders.held_folder_leases()), [])
                 self.assert_process_stopped(int(pid_file.read_text()))
                 self.assert_gate_released()
@@ -544,7 +577,7 @@ class BatchProbeTests(GateSuitesFixture):
                 for row, expected in (("", "base"), (self.checkpoint, "checkpoint\n")):
                     with self.subTest(prefix=prefix, row=row):
                         observed.unlink(missing_ok=True)
-                        result = merge_checkpoint.run_batch_probe(batch, row)
+                        result, = merge_checkpoint.run_batch_probes(batch, (row,))
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(observed.read_text(), expected)
                         if under_parent:
@@ -553,9 +586,11 @@ class BatchProbeTests(GateSuitesFixture):
                         else:
                             self.assertTrue(requests)
                             for request in requests:
-                                self.assertEqual(request.route, PinnedTarget("natedev"))
-                                self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates],
-                                                 ["natedev"])
+                                # The probe places like a checkpoint gate step: it asks for the caller's targets.
+                                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                                gate_targets = request.identity.gate_targets
+                                assert gate_targets is not None
+                                self.assertEqual(gate_targets.names, ("natedev", "mac-linux"))
                             self.assertEqual(len(grants), 1)
                             grant = grants[0]
                             self.assertIsInstance(grant, admission_wire.LocalPlacementGranted)
@@ -758,7 +793,7 @@ class CheckpointGatePlacementTests(unittest.TestCase):
             return result
 
         with (PlacementFixture(), mock.patch.dict(os.environ),
-              mock.patch.object(first_step, "gate_targets", return_value=("mac-linux",)),
+              mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
               mock.patch.object(first_step, "_gate_request", return_value=fixture.request),
               mock.patch.object(admission_records, "process_start_time", return_value="456"),
               mock.patch.object(build_folders, "tool_folder", side_effect=tool_folder),
@@ -793,7 +828,7 @@ class CheckpointGatePlacementTests(unittest.TestCase):
 
         with (PlacementFixture(),
               mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": ""}, clear=False),
-              mock.patch.object(first_step, "gate_targets", return_value=("mac-linux",)),
+              mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
               mock.patch.object(first_step, "_gate_request", return_value=fixture.request),
               mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(fixture.guest)),
               mock.patch.object(admission_records, "process_start_time", return_value="456"),

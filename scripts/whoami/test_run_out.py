@@ -20,6 +20,7 @@ START = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
 
 
 STEP = 600
+REACH = timedelta(hours=2)
 
 
 def climb(used: Sequence[float], *, start: datetime = START) -> list[Reading]:
@@ -236,12 +237,30 @@ class RunOutTests(unittest.TestCase):
         now = START + lookback
         move = run_out.RoleArrival("units", NumberedAccountLabel("claude", 1),
                                    NumberedAccountLabel("claude", 2), START)
-        rate = run_out.page_usage_rate("claude2", readings[-1], now, lookback=lookback,
-                                      histories={"claude2": readings}, current_reset=NoResetKnown(),
-                                      source_resets={}, arrivals=(move,))
+        rate = run_out.page_usage_rate("claude2", readings[-1], now, last_rise_reach=REACH, lookback=lookback,
+                                      histories={"claude2": readings}, current_reset=NoResetKnown(), arrivals=(move,))
         assert isinstance(rate, run_out.WholeWindowRate)
         self.assertEqual(rate.points_per_hour, 24)
         self.assertEqual((rate.usage.first_reading_at, rate.usage.last_reading_at), (START, now))
+
+    def test_page_rate_reaches_back_to_the_last_rise_when_the_last_hour_is_flat(self) -> None:
+        lookback = timedelta(hours=1)
+
+        def rate(history: list[Reading]) -> run_out.PageUsageRate:
+            return run_out.page_usage_rate("claude4", history[-1], history[-1].at, last_rise_reach=REACH, lookback=lookback,
+                                           histories={"claude4": history}, current_reset=NoResetKnown(), arrivals=())
+
+        flat = climb([70, 70, 71, 71, 71, 71, 71, 71, 71, 71, 71])
+        self.assertEqual(rate(flat), run_out.LastStepRate(
+            run_out.ObservedUsage(1, timedelta(minutes=90), flat[1].at, flat[-1].at)))
+        self.assertIsInstance(rate([*flat[:-1], Reading(flat[-1].at, 72)]), run_out.WholeWindowRate)
+        after_gap = START + timedelta(minutes=10) + run_out.MAX_GAP + timedelta(minutes=1)
+        self.assertEqual(rate([*climb([70, 70]), *climb([71] * 9, start=after_gap)]), run_out.NoUsageRate())
+        self.assertEqual(rate([*climb([98, 99]), *climb([1] * 9, start=START + timedelta(minutes=20))]),
+                         run_out.NoUsageRate())
+        idle = climb([70, 71, *[71] * 13])
+        self.assertLess(idle[1].at, idle[-1].at - REACH)
+        self.assertEqual(rate(idle), run_out.NoUsageRate())
 
     def test_page_rate_sums_only_roles_with_a_same_tool_rate(self) -> None:
         lookback = timedelta(minutes=40)
@@ -255,30 +274,44 @@ class RunOutTests(unittest.TestCase):
                      "claude3": climb([10, 11, 12, 13, 14], start=START - lookback),
                      "claude4": climb([10, 12], start=START - lookback),
                      "codex1": climb([10, 20, 30, 40, 50], start=START - lookback)}
-        rate = run_out.page_usage_rate("claude2", Reading(now, 0), now, lookback=lookback,
-                                      histories=histories, current_reset=NoResetKnown(), source_resets={}, arrivals=moves)
+        rate = run_out.page_usage_rate("claude2", Reading(now, 0), now, last_rise_reach=REACH, lookback=lookback,
+                                      histories=histories, current_reset=NoResetKnown(), arrivals=moves)
         assert isinstance(rate, run_out.LastKnownRate)
         self.assertEqual(rate.points_per_hour, 18)
         self.assertEqual([source.role for source in rate.sources], ["units", "showrunners"])
 
-    def test_page_rate_carries_the_valid_source_span_after_a_weekly_reset(self) -> None:
+    def test_page_rate_keeps_valid_spans_on_both_sides_of_a_weekly_reset(self) -> None:
+        reset = START
+        history = [Reading(reset + timedelta(seconds=seconds), used) for seconds, used in
+                   ((-3288, 89), (-2700, 90), (-2100, 91), (-1500, 92), (-900, 93), (-147, 94),
+                    (2, 0), (158, 0), (312, 1))]
+        current = history[-1]
+        rate = run_out.page_usage_rate("claude1", current, current.at, last_rise_reach=REACH, lookback=timedelta(hours=1),
+                                      histories={"claude1": history}, current_reset=reset + run_out.WEEK, arrivals=())
+        self.assertEqual(rate, run_out.WholeWindowRate(
+            run_out.ObservedUsage(6, timedelta(seconds=3295), history[0].at, current.at)))
+        before_reset = history[5]
+        self.assertEqual(run_out.page_usage_rate("claude1", before_reset, current.at, last_rise_reach=REACH, lookback=timedelta(hours=1),
+                                                histories={"claude1": history}, current_reset=reset + run_out.WEEK,
+                                                arrivals=()), run_out.NoUsageRate())
+
+    def test_page_rate_counts_source_spans_on_both_sides_of_a_weekly_reset(self) -> None:
         reset = START
         moved_at = reset + timedelta(minutes=10)
         source = NumberedAccountLabel("claude", 1)
         move = run_out.RoleArrival("units", source, NumberedAccountLabel("claude", 2), moved_at)
-        history = [Reading(reset - timedelta(minutes=10), 98), *climb([0, 4, 40], start=reset)]
-        rate = run_out.page_usage_rate("claude2", Reading(moved_at, 0), moved_at, lookback=timedelta(hours=1),
-                                      histories={"claude1": history}, current_reset=NoResetKnown(),
-                                      source_resets={"claude1": reset + run_out.WEEK}, arrivals=(move,))
-        self.assertEqual(rate, run_out.LastKnownRate((run_out.LastKnownRoleRate("units", source, 24, moved_at),)))
+        history = [*climb([80, 82, 84, 86, 88], start=reset - timedelta(minutes=50)), *climb([0, 4, 40], start=reset)]
+        rate = run_out.page_usage_rate("claude2", Reading(moved_at, 0), moved_at, last_rise_reach=REACH, lookback=timedelta(hours=1),
+                                      histories={"claude1": history}, current_reset=NoResetKnown(), arrivals=(move,))
+        self.assertEqual(rate, run_out.LastKnownRate((run_out.LastKnownRoleRate("units", source, 14.4, moved_at),)))
 
     def test_page_rate_skips_a_long_gap_before_the_fresh_weekly_balance(self) -> None:
         lookback = timedelta(hours=1)
         now = START + lookback
         history = climb([10, 14, 18, 22, 26])
         current = Reading(now, 60)
-        rate = run_out.page_usage_rate("claude1", current, now, lookback=lookback, histories={"claude1": history},
-                                      current_reset=NoResetKnown(), source_resets={}, arrivals=())
+        rate = run_out.page_usage_rate("claude1", current, now, last_rise_reach=REACH, lookback=lookback, histories={"claude1": history},
+                                      current_reset=NoResetKnown(), arrivals=())
         self.assertEqual(rate, run_out.WholeWindowRate(
             run_out.ObservedUsage(16, timedelta(minutes=40), START, history[-1].at)))
 
@@ -287,9 +320,8 @@ class RunOutTests(unittest.TestCase):
         source = NumberedAccountLabel("claude", 1)
         move = run_out.RoleArrival("units", source, NumberedAccountLabel("claude", 2), START)
         source_history = climb([10, 12, 14, 16, 18], start=START - lookback)
-        before = run_out.page_usage_rate("claude2", Reading(START, 0), START, lookback=lookback,
-                                        histories={"claude1": source_history}, current_reset=NoResetKnown(),
-                                        source_resets={}, arrivals=(move,))
+        before = run_out.page_usage_rate("claude2", Reading(START, 0), START, last_rise_reach=REACH, lookback=lookback,
+                                        histories={"claude1": source_history}, current_reset=NoResetKnown(), arrivals=(move,))
         assert isinstance(before, run_out.LastKnownRate)
         self.assertEqual(before.points_per_hour, 12)
 
@@ -299,14 +331,14 @@ class RunOutTests(unittest.TestCase):
                 destination_history = [reading for reading in climb([0, 4, 8, 12], start=START)
                                        if reading.at < now]
                 current = Reading(now, 24 * elapsed.total_seconds() / 3600)
-                rate = run_out.page_usage_rate("claude2", current, now, lookback=lookback,
+                rate = run_out.page_usage_rate("claude2", current, now, last_rise_reach=REACH, lookback=lookback,
                                               histories={"claude1": source_history, "claude2": destination_history},
-                                              current_reset=NoResetKnown(), source_resets={}, arrivals=(move,))
+                                              current_reset=NoResetKnown(), arrivals=(move,))
                 assert isinstance(rate, run_out.PartialWindowRate)
                 self.assertEqual(rate.usage.duration, elapsed)
                 self.assertAlmostEqual(rate.points_per_hour, 12 + 12 * (elapsed / lookback))
 
-    def test_page_partial_rate_skips_invalid_spans_and_uses_the_latest_boundary(self) -> None:
+    def test_page_partial_rate_starts_at_the_role_move_and_skips_invalid_spans(self) -> None:
         lookback = timedelta(minutes=53)
         now = START + timedelta(minutes=44)
         reset = START + timedelta(days=7)
@@ -314,13 +346,12 @@ class RunOutTests(unittest.TestCase):
                                    START - timedelta(minutes=3))
         target_history = [Reading(START + timedelta(minutes=minute), used) for minute, used in
                           ((-2, 96), (0, 98), (5, 100), (10, 100), (15, 10), (39, 12))]
-        rate = run_out.page_usage_rate("claude2", Reading(now, 14), now, lookback=lookback,
-                                      histories={"claude2": target_history}, current_reset=reset, source_resets={},
-                                      arrivals=(move,))
+        rate = run_out.page_usage_rate("claude2", Reading(now, 14), now, last_rise_reach=REACH, lookback=lookback,
+                                      histories={"claude2": target_history}, current_reset=reset, arrivals=(move,))
         assert isinstance(rate, run_out.PartialWindowRate)
         self.assertIsInstance(rate.prior, run_out.NoUsageRate)
-        self.assertEqual((rate.since, rate.usage.duration), (START, timedelta(minutes=10)))
-        self.assertEqual(rate.points_per_hour, 24)
+        self.assertEqual((rate.since, rate.usage.duration), (move.at, timedelta(minutes=12)))
+        self.assertEqual(rate.points_per_hour, 30)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 """Tests for scratch.py: folders that belong to a task and go when it ends."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import errno
 import itertools
 import json
@@ -32,6 +34,7 @@ from scripts.lib import build_folders, build_copies, cargo_output, copy_record, 
 from scripts.lint import sweep
 
 from scripts.lib import conf
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import sessions
 from scripts.production import staff
@@ -59,7 +62,7 @@ class ScratchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith("GIT_") and key not in ("BASH_ENV", "STAFF_CONFIG")}
+                       if not key.startswith("GIT_") and key != "BASH_ENV"}
         fixture = copies_environment(self.base)
         _ = write_config_fixture(Path(fixture["CONF_DIR"]) / "build_folders.conf",
             f"roots.build={self.base / 'build'}\nroots.build.natedev={self.base / 'build'}\n"
@@ -566,7 +569,7 @@ class ScratchTests(unittest.TestCase):
         task = "gate:remote-timeout"
         path, _ = self.copy_with_published_head("remote-timeout", task)
         self.git(path, "update-ref", "-d", "refs/remotes/origin/main")
-        address = self.base / "remote.sock"
+        address = Path(self.enterContext(short_socket_directory())) / "remote.sock"
         self.stall_remote_advertisement(path, address)
         previous_objects = self.git_object_files(path)
         with (socket.socket(socket.AF_UNIX) as server,
@@ -726,7 +729,7 @@ class ScratchTests(unittest.TestCase):
         task = "gate:stopped-remote"
         path, _ = self.copy_with_published_head("stopped-remote", task)
         self.git(path, "update-ref", "-d", "refs/remotes/origin/main")
-        address = self.base / "stopped.sock"
+        address = Path(self.enterContext(short_socket_directory())) / "stopped.sock"
         self.stall_remote_advertisement(path, address)
         scratch.busy_path(path).touch()
         previous_files = set(path.rglob("*"))
@@ -750,7 +753,7 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
             server.bind(str(address))
             server.listen()
             server.settimeout(5)
-            with subprocess.Popen(command, env=env, start_new_session=True, stderr=subprocess.PIPE) as removal:
+            with launch_process(command, env=env, stderr=subprocess.PIPE) as removal:
                 try:
                     with server.accept()[0] as conn:
                         conn.settimeout(7)
@@ -2768,6 +2771,36 @@ print(scratch.target('gate:proof', 'tree'))
         with self.assertRaises(scratch.ScratchError):
             scratch.hand_over(path, "next-unit", "row:invalid")
         self.assertEqual((path / copy_record.RECORD).read_bytes(), before)
+        with self.subTest(task="valid task for a retired owner"):
+            owner = fixture_runtime_id("retired-scratch-owner")
+            with self.assertRaisesRegex(scratch.ScratchError, "copy owner is absent from staff"):
+                scratch.hand_over(path, owner, "gate:retired-owner")
+            self.assertEqual((path / copy_record.RECORD).read_bytes(), before)
+        with self.subTest(task="owner moves before hand-over publication"):
+            from scripts.agents import remote
+
+            parent = fixture_member("showrunner", name="scratch-owner-parent")
+            owner = fixture_member("unit", name="scratch-owner", parent=parent.id,
+                                   worktree=staff.PresentWorktree("natedev", self.base / "owner"))
+            task_of = scratch.task_of
+            moved = False
+
+            def read_copy(copy: Path, *, scratch_settings: conf.ConfigRead) -> (
+                    copy_record.Registered | copy_record.NotRegistered | copy_record.UnreadableRecord):
+                nonlocal moved
+                if not moved:
+                    moved = True
+                    _ = staff.set_worktree(owner.id, staff.PresentWorktree("mac", self.base / "peer"),
+                                           expected=owner.worktree)
+                return task_of(copy, scratch_settings=scratch_settings)
+
+            with (mock.patch.object(remote, "local_machine", return_value="natedev"),
+                  mock.patch.object(scratch, "task_of", side_effect=read_copy)):
+                scratch.hand_over(path, owner.id, "gate:move-during-transfer")
+            record = scratch.task_of(path)
+            assert isinstance(record, copy_record.Registered)
+            self.assertEqual(record.task, "gate:move-during-transfer")
+            self.assertEqual(record.fields["owner_unit"], owner.id)
 
     def test_lifetime_judgment_does_not_create_a_busy_mark(self) -> None:
         path = self.copy()

@@ -45,7 +45,8 @@ TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "script
                      "scripts/production/production_names.py",
                      "scripts/lib/boot_identity.py", "scripts/lib/process_start.py",
                      "scripts/lib/conf.py", "scripts/lib/git_files.py", "scripts/lib/testing_folders.py",
-                     "scripts/lib/session_folder.py", "scripts/lib/showrunner_state.py", "scripts/lib/unit_runs.py",
+                     "scripts/lib/session_folder.py", "scripts/lib/showrunner_state.py", "scripts/lib/ssh_text.py",
+                     "scripts/lib/unit_runs.py",
                      "config/build_folders.conf", "config/test_times.conf")
 _DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
 _GATE_ANCESTOR_LIMIT = 32
@@ -53,6 +54,9 @@ _GATE_ENVIRONMENT_LIMIT = 64 * 1024
 _SESSION_STARTUP = "session_python_startup"
 _SYSTEMD_SERVICE = "org.freedesktop.systemd1"
 _SYSTEMD_INFINITE_RUNTIME = (1 << 64) - 1
+_CGROUP_ROOT = "/sys/fs/cgroup"
+# Each cgroup memory file and the scope property that keeps its limit.
+_MEMORY_LIMITS = (("memory.max", "MemoryMax"), ("memory.high", "MemoryHigh"), ("memory.swap.max", "MemorySwapMax"))
 _DIRECT_TEST_LIMIT_KEY = "direct_test.time_limit_seconds"
 _WATCHDOG_READY = b"ready\n"
 GATE_PARENT_SOURCE_FD = "DEVTOOLS_GATE_PARENT_SOURCE_FD"
@@ -124,10 +128,16 @@ def select_checkout(arguments: list[str]) -> str:
     if selected and state.__dict__.get("completed_selection") == (selected, _selection_inputs(sys.path)):
         return selected
     if not selected:
-        script = arguments[0] if arguments else ""
-        selected = checkout_root(os.path.dirname(os.path.abspath(script))) if script not in {"", "-", "-c", "-m"} else ""
-        selected = selected or checkout_root(os.getcwd())
-        selected = selected or os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        entry = os.environ.pop("VERIFY_PY_ENTRY", "")
+        script = entry or (arguments[0] if arguments else "")
+        shim_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        if os.environ.get("VERIFY_SCRIPT_PIN") == shim_root:
+            selected = shim_root
+        elif script not in {"", "-", "-c", "-m"}:
+            selected = checkout_root(os.path.dirname(os.path.abspath(script)))
+        if not entry:
+            selected = selected or checkout_root(os.getcwd())
+        selected = selected or shim_root
         state.__path__ = [selected]
     paths = inherited_paths(os.environ.get("PYTHONPATH", ""))
     if paths:
@@ -549,6 +559,8 @@ def within_test_limit() -> bool:
 
 
 def _begin_direct_test() -> None:
+    # Clear the inherited registry pin so tests can select their own configuration.
+    _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     if within_test_limit():
@@ -775,6 +787,27 @@ def _settle_direct_test_scope(unit: str) -> bool:
     return "Result=timeout" in state
 
 
+def _caller_memory_limits(cgroup: str) -> list[tuple[str, str, str]]:
+    """Return the lowest memory limits of the cgroups between the test and its nearest slice.
+
+    The test scope leaves those cgroups, so it takes their limits. The slice and its parents stay above the scope.
+    """
+    parts = [part for part in cgroup.split("/") if part]
+    below = next((index + 1 for index in range(len(parts) - 1, -1, -1) if parts[index].endswith(".slice")), 0)
+    lowest: dict[str, int] = {}
+    for depth in range(below + 1, len(parts) + 1):
+        folder = os.path.join(_CGROUP_ROOT, *parts[:depth])
+        for name, _ in _MEMORY_LIMITS:
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as limit:
+                    value = limit.read().strip()
+            except FileNotFoundError:
+                continue
+            if value != "max":
+                lowest[name] = min(int(value), lowest.get(name, int(value)))
+    return [(prop, "t", str(lowest[name])) for name, prop in _MEMORY_LIMITS if name in lowest]
+
+
 def _observe_direct_test(pid: int, seconds: int) -> None:
     """Set the scope limit and report an expired limit after the test exits."""
     import select
@@ -793,6 +826,7 @@ def _observe_direct_test(pid: int, seconds: int) -> None:
             ("Slice", "s", slice_name),
             ("RuntimeMaxUSec", "t", str(seconds * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
+            *_caller_memory_limits(cgroup),
         ), (descriptor,))
         _ = subprocess.run(["systemctl", "--user", "start", "--", unit], check=True)
         print(unit, flush=True)

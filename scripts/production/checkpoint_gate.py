@@ -10,11 +10,12 @@ import signal
 import subprocess
 import tomllib
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
+from threading import Thread
 from typing import Literal, NamedTuple, TypedDict, cast
 
 from scripts.copies import copies
@@ -27,7 +28,7 @@ from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_m
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
 from scripts.message import session_send
-from scripts.production import showrunners, staff
+from scripts.production import production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -171,7 +172,7 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
-        return gate_targets(command, folder)
+        return gate_targets(command, folder).names
     except FirstStepRefused as error:
         reason = str(error)
         raise Stop("test", "blocked", reason, reason) from error
@@ -200,14 +201,67 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
     return arguments
 
 
-def gate_step_command(command: list[str], folder: Path, targets: tuple[str, ...]) -> list[str]:
-    """Place a gate in its prepared checkout and keep its environment and lease."""
+def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> list[str]:
+    """Place a gate in its prepared checkout and keep its environment and lease.
+
+    gate-step reads the configured targets itself: names passed here would ask the queue
+    for named machines, which only a showrunner can do (List 845).
+    """
     scripts = Path(__file__).resolve().parents[1]
     start = gate_program_start(command)
     return [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
-            "--repo", str(folder.resolve()), "--targets", ",".join(targets),
-            *(word for fd in copies.COMMAND_LOCKS.get() for word in ("--lease-fd", str(fd))),
+            "--repo", str(folder.resolve()),
+            *(word for fd in locks for word in ("--lease-fd", str(fd))),
             "--", *command[start:]]
+
+
+class GateStepLaunch(NamedTuple):
+    """One gate step with its own checkout, lease descriptors and environment."""
+    command: list[str]
+    folder: Path
+    locks: tuple[int, ...]
+    environment: dict[str, str]
+
+
+def run_gate_step_commands(launches: Sequence[GateStepLaunch]) -> tuple[subprocess.CompletedProcess[str], ...]:
+    """Start every gate step at one time; an interrupt stops each supervisor and waits for it."""
+    outputs: list[tuple[str, str]] = [("", "")] * len(launches)
+    errors: list[BaseException] = []
+    with ExitStack() as running:
+        children: list[subprocess.Popen[str]] = []
+        readers: list[Thread] = []
+
+        def drain(index: int) -> None:
+            try:
+                outputs[index] = children[index].communicate()
+            except BaseException as error:
+                errors.append(error)
+
+        try:
+            for launch in launches:
+                children.append(running.enter_context(subprocess.Popen(
+                    launch.command, cwd=launch.folder, env=launch.environment, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, pass_fds=launch.locks)))
+            readers.extend(Thread(target=drain, args=(index,), daemon=True) for index in range(len(children)))
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join()
+        except BaseException:
+            for child in children:
+                with suppress(Exception):
+                    child.send_signal(signal.SIGINT)
+            for reader in readers:
+                while reader.is_alive():
+                    try:
+                        reader.join()
+                    except KeyboardInterrupt:
+                        continue
+            raise
+    if errors:
+        raise errors[0]
+    return tuple(subprocess.CompletedProcess(launch.command, cast(int, child.returncode), stdout, stderr)
+                 for launch, child, (stdout, stderr) in zip(launches, children, outputs, strict=True))
 
 
 def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
@@ -258,7 +312,7 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      "--repo", str(folder.resolve()), "--commit", merge_head, "--",
                      *gate_copy_command(command[start:])]
     elif targets:
-        submitted = gate_step_command(command, folder, targets)
+        submitted = gate_step_command(command, folder, locks)
     try:
         if targets:
             return run_gate_step_command(submitted, folder, locks)
@@ -535,9 +589,7 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
         if test_passed(result) and (alone or package in flakes):
             note = (f"known flaky tests {', '.join(sorted(tests))}: red in {name}, green alone" if alone
                     else f"known flake {package}: red in batch, green alone")
-            production.log.parent.mkdir(parents=True, exist_ok=True)
-            with production.log.open("a", encoding="utf-8") as ledger:
-                _ = ledger.write(f"- {datetime.now(production.zone):%H:%M %Z}: {note}\n")
+            _ = production_log.append_lines(production.log, (f"- {datetime.now(production.zone):%H:%M %Z}: {note}",))
         else:
             # The rerun decides which names stay red; the first run names them when the rerun names none.
             names = red_names(command, result.stdout + result.stderr) or first_names

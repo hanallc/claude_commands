@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, overload
 from enum import Enum
 from importlib import import_module
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from scripts.production.session_labels import StaffLabels
@@ -22,7 +23,8 @@ from scripts.message import sessions
 from scripts.herdr.place import HerdrPlace
 from scripts.herdr import herdr_types
 from scripts.lib.probe_session import PROBE_ENV
-from scripts.lib import atomic_file, legacy_identity
+from scripts.lib import atomic_file, legacy_identity, models_registry
+from scripts.lib.claude_flags import LaunchArguments, parse_claude_arguments
 from scripts.production import staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
@@ -50,6 +52,7 @@ class LaunchOptions(TypedDict):
     written_at: str
     pid: NotRequired[int]
     proc_start: NotRequired[str]
+    retirement_write_id: NotRequired[str]
     producer_binding: NotRequired[bool]
     implicit_claude_home: NotRequired[str]
 
@@ -182,6 +185,21 @@ def producer_launch_request(request: ProducerLaunchRequest) -> Generator[None]:
             del os.environ[request.environment_key]
         else:
             os.environ[request.environment_key] = previous
+
+
+_producer_publication_configuration = ContextVar[models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration](
+    "producer_publication_model", default=models_registry.FRESH_LAUNCH_CONFIGURATION
+)
+
+
+@contextmanager
+def producer_publication_configuration(configuration: models_registry.LaunchModelConfiguration) -> Generator[None]:
+    """Use the launch configuration when publishing a producer pane."""
+    scope = _producer_publication_configuration.set(configuration)
+    try:
+        yield
+    finally:
+        _producer_publication_configuration.reset(scope)
 
 
 @dataclass(frozen=True)
@@ -385,10 +403,10 @@ def current_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> CurrentLau
     owner = record.by_id(reference.id)
     if owner is None:
         raise ValueError(f"{reference.id}: staff member is unavailable")
-    row_folder = cast(Callable[[staff.StaffRow, staff.StaffSnapshot], tuple[str, Path]],
-        import_module("scripts.agents.shutdown_record").row_folder)
+    launch_folder = cast(Callable[[staff.StaffRow, staff.StaffSnapshot], tuple[str, Path]],
+        import_module("scripts.agents.shutdown_record").launch_folder)
     try:
-        folder = row_folder(owner, record)[1]
+        folder = launch_folder(owner, record)[1]
     except staff.StaffUnreadable as error:
         raise ValueError(str(error)) from error
     current = cast(CurrentLaunch, entry.copy())
@@ -556,7 +574,8 @@ def _validated_launch(path: Path, pane_id: str, value: object, *, required_strin
         required_strings = (required_strings - {"session_id", "name", "cwd", "kind", "config_dir"}) | {"staff_id"}
     else:
         _ = saved_kind(cast(NativePaneLaunch, cast(object, launch)))
-    for field in ("pane_id", "session_id", "staff_id", "config_dir", "cwd", "name", "model", "written_at"):
+    for field in ("pane_id", "session_id", "staff_id", "config_dir", "cwd", "name", "model", "written_at",
+                  "retirement_write_id"):
         if field not in launch and field not in required_strings:
             continue
         if not isinstance(launch.get(field), str):
@@ -729,6 +748,49 @@ def without_staff_labels(entry: PaneLaunch) -> PaneLaunch:
     return current
 
 
+class StopPublicationAction(Enum):
+    SEED = "record the live process before stop"
+    END = "mark the launch ended during stop"
+
+
+@dataclass(frozen=True)
+class StopPublicationEdit:
+    pane: str
+    action: StopPublicationAction
+
+
+@dataclass(frozen=True)
+class UnpublishedStopPane:
+    """The stop writer has no previous publication for this pane."""
+
+
+type StopPublicationCapture = Callable[[Path, StopPublicationEdit, PaneLaunch | UnpublishedStopPane, PaneLaunch], bool]
+_stop_publication_capture: ContextVar[StopPublicationCapture | None] = ContextVar("stop_publication_capture", default=None)
+_stop_publication_edit: ContextVar[StopPublicationEdit | None] = ContextVar("stop_publication_edit", default=None)
+
+
+@contextmanager
+def capture_stop_publications(capture: StopPublicationCapture) -> Generator[None]:
+    """Approve and record the stop writer's exact value before publication."""
+    token = _stop_publication_capture.set(capture)
+    try:
+        yield
+    finally:
+        _stop_publication_capture.reset(token)
+
+
+@contextmanager
+def stop_publication_edit(pane: str, action: StopPublicationAction) -> Generator[None]:
+    if _stop_publication_capture.get() is None:
+        yield
+        return
+    token = _stop_publication_edit.set(StopPublicationEdit(pane, action))
+    try:
+        yield
+    finally:
+        _stop_publication_edit.reset(token)
+
+
 def save(path: Path, entries: dict[str, PaneLaunch], *,
          record: staff.StaffSnapshot | StaffSnapshotRead = StaffSnapshotRead.CURRENT) -> None:
     """Publish one retained launch file through the atomic writer."""
@@ -738,6 +800,17 @@ def save(path: Path, entries: dict[str, PaneLaunch], *,
         record = staff.StaffSnapshot(())
     entries = {pane: retained_launch(entry, record) for pane, entry in entries.items()}
     with _publication_lock(path.parent):
+        capture, edit = _stop_publication_capture.get(), _stop_publication_edit.get()
+        if capture is not None and edit is not None:
+            current = read_strict(path)
+            previous = current.get(edit.pane, UnpublishedStopPane())
+            replacement = entries[edit.pane].copy()
+            # A resume can clear the ended mark without changing the launch time.
+            replacement["retirement_write_id"] = uuid4().hex
+            if not capture(path, edit, previous, replacement):
+                return
+            current[edit.pane] = replacement
+            entries = current
         atomic_file.write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
 
 
@@ -753,6 +826,8 @@ def write(path: Path, launch: PaneLaunch, *, sources: Sequence[Path] = ()) -> No
         owner = None
     with locked(path):
         if owner is not None and owner.kind == "producer":
+            if _stop_publication_capture.get() is not None and _stop_publication_edit.get() is not None:
+                return
             request = process_producer_launch_request(owner.id)
             if isinstance(request, ProducerLaunchRequest) and request.session != native_session:
                 request = ProducerLaunchFromStaff.CURRENT
@@ -793,8 +868,6 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         records[path.absolute()][launch["pane_id"]] = launch
         save(path, records[path.absolute()], record=membership)
         return
-    from scripts.lib import models_registry
-
     process_reader = cast(NativeProcessReader, cast(object, import_module("scripts.herdr.herdr")))
     observed_launch = (current_launch(launch, membership) if "session_id" not in launch
                        else cast(CurrentLaunch, launch))
@@ -805,7 +878,9 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         raise ValueError("producer publication does not match the current process")
     expected = observed_launch.copy()
     expected["session_id"] = owner.id
-    expected["kind"] = models_registry.launch_settings("producers", owner.name).kind
+    expected["kind"] = models_registry.launch_settings(
+        "producers", owner.name, configuration=_producer_publication_configuration.get(),
+    ).kind
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:
             raise ValueError("producer start expectation names another conversation")
@@ -1079,54 +1154,6 @@ def finish_restore(path: Path, original: PaneLaunch, attempt: ResumeAttempt,
         retire_launch(path, original["pane_id"], original, replacement=retained)
     else:
         retire_launch(path, original["pane_id"], original)
-
-
-@dataclass(frozen=True)
-class ClaudeArguments:
-    values: dict[str, str]
-    has_prompt: bool
-    plugin_directories: tuple[str, ...] = ()
-
-    def value(self, flags: frozenset[str]) -> str:
-        return next((value for name, value in reversed(tuple(self.values.items())) if name in flags), "")
-
-
-# Claude options used by launch commands; all consumers share this parse.
-CLAUDE_VALUE_FLAGS = frozenset({"--resume", "-r", "--remote-control", "--settings",
-    "--model", "--name", "-n", "--effort", "--permission-mode", "--session-id", "--plugin-dir"})
-RESUME_FLAGS = frozenset({"--resume", "-r"})
-
-
-LaunchArguments = list[str] | tuple[str, ...]
-
-
-def parse_claude_arguments(arguments: LaunchArguments) -> ClaudeArguments:
-    return parse_claude_flags(arguments[1:])
-
-
-def parse_claude_flags(arguments: Sequence[str]) -> ClaudeArguments:
-    values: dict[str, str] = {}
-    prompt = False
-    plugin_directories: list[str] = []
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        index += 1
-        if argument == "--":
-            prompt = prompt or index < len(arguments)
-            break
-        option, equals, value = argument.partition("=")
-        if option in CLAUDE_VALUE_FLAGS:
-            if not equals and index < len(arguments) and not arguments[index].startswith("-"):
-                value = arguments[index]
-                index += 1
-            _ = values.pop(option, None)
-            values[option] = value
-            if option == "--plugin-dir" and value:
-                plugin_directories.append(value)
-        elif not argument.startswith("-"):
-            prompt = True
-    return ClaudeArguments(values, prompt, tuple(plugin_directories))
 
 
 def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, str],

@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 
@@ -29,6 +29,8 @@ HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
 REQUEST_HEADER = "X-Undo-Request"
 REPLAY_HEADER = "X-Undo-Replay"
+REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
+LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
 # The request headers that a replay needs. The handlers read the body, its type, and the origin checks.
 REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept"))
@@ -39,6 +41,7 @@ RESULT_KEEP_SECONDS = 600.0
 RESULT_WAIT_SECONDS = 25.0
 # A handler that runs longer than this gives the "may have left" result.
 REPLAY_TIMEOUT_SECONDS = 300.0
+NO_TRACKED_PATHS: frozenset[str] = frozenset()
 MAY_HAVE_LEFT = "The send may have left. Check before you send again."
 
 class PendingFile(TypedDict):
@@ -47,6 +50,7 @@ class PendingFile(TypedDict):
     headers: dict[str, str]
     body: str
     due: float
+    accepted_list: NotRequired[Literal[True]]
 
 
 class ReleasedFile(TypedDict):
@@ -99,6 +103,13 @@ class HeldResponse:
 
 
 @dataclass(frozen=True)
+class ListCommit:
+    path: str
+    body: bytes
+    proof: str
+
+
+@dataclass(frozen=True)
 class HoldReplayRefused:
     reason: str
 
@@ -135,6 +146,14 @@ class UndoResult(Enum):
     MISSING = "missing"
 
 
+def result_wait(page_limit_seconds: float) -> float:
+    """Return how long a result read waits for a pending send.
+
+    The answer comes before the page time limit ends, so the page knows that the send is still running.
+    """
+    return min(RESULT_WAIT_SECONDS, page_limit_seconds / 2)
+
+
 def new_hold_id() -> str:
     return secrets.token_hex(12)
 
@@ -163,7 +182,8 @@ class Holds:
     that the next server releases.
     """
 
-    def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response) -> None:
+    def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
+                 tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
         self._replay: Replay = replay
@@ -171,6 +191,12 @@ class Holds:
         self._lock: threading.Condition = threading.Condition()
         self._timers: dict[str, threading.Timer] = {}
         self._releasing: set[str] = set()
+        self._active: dict[str, PendingFile] = {}
+        self._list_commits: dict[str, ListCommit] = {}
+        # A replay to one of these paths carries a proof that its handler claims with replay_handler.
+        self._tracked_paths: frozenset[str] = tracked_paths
+        self._replay_proofs: dict[str, str] = {}
+        self._replay_handlers: set[str] = set()
         # Results that the server could not write; the page reads them from memory.
         self._failed: dict[str, HeldResponse] = {}
         self._answering: int = 0
@@ -211,11 +237,12 @@ class Holds:
         finally:
             with self._lock:
                 self._answering -= 1
+                self._lock.notify_all()
 
     def has_hold(self, hold_id: str) -> bool:
         """Check for a saved request when the current Undo time is zero."""
         with self._lock:
-            if hold_id in self._timers or hold_id in self._releasing or hold_id in self._failed:
+            if hold_id in self._active or hold_id in self._failed:
                 return True
             saved = self._existing(hold_id)
             return saved is not BadFile.UNREADABLE and saved["state"] != "closing"
@@ -228,7 +255,7 @@ class Holds:
         return self._saved(path) if path.exists() else BadFile.UNREADABLE
 
     def hold(self, path: str, headers: Mapping[str, str], body: bytes, seconds: float, *,
-             request_id: str = "") -> HeldFields:
+             request_id: str = "", validate_list: Callable[[], None] | None = None) -> HeldFields:
         """Save a send or return its existing hold with the remaining Undo time."""
         hold_id = request_id or new_hold_id()
         if not valid_hold_id(hold_id):
@@ -238,7 +265,7 @@ class Holds:
             "headers": {name: value for name, value in headers.items() if name.lower() in REPLAY_HEADERS},
             "due": time.time() + seconds + RELEASE_GRACE_SECONDS}
         with self._lock:
-            if hold_id in self._releasing or hold_id in self._failed:
+            if hold_id in self._releasing or hold_id in self._replay_handlers or hold_id in self._failed:
                 return {"hold": hold_id, "seconds": 0}
             timer = self._timers.get(hold_id)
             existing = self._existing(hold_id)
@@ -252,14 +279,58 @@ class Holds:
                     return {"hold": hold_id, "seconds": 0}
                 saved["due"] = time.time()
                 seconds = 0
+            if validate_list is not None:
+                validate_list()
+                saved["accepted_list"] = True
             self._write(hold_id, saved)
-            self._schedule(hold_id, saved["due"])
+            self._schedule(hold_id, saved)
         return {"hold": hold_id, "seconds": seconds}
 
-    def _schedule(self, hold_id: str, due: float) -> None:
-        timer = threading.Timer(max(0.0, due - time.time()), self._release, (hold_id,))
+    def active_bodies(self, path: str) -> tuple[bytes, ...]:
+        """Return the bodies of scheduled sends and replays for this path."""
+        with self._lock:
+            bodies = [saved.get("body", "") for saved in self._active.values() if saved.get("path") == path]
+        decoded: list[bytes] = []
+        for body in bodies:
+            try:
+                decoded.append(base64.b64decode(body))
+            except (TypeError, ValueError):
+                continue
+        return tuple(decoded)
+
+    def take_list_commit(self, hold_id: str, path: str, proof: str) -> bytes | None:
+        """Return the accepted body to its release request once."""
+        with self._lock:
+            commit = self._list_commits.get(hold_id)
+            if commit is None or path != commit.path or not secrets.compare_digest(proof.encode(), commit.proof.encode()):
+                return None
+            del self._list_commits[hold_id]
+            return commit.body
+
+    @contextmanager
+    def replay_handler(self, proof: str) -> Generator[bool]:
+        """Keep a claimed replay active until its handler exits."""
+        hold_id, _, secret = proof.partition(".")
+        with self._lock:
+            expected = self._replay_proofs.get(hold_id)
+            accepted = expected is not None and secrets.compare_digest(secret.encode(), expected.encode())
+            if accepted:
+                del self._replay_proofs[hold_id]
+                self._replay_handlers.add(hold_id)
+        try:
+            yield accepted
+        finally:
+            if accepted:
+                with self._lock:
+                    self._replay_handlers.remove(hold_id)
+                    if hold_id not in self._releasing:
+                        del self._active[hold_id]
+
+    def _schedule(self, hold_id: str, saved: PendingFile) -> None:
+        timer = threading.Timer(max(0.0, saved["due"] - time.time()), self._release, (hold_id,))
         timer.daemon = True
         self._timers[hold_id] = timer
+        self._active[hold_id] = saved
         timer.start()
 
     def undo(self, hold_id: str) -> UndoResult:
@@ -274,9 +345,10 @@ class Holds:
                 undone: UndoneFile = {"state": "undone", "undone_at": time.time()}
                 self._write(hold_id, undone)
                 del self._timers[hold_id]
+                del self._active[hold_id]
                 timer.cancel()
                 return UndoResult.UNDONE
-            if hold_id in self._releasing or hold_id in self._failed:
+            if hold_id in self._releasing or hold_id in self._replay_handlers or hold_id in self._failed:
                 return UndoResult.ALREADY_SENT
             saved = self._existing(hold_id)
         if saved is BadFile.UNREADABLE or saved["state"] == "closing":
@@ -288,7 +360,7 @@ class Holds:
         with self._lock:
             timer = self._timers.get(hold_id)
             if timer is None:
-                if not expect_post or hold_id in self._releasing or hold_id in self._failed:
+                if not expect_post or hold_id in self._active or hold_id in self._failed:
                     return False
                 saved = self._existing(hold_id)
                 if saved is BadFile.UNREADABLE:
@@ -305,8 +377,13 @@ class Holds:
         A timer that fires after the stop leaves its file pending, and the next server sends it.
         """
         with self._lock:
-            self._stopping = not self._releasing and not self._answering
+            self._stopping = not self._releasing and not self._replay_handlers and not self._answering
             return self._stopping
+
+    def stop_when_idle(self, timeout: float) -> bool:
+        """Wait until no replay runs and no hold request is answered, then stop all holds."""
+        with self._lock:
+            return self._lock.wait_for(self.stop_if_idle, timeout)
 
     def _release(self, hold_id: str) -> None:
         with self._lock:
@@ -317,7 +394,10 @@ class Holds:
             self._send(hold_id)
         finally:
             with self._lock:
-                self._releasing.discard(hold_id)
+                self._releasing.remove(hold_id)
+                _ = self._replay_proofs.pop(hold_id, None)
+                if hold_id not in self._replay_handlers:
+                    del self._active[hold_id]
                 self._lock.notify_all()
 
     def _send(self, hold_id: str) -> None:
@@ -336,7 +416,15 @@ class Holds:
                 guarded = True
                 outcome = HoldReplayUnconfirmed()
                 try:
-                    outcome = self._replay(path, headers, body)
+                    if saved.get("accepted_list") is True:
+                        outcome = self._commit_list(hold_id, path, headers, body)
+                    else:
+                        if path in self._tracked_paths:
+                            proof = secrets.token_hex(32)
+                            with self._lock:
+                                self._replay_proofs[hold_id] = proof
+                            headers = {**headers, REPLAY_PROOF_HEADER: f"{hold_id}.{proof}"}
+                        outcome = self._replay(path, headers, body)
                 except TimeoutError:
                     # The handler can still finish after the replay stops waiting.
                     pass
@@ -344,6 +432,16 @@ class Holds:
                     outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
         finally:
             self._record_replay(hold_id, outcome, guarded=guarded)
+
+    def _commit_list(self, hold_id: str, path: str, headers: Mapping[str, str], body: bytes) -> HoldReplayOutcome:
+        proof = secrets.token_hex(32)
+        with self._lock:
+            self._list_commits[hold_id] = ListCommit(path, body, proof)
+        try:
+            return self._replay(path, {**headers, LIST_COMMIT_HEADER: proof}, hold_id.encode("ascii"))
+        finally:
+            with self._lock:
+                _ = self._list_commits.pop(hold_id, None)
 
     def _record_replay(self, hold_id: str, outcome: HoldReplayOutcome, *, guarded: bool) -> None:
         response = self._record_outcome(hold_id, outcome)
@@ -406,13 +504,13 @@ class Holds:
         with self._lock:
             for path in sorted(self._folder.glob("*.json")):
                 hold_id = path.stem
-                if not valid_hold_id(hold_id) or hold_id in self._failed or hold_id in self._releasing:
+                if not valid_hold_id(hold_id) or hold_id in self._failed or hold_id in self._active:
                     continue
                 saved = self._existing(hold_id)
                 if saved is BadFile.UNREADABLE:
                     continue
                 if saved["state"] == "pending":
-                    self._schedule(hold_id, saved["due"])
+                    self._schedule(hold_id, saved)
                 elif (saved["state"] == "released" and saved["status"] == guard["status"]
                       and saved["content_type"] == guard["content_type"] and saved["body"] == guard["body"]):
                     interrupted.append(hold_id)
@@ -430,7 +528,7 @@ class Holds:
         if not self._folder.is_dir():
             return
         with self._lock:
-            busy = self._timers.keys() | self._releasing
+            busy = set(self._active)
         # A released or undone file does not change again, so the reads need no lock.
         for path in self._folder.iterdir():
             if path.stem in busy:

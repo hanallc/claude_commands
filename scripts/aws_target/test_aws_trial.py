@@ -24,7 +24,8 @@ import sys
 import tempfile
 import threading
 import time
-from typing import cast, final, override
+from types import SimpleNamespace
+from typing import Literal, cast, final, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -33,12 +34,12 @@ from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, ga
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
-from scripts.build_queue import cloud_progress
+from scripts.build_queue import admission_records, cloud_progress
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
-from scripts.lib import origin_deletion
+from scripts.lib import conf, file_lock, origin_deletion, process_stop
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import gate, staff
 from scripts.production.staff_test_support import fixture_member
 from scripts.lib.process_group import fixture_process_lifeline
@@ -48,14 +49,22 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
+def started_paired_service(command: Sequence[str], invocation: str) -> dict[str, str]:
+    prefix = f'--setenv={process_stop.GATE_CONTROLLER_ENV}='
+    record, = (argument.removeprefix(prefix) for argument in command if argument.startswith(prefix))
+    environment = {process_stop.GATE_CONTROLLER_ENV: record, 'INVOCATION_ID': invocation}
+    with mock.patch.dict(os.environ, environment):
+        assert process_stop.start_gate_controller()
+    return environment
+
+
 def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
     override_fixture_settings(root / 'cloud_gate.conf',
         'packages=git python3 cargo rustc rustup cargo-nextest uv curl openssh rsync gnupg ripgrep jq '
         + 'gcc pkg-config tmux taplo zsh bash gh sqlite chromium nodejs util-linux bubblewrap\n')
-    _ = (root / 'test_times.conf').write_text(
-        f'# range: 0..\nslow_test_s={slow_test_s}\n'
-        + '# whole: 1..\ngate_failure_log_kib=64\n'
-        + '# whole: 1..\ntop_runs=5\n')
+    _ = write_config_fixture(root / 'test_times.conf',
+        f'slow_test_s={slow_test_s}\ngate_failure_log_kib=64\nslowest.claude_commands.runs=5\n'
+        + 'module_cost.max_output_replay_bytes=1048576\n')
 
 
 def boot_session(script: str) -> str:
@@ -71,13 +80,13 @@ class GuestTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
         install_aws_fixture_settings(root)
         write_guest_config(root)
-        _ = (root / 'gate.conf').write_text('# range: 1..\ngate_time_limit_factor=1.5\n')
+        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\n')
         _ = (root / 'buildlog.conf').write_text(
             '# range: 0..\nindex_unused_days=2\n'
             + '# range: 0..\nindex_touch_minutes=60\n'
             + '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
-            f'roots.system={root}\nroots.gate={root}\nroots.build={root / "build"}\n'
+            f'roots.system={root}\nroots.build={root / "build"}\nroots.gate={root / "gate"}\n'
             + '# whole: 1..\nnames.suffix_length=8\n'
             + 'names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_\n'
             + 'patterns.legacy-unique={purpose}{suffix}\n'
@@ -85,6 +94,9 @@ class GuestTests(unittest.TestCase):
             + '# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n'
             + '# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(root))))
+
+    def test_guest_config_limits_module_ranking_to_five_runs(self) -> None:
+        self.assertEqual(conf.read("test_times").whole("slowest.claude_commands.runs"), 5)
 
     def test_user_data_fits_ec2_limit_with_module_times_and_400_character_signed_links(self) -> None:
         prefix = 'https://fixture.invalid/object?X-Amz-Signature='
@@ -287,11 +299,16 @@ class GuestTests(unittest.TestCase):
                         job.process.returncode is None and not job.killed_for):
                     self.assertEqual(ready.recv(5), b'ready')
                     job.started = time.monotonic() - module_limit_s
+            gate_root = Path(os.environ['CONF_DIR']) / 'gate'
+            gate_root.mkdir(exist_ok=True)
             original_run = gate.run_suites
             def run_suites(repo: Path, *, full: bool, machine: gate.WholeMachine,
-                           module_time_limit_s: float) -> gate.GateRun:
+                           suite_location: gate.GateSuiteLocation, module_time_limit_s: float) -> gate.GateRun:
                 self.assertEqual(machine.module_seconds, timings)
-                run = original_run(repo, full=full, machine=machine, module_time_limit_s=module_time_limit_s)
+                # The box suites go under the configured gate root, not the box disk.
+                self.assertEqual(suite_location, gate.GateBoxParent(gate_root))
+                run = original_run(repo, full=full, machine=machine, suite_location=suite_location,
+                                   module_time_limit_s=module_time_limit_s)
                 _ = (root / 'stat').write_text('cpu 500 0 100 20000 5000 0 0 400 20000 20000\n')
                 return run
             with (mock.patch.dict(os.environ, {'GATE_BASEDPYRIGHT': str(types), 'GATE_PYTHON': sys.executable,
@@ -319,9 +336,9 @@ class GuestTests(unittest.TestCase):
                     exec(compile(code, '<guest>', 'exec'), {})
                 finally:
                     os.chdir(previous)
-            discover.assert_called_once_with(repo)
             payload = ledger.mapping(cast(object, json.loads(uploads[links['result']])))
             self.assertEqual(payload['verdict'], 'fail', payload.get('error'))
+            discover.assert_called_once_with(repo)
             self.assertNotIn('governor_gib', payload)
             self.assertEqual(ledger.mapping(payload['tools'])['python_sqlite'], sqlite3.sqlite_version)
             self.assertEqual(payload['module_time_limit_s'], module_limit_s)
@@ -416,7 +433,8 @@ class PairedTrialTests(CostFixture):
         (self.repo / 'scripts/production').mkdir(exist_ok=True)
         _ = (self.repo / 'scripts/production/gate.py').write_text(
             "def test_module_environment(root, environment):\n"
-            + "    return {**environment, 'TMPDIR': str(root), 'TEST_TIMES_OUT': str(root / 'test-times.json')}\n"
+            + "    return {**environment, 'TMPDIR': str(root), 'MERGE_GATE_MODULE_DIR': str(root), "
+            + "'TEST_TIMES_OUT': str(root / 'test-times.json')}\n"
             + "def process_memory_mib(roots):\n"
             + "    return {pid: 0.0 for pid in roots}\n")
         (self.repo / 'config').mkdir(exist_ok=True)
@@ -490,6 +508,57 @@ class Sample(unittest.TestCase):
         self.assertGreater(costs[0], Decimal(0))
         self.assertEqual(trial.trial_cost(book, {'race'}, self.settings, now), (costs[0], True))
 
+    def test_trial_sweep_recovers_an_abandoned_controller_without_a_booking(self) -> None:
+        root = self.state / 'paired-trials'
+        current, live, abandoned, rebooted = (root / (digit * 32) for digit in 'abcd')
+        invocation = 'e' * 32
+        controllers: dict[Path, process_stop.GateController] = {}
+        with mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: ''}):
+            for folder in (current, live, abandoned, rebooted):
+                folder.mkdir(parents=True)
+                controller = process_stop.GateController.register(trial.paired_unit(folder), 10, folder)
+                _ = controller.record.with_suffix('.started').write_text(invocation + '\n')
+                controllers[folder] = controller
+
+        gone = 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n'
+        active = f'LoadState=loaded\nActiveState=active\nInvocationID={invocation}\n'
+        operations: list[tuple[str, str]] = []
+
+        def systemctl(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            unit = arguments[-1]
+            operation = arguments[2]
+            operations.append((unit, operation))
+            if operation == 'stop':
+                self.assertEqual(list(arguments), ['systemctl', '--user', 'stop', trial.paired_unit(abandoned)])
+                controller = controllers[abandoned]
+                with mock.patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(controller.record),
+                                                  'INVOCATION_ID': invocation}):
+                    process_stop.record_gate_controller_cleanup()
+                return subprocess.CompletedProcess(list(arguments), 0, '', '')
+            stopped = (unit, 'stop') in operations
+            return subprocess.CompletedProcess(list(arguments), 0,
+                active if unit == trial.paired_unit(abandoned) and not stopped else gone, '')
+
+        book = ledger.CostLedger(self.state)
+        with book.transaction():
+            pass
+        aws = mock.Mock(side_effect=AssertionError('The sweep must use only local evidence'))
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=aws), book,
+            self.settings, current / 'reservation')
+        with (file_lock.exclusive(process_stop.gate_controller_lock(live), wait=False) as lock,
+              mock.patch.object(subprocess, 'run', side_effect=systemctl), redirect_stderr(StringIO()) as errors):
+            self.assertIs(lock, file_lock.LockResult.ACQUIRED)
+            trial.sweep_trial_resources(current, worker)
+        unit = trial.paired_unit(abandoned)
+        self.assertEqual(operations, [(unit, 'show'), (unit, 'stop'), (unit, 'show'),
+                                      (trial.paired_unit(rebooted), 'show')])
+        self.assertEqual(list(process_stop.GateController.pending_in(current)), [controllers[current]])
+        self.assertEqual(list(process_stop.GateController.pending_in(live)), [controllers[live]])
+        self.assertFalse(controllers[abandoned].record.exists())
+        self.assertEqual(list(process_stop.GateController.pending_in(rebooted)), [])
+        self.assertIn('AWS cleanup is not confirmed', errors.getvalue())
+        aws.assert_not_called()
+
     def request(self, modules: tuple[str, ...] = ('fixture/test_sample.py',), rounds: int = 3) -> trial.PairedTrialRequest:
         return trial.trial_request(self.repo, self.base, self.changed, modules, rounds)
 
@@ -525,8 +594,7 @@ class Sample(unittest.TestCase):
         self.assertEqual(request.base.commit, self.base)
         self.assertEqual(request.changed.commit, self.changed)
 
-        def service(_command: Sequence[str], _unit: str) -> int:
-            folder = next((self.state / 'paired-trials').iterdir())
+        def service(_command: Sequence[str], folder: Path, _timeout: float) -> int:
             expires = 1700000000 + cloud_gate.settings().whole('lifetime_minutes') * 60
             request_path = next(folder.glob('*/request.json'))
             saved = cloud_gate.read(request_path)
@@ -555,7 +623,7 @@ class Sample(unittest.TestCase):
         names: list[set[str]] = []
         statuses = iter((0, 7))
 
-        def service(_command: Sequence[str], _unit: str) -> int:
+        def service(*_submission: object) -> int:
             remote = self.remote_branches()
             names.append(set(remote) - set(branches))
             self.assertEqual(len(names[-1]), 2)
@@ -593,7 +661,7 @@ class Sample(unittest.TestCase):
             check_handlers(arguments[0])
             return git(repo, *arguments)
 
-        def service(_command: Sequence[str], _unit: str) -> int:
+        def service(*_submission: object) -> int:
             check_handlers('service')
             return 0
 
@@ -604,6 +672,13 @@ class Sample(unittest.TestCase):
         check_handlers('finished')
         self.assertIn('push', observations)
         self.assertIn('service', observations)
+
+    def protect_trial_branch(self, name: str, branch: str) -> None:
+        checkout = self.root / name
+        _ = trial.checked_git(self.repo, 'worktree', 'add', '-b', branch, str(checkout), self.base)
+        doc = checkout / 'production.md'
+        _ = doc.write_text(f'# {name}\n')
+        _ = fixture_member('showrunner', name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
 
     def test_start_sweep_deletes_only_expired_trial_branches(self) -> None:
         now = 1700000000
@@ -624,13 +699,11 @@ class Sample(unittest.TestCase):
             _ = trial.checked_git(self.repo, 'push', str(self.origin), self.base + ':refs/heads/' + name)
         kept = next(name for name in expired if name.endswith('-base'))
         expired.remove(kept)
-        doc = self.root / 'protected-sweep.md'
-        _ = doc.write_text(f'- **Merge branch:** {kept}\n')
-        _ = fixture_member('showrunner', name='sweep-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
+        self.protect_trial_branch('sweep-protection', kept)
         before = self.remote_branches()
         expected = {ref: commit for ref, commit in before.items() if ref.removeprefix('refs/heads/') not in expired}
 
-        def service(_command: Sequence[str], _unit: str) -> int:
+        def service(*_submission: object) -> int:
             remote = self.remote_branches()
             self.assertEqual({ref: commit for ref, commit in remote.items() if ref in before}, expected)
             self.assertEqual(len(set(remote) - set(before)), 2)
@@ -652,15 +725,14 @@ class Sample(unittest.TestCase):
         lifetime = 5
         override_fixture_settings(config, f'lifetime_minutes={lifetime}\n')
 
-        def first_service(_command: Sequence[str], _unit: str) -> int:
+        def first_service(_command: Sequence[str], folder: Path, _timeout: float) -> int:
             live = self.remote_branches()
             self.assertEqual(len(set(live) - set(before)), 2)
-            folder = next((self.state / 'paired-trials').iterdir())
             request = cloud_gate.read(next(folder.glob('*/request.json')))
             self.assertEqual(request['expires'], now + lifetime * 60)
             override_fixture_settings(config, 'lifetime_minutes=1\n')
 
-            def second_service(_command: Sequence[str], _unit: str) -> int:
+            def second_service(*_submission: object) -> int:
                 remote = self.remote_branches()
                 self.assertEqual({ref: commit for ref, commit in remote.items() if ref in live}, live)
                 self.assertEqual(len(set(remote) - set(live)), 2)
@@ -716,22 +788,87 @@ class Sample(unittest.TestCase):
     def test_interrupted_service_deletes_both_trial_branches(self) -> None:
         service = trial.paired_service
         branches = self.remote_branches()
-        for number in (signal.SIGINT,):
-            with self.subTest(signal=number):
-                def stop_terminal(_command: Sequence[str]) -> None:
-                    signal.raise_signal(number)
+        invocation = 'a' * 32
+        for confirmed in (True, False):
+            with self.subTest(confirmed=confirmed):
+                output = StringIO()
+                errors = StringIO()
+                units: list[str] = []
+                expected_costs: list[float] = []
 
-                def interrupted(command: Sequence[str], unit: str) -> int:
+                def interrupted(command: Sequence[str], folder: Path, stop_timeout: float) -> int:
                     self.assertEqual(len(set(self.remote_branches()) - set(branches)), 2)
-                    with (mock.patch.object(subprocess, 'call', side_effect=stop_terminal),
-                          mock.patch.object(subprocess, 'run') as stop):
-                        result = service(command, unit)
-                        stop.assert_called_once_with(['systemctl', '--user', 'stop', unit], check=False)
-                        return result
+                    unit = trial.paired_unit(folder)
+                    units.append(unit)
+                    environment: dict[str, str] = {}
 
-                with mock.patch.object(trial, 'paired_service', side_effect=interrupted):
+                    def stop_terminal(arguments: Sequence[str], **_options: object) -> int:
+                        environment.update(started_paired_service(arguments, invocation))
+                        if confirmed:
+                            signal.raise_signal(signal.SIGINT)
+                        now = int(time.time())
+                        path, = folder.glob('*/request.json')
+                        name = path.parent.name
+                        book = ledger.CostLedger(self.state)
+                        with book.transaction() as saved:
+                            saved.gate_reservations.append(ledger.GateReservation(
+                                name, now - 60, now + 1200, Decimal('.8'), Decimal('.02'),
+                                ledger.GateTerminated(now, 'i-fixture')))
+                        cloud_gate.save(folder / 'query-cost.json', {'usd': '.15'})
+                        cost, settled = trial.trial_cost(book, {name}, self.settings, now)
+                        self.assertTrue(settled)
+                        expected_costs.append(float(cost + Decimal('.15')))
+                        return -signal.SIGINT
+
+                    active = subprocess.CompletedProcess([], 0,
+                        f'LoadState=loaded\nActiveState=active\nInvocationID={invocation}\n', '')
+                    gone = subprocess.CompletedProcess([], 1,
+                        'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n', '')
+                    states = iter((active, gone))
+
+                    def handle_systemctl(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                        if arguments[2] != 'stop':
+                            return next(states)
+                        if confirmed:
+                            with mock.patch.dict(os.environ, environment):
+                                process_stop.record_gate_controller_cleanup()
+                        return subprocess.CompletedProcess(list(arguments), 0, '', '')
+
+                    with (mock.patch.object(subprocess, 'call', side_effect=stop_terminal),
+                          mock.patch.object(subprocess, 'run', side_effect=handle_systemctl) as systemctl):
+                        try:
+                            return service(command, folder, stop_timeout)
+                        finally:
+                            self.assertEqual(systemctl.call_count, 3)
+                            self.assertEqual(systemctl.call_args_list[1], mock.call(['systemctl', '--user', 'stop', unit],
+                                env=mock.ANY, check=False, capture_output=True, text=True, timeout=mock.ANY))
+
+                with (mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: ''}),
+                      mock.patch.object(trial, 'paired_service', side_effect=interrupted),
+                      redirect_stdout(output), redirect_stderr(errors)):
                     self.assertEqual(self.invoke_trial(), 1)
                 self.assertEqual(self.remote_branches(), branches)
+                if not confirmed:
+                    unit, = units
+                    self.assertIn(f'{unit}: AWS cleanup is not confirmed', errors.getvalue())
+                    self.assertEqual(json.loads(output.getvalue()), {
+                        'total_cost_usd': expected_costs[0], 'cost_basis': 'estimate', 'cleanup_complete': False})
+
+    def test_registration_write_failure_reports_complete_cleanup(self) -> None:
+        with ledger.CostLedger(self.state).transaction():
+            pass
+        detail = 'fixture registration write failed'
+        write = mock.Mock(side_effect=OSError(detail))
+        with (mock.patch.object(process_stop, 'atomic_file', SimpleNamespace(write_text_atomic=write)),
+              mock.patch.object(subprocess, 'call', side_effect=AssertionError('The service must not start')) as start,
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+            self.assertEqual(self.invoke_trial(), 1)
+
+        write.assert_called_once()
+        start.assert_not_called()
+        self.assertIn(detail, errors.getvalue())
+        self.assertEqual(json.loads(output.getvalue()), {
+            'total_cost_usd': 0, 'cost_basis': 'estimate', 'cleanup_complete': True})
 
     def test_setup_failure_deletes_only_branches_already_pushed(self) -> None:
         git = trial.checked_git
@@ -751,7 +888,7 @@ class Sample(unittest.TestCase):
 
                 output = StringIO()
                 with (mock.patch.object(trial, 'checked_git', side_effect=fail_push),
-                      mock.patch.object(cloud_gate, 'service_command', side_effect=ValueError('fixture setup failure')),
+                      mock.patch.object(cloud_gate, 'controller_service_command', side_effect=ValueError('fixture setup failure')),
                       mock.patch.object(trial, 'paired_service') as service,
                       redirect_stdout(output), redirect_stderr(StringIO())):
                     self.assertEqual(self.invoke_trial(), 1)
@@ -909,13 +1046,11 @@ else:
                 branches = self.remote_branches()
                 retained: list[str] = []
 
-                def service(_command: Sequence[str], _unit: str) -> int:
+                def service(*_submission: object) -> int:
                     branch, = (ref for ref in self.remote_branches().keys() - branches.keys() if ref.endswith('-base'))
                     retained.append(branch)
                     if protected:
-                        doc = self.root / 'protected-trial.md'
-                        _ = doc.write_text(f"- **Merge branch:** {branch.removeprefix('refs/heads/')}\n")
-                        _ = fixture_member('showrunner', name='trial-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
+                        self.protect_trial_branch('trial-protection', branch.removeprefix('refs/heads/'))
                     return status
 
                 def refuse_delete(repo: Path, destination: str, ref: str, expected: str, *, timeout: float = 30
@@ -1091,8 +1226,9 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         _ = systemctl.write_text('''#!/bin/sh
 set -eu
 test "$1 $2" = '--user show'
-test "$3" = "$TRIAL_UNIT"
-test "$4" = '--property=LoadState,ActiveState,ControlGroup,Job'
+test "$3" = '--all'
+test "$4" = '--property=LoadState,ActiveState,ControlGroup,Job,InvocationID,Description'
+test "$5" = "$TRIAL_UNIT"
 printf '%s\\n' "$TRIAL_SERVICE_STATE"
 ''')
         systemctl.chmod(0o700)
@@ -1106,7 +1242,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
                     'TRIAL_SERVICE_STATE': ('LoadState=loaded\nActiveState=active\nControlGroup=/trial\nJob='
                                             if hold == 'service' else 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob='),
             }):
-                def refuse(command: Sequence[str]) -> int:
+                def refuse(command: Sequence[str], **_options: object) -> int:
                     folder = Path(command[command.index('--paired-worker') + 1])
                     self.assertTrue((folder / gate_source.SOURCE_ARCHIVE).is_file())
                     os.environ['TRIAL_UNIT'] = 'cloud-paired-trial-' + folder.name
@@ -1150,7 +1286,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
 
         def show(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(list(arguments[:3]), ['systemctl', '--user', 'show'])
-            unit = arguments[3]
+            unit = arguments[-1]
             calls.append(unit)
             if not bus_available:
                 return subprocess.CompletedProcess(arguments, 1, '', 'Failed to connect to bus')
@@ -1215,6 +1351,125 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
                     '--modules', *[f'fixture/test_{number}.py' for number in range(10)]], self.state)
         self.assertEqual(status, 1)
         self.assertEqual(json.loads(output.getvalue()), {'total_cost_usd': 0, 'cost_basis': 'estimate', 'cleanup_complete': True})
+
+    def test_paired_caller_gone_before_reserve_aborts_without_a_booking(self) -> None:
+        self.check_paired_caller('before_reserve')
+
+    def test_paired_caller_gone_after_reserve_closes_the_booking_without_launch(self) -> None:
+        self.check_paired_caller('after_reserve')
+
+    def test_paired_caller_gone_after_first_launch_aborts_the_second_module(self) -> None:
+        self.check_paired_caller('after_first_launch')
+
+    def test_paired_caller_gone_with_closed_stderr_lets_the_launched_module_finish(self) -> None:
+        self.check_paired_caller('after_first_launch', closed_stderr=True)
+
+    def test_paired_live_caller_reserves_and_launches(self) -> None:
+        self.check_paired_caller('stays_live')
+
+    def check_paired_caller(self, caller_exit: Literal['before_reserve', 'after_reserve', 'after_first_launch',
+                                                     'stays_live'], *, closed_stderr: bool = False) -> None:
+        cohort = self.root / 'trials' / 'trial'
+        attempts = ('first', 'second') if caller_exit == 'after_first_launch' else ('first',)
+        second_decided = multiprocessing.get_context('fork').Event()
+        paired_request = self.request()
+        for attempt in attempts:
+            folder = cohort / attempt
+            folder.mkdir(parents=True)
+            request = trial.module_request(paired_request, 'fixture/test_sample.py', attempt, int(time.time()) + 1200)
+            cloud_gate.save(folder / 'request.json', {**request, 'rounds': 1})
+        archive = cohort / gate_source.SOURCE_ARCHIVE
+        archive.touch()
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(int(time.time()),
+            (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+
+        def module(folder: Path, _directory: Path, _settings: Path, connection: trial.LaunchBarrier,
+                   *, group: CloudGroup) -> None:
+            self.assertEqual(group.size, len(attempts))
+            try:
+                connection.send('ready')
+                decision = connection.recv()
+                _ = (folder / 'decision').write_text(str(decision))
+                if folder.name == 'second':
+                    second_decided.set()
+                if decision == 'launch':
+                    if caller_exit == 'after_first_launch' and folder.name == 'first':
+                        self.assertTrue(second_decided.wait(TEST_HANG_GUARD_SECS))
+                    request = cloud_gate.read(folder / 'request.json')
+                    instance = 'i-' + folder.name
+                    runs = [dict(module=request['module'], variant=variant, round=1, cpu_s=1.0, peak_mib=2.0,
+                        wall_s=1.0, status=0, tests=1, failures=0, errors=0, instance_type='m7a.8xlarge', box=instance)
+                        for variant in ('base', 'changed')]
+                    cloud_gate.save(folder / 'launch.json', {'instance': instance})
+                    cloud_gate.save(folder / cloud_gate.RESULT_FILE, {**request, 'runs': runs, 'verdict': 'pass'})
+                    book.resolve_gate(folder.name, ledger.GateTerminated(int(time.time()), instance))
+            finally:
+                connection.close()
+
+        output = StringIO()
+        errors = StringIO()
+        write_error = errors.write
+        reserve = trial.reserve_trial
+        send = Connection.send
+        with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE) as caller:
+            def stop_caller() -> None:
+                caller.kill()
+                _ = caller.wait(timeout=TEST_HANG_GUARD_SECS)
+
+            def send_then_stop_caller(connection: Connection, message: object) -> None:
+                send(connection, message)
+                if caller_exit == 'after_first_launch' and message == 'launch' and caller.returncode is None:
+                    stop_caller()
+
+            def write_stderr(message: str) -> int:
+                if closed_stderr and caller.returncode is not None:
+                    raise BrokenPipeError('The caller closed stderr')
+                return write_error(message)
+
+            def reserve_then_check_caller(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]],
+                                          record_query: Callable[[Decimal], None], *,
+                                          check_workers: Callable[[], None]) -> None:
+                reserve(worker, requests, record_query, check_workers=check_workers)
+                if caller_exit == 'after_reserve':
+                    stop_caller()
+
+            start = admission_records.process_start_time(caller.pid)
+            assert start is not None
+            if caller_exit == 'before_reserve':
+                stop_caller()
+            with (mock.patch.object(Connection, 'send', new=send_then_stop_caller),
+                  mock.patch.object(trial, 'paired_module', new=module),
+                  mock.patch.object(trial, 'reserve_trial', side_effect=reserve_then_check_caller) as reservation,
+                  mock.patch.object(process_stop, 'start_gate_controller', return_value=True),
+                  mock.patch.object(cloud_gate.GateWorker, 'reconcile'),
+                  mock.patch.object(cloud_gate.GateWorker, 'charges'),
+                  mock.patch.object(AwsCli, 'call', side_effect=AssertionError('AWS call')),
+                  mock.patch.object(errors, 'write', side_effect=write_stderr),
+                  redirect_stdout(output), redirect_stderr(errors)):
+                status = trial.main(['--paired-worker', str(cohort), '--caller-pid', str(caller.pid),
+                                     '--caller-start-time', start], self.settings, self.state)
+        states = [type(row.state).__name__ for row in book.read_snapshot().gate_reservations]
+        self.assertFalse(archive.exists())
+        summary = ledger.mapping(cast(object, json.loads(output.getvalue().splitlines()[-1])))
+        self.assertIs(summary['cleanup_complete'], True)
+        decisions = [(cohort / name / 'decision').read_text() for name in attempts]
+        if caller_exit == 'stays_live':
+            self.assertEqual((status, states, decisions), (0, ['GateTerminated'], ['launch']))
+            self.assertNotIn('The trial caller is no longer live', errors.getvalue())
+        elif caller_exit == 'after_first_launch':
+            self.assertEqual((status, states, decisions), (1, ['GateTerminated', 'GateAbsent'], ['launch', 'abort']))
+            self.assertTrue((cohort / 'first' / cloud_gate.RESULT_FILE).is_file())
+            self.assertFalse((cohort / 'second' / 'launch.json').exists())
+        else:
+            expected_states = [] if caller_exit == 'before_reserve' else ['GateAbsent']
+            self.assertEqual((status, states, decisions), (1, expected_states, ['abort']))
+        if caller_exit != 'stays_live' and not closed_stderr:
+            self.assertIn('paired trial: The trial caller is no longer live', errors.getvalue().splitlines())
+        if caller_exit == 'before_reserve':
+            reservation.assert_not_called()
+        else:
+            reservation.assert_called_once()
 
     def test_paired_worker_exit_during_cost_check_aborts_the_survivor(self) -> None:
         book = ledger.CostLedger(self.state)
@@ -1363,25 +1618,87 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         self.assertEqual(cloud_gate.read(folder / 'outcome.json'), {'status': 'complete'})
         self.assertEqual(slot.status, 0)
 
+    def test_paired_service_supplies_the_user_runtime_directory(self) -> None:
+        folder = self.root / ('a' * 32)
+        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)],
+                                                        trial.paired_unit(folder), paired=True, stop_timeout=10)
+        gone = subprocess.CompletedProcess([], 1, 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n', '')
+        with (mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: ''}),
+              mock.patch.object(subprocess, 'call', return_value=7) as start,
+              mock.patch.object(subprocess, 'run', return_value=gone)):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            self.assertEqual(trial.paired_service(command, folder, 10), 7)
+        environment = cast(dict[str, str], start.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        start.assert_called_once_with([*command[:2], mock.ANY, mock.ANY, *command[2:]], env=mock.ANY)
+
     def test_terminal_exception_stops_the_owning_service(self) -> None:
-        with (mock.patch.object(subprocess, 'call', side_effect=OSError('fixture')),
-              mock.patch.object(subprocess, 'run') as stop,
+        folder = self.root / ('a' * 32)
+        unit = trial.paired_unit(folder)
+        timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())
+        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)],
+                                                        unit, paired=True, stop_timeout=timeout)
+        invocation = 'd' * 32
+        active = subprocess.CompletedProcess([], 0, f'LoadState=loaded\nActiveState=active\nInvocationID={invocation}\n', '')
+        stopped = subprocess.CompletedProcess([], 0, '', '')
+        gone = subprocess.CompletedProcess([], 1, 'LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n', '')
+
+        def fail(arguments: Sequence[str], **_options: object) -> int:
+            _ = started_paired_service(arguments, invocation)
+            raise OSError('fixture')
+
+        with (mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: ''}),
+              mock.patch.object(subprocess, 'call', side_effect=fail),
+              mock.patch.object(subprocess, 'run', side_effect=[active, stopped, gone]) as stop,
               mock.patch.object(signal, 'signal', side_effect=AssertionError('handler'))):
-            with self.assertRaises(OSError):
-                _ = trial.paired_service(['fixture'], 'fixture-unit')
-        stop.assert_called_once_with(['systemctl', '--user', 'stop', 'fixture-unit'], check=False)
+            with self.assertRaisesRegex(OSError, 'fixture') as failure:
+                _ = trial.paired_service(command, folder, timeout)
+        self.assertIsInstance(failure.exception.__cause__, process_stop.GateControllerCleanupUnconfirmed)
+        self.assertEqual(stop.call_count, 3)
+        self.assertEqual(stop.call_args_list[1], mock.call(['systemctl', '--user', 'stop', unit],
+            env=mock.ANY, check=False, capture_output=True, text=True, timeout=mock.ANY))
 
     def test_terminal_interrupt_stops_the_owning_service(self) -> None:
         from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+        folder = self.root / ('a' * 32)
+        unit = trial.paired_unit(folder)
+        timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())
+        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)],
+                                                        unit, paired=True, stop_timeout=timeout)
         for number in (signal.SIGINT,):
-            script = '''import signal, sys
+            script = '''import json, os, signal, subprocess, sys
+from pathlib import Path
 from unittest import mock
 from scripts.aws_target import aws_trial
-with mock.patch.object(aws_trial.subprocess, 'call', side_effect=lambda command: signal.raise_signal(int(sys.argv[1]))), mock.patch.object(aws_trial.subprocess, 'run') as stop:
-    assert aws_trial.paired_service(['fixture'], 'fixture-unit') == 1
-    stop.assert_called_once_with(['systemctl', '--user', 'stop', 'fixture-unit'], check=False)
+from scripts.lib import process_stop
+os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
+folder, command, timeout = Path(sys.argv[2]), json.loads(sys.argv[3]), float(sys.argv[4])
+unit = aws_trial.paired_unit(folder)
+invocation = 'a' * 32
+active = subprocess.CompletedProcess([], 0, f'LoadState=loaded\\nActiveState=active\\nInvocationID={invocation}\\n', '')
+stopped = subprocess.CompletedProcess([], 0, '', '')
+gone = subprocess.CompletedProcess([], 1, 'LoadState=not-found\\nActiveState=inactive\\nControlGroup=\\nJob=0\\n', '')
+environment = {'INVOCATION_ID': invocation}
+def interrupt(arguments, **options):
+    prefix = f'--setenv={process_stop.GATE_CONTROLLER_ENV}='
+    environment[process_stop.GATE_CONTROLLER_ENV], = (arg.removeprefix(prefix) for arg in arguments if arg.startswith(prefix))
+    with mock.patch.dict(os.environ, environment):
+        assert process_stop.start_gate_controller()
+    signal.raise_signal(int(sys.argv[1]))
+responses = iter((active, stopped, gone))
+def systemctl(arguments, **options):
+    if arguments[2] == 'stop':
+        with mock.patch.dict(os.environ, environment):
+            process_stop.record_gate_controller_cleanup()
+    return next(responses)
+with mock.patch.object(subprocess, 'call', side_effect=interrupt), mock.patch.object(subprocess, 'run', side_effect=systemctl) as stop:
+    assert aws_trial.paired_service(command, folder, timeout) == 1
+    assert stop.call_count == 3
+    assert stop.call_args_list[1] == mock.call(['systemctl', '--user', 'stop', unit],
+        env=mock.ANY, check=False, capture_output=True, text=True, timeout=mock.ANY)
 '''
-            reply = subprocess.run([sys.executable, '-c', script, str(number)], capture_output=True, text=True,
+            reply = subprocess.run([sys.executable, '-c', script, str(number), str(folder), json.dumps(command), str(timeout)],
+                                   capture_output=True, text=True,
                                    env=startup_environment(),
                                    timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(reply.returncode, 0, reply.stderr)
@@ -1420,6 +1737,8 @@ with mock.patch.object(aws_trial.subprocess, 'call', side_effect=lambda command:
         command = cast(list[str], service.call_args.args[0])
         self.assertIn('--property=KillMode=mixed', command)
         self.assertTrue(any(value.startswith('--setenv=AWS_SHARED_CREDENTIALS_FILE=') for value in command))
+        self.assertEqual(command[command.index('--caller-pid') + 1], str(os.getpid()))
+        self.assertEqual(command[command.index('--caller-start-time') + 1], admission_records.process_start_time(os.getpid()))
         paths = list((self.state / 'paired-trials').glob('*/*/request.json'))
         self.assertEqual(len(paths), 1)
         self.assertEqual(cloud_gate.read(paths[0])['rounds'], 3)

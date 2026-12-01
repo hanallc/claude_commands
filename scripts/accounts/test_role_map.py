@@ -10,19 +10,26 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from threading import Event
 from typing import Self, cast, override
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map
+from scripts.accounts import accounts, next_moves, refusal_watch, role_map, worker_names
 from scripts.accounts.nix_env_fake import fake_nix_loader, imports_with_nix_loader
 from scripts.agents.test_support import write_machine_config
-from scripts.whoami import agent_accounts
+from scripts.lib import atomic_file, conf
+from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.whoami import agent_accounts, usage_store
+from scripts.whoami.account_test_support import store_usage
 
 send_role_map_command = role_map.ssh_role_map
 
@@ -101,7 +108,7 @@ class RoleMapTests(unittest.TestCase):
                 role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Codex recovered",
                 RoleMapReadTime.now(timezone.utc).isoformat()))
             self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
-        server_config = self.server_home / ".claude/config/accounts.json"
+        server_config = worker_names.migrated_accounts_state(self.server_home).file
         self.assertNotIn("workers_claude", cast(dict[str, object], json.loads(server_config.read_text())))
 
     def test_stale_transition_metadata_reports_anomalies_and_keeps_the_account(self) -> None:
@@ -192,6 +199,39 @@ class RoleMapTests(unittest.TestCase):
         self.assertEqual(str(error.exception), "fixture cannot connect")
         transport.assert_called_once()
 
+    def test_request_channel_stays_open_until_ssh_is_killed_and_reaped(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
+        communicate = Mock(side_effect=subprocess.TimeoutExpired("fixture ssh", 3))
+        descriptors: list[int] = []
+        cleanup: list[str] = []
+
+        def kill() -> None:
+            cleanup.append("kill")
+
+        def reap() -> int:
+            with self.assertRaises(BlockingIOError):
+                _ = os.read(descriptors[0], 1)
+            cleanup.append("reap")
+            return -9
+
+        process = MagicMock(communicate=communicate, kill=kill, wait=reap)
+        cast(Mock, process.__enter__).return_value = process
+
+        def launch(command: tuple[str, ...], *, stdin: int, **_options: object) -> MagicMock:
+            self.assertEqual(command[:7], ("ssh", "-o", "BatchMode=yes", "-T", "-S", "none", "mac"))
+            descriptors.append(stdin)
+            os.set_blocking(stdin, False)
+            return process
+
+        with patch.object(subprocess, "Popen", side_effect=launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = send_role_map_command(("claude-stop-local", "{}"), machine="mac",
+                    lease=role_map.RequestChannelLease(3))
+        communicate.assert_called_once_with(None, timeout=3)
+        self.assertEqual(cleanup, ["kill", "reap"])
+        with self.assertRaises(OSError):
+            _ = os.fstat(descriptors[0])
+
     def test_role_history_append_is_one_whole_line_write(self) -> None:
         self.seed(self.home, groups={"units": "claude1"})
         with (patch.object(socket, "gethostname", return_value="natedev"),
@@ -248,9 +288,191 @@ class RoleMapTests(unittest.TestCase):
         group_file = home / ".local/state/accounts/groups.json"
         group_file.parent.mkdir(parents=True, exist_ok=True)
         _ = group_file.write_text(json.dumps(groups))
-        config = home / ".claude/config/accounts.json"
+        config = worker_names.migrated_accounts_state(home).file
         config.parent.mkdir(parents=True, exist_ok=True)
         _ = config.write_text(json.dumps({"workers": workers}))
+
+    def test_workers_read_and_write_the_locked_state_before_and_after_the_move(self) -> None:
+        legacy = worker_names.legacy_accounts_state(self.home)
+        migrated = worker_names.migrated_accounts_state(self.home)
+        legacy.file.parent.mkdir(parents=True)
+        evidence = {"home_cutovers": [{"label": "codex1", "at": "2026-10-16T12:00:00Z"}]}
+        _ = legacy.file.write_text(json.dumps({"workers": "codex1", **evidence}))
+        write = role_map._atomic_write  # pyright: ignore[reportPrivateUsage]
+
+        with patch.object(socket, "gethostname", return_value="natedev"):
+            for state, label in ((legacy, "codex3"), (migrated, "codex1")):
+                with self.subTest(state=type(state).__name__):
+                    if state == migrated:
+                        original = legacy.file.read_bytes()
+                        self.assertEqual(self.cli("migrate-accounts-state"), (0, f"{migrated.file}\n", ""))
+                        self.assertEqual(migrated.file.read_bytes(), original)
+                        self.assertEqual(role_map.read_role_map().workers, "codex3")
+                        self.assertFalse(legacy.file.exists())
+                        self.assertFalse(legacy.lock.exists())
+
+                    def write_under_lock(path: Path, contents: str) -> None:
+                        self.assertEqual(path, state.file)
+                        self.assertIs(probe_existing_exclusive(state.lock), LockAvailability.HELD)
+                        write(path, contents)
+
+                    change = role_map.RoleMapChange("workers", label, "fixture", RoleMapReadTime.now(timezone.utc).isoformat())
+                    with patch.object(role_map, "_atomic_write", side_effect=write_under_lock) as write_state:
+                        role_map.write_role_map(change)
+                    write_state.assert_called_once()
+                    self.assertEqual(role_map.read_role_map().workers, label)
+                    self.assertEqual(json.loads(state.file.read_text()), {"workers": label, **evidence})
+            self.assertEqual(self.cli("migrate-accounts-state"), (0, f"{migrated.file}\n", ""))
+        self.assertFalse(legacy.lock.exists())
+
+    def test_the_workers_route_writes_the_accounts_file_only_when_a_value_changes(self) -> None:
+        config = worker_names.migrated_accounts_state(self.home).file
+        config.parent.mkdir(parents=True)
+        original = b'{"workers": "codex1", "home_cutovers": [{"label": "codex1", "at": "2026-10-16T12:00:00Z"}]}'
+        _ = config.write_bytes(original)
+        stamp = RoleMapReadTime.now(timezone.utc).isoformat()
+        named = role_map.NamedWorkersClaudeAccount("claude3", RoleMapReadTime.now(timezone.utc) + timedelta(days=2))
+        write = role_map._atomic_write  # pyright: ignore[reportPrivateUsage]
+
+        with (patch.object(socket, "gethostname", return_value="natedev"),
+              patch.object(role_map, "_atomic_write", side_effect=write) as write_state):
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Codex refused work for quota", stamp))
+            write_state.assert_not_called()
+            self.assertEqual(config.read_bytes(), original)
+            for expected_writes in (1, 1):
+                role_map.write_role_map(role_map.WorkersClaudeRouteChange(named, "queued workers route", stamp))
+                self.assertEqual(write_state.call_count, expected_writes)
+            self.assertEqual(role_map.read_role_map().workers_claude, named)
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Claude switch did not move work", stamp))
+            self.assertEqual(write_state.call_count, 2)
+        self.assertNotIn("workers_claude", cast(dict[str, object], json.loads(config.read_text())))
+
+    def test_a_migration_retry_syncs_the_destination_after_a_rename(self) -> None:
+        legacy = worker_names.legacy_accounts_state(self.home)
+        migrated = worker_names.migrated_accounts_state(self.home)
+        legacy.file.parent.mkdir(parents=True)
+        original = b'{"workers":"codex1"}\n'
+        _ = legacy.file.write_bytes(original)
+
+        with patch.object(atomic_file, "sync_folder", side_effect=OSError("fixture sync failed")) as sync:
+            code, output, error = self.cli("migrate-accounts-state")
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("fixture sync failed", error)
+            sync.assert_called_once_with(migrated.file.parent)
+        self.assertFalse(legacy.file.exists())
+        self.assertEqual(migrated.file.read_bytes(), original)
+        self.assertTrue(legacy.lock.exists())
+
+        with patch.object(atomic_file, "sync_folder", wraps=atomic_file.sync_folder) as sync:
+            self.assertEqual(self.cli("migrate-accounts-state"), (0, f"{migrated.file}\n", ""))
+            sync.assert_any_call(migrated.file.parent)
+        self.assertEqual(migrated.file.read_bytes(), original)
+        self.assertFalse(legacy.lock.exists())
+
+    def test_a_waiting_writer_retries_with_the_new_lock_and_file(self) -> None:
+        legacy = worker_names.legacy_accounts_state(self.home)
+        migrated = worker_names.migrated_accounts_state(self.home)
+        legacy.file.parent.mkdir(parents=True)
+        _ = legacy.file.write_text('{"workers":"codex1"}')
+        legacy.lock.touch()
+        inode = legacy.lock.stat().st_ino
+        waiting = Event()
+        flock, rename = fcntl.flock, Path.rename
+        change = role_map.RoleMapChange("workers", "codex3", "fixture", RoleMapReadTime.now(timezone.utc).isoformat())
+        writes: list[Future[None]] = []
+
+        def report_contention(descriptor: int, operation: int) -> None:
+            if operation == fcntl.LOCK_EX and os.fstat(descriptor).st_ino == inode:
+                try:
+                    flock(descriptor, operation | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    waiting.set()
+                else:
+                    return
+            flock(descriptor, operation)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            def move_after_contention(path: Path, target: Path) -> Path:
+                writes.append(executor.submit(role_map.write_role_map, change))
+                self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                return rename(path, target)
+
+            with (patch.object(socket, "gethostname", return_value="natedev"),
+                  patch.object(fcntl, "flock", side_effect=report_contention),
+                  patch.object(Path, "rename", autospec=True, side_effect=move_after_contention)):
+                self.assertEqual(self.cli("migrate-accounts-state"), (0, f"{migrated.file}\n", ""))
+                write, = writes
+                write.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(json.loads(migrated.file.read_text()), {"workers": "codex3"})
+        self.assertTrue(migrated.lock.exists())
+        self.assertFalse(legacy.file.exists())
+        self.assertFalse(legacy.lock.exists())
+
+    def test_a_reader_retries_when_the_move_removes_its_selected_file(self) -> None:
+        legacy = worker_names.legacy_accounts_state(self.home)
+        migrated = worker_names.migrated_accounts_state(self.home)
+        legacy.file.parent.mkdir(parents=True)
+        _ = legacy.file.write_text('{"workers":"codex3"}')
+        read = Path.read_text
+
+        def read_after_move(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            if path == legacy.file:
+                self.assertEqual(worker_names.migrate_accounts_state(), migrated)
+                self.assertFalse(path.exists())
+            return read(path, encoding=encoding, errors=errors)
+
+        with (patch.object(socket, "gethostname", return_value="natedev"),
+              patch.object(Path, "read_text", autospec=True, side_effect=read_after_move)):
+            self.assertEqual(role_map.read_role_map().workers, "codex3")
+
+    def test_an_old_lock_open_after_the_move_does_not_keep_the_old_lock(self) -> None:
+        legacy = worker_names.legacy_accounts_state(self.home)
+        migrated = worker_names.migrated_accounts_state(self.home)
+        legacy.file.parent.mkdir(parents=True)
+        _ = legacy.file.write_text('{"workers":"codex1"}')
+        opened_after_move = False
+        open_file = os.open
+
+        def open_after_move(path: Path, flags: int, mode: int = 0o777) -> int:
+            nonlocal opened_after_move
+            if path == legacy.lock and not opened_after_move:
+                opened_after_move = True
+                self.assertEqual(worker_names.migrate_accounts_state(), migrated)
+                self.assertFalse(legacy.lock.exists())
+            return open_file(path, flags, mode)
+
+        with patch.object(os, "open", side_effect=open_after_move):
+            with worker_names.roles_lock() as locked:
+                self.assertEqual(locked, migrated)
+                self.assertIs(probe_existing_exclusive(migrated.lock), LockAvailability.HELD)
+        self.assertTrue(opened_after_move)
+        self.assertFalse(legacy.lock.exists())
+
+    def test_a_move_without_an_old_file_refreshes_cached_readers_and_routes_late_writers(self) -> None:
+        legacy = worker_names.legacy_accounts_state(self.home)
+        migrated = worker_names.migrated_accounts_state(self.home)
+        self.assertFalse(legacy.file.exists())
+
+        @role_map.role_map_command
+        def read_across_move() -> None:
+            self.assertEqual(role_map.read_role_map().workers, "")
+            self.assertEqual(self.cli("migrate-accounts-state"), (0, f"{migrated.file}\n", ""))
+            self.assertEqual(migrated.file.read_text(), "{}\n")
+            self.assertEqual(role_map.read_role_map().workers, "")
+
+        with (patch.object(socket, "gethostname", return_value="natedev"),
+              patch.object(worker_names, "read_accounts_document", wraps=worker_names.read_accounts_document) as read):
+            read_across_move()
+            self.assertEqual(read.call_count, 2)
+            role_map.write_role_map(role_map.RoleMapChange(
+                "workers", "codex3", "fixture", RoleMapReadTime.now(timezone.utc).isoformat()))
+            self.assertEqual(role_map.read_role_map().workers, "codex3")
+        self.assertEqual(json.loads(migrated.file.read_text()), {"workers": "codex3"})
+        self.assertTrue(migrated.lock.exists())
+        self.assertFalse(legacy.file.exists())
+        self.assertFalse(legacy.lock.exists())
 
     def files(self, home: Path) -> dict[str, bytes]:
         return {str(path.relative_to(home)): path.read_bytes()
@@ -321,6 +543,9 @@ class RoleMapTests(unittest.TestCase):
             pass
 
         self.seed(self.home, groups={"units": "claude1"})
+        config = conf.path("accounts")
+        _ = write_config_fixture(config, "rate.lookback_minutes=45\n")
+        account_config = conf.read(config)
         repair_at = RoleMapReadTime.now(timezone.utc)
         original_at = repair_at - timedelta(minutes=3)
         reset = (repair_at + timedelta(days=1)).isoformat()
@@ -349,13 +574,15 @@ class RoleMapTests(unittest.TestCase):
             label = accounts.claude_config_label(path)
             return agent_accounts.NumberedAccount(label, path, label + "@example.invalid")
 
-        reading = refusals.FreshReading(refusals.ReadingWindow(0,
-            refusals.KnownReset(repair_at + timedelta(days=1)), repair_at), refusals.NoWindow(), "")
+        weekly = usage_store.StoredWindow(left=0, at=repair_at.isoformat(), resets=reset)
+        for label in (first.to, second.to):
+            store_usage("Claude", f"{label}@example.invalid", usage_store.StoredUsage(weekly=weekly))
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(socket, "gethostname", return_value="natedev"),
               patch.object(role_map, "datetime", RoleMapReadTime),
+              patch.object(refusal_watch, "datetime", RoleMapReadTime),
               patch.object(accounts, "account_identity", side_effect=identity),
-              patch.object(refusals, "stored_reading_with_age", return_value=reading),
+              patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage read")),
               patch.object(refusal_watch, "_notify_blocked_head", return_value=False),
               patch.object(accounts, "prepared_account", side_effect=AssertionError("blocked target was prepared"))):
             with patch.object(Path, "mkdir", new=stop_after_selection):
@@ -367,10 +594,10 @@ class RoleMapTests(unittest.TestCase):
                 "source_account": "claude1",
             })
 
-            _ = refusal_watch.run_auto_moves(repair_at)
+            _ = refusal_watch.run_auto_moves(repair_at, account_config=account_config)
 
             self.assertEqual(next_moves.read_next_moves(), (second,))
-            lines = refusal_watch.run_auto_moves(repair_at + timedelta(seconds=1))
+            lines = refusal_watch.run_auto_moves(repair_at + timedelta(seconds=1), account_config=account_config)
             self.assertTrue(any("claude2" in line and "at or below" in line for line in lines), lines)
             self.assertEqual(next_moves.read_next_moves(), (second,))
         rows = [json.loads(line) for line in history.read_text().splitlines()]
@@ -546,7 +773,7 @@ class RoleMapTests(unittest.TestCase):
             role_map.write_role_map(change)
         self.assertEqual(ssh.call_count, 1)
         self.assertEqual(self.files(self.home), before)
-        config = self.server_home / ".claude/config/accounts.json"
+        config = worker_names.migrated_accounts_state(self.server_home).file
         self.assertEqual(json.loads(config.read_text()), {"workers": "codex3"})
         groups = self.server_home / ".local/state/accounts/groups.json"
         self.assertEqual(json.loads(groups.read_text()), {"units": "claude2", "showrunners": "claude1"})
@@ -590,7 +817,7 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual(self.cli("set-role", "workers", "codex3"), (0, "", ""))
         self.assertEqual(ssh.call_count, 1)
         self.assertEqual(self.files(self.home), before)
-        config = self.server_home / ".claude/config/accounts.json"
+        config = worker_names.migrated_accounts_state(self.server_home).file
         self.assertEqual(json.loads(config.read_text()), {"workers": "codex3"})
         entries = (self.server_home / ".local/state/accounts/roles.jsonl").read_text().splitlines()
         self.assertEqual(len(entries), 1)
@@ -801,7 +1028,7 @@ class RoleMapTests(unittest.TestCase):
 
     def test_unset_workers_role_refuses_instead_of_resolving_a_default_home(self) -> None:
         self.seed(self.server_home, groups={})
-        _ = (self.server_home / ".claude/config/accounts.json").write_text("{}")
+        _ = worker_names.migrated_accounts_state(self.server_home).file.write_text("{}")
         with (patch.object(role_map, "ssh_role_map", side_effect=self.remote),
               patch.object(agent_accounts, "codex_account_home",
                            side_effect=AssertionError("unset workers must not choose a home"))):

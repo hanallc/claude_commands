@@ -25,7 +25,6 @@ from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, NamedTuple, Protocol, cast
-from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.direct import progress_history  # noqa: E402
@@ -39,14 +38,13 @@ from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.lib import build_folders, conf, copy_record, git_files, unit_runs  # noqa: E402
 from scripts.lib.file_lock import LockResult, exclusive
-from scripts.lib.showrunner_state import state_root
 from scripts.agents import worker_lifecycle  # noqa: E402
-from scripts.message import sessions  # noqa: E402
 from scripts.production import staff  # noqa: E402
 from scripts.production import production_admission, production_doc, session_staff
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote  # noqa: E402
 from scripts.whoami import agent_accounts
+from scripts.worktree import worktree_links
 
 BERTH_KEY = "cargoBerthTarget"
 
@@ -67,7 +65,7 @@ def read_json(path: Path) -> object:
 
 
 def write_json(path: Path, value: object) -> None:
-    """Publish folder move state, delivery state, or trust configuration atomically."""
+    """Publish folder move state or delivery state atomically."""
     write_text_atomic(path, json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
 
 
@@ -78,11 +76,6 @@ def production_lock() -> Generator[None]:
     with (tidy_wrapped.STATE_DIR / "rename.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
-
-
-class PathMove(NamedTuple):
-    source: Path
-    destination: Path
 
 
 def git(checkout: Path, *arguments: str) -> str:
@@ -112,15 +105,6 @@ def checked_out_branch(folder: Path) -> str:
 
 def exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
-
-
-def move(path_move: PathMove) -> None:
-    if not exists(path_move.source):
-        return
-    if exists(path_move.destination):
-        raise RenameRefused(f"destination already exists: {path_move.destination}")
-    path_move.destination.parent.mkdir(parents=True, exist_ok=True)
-    _ = path_move.source.rename(path_move.destination)
 
 
 def json_object(value: object) -> dict[str, object]:
@@ -186,44 +170,6 @@ def move_worktree(checkout: Path, old_branch: str, new_branch: str, old: Path, n
         raise RenameRefused(f"{new} switched to {current}")
     check_tip(checkout, old_branch, tip)
     _ = git(new, "switch", new_branch)
-
-
-
-def copy_trust(path: Path, old: str, new: str) -> None:
-    config = json_object(read_json(path))
-    projects = json_object(config.get("projects", {}))
-    if old not in projects:
-        return
-    trust = projects[old]
-    for attempt in range(3):
-        if attempt:
-            config = json_object(read_json(path))
-            projects = json_object(config.get("projects", {}))
-        _ = projects.setdefault(old, trust)
-        projects[new] = trust
-        config["projects"] = projects
-        write_json(path, config)
-        time.sleep(2)
-        verified = json_object(read_json(path))
-        if new in json_object(verified.get("projects", {})):
-            return
-    raise RenameRefused(f"{path}: new worktree trust entry did not persist; next launch needs a trust prompt")
-
-
-def project_folder(worktree: str) -> str:
-    """The folder name Claude keeps a worktree's transcripts under."""
-    return re.sub(r"[^A-Za-z0-9]", "-", worktree)
-
-
-def move_configs(old: str, new: str) -> None:
-    """Move the transcript folders and copy the trust entry in every Claude config dir."""
-    old_project, new_project = project_folder(old), project_folder(new)
-    for directory in sessions.config_dirs():
-        move(PathMove(directory / "projects" / old_project, directory / "projects" / new_project))
-        config = (Path.home() / ".claude.json" if directory == Path.home() / ".claude"
-                  else directory / ".claude.json")
-        if config.exists():
-            copy_trust(config, old, new)
 
 
 def _events(path: Path) -> list[dict[str, object]]:
@@ -1120,61 +1066,28 @@ def _push_moved_branch(checkout: Path, branch: str) -> None:
 
 
 @dataclass(frozen=True)
-class FolderFileEdit:
-    original_path: Path
-    moved_path: Path
-    original: bytes
-    updated: bytes
+class ShowrunnerTimerStop:
+    path: Path
+    enabled: bytes
+    disabled: bytes
 
     def apply(self) -> None:
-        actual = self.moved_path.read_bytes()
-        if actual == self.updated:
+        actual = self.path.read_bytes()
+        if actual == self.disabled:
             return
-        if actual != self.original:
-            raise RenameRefused(f"{self.moved_path}: changed during the folder move")
-        write_bytes_atomic(self.moved_path, self.updated)
+        if actual != self.enabled:
+            raise RenameRefused(f"{self.path}: changed during the folder move")
+        write_bytes_atomic(self.path, self.disabled)
 
-    def restore(self, *, report: bool = True) -> None:
-        path = self.original_path
-        if not path.exists() and self.moved_path.exists():
-            path = self.moved_path
-        actual = path.read_bytes()
-        if actual != self.original:
-            if actual != self.updated:
-                raise RenameRefused(f"{path}: changed during rollback")
-            write_bytes_atomic(path, self.original)
-            if report:
-                print(f"restored {path}")
-
-
-@dataclass(frozen=True)
-class FolderLinkEdit:
-    original_path: Path
-    moved_path: Path
-    original: Path
-    updated: Path
-
-    def _replace(self, path: Path, expected: Path, target: Path) -> bool:
-        actual = path.readlink()
-        if actual == target:
-            return False
-        if actual != expected:
-            raise RenameRefused(f"{path}: link changed during the folder move")
-        temporary = path.with_name(f".{path.name}.{uuid4().hex}.move")
-        temporary.symlink_to(target)
-        try:
-            _ = temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        return True
-
-    def apply(self) -> None:
-        _ = self._replace(self.moved_path, self.original, self.updated)
-
-    def restore(self) -> None:
-        path = self.original_path if self.original_path.is_symlink() else self.moved_path
-        if self._replace(path, self.updated, self.original):
-            print(f"restored {path}")
+    def restore(self, *, report: bool) -> None:
+        actual = self.path.read_bytes()
+        if actual == self.enabled:
+            return
+        if actual != self.disabled:
+            raise RenameRefused(f"{self.path}: changed during rollback")
+        write_bytes_atomic(self.path, self.enabled)
+        if report:
+            print(f"restored {self.path}")
 
 
 class CheckoutPathRewrite(NamedTuple):
@@ -1184,51 +1097,12 @@ class CheckoutPathRewrite(NamedTuple):
     def rebase(self, path: Path) -> Path:
         return self.new / path.relative_to(self.old) if path.is_relative_to(self.old) else path
 
-    def text(self, text: str) -> str:
-        spellings = [(str(self.old), str(self.new))]
-        home = Path.home()
-        if self.old.is_relative_to(home):
-            target = f"~/{self.new.relative_to(home)}" if self.new.is_relative_to(home) else str(self.new)
-            spellings.append((f"~/{self.old.relative_to(home)}", target))
-        for source, target in spellings:
-            text = re.sub(r"(?<![\w./~-])" + re.escape(source) + r"(?=$|[/\s'\"\x60;|&<>,)\]}])",
-                          lambda _: target, text)
-        return text
-
-    def file_edit(self, path: Path) -> Generator[FolderFileEdit]:
-        before = path.read_bytes()
-        if b"\0" in before:
-            return
-        try:
-            after = self.text(before.decode()).encode()
-        except UnicodeError:
-            return
-        if after != before:
-            yield FolderFileEdit(path, self.rebase(path), before, after)
-
-    def state_edits(self, root: Path) -> Generator[FolderFileEdit | FolderLinkEdit]:
-        if root.is_symlink():
-            raise RenameRefused(f"{root}: expected a real showrunner state folder")
-        for path in sorted(root.rglob("*")):
-            _check_move_deadline()
-            if path.is_symlink():
-                target = path.readlink()
-                absolute = target if target.is_absolute() else Path(os.path.normpath(path.parent / target))
-                updated = self.rebase(absolute)
-                moved = self.rebase(path)
-                if not target.is_absolute():
-                    updated = Path(os.path.relpath(updated, moved.parent))
-                if updated != target:
-                    yield FolderLinkEdit(path, moved, target, updated)
-            elif path.is_file():
-                yield from self.file_edit(path)
-
 
 def _timer_fields(content: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in content.splitlines() if "=" in line)
 
 
-def showrunner_timer_folders(row: staff.StaffRow, paths: CheckoutPathRewrite) -> Generator[Path]:
+def showrunner_timer_folders(row: staff.StaffRow) -> Generator[Path]:
     root = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
     names = {f"showrunner-{row.id}", f"bevy-upgrade-{row.id}"}
     targets = {f"session:{row.id}", f"session:{row.current_session}"}
@@ -1237,11 +1111,11 @@ def showrunner_timer_folders(row: staff.StaffRow, paths: CheckoutPathRewrite) ->
         if config.is_symlink() or config.parent.is_symlink():
             continue
         content = config.read_text(encoding="utf-8")
-        if config.parent.name in names or _timer_fields(content).get("TARGET") in targets or paths.text(content) != content:
+        if config.parent.name in names or _timer_fields(content).get("TARGET") in targets:
             yield config.parent
 
 
-def stop_showrunner_timer(folder: Path, locks: ExitStack) -> Generator[FolderFileEdit]:
+def stop_showrunner_timer(folder: Path, locks: ExitStack) -> Generator[ShowrunnerTimerStop]:
     """Hold the notifier's lock until the session resumes."""
     _check_move_deadline()
     lock = folder / "lock"
@@ -1261,7 +1135,7 @@ def stop_showrunner_timer(folder: Path, locks: ExitStack) -> Generator[FolderFil
         raise RenameRefused(f"{state}: the timer has no enabled state")
     if enabled == "1":
         after = re.sub(rb"(?m)^ENABLED=1(?=\r?$)", b"ENABLED=0", before)
-        yield FolderFileEdit(state, state, before, after)
+        yield ShowrunnerTimerStop(state, before, after)
 
 
 @dataclass(frozen=True)
@@ -1282,38 +1156,17 @@ class ShowrunnerFolderMove:
             raise RenameRefused(f"{row.name}: move-folder cannot move an enrolled showrunner's main checkout")
         if doc.path.resolve(strict=True) != doc.path:
             raise RenameRefused(f"{doc.path}: use the production document's real path")
-        checkout = checkout_folders(doc.path.parent)
+        try:
+            old = session_staff.showrunner_folder(doc.path)
+        except production_doc.Refusal as error:
+            raise RenameRefused(str(error)) from error
+        checkout = checkout_folders(old)
         if checkout.git_dir == checkout.common_dir:
             raise RenameRefused(f"{row.name}: move-folder requires a linked showrunner checkout")
-        paths = CheckoutPathRewrite(checkout.toplevel, destination)
-        if session_staff.production_session_directory(doc.path, doc.path.parent) != paths.old:
-            raise RenameRefused(f"{doc.path}: the document does not name its showrunner checkout")
+        paths = CheckoutPathRewrite(old, destination)
         if paths.old != destination and exists(destination):
             raise RenameRefused(f"destination already exists: {destination}")
         return cls(doc, replace(doc, path=paths.rebase(doc.path)), paths)
-
-    def document_edit(self) -> FolderFileEdit:
-        before = self.source_doc.path.read_bytes()
-        lines = before.decode().splitlines(keepends=True)
-        for index, line in enumerate(lines):
-            if line.startswith(("- **Showrunner checkout:**", "- **Log:**")):
-                lines[index] = self.paths.text(line)
-        return FolderFileEdit(self.source_doc.path, self.destination_doc.path, before, "".join(lines).encode())
-
-
-def showrunner_transcript_links(paths: CheckoutPathRewrite) -> Generator[tuple[Path, Path]]:
-    """Keep the Claude transcript available in the new checkout."""
-    old, new = project_folder(str(paths.old)), project_folder(str(paths.new))
-    if old == new:
-        return
-    for projects in sorted({(directory / "projects").resolve() for directory in sessions.config_dirs()}):
-        source, destination = projects / old, projects / new
-        if not source.is_dir():
-            continue
-        if not exists(destination):
-            yield destination, Path(old)
-        elif destination.resolve() != source.resolve():
-            raise RenameRefused(f"{destination}: a different Claude transcript folder already exists")
 
 
 @dataclass(frozen=True)
@@ -1339,10 +1192,8 @@ class ShowrunnerMoveChanges:
     plan: ShowrunnerFolderMove
     row: staff.StaffRow
     git_dir: Path
-    timer_states: list[FolderFileEdit] = field(default_factory=list)
-    file_edits: list[FolderFileEdit | FolderLinkEdit] = field(default_factory=list)
-    applied_edits: list[FolderFileEdit | FolderLinkEdit] = field(default_factory=list)
-    transcript_links: list[tuple[Path, Path]] = field(default_factory=list)
+    transcripts: worktree_links.TranscriptMoves
+    timer_states: list[ShowrunnerTimerStop] = field(default_factory=list)
     receipt: ShowrunnerAdmissionReceipt | NoShowrunnerAdmissionReceipt = NoShowrunnerAdmissionReceipt.ABSENT
 
     def publish_doc(self) -> None:
@@ -1352,7 +1203,7 @@ class ShowrunnerMoveChanges:
 
     def finish_receipt(self, row: staff.StaffRow, binding: staff.LiveDoc) -> None:
         try:
-            document = production_doc.read_new_production(binding.path, row.name)
+            document = production_doc.read_new_production(binding.path, row.name, log=row.showrunner_log)
             production_admission.require_admission(document.for_owner(row))
         except production_doc.Refusal as error:
             raise RenameRefused(str(error)) from error
@@ -1375,8 +1226,6 @@ class ShowrunnerMoveChanges:
             print(f"restored checkout {paths.old}")
         if checkout_folders(paths.old).git_dir != self.git_dir:
             raise RenameRefused(f"{paths.old}: the restored Git worktree entry differs")
-        for edit in reversed(self.applied_edits):
-            edit.restore()
         if published:
             row = staff.set_doc(row.id, self.plan.source_doc, expected=self.plan.destination_doc)
             if isinstance(self.receipt, ShowrunnerAdmissionReceipt):
@@ -1384,39 +1233,23 @@ class ShowrunnerMoveChanges:
             print(f"restored staff doc {self.plan.source_doc.path}")
         if isinstance(self.receipt, ShowrunnerAdmissionReceipt):
             self.receipt.restore()
-        for path, expected in reversed(self.transcript_links):
-            if path.is_symlink() and path.readlink() == expected:
-                path.unlink()
-                print(f"removed {path}")
 
     def stop_timers(self, locks: ExitStack) -> None:
-        for folder in showrunner_timer_folders(self.row, self.plan.paths):
+        for folder in showrunner_timer_folders(self.row):
             for state in stop_showrunner_timer(folder, locks):
                 self.timer_states.append(state)
                 state.apply()
-            self.file_edits.extend(self.plan.paths.file_edit(folder / "conf"))
 
     def resume_timers(self, *, rollback: bool = False) -> None:
         for state in self.timer_states:
             state.restore(report=rollback)
 
     def prepare(self) -> None:
-        self.file_edits.append(self.plan.document_edit())
-        self.file_edits.extend(self.plan.paths.state_edits(state_root() / self.row.id))
-        for path, target in showrunner_transcript_links(self.plan.paths):
-            path.symlink_to(target, target_is_directory=True)
-            self.transcript_links.append((path, target))
+        self.transcripts.apply()
         receipt = production_admission.admission_folder() / f"{self.row.id}.json"
         if receipt.exists():
             self.receipt = ShowrunnerAdmissionReceipt(receipt, receipt.read_bytes())
             production_admission.prepare_document_rebind(self.row, self.plan.destination_doc)
-
-    def apply_files(self) -> None:
-        for edit in self.file_edits:
-            _check_move_deadline()
-            # A file can change before its directory sync fails.
-            self.applied_edits.append(edit)
-            edit.apply()
 
 
 class UseRestartAccount(Enum):
@@ -1425,7 +1258,15 @@ class UseRestartAccount(Enum):
 
 class StartMovedRow(Protocol):
     def __call__(self, row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
-                 target_account: str | accounts.AccountSelection = "") -> str: ...
+                 target_account: str | accounts.AccountSelection = "",
+                 opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = ...) -> str: ...
+
+
+def ended_jobs_message(jobs: tuple[worktree_links.BackgroundJob, ...]) -> herdr.OpeningPrompt:
+    """Tell a moved session which background tasks the move ended."""
+    names = ", ".join(job.task for job in jobs)
+    return herdr.OpeningPrompt(f"The folder move stopped this session and ended its background tasks {names}. "
+                               + "Start each one again that you still need.")
 
 
 SessionLaunch = Callable[[str, str], tuple[Literal["claude", "codex"], dict[str, str], list[str]]]
@@ -1547,7 +1388,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         def observe() -> set[staff.StaffId]:
             nonlocal observed_live
             _check_move_deadline()
-            found = {member.id for member in live_members(members, record)}
+            # Read staff now: a moved showrunner document makes the first record's paths stale.
+            latest = staff.snapshot()
+            rows = [latest.by_id(member.id) or member for member in members]
+            found = {member.id for member in live_members(rows, latest)}
             _check_move_deadline()
             observed_live = found
             return found
@@ -1566,6 +1410,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             return True
         changed = False
         reported = set[staff.StaffId]()
+        ended: dict[staff.StaffId, tuple[worktree_links.BackgroundJob, ...]] = {}
 
         def restart_notice(member: staff.StaffRow, error: object) -> None:
             if member.id not in reported:
@@ -1600,8 +1445,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         raise RenameRefused(f"{member.name}: the native session changed during the move")
                     try:
                         _check_move_deadline()
-                        resumed = (start_row(latest, current, client) if isinstance(selection, UseRestartAccount)
-                                   else start_row(latest, current, client, target_account=selection))
+                        start = (partial(start_row, opening=ended_jobs_message(jobs))
+                                 if (jobs := ended.get(member.id)) else start_row)
+                        resumed = (start(latest, current, client) if isinstance(selection, UseRestartAccount)
+                                   else start(latest, current, client, target_account=selection))
                         _check_move_deadline()
                         if resumed and member.id in retained:
                             pane, terminal = retained[member.id]
@@ -1620,7 +1467,9 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         if member.id in expected - observed_live:
                             restart_notice(member, "restart is incomplete")
 
-        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir)
+        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir,
+                                                   worktree_links.transcript_moves(
+                                                       old, destination, session=str(row.current_session)))
                               if showrunner is not None else None)
         showrunner_finished = False
         resumed_at_destination = False
@@ -1632,6 +1481,14 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                 for member in members:
                     if member.id in live:
                         _check_move_deadline()
+                        jobs = worktree_links.session_background_jobs(str(member.current_session))
+                        if isinstance(jobs, worktree_links.BackgroundJobsUnknown):
+                            print(f"unit_move: anomaly: {member.name}: {jobs.reason}; background tasks unknown",
+                                  file=sys.stderr)
+                        elif jobs:
+                            ended[member.id] = jobs
+                            for job in jobs:
+                                print(f"info: {member.name}: the move ends background task {job.task}: {job.command}")
                         observed_live.discard(member.id)
                         stopped = stop_row(member, client)
                         _check_move_deadline()
@@ -1661,7 +1518,6 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             if showrunner_changes is not None:
                 if checkout_folders(folder).git_dir != showrunner_changes.git_dir:
                     raise RenameRefused(f"{folder}: the Git worktree entry changed during the move")
-                showrunner_changes.apply_files()
                 showrunner_changes.publish_doc()
                 current = staff.snapshot()
                 resumed_at_destination = True
@@ -1685,7 +1541,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                             if (latest is None or not stop_row(latest, client)
                                     or not _wait_folder_rows(observe, {row.id}, running=False)):
                                 raise RenameRefused(f"{row.name}: the session did not stop for rollback")
-                        showrunner_changes.restore()
+                        try:
+                            showrunner_changes.restore()
+                        finally:
+                            showrunner_changes.transcripts.restore()
                         if move_lock_created:
                             _ = _unlock_move(old, unit)
                         try:

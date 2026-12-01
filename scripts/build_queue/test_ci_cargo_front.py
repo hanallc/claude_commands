@@ -1,7 +1,7 @@
 """CI cargo jobs share the admission queue and release their grants."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 from dataclasses import replace
 import io
 import json
@@ -18,6 +18,7 @@ from typing import TextIO, cast
 import unittest
 from unittest import mock
 
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.build_queue import admission_client, admission_protocol as wire
 from scripts.build_queue import queue_place
 from scripts.build_targets import target_config
@@ -83,6 +84,38 @@ print(json.dumps({'pid': os.getpid(), 'argv': sys.argv[1:],
 if '--version' not in sys.argv:
     finished.wait(20)
 raise SystemExit(int(os.environ.get('FAKE_CARGO_STATUS', '0')))
+"""
+
+FAKE_CARGO_WITH_ORPHANS = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+release_read, release_write = os.pipe()
+pid_read, pid_write = os.pipe()
+parent = os.fork()
+if parent == 0:
+    os.close(release_write)
+    os.close(pid_read)
+    pids = []
+    for _ in range(2):
+        orphan = os.fork()
+        if orphan == 0:
+            os.close(pid_write)
+            os.read(release_read, 1)
+            os._exit(0)
+        pids.append(orphan)
+    os.write(pid_write, json.dumps(pids).encode())
+    os._exit(0)
+os.close(release_read)
+os.close(pid_write)
+os.waitpid(parent, 0)
+with os.fdopen(pid_read) as pids:
+    print(json.dumps({'orphans': json.load(pids)}), flush=True)
+sys.stdin.readline()
+os.close(release_write)
+sys.stdin.readline()
+raise SystemExit(int(sys.argv[-1]))
 """
 
 DENIED_HOME_FRONT = """
@@ -170,9 +203,8 @@ class CargoLifetimeTests(unittest.TestCase):
                     "PYTHONPATH": "job-module-path", "TMPDIR": str(job_temporary),
                     "PATH": os.pathsep.join((str(front_dir), str(devshell_dir), str(shim_dir),
                                               str(cargo_dir), os.environ["PATH"]))}
-                child = subprocess.Popen([str(wrapper), "build"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, env=environment, cwd=fixture.root)
-                self.addCleanup(self.stop_front, child)
+                child = self.enterContext(launch([str(wrapper), "build"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=environment, cwd=fixture.root))
                 data = self.started(child)
                 self.supply_front_memory(fixture, child)
                 with fixture.loop_turn():
@@ -222,21 +254,20 @@ class CargoLifetimeTests(unittest.TestCase):
                 finally:
                     os.close(descriptor)
 
-    def start_front(self, fixture: AdmissionFixture, *arguments: str) -> subprocess.Popen[str]:
+    def start_front(self, fixture: AdmissionFixture, *arguments: str,
+                    cargo_script: str = FAKE_CARGO) -> ManagedProcess[str]:
         cargo = fixture.root / "fake-cargo"
-        _ = cargo.write_text(FAKE_CARGO)
+        _ = cargo.write_text(cargo_script)
         cargo.chmod(0o755)
         environment = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),
             "HOME": str(fixture.root / "runner-home"), "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": str(fixture.root),
             "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile", "GITHUB_ACTIONS": ""}
-        child = subprocess.Popen([sys.executable, "-c", DENIED_HOME_FRONT,
-            "--cargo", str(cargo), "--", *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=environment, cwd=fixture.root)
-        self.addCleanup(self.stop_front, child)
-        return child
+        return self.enterContext(launch([sys.executable, "-c", DENIED_HOME_FRONT,
+            "--cargo", str(cargo), "--", *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=environment, cwd=fixture.root))
 
-    def stop_front(self, child: subprocess.Popen[str]) -> None:
+    def stop_front(self, child: ManagedProcess[str]) -> None:
         if child.poll() is None:
             child.terminate()
         try:
@@ -245,13 +276,13 @@ class CargoLifetimeTests(unittest.TestCase):
             child.kill()
             _ = child.communicate(timeout=3)
 
-    def started(self, child: subprocess.Popen[str]) -> dict[str, object]:
+    def started(self, child: ManagedProcess[str]) -> dict[str, object]:
         stream = cast(TextIO, child.stdout)
         self.assertTrue(select.select([stream], [], [], TEST_HANG_GUARD_SECS)[0],
                         "the Cargo wrapper did not report startup")
         return cast(dict[str, object], json.loads(stream.readline()))
 
-    def supply_front_memory(self, fixture: AdmissionFixture, child: subprocess.Popen[str]) -> None:
+    def supply_front_memory(self, fixture: AdmissionFixture, child: ManagedProcess[str]) -> None:
         with fixture.loop_turn():
             record, = [record for record in fixture.server.reservations.values() if record.owner.pid == child.pid]
             write_process(fixture.proc.path, child.pid, GIB, start=record.owner.start_time)
@@ -368,6 +399,35 @@ class CargoLifetimeTests(unittest.TestCase):
                         pass
                     finally:
                         os.close(descriptor)
+
+    def test_cargo_reaps_orphans_before_exit_and_preserves_status(self) -> None:
+        for status in (0, 37):
+            with self.subTest(status=status), AdmissionFixture() as fixture, fixture.serving(), ExitStack() as cleanup:
+                front = self.start_front(fixture, "build", str(status), cargo_script=FAKE_CARGO_WITH_ORPHANS)
+                _ = cleanup.callback(self.stop_front, front)
+                pids = cast(list[int], self.started(front)["orphans"])
+                self.assertEqual(len(pids), 2)
+                stream = cast(TextIO, front.stdin)
+                descriptors: list[int] = []
+                for pid in pids:
+                    self.assertEqual(int(process_stat.process_fields(pid)[1]), front.pid)
+                    descriptor = os.pidfd_open(pid)
+                    _ = cleanup.callback(os.close, descriptor)
+                    descriptors.append(descriptor)
+                _ = stream.write("exit orphans\n")
+                stream.flush()
+                for descriptor in descriptors:
+                    # A pidfd reports POLLHUP after the parent reaps the process.
+                    poller = select.poll()
+                    poller.register(descriptor, select.POLLHUP)
+                    events = poller.poll(2000)
+                    self.assertTrue(events and events[0][1] & select.POLLHUP,
+                                    "an adopted child still belongs to the front while cargo runs")
+                self.assertIsNone(front.poll())
+                _ = stream.write("exit cargo\n")
+                stream.flush()
+                output, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(front.returncode, status, output + errors)
 
 
 class JobStartTests(unittest.TestCase):
