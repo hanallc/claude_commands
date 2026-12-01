@@ -808,6 +808,8 @@ Two often-started tools import less at start, and six test files start 126 fewer
 #### As-built
 Each tool on the verify.sh helper path imports a module only in the function that uses it, and names only for types are under `TYPE_CHECKING`. The stored snapshot form is the same: `snapshot_codec` reads type hints and `__module__`, so each encoded class keeps its module.
 
+**AWS gain of phases 25 to 27 together:** about 16.2 CPU s less on the 17 changed modules (pair on c7a.8xlarge in eu-north-1, 3 controls of 117.66 CPU s, control ratio 0.994): 648.50 to 628.71 CPU s raw. No changed module rose.
+
 **Module counts (new `sys.modules` entries, probe of the helper calls):**
 - `admission_client place-step`: 42 → 30. `cancel-placement` after it: 2 → 0.
 - `build_targets constraints` and `reserve`, template registry: 156 → 99 (with the 57 of the helper load). `targets=mac,natedev` registry: 107 → 87.
@@ -832,6 +834,8 @@ Each tool on the verify.sh helper path imports a module only in the function tha
 #### As-built
 Six often-started tools load each module only in the function or command path that uses it, and names only for types are under `TYPE_CHECKING`. The review launcher stub agent (`STUB_AGENT_EXEC`) is a bash script. It starts Python only for the `STUB_REVIEW_FINISH_FILE` wait and for a call record with an argument outside printable ASCII.
 
+**AWS gain:** about 23.3 CPU s less on the 18 changed modules (pair on c7a.8xlarge in eu-north-1, 12 controls of 353.50 CPU s, control ratio 0.993): 443.34 to 417.32 CPU s raw. 17 of the 18 modules went down.
+
 **Start costs before this phase (AWS CPU s / starts / ms per start):** `models_registry.py` 80 / 479 / 167; `build_folders.py` 45 / 284 / 160; `assign.py` 42 / 51 / 832; `pass_record.py` 39 / 212 / 186; `gate.py` 35 / 35 / 1,006.
 
 **Module counts (new `sys.modules` entries or `-X importtime` lines, before → after):**
@@ -855,7 +859,8 @@ Six often-started tools load each module only in the function or command path th
 **Gotchas:**
 - A name that a test patches, or that other code reads through the module, stays a top-level import.
 - `build_folders.py` is in `scripts/aws_target/hana_runtime.files`, so a change to its imports needs `test_hana_render.py`.
-- Almost every large test module imports `build_folders` and `models_registry`, so few clean AWS pair controls exist.
+- Almost every large test module imports `build_folders` and `models_registry`, so few clean AWS pair controls exist. A clean control loads the same modules on both shas, in its test process and in each tool it starts. Of 98 modules of 20 to 110 CPU s, 12 pass: 9 are `direct/test_verify_*`.
+- With 3 controls, one 38 CPU s control (`lib/test_live_state_tests.py`) set the ratio to 0.914 and hid the gain. Use 6 or more controls, none over 30% of the control sum.
 
 **Ruled out:**
 - Fewer starts in `scripts/production/staff_test_support.py`: `production/test_staff.py` checks real processes, and `call_main` refuses there because `StaffTestCase.machine()` patches `remote` and `process_table` names.
@@ -942,22 +947,69 @@ The shared test support, `copies.py` and `admission_service.py` load a module on
 
 **Next lever found:** dataclass creation is about half of the import time of the heavy modules (`admission_test_support`: 135 of 275 ms profiled; `admission_records`: 115 dataclasses). Sent to builds as an add-on.
 
-### Phase 31 — List 643: each git fixture repository is built once (lever D2)  · status: todo
+### Phase 31 — List 643: merge_checkpoint makes fewer git calls (lever D2b)  · status: dropped
+
+#### As-built
+Dropped by builds (14:54 EST Dec 1): the gain is about 10 AWS CPU s, and the change needs a shared cache across five modules. No tip. The diff stays in the unit director's scratch folder.
+
+**Measured (git calls, one process for each named test, before → after, all OK):**
+- `test_merge_checkpoint_batch`: 1874 → 1706, 1519 → 1384, 194 → 180, 179 → 166, 297 → 272. Sum 4063 → 3708 (-8.7%).
+- `test_merge_checkpoint`: 332 → 305, 306 → 279.
+
+**Why the gain is small:** most repeats come from about 10 tool runs in one test at the same fixture path. A cache for one tool run only (builds' limit) keeps those repeats, and it must keep them.
+
+**Ruled out:**
+- D2 (fixture build-once): the merge_checkpoint family, copies, shutdown_cli and the style modules already build each fixture once in each class. About 5 AWS CPU s (builds, 14:12 EST Dec 1).
+- D2b (a run-scoped git cache in `merge_checkpoint`, `main_push_lock`, `change_review`, `session_staff` and `worktree_records`, and a fetch skip that each later ref write clears by hand): about 10 AWS CPU s. Simple ranks before fast.
+
+### Phase 32 — List 643: less dataclass creation at import (lever D4)  · status: dropped
+
+#### As-built
+Dropped by builds before code (14:56 EST Dec 1). No tip.
+
+**Measured (natedev, Python 3.13.15, a timer on `dataclasses._process_class`):**
+- One dataclass costs about 66 us. `admission_test_support` import: 864 dataclasses, 53 of 120 ms. `merge_checkpoint` import: 1603 dataclasses, 110 of 251 ms.
+- The 967 test files create about 828,000 dataclasses at import: about 55 s natedev CPU in each full run. All test-process imports are 185 s; the full AWS run is 8,894 s.
+- Of the 66 us: about 42% compiles the generated methods, about 15% is `inspect.signature` for the class `__doc__`, about 8% reads fields.
+
+**Ruled out:**
+- A class docstring skips the `__doc__` signature: thousands of edits for about 8 s.
+- `eq=False`, `repr=False`, `NamedTuple` and late hub imports change behavior. `slots=True` makes creation slower.
+- A fork parent that imports the common modules once (62 to 107 s ceiling): about 1% of the run, and it changes the test runner (builds, 14:56 EST Dec 1).
+
+### Phase 33 — List 1095: linus merge runs can run outside the daily limit  · status: todo
 
 #### Work Order
 
-**Goal:** a test module builds each git fixture repository once in its test process, and each test gets its own copy.
+**Goal:** a merge checkpoint run can carry nate's words outside the daily limit to its gate, as `gate.py --outside-daily-limit` does.
+
+**Source:** nate (bob tab, about 14:37 EST Dec 1): "One other exception can be merge runs for the linus production - they should be allowed to break through the cap also". builds (producer bob), 14:42 EST Dec 1.
 
 **Spec:**
-1. Targets, by git starts in one run: `production/test_merge_checkpoint_batch.py` 14,852, `copies/test_copies.py` 11,771, `production/test_merge_checkpoint.py` 11,417, `agents/test_shutdown_cli.py` 9,905, `build_targets/test_mac_linux.py` 9,856, `production/test_merge_checkpoint_promotion.py` 9,216, `style/test_style_footprint.py` 7,536, `style/test_style_ledger_findings.py` 6,524, `style/test_style_proposals.py` 6,498, `production/test_fast_track.py` 6,295, `worktree/test_worktrees.py` 6,265.
-2. A fixture builds its repository once (`setUpClass` or a module cache) and gives each test a copy (`cp -a`). One `git fast-import` call replaces a chain of `git add` and `git commit` calls where a test needs many commits.
-3. Each test keeps its own repository copy with the same commits, refs and config. No test sees the writes of another test.
-4. Each test and assert stays. No config value changes.
-5. Proof: builds runs one AWS pair of the changed modules, with clean controls.
+1. `merge_checkpoint.py` takes `--outside-daily-limit "<words>"`, in a single run and in `--batch`.
+2. The gate step that the run submits carries the same flag and words, so the queue and the AWS ledger treat it as they treat `gate.py --outside-daily-limit`.
+3. With no flag, each command word stays as it is now.
+4. Only the linus production uses it; that is a showrunner rule, not a code check.
+5. Each test and assert stays. No config change.
 
-**Files:** the fixture helpers of the target modules, found at the phase start.
+**Files:** `scripts/production/merge_checkpoint.py`, `scripts/production/checkpoint_gate.py` and the path between them, found at the phase start; their tests.
 
-**Workers:** Claude subagents, each in its own worktree from `worktrees.py make`, under nate's Dec 1 go.
+**Workers:** one Claude subagent in its own worktree from `worktrees.py make`, under nate's Dec 1 go. Its own tip, on a branch from origin/main.
 
-**Constraints from prior phases:**
-- builds 12:54 EST Dec 1: each lever is its own tip with its own AWS pair. Each test keeps its own repository copy; no test sees another test's writes.
+### Phase 34 — List 643: Python child processes for each test module (measurement)  · status: todo
+
+#### Work Order
+
+**Goal:** find the test modules that start the most Python tools, so the next lever goes where the start-up CPU is.
+
+**Source:** builds, 14:56 EST Dec 1: "make the count of Python child processes for each test module, with named tests. Rank modules by child count times start-up cost, and send me the top 15 with the tool each one starts."
+
+**Spec:**
+1. Count each Python process that a named test starts, at any depth, with `strace -f` on `execve` only.
+2. Run named test functions only: a sample from each class of each module, several in one command, under 110 s. No module on the queue-only list runs directly.
+3. Scale each module's sample count to its number of test functions.
+4. Measure the start-up CPU of each tool once: the CPU of a Python process that imports the tool's module.
+5. Send builds the top 15 modules by child count times start-up CPU, each with the tools it starts.
+
+**Files:** none in the repo; the counts and scripts stay in the unit director's scratch folder.
+
