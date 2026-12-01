@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import BinaryIO, cast
 import unittest
@@ -541,14 +542,15 @@ with patch.object(signal, "getsignal", side_effect=ignored_sigchld):
         for workload_exits_first in (False, True):
             with self.subTest(workload_exits_first=workload_exits_first), launch([sys.executable, "-c", """
 import os, signal, sys
+# Two processes write lines at the same time; one write per line keeps each line whole when unbuffered.
 parent = os.fork()
 if parent == 0:
     if os.fork() == 0:
-        print(os.getpid(), flush=True)
+        os.write(1, f"{os.getpid()}\\n".encode())
         sys.stdin.read(1)
     os._exit(0)
 assert os.waitpid(parent, 0) == (parent, 0)
-print(0, flush=True)
+os.write(1, b"0\\n")
 if sys.argv[1] == "running":
     signal.pause()
 """, "exited" if workload_exits_first else "running"],
@@ -636,6 +638,20 @@ raise SystemExit(23)
             os.close(read_end)
             if write_end >= 0:
                 os.close(write_end)
+
+    def test_two_threads_that_wait_on_one_workload_both_receive_its_status(self) -> None:
+        with launch([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as workload:
+            results: list[int] = []
+            waiter = threading.Thread(target=lambda: results.append(workload.wait()))
+            waiter.start()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = workload.wait(timeout=0.2)
+            assert workload.stdin is not None
+            workload.stdin.close()
+            # Only one thread reads the status line; the other gets the saved status.
+            self.assertEqual(workload.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            waiter.join(TEST_HANG_GUARD_SECS)
+            self.assertEqual(results, [0])
 
     def test_startup_failure_reports_the_failed_executable(self) -> None:
         with self.assertRaises(FileNotFoundError) as failure:

@@ -101,6 +101,8 @@ class ManagedProcess[Output: (str, bytes)]:
         self._status = status
         self._text = text
         self._closed = False
+        # One reader at a time: a second reader would block on the pipe after the first takes the status.
+        self._wait_lock = threading.Lock()
         self._output: dict[IO[Output], bytearray] = {}
         self._mac_start = 0
         if sys.platform == "darwin":
@@ -119,12 +121,21 @@ class ManagedProcess[Output: (str, bytes)]:
         return self._status.descriptor
 
     def wait(self, timeout: float | None = None) -> int:
-        if self.returncode is None:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.returncode is None:
+            remaining = None if deadline is None else max(0, deadline - time.monotonic())
+            if not self._wait_lock.acquire(timeout=-1 if remaining is None else remaining):
+                assert timeout is not None
+                raise subprocess.TimeoutExpired(self.args, timeout)
             try:
-                self.returncode = int(self._status.read(timeout))
+                if self.returncode is None:
+                    remaining = None if deadline is None else max(0, deadline - time.monotonic())
+                    self.returncode = int(self._status.read(remaining))
             except TimeoutError as error:
                 assert timeout is not None
                 raise subprocess.TimeoutExpired(self.args, timeout) from error
+            finally:
+                self._wait_lock.release()
         return self.returncode
 
     def poll(self) -> int | None:

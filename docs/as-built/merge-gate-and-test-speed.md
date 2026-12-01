@@ -504,6 +504,7 @@ macOS guardians rescan their session for a bounded time. A detached session need
 Each registered macOS guardian reports its result through a private pipe. A launch that fails before the guardian starts reports cancellation.
 One deadline covers all cleanup steps. The guardian reports failure if it reaches the deadline.
 `launch` takes `pass_fds` and `bufsize` as `subprocess.Popen` does. `run` starts a managed process, waits up to its timeout, and returns a `CompletedProcess` with text output.
+`ManagedProcess.wait` is safe in two threads, as `subprocess.Popen.wait` is: one thread reads the status, and the other gets the saved status.
 `ManagedProcess.stop(grace)` sends SIGTERM to the workload group, waits up to `grace` seconds, then closes the guardian.
 `ManagedProcess.exit_watch()` opens an exit watch on the running workload. A workload that the guardian reaps first gives a watch that returns at once.
 `process_group.watch_process_exit(pid, command)` gives the pidfd or kqueue watch for any PID; `watch_group_leader_exit` uses it for a `Popen`.
