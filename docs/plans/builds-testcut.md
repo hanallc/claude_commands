@@ -996,20 +996,64 @@ Dropped by builds before code (14:56 EST Dec 1). No tip.
 
 **Workers:** one Claude subagent in its own worktree from `worktrees.py make`, under nate's Dec 1 go. Its own tip, on a branch from origin/main.
 
-### Phase 34 — List 643: Python child processes for each test module (measurement)  · status: todo
+### Phase 34 — List 643: Python child processes for each test module (measurement)  · status: done
+
+#### As-built
+No repo change. The counts and scripts are in the unit director's scratch folder. The first result went to builds at 15:30 EST Dec 1; a correction followed.
+
+**Method:** `strace -f` on `execve`, `clone`, `vfork` and `fork`, with each SIGCHLD for the child CPU, on up to 3 named tests of each of 971 modules. Each module count is scaled to its test count. The 7 queue-only modules are not measured.
+
+**Result: upper bounds only.** The first figures (21,740 Python children, 974 s count x start-up, 1,952 s Python child CPU, git 376,641 calls and 2,315 s) are too high. Three errors cause it:
+1. The scale by tests / sampled tests also multiplies the starts in class and module set-up.
+2. The SIGCHLD CPU of a child includes the descendants that it reaped, so nested processes count two times.
+3. The 10 ms tick with the 5 ms correction overstates git calls that use about 1 ms.
+
+**Real starts of the 5 slowest-starting tools (phase 35):** `guest.py` 1 (not 98); `cli_driver.py` 10 (not 35); `receive.py` 3; `notice_fixture.py` 27; `cli_probe_test_support` call 6.
+
+**Gotchas:**
+- 16 modules fail when their named tests run directly from a unit worktree: the run folder is under the live build root, and the fixture refuses it (`LiveBuildRootInTest`). They pass in the AWS full runs.
+- The `scripts/lib/py` shim version check starts about 745 times, about 5.5 s CPU. It is small.
+- From 15:49 EST Dec 1 (builds), each new measure runs with the hook on one AWS box with `gate.py --outside-daily-limit`. Ask builds before each submit.
+
+### Phase 35 — List 643: a design for the 5 slowest-starting tools, and a git call ranking  · status: done
+
+#### As-built
+No repo change. The design and the ranking went to builds at 15:51 EST Dec 1. The scripts and outputs are in the unit director's scratch folder. builds accepted no code for the 5 tools and gave no go for the `restore_fixture` template (15:49 EST Dec 1): it is below the bar on AWS.
+
+**5 tools: no code.** Each change is under the 3 CPU s bar of this plan; all 5 together are about 3.5 natedev CPU s.
+- `guest.py` (`aws_target/test_cloud_gate.py`): 1 start, the real candidate guest run that the rule keeps. Saving 0.
+- `cli_driver.py` (`aws_target/test_real_aws_cli.py`): 10 starts in the aws CLI's own nix Python. The AWS module is 0.9 CPU s. Saving 0.
+- `receive.py` (`herdr/test_turn_end.py`): 3 starts, 1.2 s. A sh stand-in for the 2 small payloads saves about 0.75 s.
+- `notice_fixture.py` (`message/test_repeat_guard.py`): 27 starts, 5.9 s. The crash runs need the real chain. Draining the 6 ok and queued runs in the test process saves about 1.9 s.
+- `cli_probe_test_support` call (`buildlog/test_mac_report.py`): 6 starts, 3.3 s; 2.6 s is CLI work that the tests keep. `call_main` refuses, because `setUpModule` mocks `scripts.agents.shutdown.local_machine`. Saving at most 0.6 s.
+
+**Git ranking method:** the 49 modules with the most git calls in phase 34 (64% of its git calls), 582 sampled tests. A git wrapper on PATH times each call with ms resolution. A hook on `TestCase.run` and `Popen.__init__` joins each call to its test and fixture. Per module: the sampled sum plus the trimmed per-test mean times the tests not sampled, so one heavy test counts once.
+
+**Git result (natedev CPU):** 49 modules: 134,219 calls, 172 s. Whole run: about 210,000 calls and 270 s, about 3% of a full run. By subcommand: `rev-parse` 42,877 calls 43.0 s (1.0 ms a call); `push` 1,598 calls 16.2 s (10.1 ms); `fetch` 2,600 calls 12.8 s (4.9 ms); `commit` 6.6 s; `cat-file` 6.3 s; `worktree` 6.3 s; `diff`, `merge-base`, `add`, `ls-tree` 5.0 to 5.6 s each; `init` 1.6 s. Calls that make a repository: 59 s of 172 s.
+
+**Top 5 fixtures by git CPU, and the template repository answer:**
+1. `test_merge_checkpoint_batch.py` `land_batch`: 20.6 s, 16,883 calls from the merge checkpoint code under test. Template: no.
+2. `merge_checkpoint_test_support.py` `run_checkpoint`: 13.1 s, 9,633 calls from the code under test. Template: no.
+3. `test_fast_track.py` `fast_track`: 5.6 s, 4,926 calls from the code under test. Template: no.
+4. `git_test_support.py` `commit_repository`: 4.7 s. 3.6 s is one detached auto maintenance after one large commit in `test_cloud_gate.py`; the gate module CPU (`wait4`) does not count detached work. Template: no.
+5. `gate_test_support.py` `restore_fixture`: 4.3 s, 32 git calls in each test set-up. Template: yes, about 3 to 4 s, at the bar.
+
+**Gotchas:**
+- Python test fixtures that route product git calls through a test-support runner (`merge_checkpoint_test_support.run`) hide the product call site. Classify set-up and product calls by the fixture, not by the innermost caller.
+- The largest git pool is `rev-parse` in the code under test (merge checkpoint and style tools). Fewer calls need a change to that code, not to a fixture.
+
+### Phase 36 — List 643: the remaining levers ranked by AWS CPU  · status: todo
 
 #### Work Order
 
-**Goal:** find the test modules that start the most Python tools, so the next lever goes where the start-up CPU is.
+**Goal:** a ranked list of the remaining List 643 levers by estimated AWS CPU saving, from existing records. No code.
 
-**Source:** builds, 14:56 EST Dec 1: "make the count of Python child processes for each test module, with named tests. Rank modules by child count times start-up cost, and send me the top 15 with the tool each one starts."
+**Source:** builds, 15:49 EST Dec 1: "rank the remaining levers by AWS CPU, the largest first, and send me the top 3 with their estimated AWS CPU s. Count rev-parse in the merge checkpoint and style code (43 s) among them."
 
 **Spec:**
-1. Count each Python process that a named test starts, at any depth, with `strace -f` on `execve` only.
-2. Run named test functions only: a sample from each class of each module, several in one command, under 110 s. No module on the queue-only list runs directly.
-3. Scale each module's sample count to its number of test functions.
-4. Measure the start-up CPU of each tool once: the CPU of a Python process that imports the tool's module.
-5. Send builds the top 15 modules by child count times start-up CPU, each with the tools it starts.
+1. Use existing records only: the AWS full runs, the `module_cost` tables, and the phase 29, 34 and 35 data. A new measure runs on one AWS box, and only after builds says go (15:49 EST Dec 1).
+2. For each lever: the CPU pool it acts on, the part it can cut, and the basis of each number.
+3. Count `rev-parse` in the merge checkpoint and style code among the levers.
+4. Send builds the top 3 with their estimated AWS CPU s.
 
-**Files:** none in the repo; the counts and scripts stay in the unit director's scratch folder.
-
+**Files:** none in the repo for this phase.
