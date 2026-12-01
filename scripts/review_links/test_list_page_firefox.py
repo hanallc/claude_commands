@@ -232,7 +232,7 @@ class ListPageFirefoxTests(ListPageFixture):
 
         self.check_list_browser_actions(r'''
  const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
- const lines=()=>[...links().querySelectorAll('li:not([hidden],[data-link-head])')];
+ const lines=()=>[...links().querySelectorAll('ul.link-table>li:not([hidden],[data-link-head],[data-link-add],.link-undo)')];
  const heading=()=>links().querySelector('h3').textContent;
  const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
  check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
@@ -247,8 +247,8 @@ class ListPageFirefoxTests(ListPageFixture):
  await wait(notice);
  check(!links().querySelector('[data-unlink-item="667"]'),'The saved removal removes the line.');
  check(notice().querySelector('span').textContent==='Unlinked #667.' && notice().getAnimations().length===1 &&
-       notice().parentElement.id==='list-tag-notices',
-       'The notice names the item and fades.');
+       notice().closest('li')?.classList.contains('link-undo'),
+       'The notice names the item, fades and takes the place of the row.');
  notice().querySelector('button').click();
  await wait(()=>links().querySelector('[data-unlink-item="667"]') && !notice());
  check(heading()==='Linked items · 1 of 3 closed','Undo restores the line and the heading.');
@@ -325,7 +325,7 @@ class ListPageFirefoxTests(ListPageFixture):
  check(chip && tags().join()==='review flow','The first page still shows the stale chip.');
  chip.click();
  await wait(()=>!tags().length && editor().querySelector('[data-tag-pending]').hidden);
- check(!row().querySelector('[data-row-tags]') && !editor().querySelector('[data-tag-remove]'),
+ check(!row().querySelector('[data-row-tag]') && !editor().querySelector('[data-tag-remove]'),
        'The save clears the stale chip from the row and editor.');
  check(!document.querySelector('[aria-label="Undo removal of review flow"]'),
        'A removal that saves nothing has no Undo.');
@@ -396,6 +396,34 @@ class ListPageFirefoxTests(ListPageFixture):
         self.assertEqual(the_list.load(MORTY.id, item.id).tags, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_list_log_folds_and_the_link_row_links_a_matching_item(self) -> None:
+        """Items 1084 and 1089: one click opens the log; the Link row links a page row that matches the words."""
+        _ = self.add("Ship the store", number=1)
+        item = self.add("Link from the table", number=2)
+        _ = self.add("Write the reader", number=3)
+        _ = the_list.update(MORTY.id, item.id, {"related_to": (1,)}, source="morty")
+        self.check_list_browser_actions(r'''
+ const detail=()=>recordDetails(row());
+ const toggle=detail().querySelector('[data-log-toggle]'),fold=detail().querySelector('.list-log-fold');
+ check(fold.hidden && toggle.getAttribute('aria-expanded')==='false','The log starts folded.');
+ toggle.click();
+ check(!fold.hidden && toggle.getAttribute('aria-expanded')==='true','One click opens the log.');
+ toggle.click();
+ check(fold.hidden && toggle.getAttribute('aria-expanded')==='false','A second click folds the log.');
+ const input=detail().querySelector('[data-link-add-input]');
+ input.value='reader';input.dispatchEvent(new Event('input',{bubbles:true}));
+ const numbers=()=>[...detail().querySelectorAll('[data-link-add-number]')].map(option=>option.dataset.linkAddNumber);
+ check(numbers().join()==='3','Only the page row that matches the words shows; the item and its links do not.');
+ input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!numbers().length && detail().querySelector('[data-link-add-matches]').hidden,'An empty field shows no match.');
+ input.value='3';input.dispatchEvent(new Event('input',{bubbles:true}));
+ detail().querySelector('[data-link-add-submit]').click();
+ await wait(()=>detail()?.querySelector('[data-unlink-item="3"]'));
+ check(!detail().querySelector('[data-link-add-input]').value,'The saved link clears the field.');
+''', open_number=2)
+        self.assertEqual(the_list.load(MORTY.id, item.id).related_to, (1, 3))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_success_clears_an_older_queued_error(self) -> None:
         item = self.add("Replace a tag error", number=1)
         self.check_list_tag_editor(r"""
@@ -440,7 +468,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const error=()=>editor().querySelector('[data-tag-error]');
  await wait(()=>!error().hidden);
  check(calls.join()==='remove,read','The browser immediately reads the saved item.');
- check(!row().querySelector('[data-row-tags]') && !editor().querySelector('[data-tag-remove]'),
+ check(!row().querySelector('[data-row-tag]') && !editor().querySelector('[data-tag-remove]'),
        'The row and editor show the tags from the saved item.');
  check(error().textContent==='The save response was lost.' &&
        document.querySelector('[aria-label="Undo removal of review flow"]'),
@@ -2359,7 +2387,7 @@ async function openDetail(item){
  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
  await waitForDetail(item);
 }
-const hasDot=()=>Boolean(row().querySelector('.list-dot'));
+const hasDot=()=>row().dataset.unread==='true';
 const act=async (action,words='')=>{
  const win=frame.contentWindow, current=row();
  await openDetail(current);

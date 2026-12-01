@@ -608,7 +608,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 const failures=[];
 const row=document.querySelector('[data-number="1"]');
 document.getElementById('filter-show-delivered').click();
-if(row.hidden || !row.querySelector('.list-dot')) failures.push('Delivered shows the unread delivery');
+if(row.hidden || row.dataset.unread!=='true') failures.push('Delivered shows the unread delivery');
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
@@ -2270,12 +2270,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                   patch.object(the_list, "feedback_notice_time", return_value=NOW),
                   patch.object(the_list, "feedback_requests", return_value={feedback.request: feedback})):
                 body = self.render_card_fixture(self.root / "reviews").decode()
-                cell = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
-                notice = ElementTree.fromstring('<root>' + cell + '</root>').find('small')
+                cell = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
                 if text is None:
-                    self.assertIsNone(notice)
+                    self.assertNotIn('<small data-feedback-notice>', cell)
                     continue
-                assert notice is not None
+                notice_html = cell.split('<small data-feedback-notice>', 1)[1].split('</small>', 1)[0]
+                notice = ElementTree.fromstring('<small>' + notice_html + '</small>')
                 self.assertEqual(''.join(notice.itertext()), text + ", 13:00 EST")
                 self.assertEqual(tuple(span.text for span in notice.findall('span')), colored)
 
@@ -2563,8 +2563,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     if action == "remove":
                         self.assertNotIn(f'data-key="{MORTY.id}/{item.id}"', body)
                     else:
-                        update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
-                        self.assertNotIn('<small>', update)
+                        update = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
+                        self.assertNotIn('data-feedback-notice', update)
                         self.assertIn('data-feedback-form', body)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                         self.assertIn("Feedback for morty", without_role_colors(log))
@@ -2577,8 +2577,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     item = the_list.load(MORTY.id, item.id)
                     if action != "remove":
                         body = self.render_card_fixture(root).decode()
-                        update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
-                        self.assertNotIn('<small>', update)
+                        update = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
+                        self.assertNotIn('data-feedback-notice', update)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                         self.assertIn("Feedback sent to morty", without_role_colors(log))
                     before = send.call_count, item.log

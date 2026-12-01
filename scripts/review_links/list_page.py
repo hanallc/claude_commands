@@ -57,7 +57,9 @@ FIELD_LABELS = {
     "item_type": "Type",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
-           *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Update")
+           *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Tags")
+# The Tags column sorts nothing; each sort button stands before it.
+SORTED_HEADERS = HEADERS[:-1]
 # The characters before the first scheme letter can belong to the previous URL.
 ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
 BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
@@ -411,6 +413,16 @@ def check_row_html(item: the_list.ListItem, today: datetime, *, parked: bool) ->
     return ""
 
 
+ETA_LINES = re.compile(r"([A-Z][a-z]{2} \d{1,2}) (\d{2}:\d{2} \S+)")
+
+
+def eta_lines_html(text: str) -> str:
+    """List 1088: a dated ETA shows the date on one line and the time under it."""
+    if match := ETA_LINES.fullmatch(text):
+        return f'<b>{html.escape(match[1])}</b> <small>{html.escape(match[2])}</small>'
+    return html.escape(text)
+
+
 def eta_cell_text(eta: the_list.Eta, today: datetime) -> str:
     if isinstance(eta, datetime):
         return short_list_time(eta, today.tzinfo)
@@ -752,9 +764,9 @@ def item_card_href(entry: ListRecord) -> str:
 
 
 def numbered_item_link(entry: ListRecord) -> str:
-    """Link the item number to its card and follow it with the plain title."""
+    """Link the item number to its card and follow it with the plain title; each title starts at the same place."""
     return (f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(entry)}">#{entry.item.number}</a> '
-            + html.escape(entry.item.title))
+            + f'<span>{html.escape(entry.item.title)}</span>')
 
 
 def list_item_link(keeper: staff.StaffId, number: int, found: the_list.ListItem | None, words: str = "") -> str:
@@ -1034,10 +1046,10 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read)
                 + '<input type="hidden" name="until" value="">'
-                + review_page.words_field(field, "words", 4, maxlength=10000)
-                + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
+                + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
+                + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + f'<button {tooltip}name="action" value="read">Mark read</button>'
-                + work_item_menu(entry.item.number) + '</div></form>')
+                + work_item_menu(entry.item.number) + '</div></div></div></form>')
     can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
                 if question else bool(change_read) or isinstance(entry.item.unread_since, datetime))
     read = '<button name="action" value="read">Mark read</button>' if can_read else ''
@@ -1080,17 +1092,18 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
-    return (FEEDBACK_FORM + studio_question + '>' + hidden
-            + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + remove + read + top
-            + f'<div class="list-parking-actions">{start_now}<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
+    # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
+    return (FEEDBACK_FORM + studio_question + '>' + hidden + '<div class="list-composer">'
+            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
+            + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
+            + '<div class="list-composer-bar"><div class="list-actions">' + remove + read + top
+            + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
+            + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
                 picker_label, field="until", action="action", value="park", identity="park-" + key, allow_delivery=True)
             + '</div></div></div>'
-            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
-            + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + repair + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
-            + ask + tell + '</div>' + schedule_editor + '</form>')
+            + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
+            + ask + tell + '</div></div></div>' + repair + schedule_editor + '</form>')
 
 
 def review_card_link(key: str, label: str) -> str:
@@ -1685,31 +1698,34 @@ def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
             + '<ol class="sequence-line">' + ''.join(steps) + '</ol></section>')
 
 
-LINK_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Item</span><span>On main</span>'
-                   + '<span>ETA</span><span>State</span><span>Order</span><span></span></li>')
+# List 1088: the linked table shows Item, State with "on main" under it, ETA, Order and the Unlink icon.
+LINK_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Item</span><span>State</span>'
+                   + '<span>ETA</span><span>Order</span><span></span></li>')
 # Item 1090: the Unlink control is the kill icon of the Builds page.
 KILL_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86z'
              + 'M15 9l-6 6m0-6 6 6"/></svg>')
 # Item 1089: link another item from the table; matches show under the field.
-LINK_ADD_ROW = ('<div class="link-add" data-link-add><span class="link-add-field">'
-                + '<input type="text" data-link-add-input placeholder="Link another item: number or words"'
-                + ' aria-label="Link another item" autocomplete="off" role="combobox" aria-expanded="false">'
-                + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span>'
-                + '<select class="link-order" data-link-add-order aria-label="Order of the new link">'
+LINK_ADD_ROW = ('<li class="link-add" data-link-add=""><span class="link-add-field">'
+                + '<input type="text" data-link-add-input="" placeholder="Link another item: number or words"'
+                + ' aria-label="Link another item" autocomplete="off" role="combobox" aria-expanded="false"/>'
+                + '<ul class="link-add-matches" data-link-add-matches="" role="listbox" hidden="hidden"></ul></span>'
+                + '<select class="link-order" data-link-add-order="" aria-label="Order of the new link">'
                 + ''.join(f'<option value="{order.value}">{order.value.capitalize()}</option>' for order in the_list.LinkOrder)
-                + '</select><button type="button" data-link-add-submit>Link</button></div>')
+                + '</select><button type="button" data-link-add-submit="">Link</button></li>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
 NO_ETA = '<span class="link-eta">—</span>'
 
 
 def linked_eta_html(item: the_list.ListItem, today: datetime) -> str:
-    """Show the short time that the linked item is due; a range shows its end."""
+    """Show the date that the linked item is due, with the full time as its title; a range shows its end."""
     eta = item.eta
     if isinstance(eta, the_list.EtaRange):
         eta = eta.latest
     if isinstance(eta, datetime):
-        text = html.escape(short_list_time(eta, today.tzinfo))
-    elif isinstance(eta, the_list.EtaDescription):
+        local = eta.astimezone(today.tzinfo)
+        full = html.escape(short_list_time(eta, today.tzinfo), quote=True)
+        return f'<span class="link-eta" title="{full}">{local:%b} {local.day}</span>'
+    if isinstance(eta, the_list.EtaDescription):
         text = item_text_html(eta.text)
     else:
         text = html.escape(the_list.eta_text(eta))
@@ -1738,16 +1754,13 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
         if linked is None:
             href = html.escape(item_link(entry.keeper, number))
             cells = (f'<span class="link-item"><a data-list-linked-card aria-haspopup="dialog" href="{href}">'
-                     + f'#{number} not found</a></span>' + NOT_ON_MAIN + NO_ETA + '<span></span>')
+                     + f'#{number} not found</a></span><span></span>' + NO_ETA)
         else:
-            if the_list.reached_main(linked.item):
-                progress = '<span class="link-main">on main</span>' + NO_ETA
-            elif is_closed:
-                progress = '<span class="link-main not-yet">—</span>' + NO_ETA
-            else:
-                progress = NOT_ON_MAIN + linked_eta_html(linked.item, today)
-            cells = ('<span class="link-item">' + numbered_item_link(linked) + '</span>' + progress
-                     + '<span class="link-state">' + state_with_waits_html(linked.item, links) + '</span>')
+            on_main = the_list.reached_main(linked.item)
+            cells = ('<span class="link-item">' + numbered_item_link(linked) + '</span>'
+                     + '<span class="link-state">' + state_with_waits_html(linked.item, links)
+                     + ('<span class="link-main">✓ on main</span>' if on_main else '') + '</span>'
+                     + (NO_ETA if on_main or is_closed else linked_eta_html(linked.item, today)))
         after = number in afters
         attrs = (' data-linked-closed="true"' if is_closed else '') + (' data-link-after="true"' if after else '')
         rows.append(f'<li{attrs}>{cells}{link_order_html(number, after)}<span><button type="button"'
@@ -1761,7 +1774,7 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
             + f'<section class="item-links" data-linked-items><h3>Linked items · {closed} of {len(rows)} closed</h3>'
             + f'<ul class="link-table" data-related-to="{json.dumps(entry.item.related_to)}"'
             + f' data-unlink-request="{html.escape(request, quote=True)}" data-unlink-token="{token}">'
-            + LINK_TABLE_HEAD + ''.join(rows) + '</ul>' + LINK_ADD_ROW
+            + LINK_TABLE_HEAD + ''.join(rows) + LINK_ADD_ROW + '</ul>'
             + '<p data-unlink-error="" role="status" hidden="hidden"></p></section>')
 
 
@@ -2327,12 +2340,23 @@ def tag_templates() -> str:
     chips = (tag_chip("", "filter", TagCountSlot.TEMPLATE) + tag_chip("", "row") + tag_chip("", "remove")
              + tag_chip("", "choice", TagCountSlot.TEMPLATE) + tag_chip("", "create"))
     return ('<template id="list-tag-chips">' + chips + '</template>'
-            + '<template id="list-tag-editor"><section class="list-tag-editor" data-tag-editor><h3>Tags</h3>'
-            + '<div class="list-tag-controls">'
-            + '<div data-tag-editor-chips></div><div data-tag-undo-slot></div>'
-            + tag_field("Add tag")
-            + '</div><p data-tag-pending role="status" hidden></p>'
-            + '<p data-tag-error role="status" hidden></p></section></template>')
+            + '<template id="list-row-tag">' + row_tag_html("", pressed=False) + '</template>')
+
+
+def row_tag_html(tag: str, *, pressed: bool) -> str:
+    """List 1088: a row tag filters the List; its x removes the tag from the item."""
+    value = html.escape(tag, quote=True)
+    return (f'<span class="list-row-tag" data-row-tag="{value}">' + tag_chip(tag, "row", pressed=pressed)
+            + f'<button type="button" class="list-row-tag-remove" data-tag-remove data-list-tag="{value}"'
+            + f' aria-label="Remove tag {value}" title="Remove tag {value}">×</button></span>')
+
+
+def tag_cell(item: the_list.ListItem, selected_tags: frozenset[str]) -> str:
+    """List 1088: the Tags column holds the tags of the item and the field that adds one."""
+    chips = ''.join(row_tag_html(tag.text, pressed=tag.text in selected_tags) for tag in item.tags)
+    return ('<div class="list-tag-cell" data-tag-editor><div class="list-row-tags" data-row-tags>' + chips + '</div>'
+            + tag_field("Add tag") + '<p data-tag-pending role="status" hidden></p>'
+            + '<p data-tag-error role="status" hidden></p></div>')
 
 
 def tag_field(label: str) -> str:
@@ -2598,9 +2622,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-        title += '<div class="list-row-tags" data-row-tags>' + ''.join(
-            tag_chip(tag.text, "row", pressed=tag.text in selected_tags) for tag in item.tags) + '</div>'
-    state = state_with_waits_html(item, links) + state_note_html(item)
+    state = state_with_waits_html(item, links)
+    if unread_answers or change_unread is not None:
+        state += question_path.NEW_ANSWER_HTML
+    state += state_note_html(item)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
     if open_question:
@@ -2619,9 +2644,6 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         else:
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
-    update = '<span class="list-dot" role="img" aria-label="Unread update"></span>' if unread else '<span aria-label="No unread update">—</span>'
-    if unread_answers or change_unread is not None:
-        update += question_path.NEW_ANSWER_HTML
     sent = the_list.feedback_notice_time(item)
     if isinstance(sent, datetime):
         feedback = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver())[-1]
@@ -2630,16 +2652,17 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             recipient = names.html(recipient_id, owner_name(names.members, recipient_id))
             alert = names.html(feedback.alerted_to) + " told" if feedback.alerted_to else "no showrunner for alert"
             notice = f"not sent to {recipient}; {alert}"
-            update += '<small>' + notice + ", " + html.escape(list_time(sent, today)) + '</small>'
+            state += '<small data-feedback-notice>' + notice + ", " + html.escape(list_time(sent, today)) + '</small>'
     overdue = timed and not scheduled and due is not None and due < today
     eta_class = "list-eta warning" if overdue else "list-eta"
     full_eta = html.escape(eta_text(eta, today)) if timed else "—"
-    short_eta = html.escape(eta_cell_text(eta, today)) if timed else "—"
+    short_eta = eta_cell_text(eta, today) if timed else "—"
     eta_cell = (f'<span class="{eta_class}" id="list-eta-{row_id}" tabindex="0" title="{full_eta}">'
-                + f'<span class="list-eta-text">{short_eta}</span>'
+                + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names),
-             title, state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html(), eta_cell, update)
+             title, state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html(), eta_cell,
+             tag_cell(item, selected_tags))
     row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
     hidden_attr = ' hidden' if hidden else ''
@@ -4229,13 +4252,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     headers = ''.join(
         f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
-        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS))
+        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(SORTED_HEADERS)
+    ) + f'<th scope="col">{HEADERS[-1]}</th>'
     colored_producer = names.role_label("producer", producer_label)
     linked_headers = ''.join(f'<th scope="col">{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
-    columns = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col style="width:10%">'
-               '<col><col style="width:14%"><col class="list-next-step-column"><col style="width:14%">'
-               '<col style="width:8%"></colgroup>')
+    # List 1088: the Item column takes the room; the number, names, ETA and tags stay narrow.
+    columns = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col class="list-producer-column">'
+               '<col><col class="list-state-column"><col class="list-next-step-column"><col class="list-eta-column">'
+               '<col class="list-tags-column"></colgroup>')
     request_timeout = settings.whole("page_request_timeout_seconds")
     undo_seconds = settings_page.undo_seconds(root, settings)
     delivery_window = record_table.delivery_window_seconds(settings)
@@ -4547,7 +4572,7 @@ padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 .list-number-column{width:6%}
 @media(960px < width <= 1100px){.list-number-column{width:62px}}
 .list-owner-column{width:var(--list-owner-width,4.5rem)}
-.list-next-step-column{width:var(--list-next-step-width,23%)}
+.list-next-step-column{width:23%}
 .list-owner-name{display:block;overflow-wrap:anywhere;hyphens:none}
 .list-table td[data-label="Next step"]>:first-child{margin-top:0}.list-table td[data-label="Next step"]>:last-child{margin-bottom:0}
 .list-command{contain:inline-size}
@@ -4845,6 +4870,91 @@ font-weight:600;cursor:pointer}
 width:max-content;max-width:min(28rem,calc(100vw - 4rem));padding:6px 8px;background:var(--card);
 border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta:focus-visible .list-eta-full{display:block}
+/* List 1088: the approved Studio design of the List rows and the open item. */
+.list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:82px}.list-tags-column{width:100px}
+@media(min-width:961px){
+.list-number-column{width:70px}
+.list-next-step-column{width:21%}
+.list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
+.list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
+.list-table .list-row>td{padding:13px 8px 14px}
+.list-table .list-row>td:first-child{padding-left:20px}
+.list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
+.list-table td[data-label="Tags"]{text-align:left}
+.list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
+.list-table td[data-label="State"] [data-new-answer]{display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
+.list-table tbody[data-list-item]:has(>.list-row.open){background:var(--hover)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>tr>td{border-bottom:0}
+.list-table .list-row.open>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>[data-detail]>td{padding:4px 20px 0;border-bottom:1px solid var(--line);
+ box-shadow:inset 3px 0 0 var(--accent)}
+.list-table [data-detail] .list-panel.list-panel-column{padding:0;border-left:0}
+}
+.list-eta-text b{display:block;font-weight:400}
+.list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
+.list-eta.warning .list-eta-text small{color:var(--warning)}
+.list-tag-cell{display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0}
+.list-tag-cell .list-row-tags{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin:0}
+.list-tag-cell .list-row-tags:empty{display:none}
+.list-row-tag{display:inline-flex;align-items:center;max-width:100%}
+.list-tag-cell .list-tag-chip{min-height:22px;height:auto;padding:1px 9px;border:0;border-radius:999px;font-size:12px;
+ line-height:20px;color:var(--ink);background:color-mix(in srgb,var(--accent) 20%,var(--card))}
+.list-tag-cell .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
+.list-row-tag-remove{display:none;margin:0 0 0 2px;padding:0 4px;min-height:22px;border:0;border-radius:6px;
+ background:none;color:var(--ink-3);font:inherit;font-size:13px;line-height:1;cursor:pointer}
+.list-row-tag-remove:hover{color:var(--ink)}
+.list-row:is(:hover,:focus-within) .list-row-tag-remove{display:inline-block}
+.list-tag-cell .list-tag-field{width:100%}
+.list-tag-cell .list-tag-field input{width:100%;min-height:22px;height:22px;padding:0 9px;border:1px dashed #55534d;
+ border-radius:999px;background:transparent;font-size:12px;line-height:20px}
+.list-tag-cell .list-tag-field input::placeholder{color:var(--ink-3);opacity:1}
+.list-tag-cell .list-tag-field input:focus{border-style:solid;border-color:var(--accent);outline:0}
+.list-tag-cell [data-tag-choices]{min-width:10rem}
+.list-tag-cell :is([data-tag-pending],[data-tag-error]){margin:0;font-size:12px}
+.list-lead-cards>section{border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.list-lead-cards>.list-field-latest_status{padding:13px 16px 15px;border-color:color-mix(in srgb,var(--accent) 38%,var(--line));
+ background:color-mix(in srgb,var(--accent) 9%,var(--card))}
+.list-lead-cards>.list-field-latest_status h3{margin:0 0 5px;font-size:13px;line-height:19px;color:var(--working,#5aa8ff)}
+.list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
+.list-panel-column :is(p,li){text-wrap:pretty}
+.list-panel-column .description-box{padding:0;border:0;border-radius:0}
+.list-tag-cell .list-tag-chip [data-tag-label]::before{content:none}
+.item-links .link-table>li.link-head,.list-changes .link-table>li.link-head{font-size:12px;font-weight:400;letter-spacing:0;
+ text-transform:none;color:var(--ink-3);padding:2px 0 7px}
+.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 88px 54px 94px 50px;column-gap:10px;
+ font-size:14px;line-height:20px}
+.item-links[data-linked-items] .link-table>li:not(.link-head,.link-undo,.link-add){min-height:44px;padding:0}
+.link-table .link-item{display:flex;gap:10px;min-width:0}
+.link-table .link-item>a{flex:none;min-width:34px;font-weight:600;text-decoration:none;font-variant-numeric:tabular-nums}
+.link-table .link-item>span{min-width:0}
+.link-table>li[data-linked-closed] .link-item>span{color:var(--ink-2)}
+.link-table .link-state .link-main{padding-left:8px;font-size:11px;line-height:14px;color:var(--done)}
+.link-table .link-eta{font-size:13px;line-height:17px;color:var(--ink-2)}
+.link-table .link-order{width:100%;min-height:28px;border-radius:7px;font-size:13px}
+.link-table>li.link-add{display:grid;padding:10px 0 0;border-top:1px solid var(--line);margin:0}
+.link-table>li.link-add .link-add-field{grid-column:1/4}
+.link-table>li.link-add :is(input,select,[data-link-add-submit]){height:32px;min-height:32px;border-radius:8px;font-size:14px}
+.link-table>li.link-add [data-link-add-submit]{padding:0;font-weight:500}
+.list-composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:visible}
+[data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
+ border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
+.list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
+ border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
+.list-composer-bar .list-actions{margin:0;gap:8px}
+.list-composer-bar .list-parking-actions{align-items:center;margin:0;padding-left:14px;border-left:1px solid var(--line)}
+.list-composer-bar .list-parking-actions:not(:has(>:not([hidden]))){display:none}
+.list-composer-bar [data-parked-detail]{margin:0 2px 0 0;font-size:13px;color:var(--ink-2);white-space:nowrap}
+.list-composer-bar .list-tell{margin-left:auto;gap:8px}
+[data-feedback-form] .list-composer-bar :is(button,[data-later-toggle]){min-height:32px;padding:0 12px;border-radius:8px;
+ font-size:14px;font-weight:500}
+.list-composer-bar :is(.list-actions,.list-parking-actions)>button,.list-composer-bar .list-park [data-later-toggle]{
+ border-color:var(--line);background:transparent;color:var(--ink-2)}
+.list-composer-bar .list-tell [value="question"]{border:1px solid #55534d;background:var(--hover);color:var(--ink)}
+.list-composer-bar .list-tell [value="tell"]{font-weight:600}
+.list-panel-column>div>.list-log-toggle{display:flex;width:calc(100% + 40px);height:44px;margin:20px -20px 0;padding:0 20px;
+ border:0;border-top:1px solid var(--line);border-radius:0;font-size:13px;font-weight:600;color:var(--ink-2)}
+.list-panel-column>div>.list-log-toggle b{font-weight:400;color:var(--ink-3)}
+.list-panel-column>div>.list-log-fold{margin:0 0 16px}
 @media(max-width:960px){
 .list-table .list-row .record-id{width:auto}
 .list-table .list-row td[data-label="Producer"]{font-size:inherit}.list-table .list-row td[data-label="Item"]{font-size:17px}
@@ -4860,7 +4970,7 @@ content:attr(data-label) ': ';color:var(--ink-3)}
 
 TAG_SCRIPT = r"""
 const tagChipTemplate=document.querySelector('#list-tag-chips').content;
-const tagEditorTemplate=document.querySelector('#list-tag-editor').content;
+const rowTagTemplate=document.querySelector('#list-row-tag').content;
 const undoNotices=document.querySelector('#list-tag-notices');
 const tagDrafts=new Map(),tagErrors=new Map(),tagSaves=new Map(),undoItems=new Map();
 const tagRequests=new Map();
@@ -5016,6 +5126,13 @@ function bindListTags(){
  content.addEventListener('click',event=>{
   const chip=event.target.closest('[data-tag-row]');
   if(chip) choose(chip.dataset.listTag);
+  const remove=event.target.closest('.list-row [data-tag-remove]');
+  const item=remove?.closest('[data-list-item]');
+  if(item) void queueTagSave(item.dataset.key,'remove-tag',remove.dataset.listTag);
+ });
+ content.addEventListener('focusin',event=>{
+  const item=event.target.closest?.('.list-row [data-tag-input]')?.closest('[data-list-item]');
+  if(item) mountTagEditor(item);
  });
 }
 // L1018: the Filter line has an Owner pill and a Tag pill. Each pill opens a pop-up to select or type a value.
@@ -5101,7 +5218,7 @@ function bindFilterPickers(){
 document.addEventListener('pointerdown',event=>{
  if(openPicker && !event.target.closest?.('[data-picker="'+openPicker+'"]')) showPicker('');
 });
-function listTagEditor(item){return recordDetails(item)?.querySelector('[data-tag-editor]');}
+function listTagEditor(item){return item?.querySelector('.list-row [data-tag-editor]');}
 function tagRequest(key,keeper,id){
  const form=recordDetails(rowIn(content,key))?.querySelector('[data-feedback-form]');
  if(form) return {request:form.elements.request.value,token:form.elements.token.value};
@@ -5134,66 +5251,54 @@ function showTagEditorStatus(key,editor=listTagEditor(rowIn(content,key))){
  pending.textContent=count===1 ? 'Saving tag…' : count ? count+' tag edits pending.' : '';
  pending.hidden=!count;
 }
+// List 1088: the Tags cell of each row holds the tag field; it binds at its first focus.
 function mountTagEditor(item){
- if(listTagEditor(item)) return;
- const detail=recordDetails(item),panel=detail.querySelector('[data-list-item-content]');
- if(!panel) return;
- const key=item.dataset.key,editor=tagEditorTemplate.firstElementChild.cloneNode(true);
- const input=editor.querySelector('[data-tag-input]');
+ const editor=listTagEditor(item);
+ if(!editor || editor.dataset.tagBound==='true') return;
+ editor.dataset.tagBound='true';
+ const key=item.dataset.key,input=editor.querySelector('[data-tag-input]');
  input.id='list-tag-add-'+key;
  const status=editor.querySelector('[data-tag-error]'),pending=editor.querySelector('[data-tag-pending]');
  status.id=input.id+'-error';pending.id=input.id+'-pending';
  input.setAttribute('aria-describedby',status.id+' '+pending.id);
- input.value=tagDrafts.get(key)?.text ?? '';
- editor.querySelector('[data-tag-editor-chips]').append(...listTags(item).map(tag=>listTagChip(tag,'remove')));
- const waiting=panel.querySelector('[data-waiting-questions]');
- if(waiting) waiting.after(editor);else panel.prepend(editor);
+ input.value=tagDrafts.get(key)?.text ?? input.value;
  const [keeper,id]=key.split('/');
  void Promise.resolve(tagRequest(key,keeper,id)).catch(()=>{});
  showTagEditorStatus(key,editor);
- const add=tag=>void queueTagSave(key,'add-tag',tag);
- const remove=tag=>void queueTagSave(key,'remove-tag',tag);
  bindTagField(editor.querySelector('.list-tag-field'),{
-  currentTags:()=>pendingTags(key),choose:add,removeLast:remove,create:true,
+  currentTags:()=>pendingTags(key),choose:tag=>void queueTagSave(key,'add-tag',tag),
+  removeLast:tag=>void queueTagSave(key,'remove-tag',tag),create:true,
   writeText:text=>{
    tagDrafts.set(key,{text});
    tagErrors.delete(key);
    showTagEditorStatus(key,editor);
   }
  });
- editor.addEventListener('click',event=>{
-  const button=event.target.closest('[data-tag-remove]');
-  if(button) remove(button.dataset.listTag);
- });
+}
+function rowTag(tag){
+ const pair=rowTagTemplate.firstElementChild.cloneNode(true);
+ pair.dataset.rowTag=tag;
+ const chip=pair.querySelector('[data-tag-row]'),remove=pair.querySelector('[data-tag-remove]');
+ chip.dataset.listTag=tag;chip.querySelector('[data-tag-label]').textContent=tag;
+ chip.setAttribute('aria-pressed',String(selectedTags.includes(tag)));
+ remove.dataset.listTag=tag;
+ remove.setAttribute('aria-label','Remove tag '+tag);remove.title='Remove tag '+tag;
+ return pair;
 }
 function updateListTags(item,tags,keepFocus){
  if(tags.length) item.dataset.tags=JSON.stringify(tags);
  else delete item.dataset.tags;
- const title=item.querySelector('[data-label="Item"]');
- let rowChips=title.querySelector('[data-row-tags]');
- if(tags.length){
-  if(!rowChips){
-   rowChips=document.createElement('div');
-   rowChips.className='list-row-tags';
-   rowChips.dataset.rowTags='';
-   title.append(rowChips);
-  }
-  rowChips.replaceChildren(...tags.map(tag=>listTagChip(tag,'row')));
- }else rowChips?.remove();
  const editor=listTagEditor(item);
- if(editor){
-  const chips=editor.querySelector('[data-tag-editor-chips]');
-  if(keepFocus && chips.contains(document.activeElement)) editor.querySelector('[data-tag-input]').focus({preventScroll:true});
-  chips.replaceChildren(...tags.map(tag=>listTagChip(tag,'remove')));
- }
+ if(!editor) return;
+ const chips=editor.querySelector('[data-row-tags]');
+ const refocus=keepFocus && chips.contains(document.activeElement);
+ chips.replaceChildren(...tags.map(rowTag));
+ if(refocus) editor.querySelector('[data-tag-input]').focus({preventScroll:true});
 }
 function placeUndoNotices(){
- const active=tableView.openItem;
- const slot=active && !active.hidden ? listTagEditor(active)?.querySelector('[data-tag-undo-slot]') : null;
  for(const [notice,{key,fixed,row}] of undoItems){
-  const place=row?.isConnected ? row : fixed
-   ? (activeListCard?.item?.dataset.key===key ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices)
-   : (slot && active.dataset.key===key ? slot : undoNotices);
+  const place=row?.isConnected ? row : fixed && activeListCard?.item?.dataset.key===key
+   ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices;
   if(notice.parentNode!==place) place.append(notice);
  }
 }
@@ -5307,6 +5412,14 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame
           + record_table.DATE_TIME_SCRIPT + '''(() => {
 ''' + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
+const etaLines=new RegExp(''' + json.dumps("^" + ETA_LINES.pattern + "$") + r''');
+function showEtaLines(span,text){
+ const match=etaLines.exec(text);
+ if(!match){span.textContent=text;return;}
+ const date=document.createElement('b'),time=document.createElement('small');
+ date.textContent=match[1];time.textContent=match[2];
+ span.replaceChildren(date,' ',time);
+}
 const shows=''' + json.dumps(list(ListChip)) + r''';
 const chipByState=''' + json.dumps({state.value: chip.value for state, chip in CHIP_BY_STATE.items()}) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
@@ -5858,22 +5971,15 @@ function syncUnread(item,form,unread,unreadSort){
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[7]=Math.max(unread ? unreadSort : 0,Number(item.dataset.changeAnswerTime || 0));
  item.dataset.sortValues=JSON.stringify(sortValues);
- const update=item.querySelector('[data-label="Update"]'),dot=update.querySelector('.list-dot');
+ const state=item.querySelector('.list-row [data-label="State"]');
  const read=form?.querySelector('[value="read"]');
- const answerMark=update.querySelector('[data-new-answer]');
+ const answerMark=state.querySelector('[data-new-answer]');
+ // List 1088: New answer sits under the state; the row has no unread dot.
  if(item.dataset.unreadChange==='true' ||
     (unread || item.dataset.questionItem!==undefined) && item.dataset.unreadAnswer==='true'){
-  if(!answerMark) update.insertAdjacentHTML('beforeend',newAnswerMarkup);
+  if(!answerMark) (state.querySelector('[data-list-waits]') ?? state.querySelector('.list-state'))
+   .insertAdjacentHTML('afterend',newAnswerMarkup);
  }else answerMark?.remove();
- if(unread){
-  update.querySelector('[aria-label="No unread update"]')?.remove();
-  if(!dot){const mark=document.createElement('span');mark.className='list-dot';mark.setAttribute('role','img');
-   mark.setAttribute('aria-label','Unread update');update.prepend(mark);}
- }else{
-  dot?.remove();
-  if(!update.querySelector('[aria-label="No unread update"]')){const empty=document.createElement('span');
-   empty.setAttribute('aria-label','No unread update');empty.textContent='—';update.prepend(empty);}
- }
  if(!form) return;
  const canRead=Boolean(form.elements.change_read) || (item.dataset.questionItem!==undefined ? questionNeedsRead(item.dataset)
   : unread && (!form.hasAttribute('data-waiting-actions') ||
@@ -6420,7 +6526,6 @@ const tableView=createRecordTable({content:()=>content,
  rememberItem:item=>{
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   if(!recordIsOpen(item)) unmountTitleControls(item);
-  listTagEditor(item)?.remove();
   recordDetails(item).querySelector('[data-feedback-form]')?.retainDraft?.();
  },
  itemRevision:item=>item.dataset.detailRevision,
@@ -6489,10 +6594,7 @@ function sizeListColumns(){
  const tableWidth=table.getBoundingClientRect().width;
  const headingWidth=4.5*parseFloat(getComputedStyle(document.documentElement).fontSize);
  const ownerWidth=Math.min(Math.max(headingWidth,ownerNameWidth+16),tableWidth*.24);
- // Producer, State, ETA, and Update use 46% of the table.
- const nextStepWidth=(tableWidth*.54-numberWidth-ownerWidth)*23/40;
  content.style.setProperty('--list-owner-width',ownerWidth+'px');
- content.style.setProperty('--list-next-step-width',nextStepWidth+'px');
 }
 addEventListener('resize',sizeListColumns);
 function bindListControls(){
@@ -6922,7 +7024,7 @@ function bindFeedbackForm(form,view=tableView){
     const eta=item.querySelector('.list-eta');
     eta.title=result.eta_full;
     eta.querySelector('.list-eta-full').textContent=result.eta_full;
-    eta.querySelector('.list-eta-text').textContent=result.eta_short;
+    showEtaLines(eta.querySelector('.list-eta-text'),result.eta_short);
     eta.classList.toggle('warning',!result.scheduled_note && confirmed.state!=='Closed' &&
      result.eta_sort[0]===0 && result.eta_sort[1]*1000<Date.now());
     sortValues[6]=result.eta_sort;
@@ -8507,7 +8609,7 @@ function showListCard(link,key){
   const table=document.createElement('table');
   table.setAttribute('aria-label',link.textContent);
   table.append(source.closest('table').querySelector('colgroup').cloneNode(true),item);
-  for(const name of ['--list-owner-width','--list-next-step-width','--list-log-max-height'])
+  for(const name of ['--list-owner-width','--list-log-max-height'])
    listOverlay.style.setProperty(name,content.style.getPropertyValue(name));
   listOverlay.append(table);
   card.item=item;
@@ -8827,10 +8929,10 @@ async function unlinkListItem(button){
  const request=freshListRequest(signed.request);
  const heading=section.querySelector('h3'),previous=heading.textContent,error=section.querySelector('[data-unlink-error]');
  const detail=section.closest('[data-detail]');
- const place=[...list.querySelectorAll('li:not([data-link-head])')].indexOf(line);
+ const place=[...list.querySelectorAll(':scope>li:not([data-link-head],[data-link-add])')].indexOf(line);
  error.hidden=true;
  line.hidden=true;
- const remaining=list.querySelectorAll('li:not([hidden],[data-link-head])');
+ const remaining=list.querySelectorAll(':scope>li:not([hidden],[data-link-head],[data-link-add])');
  heading.textContent='Linked items · '+list.querySelectorAll('[data-linked-closed]:not([hidden])').length+
   ' of '+remaining.length+' closed';
  if(!remaining.length) section.hidden=true;
@@ -8847,7 +8949,8 @@ function unlinkedRowPlace(detail,place){
  const list=detail?.isConnected ? detail.querySelector('[data-linked-items] ul') : null;
  if(!list) return null;
  const row=document.createElement('li');row.className='link-undo';
- list.insertBefore(row,list.querySelectorAll('li:not([data-link-head])')[place] ?? null);
+ const rows=list.querySelectorAll(':scope>li:not([data-link-head])');
+ list.insertBefore(row,rows[place] ?? list.querySelector(':scope>[data-link-add]'));
  return row;
 }
 /** Item 1089: show the page rows that match the typed number or words, without the item and its links. */

@@ -8032,9 +8032,9 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
     def test_browser_version_notice_blocks_navigation_until_tag_undo_ends(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
-  const details=()=>card.contentWindow.recordDetails(item(504));
-  const removeButton=()=>details()?.querySelector('[aria-label="Remove tag review flow"]');
-  const pending=()=>details().querySelector('[data-tag-pending]');
+  const tagCell=()=>item(504)?.querySelector('.list-row [data-tag-editor]');
+  const removeButton=()=>tagCell()?.querySelector('[aria-label="Remove tag review flow"]');
+  const pending=()=>tagCell().querySelector('[data-tag-pending]');
   const undo=()=>card.contentDocument.querySelector('[aria-label="Undo removal of review flow"]');
   const removeTag=async()=>{
    removeButton().click();

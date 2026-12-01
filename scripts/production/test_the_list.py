@@ -280,6 +280,29 @@ class TheListTests(unittest.TestCase):
         _ = the_list.update(MORTY.id, end.id, {"blocked_by": ()}, source="morty")
         self.assertNotIn(end.number, the_list.after_links(MORTY.id))
 
+    def test_link_item_adds_a_related_or_after_link_and_refuses_bad_numbers(self) -> None:
+        before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
+        other = self.add("Other", changes={"state": the_list.ItemState.WORKING})
+        item = self.add("Links", changes={"state": the_list.ItemState.WORKING})
+
+        def link(number: int, order: str) -> the_list.ListItem:
+            request = the_list.PageRequest(uuid4().hex, "link-item", json.dumps([number, order]))
+            return the_list.save_link_item(MORTY.id, item.id, request)
+
+        related = link(other.number, "related")
+        self.assertEqual((related.state, related.related_to), (the_list.ItemState.WORKING, (other.number,)))
+        waits = link(before.number, "after")
+        self.assertEqual((waits.state, the_list.after_numbers(waits)), (the_list.ItemState.BLOCKED, (before.number,)))
+        refusals = ((item.number, "related", "An item cannot link to itself."),
+                    (other.number, "after", f"Item {other.number} is already linked."),
+                    (before.number, "related", f"Item {before.number} is already linked."),
+                    (9999, "related", "Item 9999 does not exist."),
+                    (other.number, "later", "Choose Related or After."))
+        for number, order, message in refusals:
+            with self.subTest(number=number, order=order), self.assertRaisesRegex(the_list.ListError, re.escape(message)):
+                _ = link(number, order)
+        self.assertEqual(the_list.load(MORTY.id, item.id), waits)
+
     def test_link_order_makes_an_item_wait_and_start_and_refuses_a_circle(self) -> None:
         before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
         item = self.add("Follows", changes={"state": the_list.ItemState.WORKING, "related_to": (before.number,)})

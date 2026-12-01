@@ -71,16 +71,17 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
-FIXTURE_ETA = "Nov 16 15:00 EST"
+# List 1088: the linked items table shows only the date of each fixture ETA.
+FIXTURE_DATE = "Nov 16"
 # A New item send in the live window test makes up to three real server saves and a recipient read.
 # A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
 LIVE_WINDOW_STEP_MS = 30_000
 
 
 def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
-    """Read each linked item row as its item, on main, ETA and state cells."""
-    return [tuple(''.join(cell.itertext()) for cell in list(row)[:4])
-            for row in section.findall('ul/li') if row.get('data-link-head') is None]
+    """Read each linked item row as its item, state and ETA cells."""
+    return [tuple(''.join(cell.itertext()) for cell in list(row)[:3])
+            for row in section.findall('ul/li') if row.get('data-link-head') is None and row.get('data-link-add') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -1089,7 +1090,7 @@ async function studioUntil(condition,message){
     def check_list_tag_editor(self, steps: str) -> None:
         self.check_list_browser_actions(r'''
  const summary=()=>row().querySelector('.list-row');
- const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
+ const editor=()=>row().querySelector('.list-row [data-tag-editor]');
  const input=()=>editor().querySelector('[data-tag-input]');
  const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
  const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
@@ -3090,7 +3091,7 @@ window.fetch=async(_path,options={})=>{
   if(fields.get('action')==='read'){
    const page=new DOMParser().parseFromString(original,'text/html');
    const row=[...page.querySelectorAll('[data-list-item]')].find(row=>row.dataset.number==='106');
-   row.dataset.unread='false';row.querySelector('.list-dot')?.remove();recordDetails(row).querySelector('[value="read"]')?.remove();
+   row.dataset.unread='false';recordDetails(row).querySelector('[value="read"]')?.remove();
    original=page.documentElement.outerHTML;
   }
   const result={headers:new Headers(),ok:true,status:200,json:async()=>({state:'sent',unread:'false',
@@ -3219,7 +3220,7 @@ try{
  check(visible().map(row=>row.dataset.number).join(',')==='41,58,63,105,106','The number sort includes the parked row.');
  document.querySelector('[data-sort="0"]').click();
  check(visible().map(row=>row.dataset.number).join(',')==='106,105,63,58,41','A second click reverses the sort.');
- for(let column=1;column<8;column++){
+ for(let column=1;column<7;column++){
   document.querySelector('[data-sort="'+column+'"]').click();
   check(document.querySelector('[data-sort="'+column+'"]').parentElement.getAttribute('aria-sort')==='ascending','sort column '+column);
   if(column===1) await refreshOrder('Rows with equal Owner values keep their order after a refresh.');
@@ -3341,7 +3342,9 @@ try{
  check(!selected.querySelector('label[for="'+words.id+'"]'),'the words box has no repeated visible label');
  check(!tell.closest('.list-actions') && tell.parentElement.querySelector('[data-send-status]'),'the status stays beside the separate primary button');
  const wordsRect=words.getBoundingClientRect(),tellRect=tell.getBoundingClientRect();
- check(tellRect.top>=wordsRect.bottom && Math.abs(tellRect.right-wordsRect.right)<1,'the button sits below the box at its right edge');
+ const composerRect=words.closest('.list-composer').getBoundingClientRect();
+ check(tellRect.top>=wordsRect.bottom && tellRect.bottom<=composerRect.bottom && tellRect.right<=composerRect.right
+       && composerRect.right-tellRect.right<=16,'the button sits in the bar of the words box at its right edge');
  check(tell.disabled,'empty words disable Tell morty');
  words.value=' \t\n ';words.dispatchEvent(new Event('input'));
  check(tell.disabled,'spaces disable Tell morty');
