@@ -60,7 +60,8 @@ A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `ve
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `showrunner`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
-A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record gets one refusal line.
+A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record or session registry gets one refusal line.
+A failed read refuses only that request; the service keeps serving.
 The configured default needs no proof. `--mac` and `--local` are not named machines.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
