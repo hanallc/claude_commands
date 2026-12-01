@@ -348,6 +348,24 @@ class AccountChargeReadTests(unittest.TestCase):
                           ('USE2-Requests-Tier1', Decimal(0), Decimal(0), ''),
                           ('USE2-SpotUsage:m7a.8xlarge', Decimal('1.5'), Decimal(3), 'Hrs')])
 
+    def test_a_read_that_fails_after_a_paid_page_carries_the_page_fee(self) -> None:
+        """List 947: a failed read still costs its answered pages, so the ledger can count the fee."""
+        groups = [{'Keys': ['USE2-SpotUsage:m7a.8xlarge'],
+                   'Metrics': {'UnblendedCost': {'Amount': '1.5', 'Unit': 'EUR'},
+                               'UsageQuantity': {'Amount': '3', 'Unit': 'Hrs'}}}]
+        reply = {'ResultsByTime': [{'TimePeriod': {'Start': '2026-11-30', 'End': '2026-12-01'}, 'Estimated': True,
+                                    'Groups': groups}]}
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            del capture_output, text, timeout, check, env
+            return subprocess.CompletedProcess(list(arguments), 0, json.dumps(reply), '')
+        api = aws_target.AwsCli('fixture', 'us-east-1', 5.0, execute)
+        with self.assertRaises(ledger.ChargeReadError) as raised:
+            _ = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
+                                                 instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
+        self.assertEqual((str(raised.exception), raised.exception.query_usd), ('Cost Explorer requires USD', Decimal('0.01')))
+
 
 class TurnOnPriceReadTests(CostFixture):
     """L959: the hourly read skips while AWS is off, so the tick reads Spot quotas once when none is current."""

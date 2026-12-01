@@ -772,7 +772,11 @@ class GateWorker:
         now = int(self.clock())
         def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
             policy = read_settings(self.settings_path)
-            readings = fetch_account_charges(self.api, start, end, now, policy.cost_explorer_read_usd)
+            try:
+                readings = fetch_account_charges(self.api, start, end, now, policy.cost_explorer_read_usd)
+            except ledger.ChargeReadError as error:
+                record_query(error.query_usd)
+                raise
             record_query(sum((reading.query_usd for reading in readings), Decimal(0)))
             return readings
         _ = self.book.refresh_charges(self.settings_path, now, fetch)
