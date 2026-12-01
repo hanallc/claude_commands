@@ -81,8 +81,8 @@ from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import staff, staff_sources
-from scripts.lib import conf, process_start, waits
+from scripts.production import staff
+from scripts.lib import agent_program, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -3045,7 +3045,7 @@ class OutsideQueueScan:
     def read_native_session(self, pid: int, command: tuple[str, ...]) -> str | OutsideThreadHost | OutsideIdentityUnreadable:
         if is_claude_process(command):
             native = self.claude_sessions.get((pid, self.processes[pid].start), "")
-        elif staff_sources.codex_thread_host(list(command)):
+        elif agent_program.codex_thread_host(list(command)):
             process = self.current_process(pid)
             return OutsideThreadHost() if process is not None and not process.zombie else OutsideIdentityUnreadable()
         else:
@@ -3138,7 +3138,7 @@ class OutsideQueueScan:
         over_limit = [command.row["pid"] for command in rows if command.over_limit]
         ancestors = {ancestor for pid in over_limit for ancestor in self.ancestors(pid) if ancestor != pid}
         self.herdr_pids.update(pid for pid in ancestors if is_codex_agent(argv := self.command(pid))
-                               and not staff_sources.codex_thread_host(list(argv)))
+                               and not agent_program.codex_thread_host(list(argv)))
         for index, command in enumerate(rows):
             row = command.row
             pid = row["pid"]
