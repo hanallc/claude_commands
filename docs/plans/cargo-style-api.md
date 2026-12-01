@@ -110,7 +110,7 @@ A wrong stored answer is worse than a slow answer. So the key holds every input 
 
 Facts are keyed by the reader version only, so a selection change keeps every fact. Derived rows and stored answers use the program version.
 
-The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each table that `next` reads adds one to it on each insert, update and delete. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
+The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each ledger table except the Python refill memo tables gives it a new random value on each insert, update and delete. A random value, not a count, also changes when an older copy replaces the ledger and is written again. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
 
 Decision files are read every request (they are small). Their hash costs one read, which the request does anyway. The worktree is never read, so open changes in a worktree cannot make an answer stale.
 

@@ -2553,6 +2553,35 @@ def _replaced_triggers(statements: str) -> str:
     return "".join(f"DROP TRIGGER IF EXISTS {name};" for name in names) + "\n" + statements + "\n"
 
 
+# The tables whose rows `cargo style` never reads: the Python refill memo and the schema version.
+LEDGER_REVISION_EXEMPT_PREFIX = "refill_"
+LEDGER_REVISION_EXEMPT_TABLES = ("schema_version", "ledger_revision")
+# A random non-negative 63-bit value; `cargo style` reads it as an unsigned integer.
+LEDGER_REVISION_VALUE = "(random() & 9223372036854775807)"
+# Every other table at schema 52. A table added later adds its triggers in its own migration.
+LEDGER_REVISION_TABLES = (
+    "blocked_finding_needs", "bulk_refusals", "bulk_workspace_tickets", "finding_needs", "fold_withdrawals",
+    "handoffs", "held_cell_corrections", "held_findings", "invalidated_held_judgments", "judgments", "lint_runs",
+    "listed_rules", "listed_sites", "processed_tips", "reconciliation", "rename_dispositions",
+    "rename_gate_refusals", "rename_outer_binding_blocks", "rule_body_withdrawals", "rule_candidates",
+    "rule_generations", "rule_texts", "sync", "sync_waits", "ticket_batch_owners", "ticket_counter",
+    "ticket_finding_yields", "ticket_predecessors", "ticket_proposals", "ticket_publications",
+    "ticket_reservations", "ticket_widened_paths", "ticket_yields", "tickets",
+)
+
+
+def _ledger_revision_triggers(tables: Iterable[str]) -> str:
+    """Give the stored ledger version a new random value on each insert, update and delete.
+
+    `cargo style` keys its stored summaries by this version, so every writer must change it. A random
+    value, not a count, also changes when a ledger is replaced by an older copy and written again.
+    """
+    return "\n".join(
+        f"CREATE TRIGGER IF NOT EXISTS ledger_revision_{table}_{event.lower()} AFTER {event} ON {table} BEGIN "
+        + f"UPDATE ledger_revision SET revision={LEDGER_REVISION_VALUE} WHERE id=1; END;"
+        for table in tables for event in ("INSERT", "UPDATE", "DELETE"))
+
+
 MIGRATIONS = {
     1: """
         CREATE TABLE judgments (
@@ -2927,6 +2956,13 @@ MIGRATIONS = {
             PRIMARY KEY(ticket, finding_id)
         );
     """,
+    # The stored ledger version that keys the summaries of `cargo style`.
+    52: """
+        CREATE TABLE IF NOT EXISTS ledger_revision (
+            id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL
+        );
+    """ + f"INSERT OR IGNORE INTO ledger_revision VALUES (1, {LEDGER_REVISION_VALUE});\n"
+        + _ledger_revision_triggers(LEDGER_REVISION_TABLES),
 }
 
 
