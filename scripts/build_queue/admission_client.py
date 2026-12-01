@@ -1725,8 +1725,7 @@ class WaitOutput:
     last_resource: wire.PlacementResourceWait | wire.PlacementEvidenceWait = field(default_factory=wire.PlacementEvidenceWait)
     elapsed_memory_seconds: float = 0.0
     last_provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
-    # None until the first reply: the step record can hold an exclusion from the step start.
-    last_disk_exclusions: tuple[str, ...] | None = None
+    last_disk_exclusions: tuple[str, ...] = ()
     announced_retries: set[str] = field(default_factory=set)
     announced_hana_image_stale: bool = False
     status_open: bool = False

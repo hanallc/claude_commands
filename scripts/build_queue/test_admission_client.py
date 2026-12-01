@@ -93,7 +93,7 @@ def setUpModule() -> None:
 
 class ClientTests(unittest.TestCase):
     def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
-        for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), ["disk "])):
+        for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
             with self.subTest(replies=replies):
                 events: list[str] = []
                 output = client.WaitOutput(on_event=events.append)
