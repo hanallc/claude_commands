@@ -106,7 +106,7 @@ Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 Run an `update` command from a List message as it is.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
-A Working item needs an owner and an ETA with a date.
+A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
 Only a Working item goes to Needs me, Blocked or Paused.
 For Needs me, give `--needs-me-sentence` with one sentence on what nate does.
 For Blocked, give `--blocked-by N:Delivered` for each item it waits for.
