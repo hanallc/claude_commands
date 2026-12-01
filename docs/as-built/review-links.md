@@ -1711,6 +1711,9 @@ The table sorts each role as a group.
 The busy, idle and total columns sort by the sum across all accounts for the role.
 The other columns sort by the first row.
 The summary row includes counts from all accounts.
+When workers have no capacity (`quota_state.no_worker_mode()`), the workers row shows 0 busy, 0 idle and 0 total (List 1057).
+Its account cell shows `no capacity`, its next cell shows `—`, and it has no account rows below it.
+The summary row then leaves out the workers counts, so leftover Codex processes are not counted.
 An unassigned role with one observed account keeps its count tooltip.
 The busy line column has no sort control.
 The first row of each role draws its busy history from `role_activity.read()` as an inline SVG line in the role color.
