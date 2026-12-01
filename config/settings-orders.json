@@ -45,7 +45,7 @@
   },
   "mac_test": {
     "free_floor_gib": 27,
-    "offload": 55,
+    "offload": 57,
     "probe_timeout_s": 26
   },
   "send": {
