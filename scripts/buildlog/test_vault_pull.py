@@ -26,6 +26,7 @@ from scripts.buildlog import vault_pull
 from scripts.buildlog.health import Machine
 from scripts.buildlog.test_index import point_root_at
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.production import staff
 
 
 QUESTION_STAND_IN = '''import json, pathlib, sys
@@ -104,6 +105,7 @@ class VaultPullTests(unittest.TestCase):
     reject_push: bool = False
     lock_operation: str = ""
     lock_failures: int = 0
+    owner: staff.StaffId | vault_pull.Refused = staff.StaffId("fixture-owner")
     index_path: str = ""
     unknown_remote_error: bool = False
     lock_detail: str = "fatal: Unable to create 'rust/hanadocs/.git/index.lock': File exists"
@@ -154,7 +156,7 @@ class VaultPullTests(unittest.TestCase):
         build_targets = settings / "build_targets.conf"
         _ = build_targets.write_text(
             "# whole: 0..10\nvault.lock_retries=2\n# range: 0..5\nvault.lock_retry_delay_s=0\n"
-            + "vault.owner=fixture-owner\n"
+            + "vault.question_production=natedev\n"
             + "# range: 1..86400\nvault.lock_question_age_s=3600\n"
             + "sync.connect_timeout_s=10\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n"
@@ -179,6 +181,7 @@ class VaultPullTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(vault_pull, "LOCAL_VAULT", self.local))
         _ = self.enterContext(mock.patch.object(vault_pull, "REGISTRATION", script))
         _ = self.enterContext(mock.patch.object(vault_pull, "SEND", sender))
+        _ = self.enterContext(mock.patch.object(vault_pull, "owner", new=lambda: self.owner))
         _ = self.enterContext(mock.patch.object(time, "time", side_effect=lambda: self.now))
         _ = self.enterContext(mock.patch.object(vault_pull, "run", new=self.run_transport))
         _ = self.enterContext(mock.patch.object(ci, "warm", new=self.credentials_warm))
@@ -641,8 +644,7 @@ class VaultPullTests(unittest.TestCase):
         self.assertEqual(option(args, "--text"), "Hanadocs vault sync stopped, 2027-01-15T08:00:00+00:00")
         self.assertEqual(option(args, "--urgency"), "soon")
         self.assertEqual(option(args, "--due"), "2027-01-16")
-        settings = self.folder / "config/build_targets.conf"
-        _ = settings.write_text(settings.read_text().replace("vault.owner=fixture-owner", "vault.owner=fixture-renamed"))
+        self.owner = staff.StaffId("fixture-renamed")
         _ = self.git(self.mac, "merge", "-s", "ours", "--no-edit", "origin/main")
         self.assertEqual(self.hour()[0], 0)
         self.assertEqual(option(self.withdrawals()[0], "--production"), "fixture-renamed")
@@ -715,6 +717,15 @@ class VaultPullTests(unittest.TestCase):
         self.assertIn("fixture send error", line)
         _ = (self.folder / "send_exit").write_text("1")
         self.assertEqual(self.hour()[0], 0)
+
+    def test_no_staff_owner_exits_one_and_names_the_cause(self) -> None:
+        _ = self.conflict()
+        self.owner = vault_pull.Refused("0 root showrunners have a production document in the repository /fixture")
+        status, line = self.hour()
+        self.assertEqual(status, 1)
+        self.assertIn("0 root showrunners have a production document", line)
+        self.assertEqual(self.questions(), [])
+        self.assertFalse((self.folder / "sends.jsonl").exists())
 
     def test_sleeping_and_young_lock_stops_send_no_message(self) -> None:
         for outcome in (vault_pull.MacUnreachable(),
@@ -1134,6 +1145,38 @@ class VaultPullTests(unittest.TestCase):
         with redirect_stdout(StringIO()):
             self.assertEqual(cli.main(["vault"]), 0)
         self.assertEqual(vault_pull.read_state().last_good, vault_pull.LastGoodPull(self.now))
+
+
+class RootShowrunnerTests(unittest.TestCase):
+    HOME: Path = Path("/fixture/claude/.git")
+
+    @staticmethod
+    def row(name: str, parent: staff.ReportsTo | staff.StaffRoot, doc: Path | None) -> staff.StaffRow:
+        identity = staff.StaffId(f"{name}-id")
+        return staff.StaffRow(identity, "showrunner", name, parent, current_session=identity,
+                              doc=staff.LiveDoc("natedev", doc) if doc is not None else staff.DocUnfilled())
+
+    @classmethod
+    def repository_of(cls, folder: Path) -> Path | None:
+        return {Path("/fixture/claude/linus/docs"): cls.HOME, Path("/fixture/claude/builds/docs"): cls.HOME,
+                Path("/fixture/hana/docs"): Path("/fixture/hana/.git")}.get(folder)
+
+    def test_the_root_whose_document_is_in_this_repository_receives(self) -> None:
+        linus = self.row("linus", staff.StaffRoot(), Path("/fixture/claude/linus/docs/linus-production.md"))
+        rows = [self.row("hana", staff.StaffRoot(), Path("/fixture/hana/docs/hana-production.md")),
+                self.row("builds", staff.ReportsTo(linus.id), Path("/fixture/claude/builds/docs/builds-production.md")),
+                self.row("cargo-liner", staff.StaffRoot(), Path("/fixture/elsewhere/docs/cargo-liner-production.md")),
+                self.row("unfilled", staff.StaffRoot(), None), linus]
+        self.assertEqual(vault_pull.root_showrunner(rows, self.HOME, self.repository_of), linus.id)
+
+    def test_no_root_or_two_roots_refuse_and_name_the_count(self) -> None:
+        linus = self.row("linus", staff.StaffRoot(), Path("/fixture/claude/linus/docs/linus-production.md"))
+        second = self.row("second", staff.StaffRoot(), Path("/fixture/claude/builds/docs/second-production.md"))
+        for rows, home, count in (([linus, second], self.HOME, 2), ([linus], None, 0), ([], self.HOME, 0)):
+            with self.subTest(count=count, home=home):
+                refused = vault_pull.root_showrunner(rows, home, self.repository_of)
+                self.assertIsInstance(refused, vault_pull.Refused)
+                self.assertIn(f"{count} root showrunners", cast(vault_pull.Refused, refused).detail)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.buildlog import store
 from scripts.buildlog import sync
 from scripts.lib import conf
+from scripts.production import showrunners, staff
 
 STATE_NAME = "vault_pull.json"
 LOCAL_VAULT = Path("/home/natepiano/rust/hanadocs")
@@ -493,19 +495,40 @@ def outcome_of(result: subprocess.CompletedProcess[str] | None, accepted: frozen
     return Done() if result.returncode in accepted else Refused(" ".join(failure_detail(result).split()))
 
 
-def owner() -> str:
-    """The staff ID of the showrunner that owns the sync; staff resolves its current name."""
-    return conf.read("build_targets").text("vault.owner")
+def repository(folder: Path) -> Path | None:
+    """The shared Git folder of the repository that holds the folder, or None outside a repository."""
+    result = run(["git", "-C", str(folder), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                 COMMAND_TIMEOUT_S)
+    return Path(result.stdout.strip()) if result is not None and result.returncode == 0 else None
+
+
+def root_showrunner(rows: list[staff.StaffRow], home: Path | None,
+                    repository_of: Callable[[Path], Path | None]) -> staff.StaffId | Refused:
+    """The one root showrunner whose production document is in the repository of this code."""
+    found = [row.id for row in rows if isinstance(row.parent, staff.StaffRoot) and isinstance(row.doc, staff.LiveDoc)
+             and home is not None and repository_of(row.doc.path.parent) == home]
+    if len(found) == 1:
+        return found[0]
+    return Refused(f"{len(found)} root showrunners have a production document in the repository {home}")
+
+
+def owner() -> staff.StaffId | Refused:
+    """The staff ID of the showrunner that owns the sync, read from staff at each use."""
+    return root_showrunner(showrunners.showrunner_rows(staff.snapshot()), repository(Path(__file__).parent), repository)
 
 
 def registration(command: str, *args: str) -> Done | Refused:
-    result = run(["python3", str(REGISTRATION), command, "--production", owner(), *args], COMMAND_TIMEOUT_S)
+    if isinstance(receiver := owner(), Refused):
+        return receiver
+    result = run(["python3", str(REGISTRATION), command, "--production", receiver, *args], COMMAND_TIMEOUT_S)
     return outcome_of(result, frozenset((0,)))
 
 
 def tell_owner(key: str, text: str) -> Done | Refused:
     """Send the owner one message for each key; a refused or failed send repeats on the next hour."""
-    result = run(["python3", str(SEND), "--to", owner(), "--from", "vault sync", "--key", key, "--once-per-key",
+    if isinstance(receiver := owner(), Refused):
+        return receiver
+    result = run(["python3", str(SEND), "--to", receiver, "--from", "vault sync", "--key", key, "--once-per-key",
                   "--text", text], COMMAND_TIMEOUT_S)
     return outcome_of(result, SEND_ACCEPTED)
 
