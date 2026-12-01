@@ -851,6 +851,11 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
                 self.end_headers()
                 _ = self.wfile.write(body)
                 return
+            if not payload:
+                # A page can send an empty keepalive POST on pagehide; it is not a probe result.
+                self.send_response(204)
+                self.end_headers()
+                return
             results.append(cast(list[str], json.loads(payload)))
             complete.set()
             self.send_response(204)
