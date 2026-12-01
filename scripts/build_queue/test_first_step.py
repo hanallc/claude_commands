@@ -374,7 +374,7 @@ class FirstStepTests(unittest.TestCase):
         command = (*GATE_COMMAND, "--box-type", "c7a.8xlarge")
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
-            with mock.patch.object(first_step, "read_pin_refusal", return_value=None):
+            with mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value=None):
                 with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,claude-aws"}):
                     pinned = first_step.gate_targets(command, source=source)
                 with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
@@ -382,7 +382,7 @@ class FirstStepTests(unittest.TestCase):
                     _ = first_step.gate_targets(command, source=source)
             self.assertEqual(pinned.names, ("claude-aws",))
             self.assertEqual(dict(pinned.exclusions)["natedev"], "gate.py --box-type c7a.8xlarge runs only on AWS")
-            with (mock.patch.object(first_step, "read_pin_refusal", return_value="--box-type c7a.8xlarge is not a deployed gate type"),
+            with (mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value="--box-type c7a.8xlarge is not a deployed gate type"),
                   mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "claude-aws"}),
                   self.assertRaisesRegex(first_step.FirstStepRefused, "not a deployed gate type")):
                 _ = first_step.gate_targets(command, source=source)

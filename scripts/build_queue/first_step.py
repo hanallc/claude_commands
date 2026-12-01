@@ -10,9 +10,9 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from scripts.aws_target.gate_pin import GatePin, command_pin, read_pin_refusal
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
@@ -33,6 +33,10 @@ from scripts.lib.build_steps import (
 )
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state
+
+if TYPE_CHECKING:
+    # The Hana guest runs this module without gate_pin.py, so the pin code imports it only on natedev.
+    from scripts.aws_target.gate_pin import GatePin
 
 
 class FirstStepRefused(RuntimeError):
@@ -374,12 +378,15 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
         if isinstance(eligible, NoEnabledTarget):
             raise FirstStepRefused(eligible.reason)
         selected = eligible
+    from scripts.aws_target.gate_pin import command_pin
+
     pin = command_pin(arguments)
     return selected if not pin.pinned else pinned_gate_targets(selected, pin)
 
 
 def pinned_gate_targets(selected: placement.GateTargets, pin: GatePin) -> placement.GateTargets:
     """Keep only the AWS targets for a pinned run, or refuse a pin that no AWS target can take (List 931)."""
+    from scripts.aws_target.gate_pin import read_pin_refusal
     from scripts.lib.build_steps import gate_target_kind
 
     if (refusal := read_pin_refusal(pin)) is not None:
