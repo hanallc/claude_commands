@@ -151,8 +151,12 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(area.top>=notice.getBoundingClientRect().bottom && Math.abs(area.height-workspace.clientHeight)<=1,
         'The Studio page moves down below the notice with its full height.');
   const buttons=[...window.querySelectorAll('button')].filter(button=>button.getClientRects().length);
-  const last=box.top+buttons.at(-1).getBoundingClientRect().bottom;
-  check(last<=workspace.getBoundingClientRect().bottom,'The page scroll shows the item down to its buttons.');
+  // A tall item can pass the window bottom; the page scroll must reach its last button.
+  const bottom=workspace.getBoundingClientRect().bottom;
+  workspace.scrollTop+=Math.max(0,box.top+buttons.at(-1).getBoundingClientRect().bottom-bottom);
+  const last=card.getBoundingClientRect().top+buttons.at(-1).getBoundingClientRect().bottom;
+  check(last<=bottom+1,'The page scroll shows the item down to its buttons.');
+  workspace.scrollTop=0;
  };
   await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
   const page=list().contentDocument;

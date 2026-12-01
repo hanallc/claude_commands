@@ -2267,13 +2267,18 @@ An unread answer appears in the panel with the question, both times, and an Unre
 Mark read clears the signed update shown by the form.
 The Studio shows **Linked items** in the detail of an open item with `related_to` entries.
 The heading shows how many links point to Closed items and how many links exist.
-The section lists the items in number order, with the Studio row state badges in one column.
-The titles use the same text color and hover and focus underline as the Top priority link.
+The section is a table in number order with the columns Item, On main, ETA and State, and an **Unlink** button.
+Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
+The item number is the link. The title follows it in plain text.
+On main shows **on main** when the item is Repaired, Delivered or Done, or was one of those before it closed.
+`the_list.reached_main` is the one rule for this column.
+An item that is not on main shows **not yet** and its ETA, as a short time; a range shows its end.
+A Closed item that never reached main shows — in both columns.
 The page uses the records it already reads for the snapshot.
 A related link appears in Linked items. Links shows blockers and URLs.
 A full snapshot replaces the links that an action response kept, even when the last link is gone.
 A missing record shows `#N not found`.
-The titled link opens the item.
+The number link opens the item.
 A Closed item opens outside the results with its linked items and no actions.
 The snapshot keeps the Closed row summary. The page requests its detail when the row opens.
 A Closed item does not affect filter counts.
@@ -2690,6 +2695,16 @@ Save updates the row and shows the shared fading **Undo** notice.
 Undo restores the previous title while the saved title still matches.
 Both actions use the signed List update path and record the title change with source `nate`.
 The request receipt lets the browser retry if it loses the response.
+
+The detail of an item starts with **Description**: the ask in more detail than the title.
+Until nate saves a description, it shows the report words, or else the words that filed the item.
+The report section then leaves out the report words, so they show once.
+The box shows at most eight lines and scrolls for a longer description.
+An open item shows a pencil after the heading. Select it to edit the description in a text box.
+Select **Save** or press Ctrl+Enter to save. Press Escape or select **Cancel** to discard the edit.
+The save uses the signed List update path and records the `description` field with source `nate`.
+The save refuses a description that changed after the page showed it.
+On a wide screen the log column of the detail is 340 px wide, so the fields get the rest of the width.
 
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
 The tabs use `staff:<id>` values and the `#producer=<id>` fragment.
@@ -3401,8 +3416,14 @@ The existing `change_review.lands` function decides whether the verdict lands or
 
 An open Studio item shows the changes that name the item and have a saved link on it.
 The Changes heading counts Works verdicts as closed.
-The thumbs set or change a verdict without expanding the change.
-A thumb sends the text in **Your words** with the verdict.
+Each change row shows its number and title, On main, ETA and Verdict.
+A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
+The Verdict column shows a green thumbs-up for Works, a red thumbs-down for Does not work, or **Waiting for you**.
+A change that waits for nate shows a button row under it: **Works**, **Does not work**, **Ask showrunner to check**, **Ask question** and **Send feedback**.
+A change with a verdict shows the same row when you expand it, so you can change the verdict.
+**Works** and **Does not work** set or change a verdict without expanding the change.
+They send the text in **Your words** with the verdict.
+The other three buttons expand the change card and put the cursor in its comment box.
 The Studio loads a Review card when the user opens its change row.
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.

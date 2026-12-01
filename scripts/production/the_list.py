@@ -292,7 +292,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "edit-title",
+                    "unlink-item", "undo-unlink-item", "edit-title", "edit-description",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -975,6 +975,7 @@ class ListItem:
     legacy_read_replies: frozenset[UnreadAnswerId] = frozenset()
     keyless_question_kind: QuestionItemKind | NoQuestionItem = NoQuestionItem.ORDINARY
     tags: tuple[Tag, ...] = ()
+    description: str = ""
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -1147,6 +1148,7 @@ class ItemFieldChanges(TypedDict, total=False):
     evidence: str
     done_when: str
     schedule: Schedule
+    description: str
 
 
 class ItemChanges(ItemFieldChanges, total=False):
@@ -2057,7 +2059,8 @@ def _validate(item: ListItem) -> None:
             raise ListError("only a List report can be Repaired")
         _line(item.next_step, "how to try the repair")
     for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
-                        ("evidence", item.evidence), ("done_when", item.done_when)):
+                        ("evidence", item.evidence), ("done_when", item.done_when),
+                        ("description", item.description)):
         _ = _field_text(value, name)
     seen_runs: set[str] = set()
     seen_logs: set[int] = set()
@@ -2648,7 +2651,8 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     _read_run_deliveries(fields), list_draft.read_list_draft(fields),
                     _read_asks(fields.get("asks", "[]")),
                     _read_report(fields.get("report", ""), fields.get("report_review_key", "")),
-                    exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags)
+                    exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags,
+                    description=fields.get("description", ""))
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -2710,6 +2714,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
               "closed": _time_text(item.closed), "closing_words": item.closing_words}
     if item.schedule is not NoSchedule.UNSET:
         fields["schedule"] = json.dumps(_schedule_fields(item.schedule), ensure_ascii=False)
+    if item.description:
+        fields["description"] = item.description
     if isinstance(item.new_item_draft_id, list_draft.NewItemDraft):
         fields["new_item_draft_id"] = item.new_item_draft_id.stored()
     check = _scheduled_check(item)
@@ -5639,7 +5645,43 @@ def not_fixed(keeper: staff.StaffId, identity: str, words: str, reason: str, *, 
 def save_title(keeper: staff.StaffId, identity: str, request: str, before: str, title: str) -> ListItem:
     """Save the title at the shown value and keep a receipt for retries."""
     receipt = PageRequest(request, "edit-title", title, before)
-    return _update(keeper, identity, {"title": title}, source="nate", schedule_edits={}, title_edit=receipt).item
+    return _update(keeper, identity, {"title": title}, source="nate", schedule_edits={}, page_edit=receipt).item
+
+
+def added_words(item: ListItem) -> str:
+    """Give the words that filed the item: the latest status of its Added log line."""
+    for change in item.log:
+        if isinstance(change.what, FieldChange) and change.what.action == "Added":
+            return change.what.fields.get("latest_status", "")
+    return ""
+
+
+def item_description(item: ListItem) -> str:
+    """Give the saved description; until nate saves one, give the report words or the words that filed the item."""
+    if item.description:
+        return item.description
+    return item.report.words if isinstance(item.report, ListReport) else added_words(item)
+
+
+def save_description(keeper: staff.StaffId, identity: str, request: str, before: str, description: str) -> ListItem:
+    """Save the description at the shown value and keep a receipt for retries."""
+    if not description.strip():
+        raise ListError("Write a description before you save it.")
+    receipt = PageRequest(request, "edit-description", description, before)
+    return _update(keeper, identity, {"description": description}, source="nate", schedule_edits={},
+                   page_edit=receipt).item
+
+
+_ON_MAIN_STATES = frozenset((ItemState.REPAIRED, ItemState.DELIVERED, ItemState.DONE))
+
+
+def reached_main(item: ListItem) -> bool:
+    """Tell if the work of an item is on main: it is Repaired, Delivered or Done, or it was before it closed."""
+    if item.state in _ON_MAIN_STATES:
+        return True
+    return item.state is ItemState.CLOSED and any(
+        isinstance(change.what, FieldChange) and change.what.fields.get("state") in _ON_MAIN_STATES
+        for change in item.log)
 
 
 def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
@@ -5750,7 +5792,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             schedule_edits: ScheduleChanges, add_evidence: str = "",
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
-            say_schedule: bool = False, title_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
+            say_schedule: bool = False, page_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
             delivery: DeliveryRule = DeliveryRule.FREE) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
@@ -5770,8 +5812,12 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
-        if isinstance(title_edit, PageRequest) and item.title != title_edit.form_words:
-            raise ListError("The title changed. Check the current title before saving.")
+        if isinstance(page_edit, PageRequest):
+            if page_edit.action == "edit-description":
+                if item_description(item) != page_edit.form_words:
+                    raise ListError("The description changed. Check the current description before saving.")
+            elif item.title != page_edit.form_words:
+                raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
@@ -5833,7 +5879,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if add_evidence:
             fields["evidence"] = changed.evidence
         return FieldChange("Updated", fields)
-    return _change(keeper, identity, edit, event, source, assigned_to=scope, page_action=title_edit)
+    return _change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit)
 
 
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
@@ -6764,7 +6810,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "edit-title"):
+                          "undo-unlink-item", "edit-title", "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
