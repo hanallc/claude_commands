@@ -864,20 +864,41 @@ Two often-started tools import less at start, and six test files start 126 fewer
 
 **Workers:** Claude subagents in worktrees from `worktrees.py make`, under nate's Dec 1 go.
 
-### Phase 28 — List 643: lighter imports of the other tools, and shared test helpers  · status: todo
+### Phase 28 — List 643: lighter imports of the other tools, and shared test helpers  · status: done
 
 #### Work Order
 
 **Goal:** the other often-started tools import less, and the shared test helpers start fewer Python processes.
 
 **Spec:**
-1. Lever B on `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py` and `scripts/production/gate.py`.
-2. `scripts/buildlog/mac_idle_alert.py` imports `zoneinfo` in the function that uses it.
-3. Shared test helpers: `review_launcher_test_support.py` `STUB_AGENT_EXEC` (one `lib/py -` start in each launcher run) and the `staff_test_support.py` fakes.
-4. Each test and assert stays. No config value changes. Proof: the AWS pair.
+1. Lever B on `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py` and `scripts/production/gate.py`: each module loads in the function or command path that uses it; names only for types go under `TYPE_CHECKING`.
+2. `scripts/buildlog/mac_idle_alert.py` loads `zoneinfo` only for types.
+3. `review_launcher_test_support.py` `STUB_AGENT_EXEC` does its work in bash. Python starts only for the `STUB_REVIEW_FINISH_FILE` wait and for a call record with an argument outside printable ASCII.
+4. Each test and assert stays. No config value changes. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
+
+**Start costs (phase 23 table, AWS CPU s / starts / ms per start):** `models_registry.py` 80 / 479 / 167; `build_folders.py` 45 / 284 / 160; `assign.py` 42 / 51 / 832; `pass_record.py` 39 / 212 / 186; `gate.py` 35 / 35 / 1,006.
+
+**Module counts (new `sys.modules` entries or `-X importtime` lines, before → after):**
+- `models_registry.py`: `shell`, `worker-window`, `changed-rows`, `catalog`, `store` 149 → 121; `cli-tier`, `cli-rows` 149 → 138.
+- `build_folders.py`: `run-temp-path` 152 → 134; `stable --path`, `tool`, `unique` 151 → 143; library import 146 → 116.
+- `mac_idle_alert.py` library import: 125 → 117.
+- `assign.py`: help, argument errors and the live-director refusal 328 → 125; no-worker and start-hold refusals 276 → 216; dispatch paths 276 → 276.
+- `pass_record.py`: worker launch `start-pass` 118 → 93; a run with a staffed owner 118 → 104.
+- `gate.py`: import 288 → 264; a named `--module` run on natedev 335 → 273; a routed `--tests-only` or `--affected` run 335 → 312.
+- Stub agent Python starts: `direct/test_review_launcher_trees.py` 12 → 0, `_records.py` 14 → 3, `_delivery.py` 10 → 3, `_style.py` 13 → 2, `_ux.py` 2 → 0, `test_review_launcher.py` 13 → 0 (from the code).
 
 **Files:**
-- the item 1 to 3 files
+- `scripts/lib/models_registry.py` — `conf`, `names`, `autocompact` and `failure_detail` in the functions that use them
+- `scripts/lib/build_folders.py` — `ctypes`, `json`, `secrets`, `tempfile` and `urlsplit` in the functions that use them
+- `scripts/buildlog/mac_idle_alert.py` — `ZoneInfo` under `TYPE_CHECKING`
+- `scripts/direct/assign.py` — each function loads its modules; `main` loads `worker_panes` and `quota_state` after argument parsing; the `launch` lock default is `None` (acquire at use)
+- `scripts/direct/pass_record.py` — `transcripts`, `session_records`, `conf_reads`, `models_registry` and `remote` in their paths
+- `scripts/production/gate.py` — nightly, promote and sweep modules in their routes; `cloud_gate` only in a routed or cloud run
+- `scripts/direct/review_launcher_test_support.py` — bash stub agent
 - `docs/plans/builds-testcut.md` — this phase
 
-**Workers:** Claude subagents in worktrees from `worktrees.py make`, under nate's Dec 1 go.
+**Not changed:**
+- `scripts/production/staff_test_support.py`: its frequent starts are kept starts (`production/test_staff.py` checks real processes). `call_main` refuses there, because `StaffTestCase.machine()` patches `remote` and `process_table` names.
+- A name that a test patches or other code reads through the module stays at the top.
+
+**Workers:** four Claude subagents, one for each Files group above, each in its own worktree from `worktrees.py make`, under nate's Dec 1 go.
