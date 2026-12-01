@@ -106,8 +106,8 @@ MAC_TARGET = "mac"
 class MacQueueRoute(PinnedTarget):
     """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
 
-    It places as a pin to the Mac target. List 845 does not count it as a named machine;
-    a verify.sh --target pin to the Mac is still one.
+    It places as a pin to the Mac target. List 845 lets it pass with no showrunner only when the
+    queue service finds the installed mac_queue_run.py on the caller's process chain.
     """
 
 
