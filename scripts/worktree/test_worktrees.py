@@ -5202,6 +5202,30 @@ raise SystemExit(2)
                 self.assertTrue(self.record_path(tree).is_file())
                 self.assertEqual(self.git(self.origin, "rev-parse", f"refs/heads/{branch}"), before)
 
+    def test_end_landed_reads_the_origin_heads_once_for_all_present_worktrees(self) -> None:
+        trees = [self.trees / name for name in ("first", "second", "third")]
+        for tree in trees:
+            self.make(tree, tree.name)
+            checkpoint = self.commit(tree, f"{tree.name}.txt", "landed\n")
+            self.publish(tree, tree.name)
+            _ = self.git(self.merge_tree, "cherry-pick", "-x", checkpoint)
+        self.publish(self.merge_tree, "integration")
+        reads: list[tuple[str, ...]] = []
+        run_git = worktrees.git
+
+        def counted(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if arguments[:2] == ("ls-remote", "--heads"):
+                reads.append(arguments)
+            return run_git(repo, *arguments, check=check, input_text=input_text)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
+            results = worktrees.end_landed(self.repository, "integration")
+
+        self.assertCountEqual([(result.path, result.reason) for result in results if isinstance(result, worktrees.Kept)],
+                              [(tree, "the checkout landed and requires manual review") for tree in trees])
+        self.assertEqual(len(reads), 1, reads)
+
     def test_cherry_picked_content_ends_under_a_different_commit_hash(self) -> None:
         tree, branch = self.trees / "cherry", "cherry"
         self.make(tree, branch)
