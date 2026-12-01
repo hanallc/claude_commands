@@ -1356,7 +1356,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;
