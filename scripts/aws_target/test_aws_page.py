@@ -254,13 +254,14 @@ class AwsPageLaunchStateTests(PageCostFixture):
 
 class AwsPageOutsideDailyLimitTests(unittest.TestCase):
     def test_spend_day_names_the_runs_outside_the_daily_limit_and_their_words(self) -> None:
-        counted = ledger.DailySpend('2026-11-30', 'estimate', (), 4)
+        counted = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4)
         outside = replace(counted, outside_daily_limit=ledger.OutsideDailyLimitSpend(
             2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')))
         spend = aws_spend.Spend((outside,), Decimal(10), Decimal(400))
         tile = aws_page.day_tile('Today', '2026-11-30', spend, True)
-        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 gate runs.'
-                                       + ' 2 outside the daily limit: $1.25.')
+        self.assertEqual(tile['usd'], '$0.75')
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs.'
+                                       + ' Not in this amount: 2 runs outside the daily limit, $1.25. Day total $2.00.')
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
         plain = aws_page.day_tile('Today', '2026-11-30', replace(spend, days=(counted,)), True)
         self.assertNotIn('title', plain)
