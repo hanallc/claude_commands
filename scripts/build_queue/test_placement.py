@@ -26,6 +26,8 @@ from typing import TextIO, cast, override
 from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.aws_target import cloud_gate, gate_dispatch, hana_placement as hana, ledger as aws_ledger
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, gate_pin
 from scripts.aws_target.ledger_test_support import account_fixture_path
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
@@ -47,7 +49,7 @@ from scripts.lint.memory_test_support import write_config_fixture as write_confi
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 from scripts.lint import memory_admit as gate
 from scripts.production import gate as production_gate
-from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, SuiteMode
+from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -430,8 +432,9 @@ class ManualSpendingReader(service.InProcessScalerReader):
         self.checks: list[tuple[tuple[gate_dispatch.GateDispatchBinding, ...], Future[service.ScalerEligibility]]] = []
 
     @override
-    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[service.ScalerEligibility]:
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[service.ScalerEligibility]:
+        _ = daily_limit
         check: Future[service.ScalerEligibility] = Future()
         check.add_done_callback(lambda _done: wake())
         self.checks.append((bindings, check))
@@ -478,6 +481,25 @@ class AwsGatePlacementTests(unittest.TestCase):
                 check.set_result(ALLOWED_HOST)
                 _ = fixture.run_pass()
                 self.assertIn(second.episode, fixture.server.current_assignments)
+
+    def test_a_run_outside_the_daily_limit_starts_when_the_day_is_full(self) -> None:
+        """A full day holds a counted AWS run; nate's words give a run its own spending answer, and it starts."""
+        with PlacementFixture() as fixture:
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+                fixture.configure(cloud_gate_slots=2)
+                counted = aws_gate_request(fixture, daily_room=False)
+                second = aws_gate_request(fixture)
+                outside = replace(second, constraints=replace(second.constraints, command=(
+                    *second.constraints.command, OUTSIDE_DAILY_LIMIT_FLAG, "run the ten box trials")))
+                for request in (counted, outside):
+                    _ = read_aws_gate_evidence(fixture, request)
+                    _ = fixture.server.handle_request(request)
+                _ = fixture.run_pass()
+                self.assertIn(outside.episode, fixture.server.current_assignments)
+                self.assertNotIn(counted.episode, fixture.server.current_assignments)
+                held, = fixture.server.placement_eligibility[counted.episode]
+                assert isinstance(held.eligibility, placement.TemporaryExclusion), held
+                self.assertIn("daily_limit", held.eligibility.reason)
 
     def test_natedev_waits_for_the_first_aws_answer_up_to_the_aws_call_limit(self) -> None:
         """claude-aws comes before natedev, so a free natedev waits while the AWS reading or spending answer is due."""
@@ -1016,7 +1038,7 @@ class PlacementTests(unittest.TestCase):
                     worker = fixture.server.host_targets[("scaler", candidate.destination.target)]
                     assert isinstance(worker, ManualEvidenceWorker)
                     _ = worker.probe_next()
-                    availability.assert_called_once_with(mode=mode)
+                    availability.assert_called_once_with(mode=mode, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
                     _ = fixture.run_pass()
                     self.assertEqual(assignment_for(fixture, request).destination, candidate.destination)
 
@@ -1032,22 +1054,28 @@ class PlacementTests(unittest.TestCase):
             with mock.patch.object(service, "scaler_provider", return_value=provider):
                 started = fixture.clock.now()
                 evidence = [fixture.read_host_evidence(key) for key in (first, second)]
-                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE)])
+                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)])
                 for item in evidence:
                     assert isinstance(item, placement.FreshHostEvidence), item
                     self.assertEqual((item.observed_at, item.eligibility), (started, placement.AllowedHost()))
                 with self.subTest(mode=SuiteMode.TARGETED):
                     _ = fixture.read_host_evidence(targeted)
-                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED))
+                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN))
                 availability.reset_mock()
                 fixture.clock.advance(0.5)
                 _ = fixture.read_host_evidence(second)
                 availability.assert_not_called()
                 fixture.clock.advance(0.5)
                 renewed = fixture.read_host_evidence(second)
-                availability.assert_called_once_with(mode=SuiteMode.GATE)
+                availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
                 assert isinstance(renewed, placement.FreshHostEvidence), renewed
                 self.assertEqual(renewed.observed_at, fixture.clock.now())
+                with self.subTest(pin="--box-type"):
+                    # List 931: a pinned run reads only its own rows, so it never shares the reading of an unpinned run.
+                    availability.reset_mock()
+                    _ = fixture.read_host_evidence(replace(first, command=(*first.command, "--box-type", "c7a.8xlarge")))
+                    availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT,
+                                                         pin=gate_pin("c7a.8xlarge", ""))
 
     def test_a_run_with_a_current_scaler_assignment_shows_only_in_running(self) -> None:
         with PlacementFixture(private_child_starts=True) as fixture:
@@ -1928,7 +1956,8 @@ class PlacementTests(unittest.TestCase):
                       mock.patch.object(mac_linux, "_guest_queue_query", side_effect=send) as sent,
                       redirect_stderr(io.StringIO()) as errors):
                     verdict = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                        selected=ALL_MODULES, gate_job=StepJob("gate", "fixture"), assignment=assignment)
+                        selected=ALL_MODULES, record=RecordSelection("full"), gate_job=StepJob("gate", "fixture"),
+                        assignment=assignment)
                 self.assertEqual(errors.getvalue(), "")
                 if checkout_change:
                     self.assertEqual(verdict, GuestGateBlocked("the checkout changed during the guest run"))
@@ -3619,7 +3648,8 @@ class PlacementTests(unittest.TestCase):
                   mock.patch.object(client, "consume_permission", side_effect=consume),
                   self.assertRaisesRegex(mac_linux.GuestEndUnproven, "guest still running")):
                 _ = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                                    selected=ALL_MODULES, gate_job=StepJob("test-all", unit="fixture"), assignment=guest)
+                                    selected=ALL_MODULES, record=RecordSelection("full"),
+                                    gate_job=StepJob("test-all", unit="fixture"), assignment=guest)
             attempt = execution_identity.attempt_key(guest.episode, guest.attempt)
             fixture.restart()
             saved = fixture.server.assignments[attempt]

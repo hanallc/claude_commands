@@ -53,7 +53,7 @@ from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import worker_lifecycle
-from scripts.lib import conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
+from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
 from scripts.lib import legacy_identity
@@ -2957,8 +2957,8 @@ class Herdr:
             return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane)
 
     def _claude_pane_member(self, name: str, arguments: list[str]) -> session_folder.Member | session_folder.FolderOwner:
-        flags = pane_launch.parse_claude_flags(arguments[:arguments.index("--")] if "--" in arguments else arguments)
-        reference = flags.value(pane_launch.RESUME_FLAGS | {"--session-id"})
+        flags = claude_flags.parse_claude_flags(arguments[:arguments.index("--")] if "--" in arguments else arguments)
+        reference = flags.value(claude_flags.RESUME_FLAGS | {"--session-id"})
         membership = _tab_staff()
         owner = membership.resolve_member_reference(reference) if reference else membership.resolve_member_reference(name)
         if not isinstance(owner, staff.StaffRow) and reference:

@@ -2039,7 +2039,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.queue_move_post(route.query)
             return
         if route.path == kill_action.PATH:
-            self.build_kill_post(route.query)
+            if self.headers.get(send_hold.HOLD_HEADER) == "1":
+                self.build_kill_hold(route)
+            else:
+                self.build_kill_post(route.query)
             return
         if route.path == version_notice.PATH:
             self.version_notice_request(route.query)
@@ -2462,10 +2465,39 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         media = {extension: media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
         self.encoded_response(200, path.read_bytes(), media[path.suffix.removeprefix(".")], {})
 
+    def build_kill_hold(self, route: SplitResult) -> None:
+        """Hold a confirmed Kill for Undo. With undo_seconds 0 the Kill goes at once."""
+        server = cast(ReviewLinksServer, self.server)
+        if not self.build_kill_allowed(required_origin=True):
+            self.json_response(403, {"reason": "The Kill request is not authorized. Confirm again."})
+            return
+        request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
+        if request_ids and (len(request_ids) != 1 or not send_hold.valid_hold_id(request_ids[0])):
+            self.json_response(400, {"reason": "The send has no valid request ID."})
+            return
+        request_id = request_ids[0] if request_ids else ""
+        seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
+        if seconds or (request_id and server.send_holds.has_hold(request_id)):
+            self.hold_post(route, seconds, request_id, "")
+        else:
+            self.build_kill_post(route.query)
+
     def build_kill_post(self, query: str) -> None:
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Kill from the Builds page."})
             return
+        if self.headers.get(send_hold.REPLAY_HEADER) == "1":
+            server = cast(ReviewLinksServer, self.server)
+            with server.send_holds.replay_handler(self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")) as accepted:
+                if accepted:
+                    # build_kill_hold checked the operator before the hold. The replay comes from this server.
+                    self.build_kill_send(query, operator_checked=True)
+                else:
+                    self.json_response(409, {"reason": "The hold is no longer active."})
+            return
+        self.build_kill_send(query, operator_checked=False)
+
+    def build_kill_send(self, query: str, *, operator_checked: bool) -> None:
         try:
             lengths = self.headers.get_all("Content-Length", [])
             if (query or self.headers.get_content_type() != "application/x-www-form-urlencoded"
@@ -2493,10 +2525,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError):
             self.json_response(400, {"reason": "The Kill request is invalid or too large."})
             return
-        if not self.valid_request_token(fields["token"][0]) or not self.build_kill_allowed(required_origin=True):
+        server = cast(ReviewLinksServer, self.server)
+        allowed = (server.mode is ServerMode.LIVE if operator_checked
+                   else self.build_kill_allowed(required_origin=True))
+        if not self.valid_request_token(fields["token"][0]) or not allowed:
             self.json_response(403, {"reason": "The Kill request is not authorized. Confirm again."})
             return
-        server = cast(ReviewLinksServer, self.server)
         try:
             outcome = server.kill_actions.stop(reference, handle, words, kill_number)
         except (OSError, ValueError, admission.AdmissionUnavailable) as error:
@@ -3053,6 +3087,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
             self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
+            return
+        if query == list_page.CLOSED_ROWS_QUERY:
+            self.list_closed_rows()
             return
         fields = parse_qs(query)
         if "change-card" in fields:
@@ -3911,6 +3948,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     content += '<template data-list-review-read-error></template>'
             self.html_response(200, content.encode())
 
+    def list_closed_rows(self) -> None:
+        """Serve the Closed rows that the List reads after its first paint."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            with server.list_store_access(), server.staff_read_scope():
+                content = list_page.render_closed_rows(server.root)
+        except (OSError, ValueError) as error:
+            print(f"review-links List closed rows: {error}", file=sys.stderr)
+            self.html_response(503, b"")
+            return
+        self.html_response(200, content)
+
     def list_tag_fields(self, fields: dict[str, list[str]]) -> None:
         """Sign the tag request for an open List item."""
         server = cast(ReviewLinksServer, self.server)
@@ -4680,7 +4729,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.review_attempts: ReviewSaveAttempts = ReviewSaveAttempts(self.store_folder / REVIEW_SAVE_ATTEMPTS_FOLDER)
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
-            record_replay=self.review_attempts.record_hold_replay, tracked_path=images.PAGE_PATH)
+            record_replay=self.review_attempts.record_hold_replay,
+            tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self._image_requests_started: deque[str] = deque(maxlen=256)

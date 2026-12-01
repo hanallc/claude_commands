@@ -14,6 +14,8 @@ Unknown owner names remain unresolved.
 
 Run backfill-production [--list PATH] [--write] to resolve empty cells from recorded merge history.
 Run backfill-items [--list PATH] [--repo PATH] [--dry-run] to report proposed List links.
+Run backfill-items --write [--owner LIST=NAME] [--matches TSV] to link each row to its List item, mark a closed row with no item "before the List", and give an open row a new item.
+Run backfill-items --trial DIR --slices N to map each row to a List item or a new item without a write.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -23,6 +25,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import csv
 import fcntl
 import json
 import os
@@ -31,6 +34,7 @@ import shlex
 import stat
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -53,6 +57,7 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 
 from scripts.production import investigation, issues, record_store  # noqa: E402
 from scripts.production.proposals_folder import owner_docs, scope_docs  # noqa: E402
+
 from scripts.production import change_routing, delivery_state, session_staff, showrunner_tree, showrunners, staff, unit_config, unit_lookup
 from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
@@ -80,6 +85,7 @@ PRODUCER = change_routing.PRODUCER
 IMAGE = "Image"
 KIND = "Kind"
 ITEM = "Item"
+BEFORE_LIST = "before the List"
 ADD_REQUEST = "Add request"
 REVIEW_KINDS = ("See in action", "Read only")
 NOT_YET = "not yet"
@@ -1348,7 +1354,11 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         selected: list[int] = []
         for index, change in enumerate(changes):
             if isinstance(change, PublicationChange):
-                if change in covered or (not merge_changes and _covered(existing, change, repo)):
+                if (change in covered or (not merge_changes and _covered(existing, change, repo))
+                        or _brought_by_another_row(existing, change, repo, merged)):
+                    continue
+                if (approved := image_store.approved_at(change.item.image)) is not None:
+                    print(f"covered: image {change.item.image} approved {approved.astimezone(user_zone()):%Y-%m-%d}")
                     continue
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
@@ -1523,6 +1533,26 @@ def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) 
         if ancestor.returncode == 0:
             return True
     return False
+
+
+def _brought_by_another_row(rows: list[dict[str, str]], change: PublicationChange, repo: Path, merged: str) -> bool:
+    """A row of another merge covers a checkpoint that its merge brought to main, whatever its words.
+
+    A merge brought the checkpoint when its first parent lacked it and the merge has it.
+    """
+    hashes = {found[0] for row in rows if (found := _HASH.search(row.get("Merged", ""))) is not None
+              and not (merged and (found[0].startswith(merged) or merged.startswith(found[0])))}
+    if not hashes:
+        return False
+    listed = subprocess.run(["git", "-C", str(repo), "rev-list", "--parents", "--ancestry-path",
+                             f"{change.checkpoint}..origin/main", "--"], capture_output=True, text=True, check=False)
+    if listed.returncode:
+        return False
+    lines = [line.split() for line in listed.stdout.splitlines()]
+    descendants = {line[0] for line in lines} | {change.checkpoint}
+    lengths = {len(short) for short in hashes}
+    brought = {line[0][:length] for line in lines if len(line) > 2 and line[1] not in descendants for length in lengths}
+    return not hashes.isdisjoint(brought)
 
 
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
@@ -2212,9 +2242,14 @@ def _named_list_items(text: str) -> Iterable[str]:
 class _ListItemsAPI(Protocol):
     def change_item_links(self) -> dict[str, tuple[str, ...]]: ...
 
+    def closed_item_ids(self) -> frozenset[str]: ...
+
     def reported_change_keys(self, keys: Collection[str]) -> frozenset[str]: ...
 
-    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
+    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                        kind: str = ...) -> str: ...
+
+    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> str: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
@@ -2279,7 +2314,9 @@ class _ChangeItems:
 
     def propose(self, path: Path, row: dict[str, str], repos: tuple[Path, ...]) -> _ItemChoice:
         key = f"{_owner(path)}/{row['#']}"
-        if selected := row.get(ITEM):
+        if (selected := row.get(ITEM)) == BEFORE_LIST:
+            return _ItemChoice("", BEFORE_LIST)
+        if selected:
             if selected not in self.items:
                 raise ChangeReviewError(f"{key}: List item {selected} does not exist")
             return _ItemChoice(selected, "saved Item")
@@ -2288,6 +2325,9 @@ class _ChangeItems:
         named = {identity for commit in self.matching_commits(row, repos) for identity in _named_list_items(_commit_words(commit))}
         if len(named) == 1 and (identity := next(iter(named))) in self.items:
             return _ItemChoice(identity, "commit text")
+        named = {identity for identity in _named_list_items(_row_words(row)) if identity in self.items}
+        if len(named) == 1:
+            return _ItemChoice(next(iter(named)), "row text")
         return _ItemChoice("", "")
 
     def matching_commits(self, row: dict[str, str], repos: tuple[Path, ...]) -> Iterator[Commit]:
@@ -2311,6 +2351,10 @@ class _ChangeItems:
                 main = Commit(sha, message.partition("\n")[0], message, (), int(stamp), ancestry)
                 self.messages[key] = main, *children
         return self.messages[key]
+
+def _row_words(row: dict[str, str]) -> str:
+    return "\n".join(value for column, value in row.items() if column not in ("#", "Change", ITEM, *HASH_COLUMNS))
+
 
 def _change_item_title(row: dict[str, str]) -> str:
     return " ".join(row["Change"].split())
@@ -2382,6 +2426,199 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
             target = f"{choice.identity} ({choice.source})" if choice.identity else f"new item: {title}"
             report.append(f"{_owner(path)}/{row['#']} | {title} | {verdict} | {target}")
     return report
+
+
+TRIAL_FILE = "trial.tsv"
+TRIAL_COLUMNS = ("key", "change", "verdict", "commits", "item", "match", "plan")
+SLICE_COLUMNS = ("key", "change", "verdict", "commits", "item")
+
+
+def trial_items(paths: Sequence[Path], repo: Path, folder: Path, slices: int) -> list[str]:
+    """Map each row to an existing List item or to a new item, and write no List item.
+
+    trial.tsv holds every row. Each slice-N.tsv holds a share of the rows that no automatic match links,
+    with an empty item cell for a List item number or "new".
+    """
+    if slices < 1:
+        raise ChangeReviewError("backfill-items --slices takes a number of 1 or more")
+    record = staff.snapshot()
+    snapshots = {path: review_snapshot(path) for path in paths}
+    links = _ChangeItems({path: snapshot.text for path, snapshot in snapshots.items()})
+    repos = _item_repositories(repo, snapshots, record)
+    closed_items = _list_items_api().closed_item_ids()
+    rows: list[dict[str, str]] = []
+    counts: dict[str, Counter[str]] = {}
+    for path, snapshot in snapshots.items():
+        tab = counts.setdefault(_owner(path), Counter())
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            choice = links.propose(path, row, repos)
+            if choice.identity:
+                plan = "link, item closed" if choice.identity in closed_items else "link, item open"
+            else:
+                plan = BEFORE_LIST if _before_list(row, choice) else "new item, open"
+            tab[choice.source or "left"] += 1
+            rows.append({"key": f"{_owner(path)}/{row['#']}", "change": _change_item_title(row),
+                         "verdict": " ".join(row.get("Verdict", "").split()), "commits": " ".join(_row_commits(row)),
+                         "item": choice.identity, "match": choice.source, "plan": plan})
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_tsv(folder / TRIAL_FILE, TRIAL_COLUMNS, rows)
+    left = [row for row in rows if not row["item"]]
+    size = -(-len(left) // slices)
+    for number in range(slices):
+        _write_tsv(folder / f"slice-{number + 1}.tsv", SLICE_COLUMNS, left[number * size:(number + 1) * size])
+    report: list[str] = []
+    for name, tab in counts.items():
+        sources = ", ".join(f"{count} {source}" for source, count in sorted(tab.items()) if source != "left")
+        report.append(f"{name}: {sum(tab.values()) - tab['left']} matched{f' ({sources})' if sources else ''}, {tab['left']} left")
+    return report + [f"{len(rows) - len(left)} matched, {len(left)} left in {slices} slices of {size} rows or fewer"]
+
+
+def _write_tsv(path: Path, columns: Sequence[str], rows: Sequence[Mapping[str, str]]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, columns, delimiter="\t", extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+_FINAL_WORDS = re.compile(r"(superseded|obsolete|closed|agent check|retired|removed|this is obsolete|it works|duplicate)")
+BACKFILL_SOURCE = "change review backfill"
+
+
+def closed_verdict(verdict: str) -> bool:
+    """Check if a verdict ends the change, by the rule morty approved for List 753."""
+    plain = " ".join(verdict.split()).casefold()
+    if not plain or plain.startswith(("not works", "returned")):
+        return False
+    return (verdict == WITHDRAWN or plain.startswith(("withdrawn", "works", "fine")) or lands(verdict)
+            or _FINAL_WORDS.match(plain) is not None)
+
+
+def _backfill_owner(path: Path, row: dict[str, str], router: change_routing.StaffRouting,
+                    owners: Mapping[str, staff.StaffId]) -> staff.StaffId:
+    if (named := owners.get(_owner(path))) is not None:
+        return named
+    routed = router.owner(row, path)
+    if isinstance(routed, change_routing.StaffRoutedChange):
+        return routed.unit_id
+    if isinstance(routed, change_routing.ShowrunnerOwnChange) and isinstance(routed.showrunner_id, str):
+        return routed.showrunner_id
+    raise ChangeReviewError(f"{_owner(path)}/{row['#']}: no owner; give --owner {_owner(path)}=<name>")
+
+
+def backfill_owners(values: Sequence[str], record: staff.StaffSnapshot) -> dict[str, staff.StaffId]:
+    """Read --owner LIST=NAME values. NAME is a showrunner or producer."""
+    owners: dict[str, staff.StaffId] = {}
+    for value in values:
+        tab, separator, name = value.partition("=")
+        found = [row.id for row in record.rows if row.name == name and row.kind in ("showrunner", "producer")]
+        if not separator or not tab or len(found) != 1:
+            raise ChangeReviewError(f"--owner {value}: give LIST=NAME with one showrunner or producer NAME")
+        owners[tab] = found[0]
+    return owners
+
+
+def _before_list(row: dict[str, str], choice: _ItemChoice) -> bool:
+    """A row with no List item and a closed verdict stays out of the List (nate, List 753)."""
+    return choice.source == BEFORE_LIST or not choice.identity and closed_verdict(row.get("Verdict", ""))
+
+
+def read_matches(path: Path) -> dict[str, str]:
+    """Read the hand matches: each key names a List item such as L698, or "new" for no item."""
+    matches: dict[str, str] = {}
+    with path.open(encoding="utf-8", newline="") as file:
+        for line in csv.DictReader(file, delimiter="\t"):
+            key, item = (line.get("key") or "").strip(), (line.get("item") or "").strip()
+            if not key or not item:
+                continue
+            if item != "new" and not _LIST_ITEM.fullmatch(item):
+                raise ChangeReviewError(f"{path}: {key}: write a List item such as L698, or new, not {item!r}")
+            matches[key] = item
+    return matches
+
+
+_LIST_ITEM = re.compile(r"L[1-9][0-9]*")
+
+
+def save_item_cells(path: Path, cells: Mapping[str, str], production: Path) -> None:
+    """Write the Item cell of many rows in both tables in one list write."""
+    def write(lines: list[str]) -> None:
+        for section in (SECTION, REVIEWED):
+            _add_column(path, lines, section, ITEM)
+            columns, first, end = _table(path, lines, section)
+            for index in range(first, end):
+                values = dict(zip(columns, _cells(lines[index])))
+                if (value := cells.get(values.get("#", ""))) is not None:
+                    lines[index] = _row(path, columns, {**values, ITEM: _cell(value)}) + "\n"
+
+    _ = _edit(path, production, today(), write, lambda _: f"save the Item of {len(cells)} rows")
+
+
+@dataclass(frozen=True)
+class _NewChangeItem:
+    """A change row that gets a new open List item."""
+
+    title: str
+    key: str
+    owner: staff.StaffId
+    kind: str
+
+
+def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Mapping[str, staff.StaffId],
+                matches: Mapping[str, str]) -> list[str]:
+    """Link each change row to its List item, by the rules nate gave for List 753.
+
+    1. A row that a match names gets that item in its Item cell.
+    2. A row with no item and a closed verdict stays out of the List: its Item cell says "before the List".
+    3. A row with no item and no closed verdict gets a new open item, with the most likely type of its change.
+    A rerun changes nothing, because each row then names its item or "before the List".
+    Every row is planned, and every owner found, before the first write.
+    """
+    record = staff.snapshot()
+    snapshots = {path: review_snapshot(path) for path in paths}
+    links = _ChangeItems({path: snapshot.text for path, snapshot in snapshots.items()})
+    repos = _item_repositories(repo, snapshots, record)
+    router = change_routing.StaffRouting(record, {}, sources=[])
+    counts: Counter[str] = Counter()
+    plans: list[tuple[Path, list[tuple[str, str | _NewChangeItem]]]] = []
+    for path, snapshot in snapshots.items():
+        plan: list[tuple[str, str | _NewChangeItem]] = []
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            key = f"{_owner(path)}/{row['#']}"
+            choice = links.propose(path, row, repos)
+            if choice.source in ("saved Item", BEFORE_LIST):
+                counts["saved before"] += 1
+                continue
+            identity = choice.identity or (matched if (matched := matches.get(key, "new")) != "new" else "")
+            if identity and identity not in links.items:
+                raise ChangeReviewError(f"{key}: List item {identity} does not exist")
+            if identity:
+                counts["link"] += 1
+                plan.append((row["#"], identity))
+            elif closed_verdict(row.get("Verdict", "")):
+                counts[BEFORE_LIST] += 1
+                plan.append((row["#"], BEFORE_LIST))
+            else:
+                counts["new open item"] += 1
+                title = _change_item_title(row)
+                subjects = [commit.subject for commit in links.matching_commits(row, repos)]
+                kind = _list_items_api().likely_type(title, subjects)
+                counts[f"new open {kind}"] += 1
+                plan.append((row["#"], _NewChangeItem(title, key, _backfill_owner(path, row, router, owners), kind)))
+        plans.append((path, plan))
+    report: list[str] = []
+    for path, plan in plans:
+        cells: dict[str, str] = {}
+        for number, target in plan:
+            if isinstance(target, _NewChangeItem):
+                cells[number] = _list_items_api().add_change_item(target.title, owner=target.owner,
+                                                                  review_key=target.key, source=BACKFILL_SOURCE,
+                                                                  kind=target.kind)
+                report.append(f"{target.key} | new open item | {cells[number]} | {target.kind}")
+            else:
+                cells[number] = target
+        if cells:
+            save_item_cells(path, cells, production)
+    return report + [f"{count} {name}" for name, count in sorted(counts.items())]
 
 
 def split_row_key(key: str) -> tuple[str, str] | None:
@@ -3893,6 +4130,10 @@ class CommandLine(argparse.Namespace):
     from_name: str = ""
     to_name: str = ""
     dry_run: bool = False
+    owner: list[str] | None = None
+    matches: str = ""
+    trial: str = ""
+    slices: int | None = None
 
 
 def _list(options: CommandLine) -> Path:
@@ -4220,7 +4461,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "list-path": ("production",),
     "showrunner": ("production",),
     "backfill-production": ("list", "write"),
-    "backfill-items": ("list", "repo", "dry_run"),
+    "backfill-items": ("list", "repo", "dry_run", "write", "owner", "matches", "production", "trial", "slices"),
     "list-ready": ("repo", "production", "merge_branch", "list"),
     "live": ("repo", "production", "merge_branch", "list", "merged", "step"),
     "check": ("repo", "checkpoint", "previous", "merge_branch"),
@@ -4229,7 +4470,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
-        default = "." if name == "repo" else None if name == "hold" else False if name in {"write", "dry_run"} else ""
+        default = "." if name == "repo" else None if name in {"hold", "owner", "slices"} else False if name in {"write", "dry_run"} else ""
         if name != "action" and value != default and name not in ACTION_OPTIONS[options.action]:
             raise ChangeReviewError(f"{options.action} does not accept --{name.replace('_', '-')}")
     if options.image and options.output:
@@ -4340,7 +4581,22 @@ def _run(options: CommandLine) -> int:
                     print(f"  {row}: untraced, {why}")
         case "backfill-items":
             paths = [Path(options.list).expanduser()] if options.list else sorted(lists_directory().glob(f"{PREFIX}*.md"))
-            for line in backfill_items(paths, Path(options.repo).expanduser().resolve()):
+            repo = Path(options.repo).expanduser().resolve()
+            if not options.write and (options.owner or options.matches):
+                raise ChangeReviewError("backfill-items takes --owner and --matches only with --write")
+            if sum((options.write, options.dry_run, bool(options.trial))) > 1:
+                raise ChangeReviewError("backfill-items takes one of --write, --dry-run or --trial")
+            if bool(options.trial) != (options.slices is not None):
+                raise ChangeReviewError("backfill-items takes --trial and --slices together")
+            if options.trial:
+                lines = trial_items(paths, repo, Path(options.trial).expanduser(), cast(int, options.slices))
+            elif options.write:
+                matches = read_matches(Path(options.matches).expanduser()) if options.matches else {}
+                lines = write_items(paths, repo, production_doc(options.production),
+                                    backfill_owners(options.owner or (), staff.snapshot()), matches)
+            else:
+                lines = backfill_items(paths, repo)
+            for line in lines:
                 print(line)
         case "list-ready" | "live":
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
@@ -4379,6 +4635,10 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--to", dest="to_name", default="")
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--hold", action="append")
+    _ = parser.add_argument("--owner", action="append")
+    _ = parser.add_argument("--matches", default="")
+    _ = parser.add_argument("--trial", default="")
+    _ = parser.add_argument("--slices", type=int)
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
     except (ChangeReviewError, OSError, Refusal, ValueError) as error:

@@ -1644,6 +1644,12 @@ def move_queue(request: wire.QueueMoveRequest | wire.QueueUndoRequest, timeout: 
     raise CheckerFailure("invalid queue move answer")
 
 
+def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refused:
+    """End one kept place; the service records the actor and the words (List 1010)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.KeptPlaceEndRequest(uuid.uuid4().hex, kept_id, actor, words),
+                                              lambda waiting: None))
+
+
 def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
     return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
 
@@ -1725,6 +1731,7 @@ class WaitOutput:
     last_resource: wire.PlacementResourceWait | wire.PlacementEvidenceWait = field(default_factory=wire.PlacementEvidenceWait)
     elapsed_memory_seconds: float = 0.0
     last_provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
+    last_disk_exclusions: tuple[str, ...] = ()
     announced_retries: set[str] = field(default_factory=set)
     announced_hana_image_stale: bool = False
     status_open: bool = False
@@ -1760,7 +1767,9 @@ class WaitOutput:
 
         if isinstance(reply, (wire.PlacementWait, wire.Assignment, wire.LocalPlacementGranted)):
             self.provider_diagnostics(reply.provider_diagnostics)
-            if reply.mac_disk_exclusions:
+            # An empty list is sent too, so the step record drops an exclusion when the Mac gets room.
+            if reply.mac_disk_exclusions != self.last_disk_exclusions:
+                self.last_disk_exclusions = reply.mac_disk_exclusions
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
@@ -2109,9 +2118,11 @@ class ClientArguments(argparse.Namespace):
     assignment_file: Path = Path()
     token: str = "none"
     writes_tree: bool = False
+    memory_kill_retry: bool = False
     local_only: bool = False
     local_reason: str = ""
     mac_only: bool = False
+    mac_queue: bool = False
     pinned_refusals: bool = False
     once: bool = False
     reason: str = ""
@@ -2221,7 +2232,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         identity = replace(local.identity, what=assignment_what(args.assignment_file))
         session = OwningSession(args.session_id) if args.session_id else NoOwningSession()
         # A Mac-only step is pinned to the Mac, so the routing rule lets a build leave natedev.
-        selection = (step_selection.Pinned(args.target) if args.target else
+        selection = (step_selection.Pinned(target_config.MAC_TARGET) if args.mac_queue else
+                     step_selection.Pinned(args.target) if args.target else
                      step_selection.Pinned("mac") if args.mac_only else step_selection.ROUTED)
         routing = (target_config.LocalRequired(args.local_reason) if args.local_reason else
                    target_config.LOCAL_CALLER if args.local_only else target_config.ANY_ELIGIBLE_TARGET)
@@ -2246,12 +2258,13 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run,
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                local.test_width, local.fresh_test, local.token_back_at), prerequisite=prerequisite,
+                local.test_width, local.fresh_test, local.token_back_at,
+                memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
             route=constrained_step_route(target_config.step_route(
                 local=args.local_only, mac_only=args.mac_only, target=args.target,
-                writes_tree=args.writes_tree, local_reason=args.local_reason), constraints))
+                writes_tree=args.writes_tree, local_reason=args.local_reason, mac_queue=args.mac_queue), constraints))
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
@@ -2297,7 +2310,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                     local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
                     request = replace(request, profile=local.profile,
                         local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                            local.test_width, local.fresh_test, local.token_back_at))
+                            local.test_width, local.fresh_test, local.token_back_at,
+                            memory_kill_retry=args.memory_kill_retry))
                     continue
             if args.once:
                 if answer.eligibility:
@@ -2374,9 +2388,12 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--request-file", type=Path)
     _ = placement_parser.add_argument("--token", choices=(*TOKEN_REQUIRED_CHOICES, "held", "none"), default="none")
     _ = placement_parser.add_argument("--writes-tree", action="store_true")
+    _ = placement_parser.add_argument("--memory-kill-retry", action="store_true")
     _ = placement_parser.add_argument("--local-only", action="store_true")
     _ = placement_parser.add_argument("--local-reason", default=os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
     _ = placement_parser.add_argument("--mac-only", action="store_true")
+    # mac_queue_run.py: the Mac queue route, pinned to the Mac target (List 845).
+    _ = placement_parser.add_argument("--mac-queue", action="store_true")
     _ = placement_parser.add_argument("--once", action="store_true")
     _ = placement_parser.add_argument("--wait-events", action="store_true")
     _ = placement_parser.add_argument("--pinned-refusals", action="store_true")

@@ -42,6 +42,7 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
 from scripts.lib import build_folders, conf, process_group, scratch, testing_folders
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
 )
@@ -170,11 +171,10 @@ class GateFolderGuardTests(unittest.TestCase):
             longest = max(len(os.fsencode(address)) + 1 for address in expected)
             self.assertLess(longest, 104)
 
-    def test_only_legacy_move_native_mac_and_guest_isolation_name_the_old_roots(self) -> None:
+    def test_only_legacy_move_and_guest_isolation_name_the_old_roots(self) -> None:
         # Split the search strings so this test cannot match its own declarations.
         memory = "/dev/" + "shm"
         gate_key = "roots." + "gate"
-        mac_key = gate_key + ".nates-macbook-pro-2023"
         root_reader = "configured_" + "gate_root"
         # List 542 tip B removes these lines.
         move_worker = {
@@ -182,11 +182,6 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
             ("scripts/lib/build_folders.py", f'return Path(_settings().text("{gate_key}"))'),
             ("scripts/disks/cleanup_old_folders.py", f"gate = build_folders.{root_reader}()"),
-        }
-        # The L365 follow-on removes these lines.
-        native_mac = {
-            ("config/build_folders.conf", f"{mac_key}=/private/tmp"),
-            ("scripts/mac_test/mac_gate.py", f'root = conf.read_or_repository("build_folders").text("{mac_key}")'),
         }
         guest_parent = {
             ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
@@ -226,8 +221,6 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lint/test_memory_test_support.py",
              r'f"roots.build={root}/build\nroots.build.natedev={root}/build\n' + gate_key + r'=/tmp/fixture\n",'),
             ("scripts/lib/conf_fixture.py", f'"{gate_key}={memory}' + r'\n"'),
-            ("scripts/lib/conf_fixture.py", f'"{mac_key}=/private/tmp' + r'\n"'),
-            ("scripts/lib/config_form_exceptions_test_support.py", f'"{mac_key}",'),
             ("scripts/aws_target/test_cloud_gate.py",
              "_ = write_config_fixture(conf.path('build_folders'), f'" + gate_key + r"={gate_jobs}\n')"),
             ("scripts/aws_target/test_cloud_gate.py",
@@ -253,7 +246,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # List 806: the test reads the shared memory files of test Chrome; it names no gate root.
         chrome_mentions = {("scripts/review_links/test_browser_test_support.py", 'DEV_SHM = "' + memory + '/"')}
-        allowed = (move_worker | native_mac | guest_parent | guest_isolation | removal_isolation | move_fixtures
+        allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
@@ -329,21 +322,18 @@ time.sleep(60)
 @unittest.skipUnless(Path("/proc/self/task").is_dir(), "The process tree reads /proc")
 class GateProcessTreeTests(unittest.TestCase):
     @contextmanager
-    def ready_process_tree(self, fixture: subprocess.Popen[bytes] | subprocess.Popen[str],
+    def ready_process_tree(self, fixture: ManagedProcess[bytes] | ManagedProcess[str],
                            ready: Path) -> Generator[None]:
-        try:
-            wait_until(lambda: ready.exists() or process_group.group_leader_has_exited(fixture),
-                       ready.parent, processes=(fixture,))
-            self.assertFalse(process_group.group_leader_has_exited(fixture), "The fixture exited before readiness.")
+        with fixture:
+            wait_until(lambda: ready.exists() or fixture.poll() is not None, ready.parent, processes=(fixture,))
+            self.assertIsNone(fixture.poll(), "The fixture exited before readiness.")
             yield
-        finally:
-            process_group.stop_process_group(fixture)
 
     def test_the_children_walk_finds_the_same_tree_as_the_full_scan(self) -> None:
         self.assertTrue(gate._children_files_exist())  # pyright: ignore[reportPrivateUsage]
         with tempfile.TemporaryDirectory() as temporary:
             ready = Path(temporary) / "ready"
-            fixture = subprocess.Popen([sys.executable, "-c", PROCESS_TREE_FIXTURE, str(ready)], start_new_session=True)
+            fixture = launch([sys.executable, "-c", PROCESS_TREE_FIXTURE, str(ready)])
             with self.ready_process_tree(fixture, ready):
                 roots = {os.getpid(), fixture.pid}
                 walked = gate.process_tree(roots)
@@ -363,9 +353,8 @@ sys.exit(7)
 """
         read_fd, write_fd = os.pipe()
         with tempfile.TemporaryDirectory() as temporary, os.fdopen(write_fd, "wb"), os.fdopen(read_fd, "rb") as stdin:
-            fixture = subprocess.Popen([sys.executable, "-c", command], stdin=stdin, stdout=subprocess.PIPE,
-                                       text=True, start_new_session=True)
-            self.addCleanup(process_group.stop_process_group, fixture)
+            fixture = launch([sys.executable, "-c", command], stdin=stdin, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(fixture.close)
             assert fixture.stdout is not None
             self.assertTrue(select.select([fixture.stdout], [], [], 10)[0], "The fixture did not report the child PID.")
             descriptor = os.pidfd_open(int(cast(str, fixture.stdout.readline())))
@@ -1829,6 +1818,7 @@ class GateRecoveryTests(MergeGateFixture):
                 ready.unlink(missing_ok=True)
                 confirming.unlink(missing_ok=True)
                 confirmed.unlink(missing_ok=True)
+                (self.state / "stop-steps").unlink(missing_ok=True)
                 environment = self.environment
                 preamble = ""
                 if case == "leader wait":
@@ -1924,6 +1914,37 @@ class GateRecoveryTests(MergeGateFixture):
 
                         gate.process_group.send_process_group = send_group
                         gate.os.pidfd_open = open_member
+                        confirm = gate.confirm_gate_groups_stopped
+                        stop = gate.stop_gate_jobs
+
+                        def note(line):
+                            with (state / "stop-steps").open("a") as steps:
+                                steps.write(line + "\\n")
+
+                        def member_state():
+                            try:
+                                fields = (Path("/proc") / (state / "child-pid").read_text() / "stat").read_bytes()
+                                return fields.rsplit(b")", 1)[1].split()[:3]
+                            except OSError as error:
+                                return repr(error)
+
+                        def stop_jobs(jobs):
+                            note(f"stop_gate_jobs {[job.process.pid for job in jobs]}")
+                            stop(jobs)
+
+                        def confirm_groups(groups, **options):
+                            for group in groups:
+                                try:
+                                    send(group, 0)
+                                    found = "alive"
+                                except OSError as error:
+                                    found = repr(error)
+                                note(f"confirm group {group}: killpg 0 {found}; member {member_state()}")
+                            confirm(groups, **options)
+                            note("confirm returned")
+
+                        gate.stop_gate_jobs = stop_jobs
+                        gate.confirm_gate_groups_stopped = confirm_groups
                     ''')
                 command = [*self.gate_command(preamble=preamble), "--tests-only", "--repo", str(self.checkout),
                            "--module", "hooks/test_first.py"]
@@ -1944,7 +1965,9 @@ class GateRecoveryTests(MergeGateFixture):
                                        self.state, processes=(process,))
                             if not confirming.is_file():
                                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                                self.fail(f"The gate exited before checking the member.\n{output}{errors}")
+                                steps = self.state / "stop-steps"
+                                seen = steps.read_text() if steps.exists() else "no stop step ran\n"
+                                self.fail(f"The gate exited before checking the member.\n{seen}{output}{errors}")
                             self.assertIsInstance(process_start(leader), Gone)
                             if case == "live thread":
                                 self.assertIsInstance(process_start(member), Zombie)

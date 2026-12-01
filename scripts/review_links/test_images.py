@@ -111,7 +111,7 @@ class ImagesFixture(unittest.TestCase):
         keeper = self.configure_list()
         producer = fixture_member("producer", name="shot-producer")
         item = the_list.add(keeper.id, "Check the picture", owner=keeper.id, source="nate",
-                            changes={"producer": producer.id, "state": the_list.ItemState.WAITING_FOR_NATE})
+                            changes={"producer": producer.id, "state": the_list.ItemState.NEEDS_ME})
         return keeper, producer, item
 
     def run_firefox(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, *, timeout: int = 45,

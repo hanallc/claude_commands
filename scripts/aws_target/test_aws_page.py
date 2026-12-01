@@ -18,9 +18,10 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table
+from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom
 
 
@@ -40,6 +41,16 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
         self.assertIn(f'<a href="{url}">{url}</a>', steps[2])
         self.assertEqual(block.count('<a href='), 1)
         self.assertEqual(re.findall(r'<p>(.*?)</p>', unescape(block)), [console_help.WRONG_ACCOUNT])
+
+    def test_accounts_card_lists_each_account_and_marks_what_is_not_in_aws_yet(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        section = page.read_text().split('<section class="card" id="accounts">', 1)[1].split('</section>', 1)[0]
+        rows: list[tuple[str, str, str]] = re.findall(r'<tr><td>(.*?)</td><td>(.*?)</td><td>(.*?)</td></tr>', section)
+        self.assertEqual([re.sub(r'<[^>]+>', '', row[0]).split()[0] for row in rows],
+                         ['build-scaler', 'build-cost-reader', 'build-admin', 'aws-build-plan', 'GateRole', 'GateExpiryRole'])
+        marked = [re.sub(r'<[^>]+>', '', row[0]).split()[0] for row in rows if 'class="later"' in ''.join(row)]
+        self.assertEqual(marked, ['build-scaler', 'build-cost-reader'])
 
     def test_quota_help_uses_the_shared_words(self) -> None:
         with (mock.patch.object(console_help, 'QUOTA_CASE_STEPS', ('Open the test console.',)),
@@ -248,6 +259,25 @@ class AwsPageLaunchStateTests(PageCostFixture):
         self.assertEqual((settings.whole('spend_pace_days'), settings.whole('run_cost_days'),
                           settings.number('billed_hours_gap_max_ratio')), (3, 5, 0.2))
         self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
+
+
+class AwsPageOutsideDailyLimitTests(unittest.TestCase):
+    def test_spend_day_names_the_runs_outside_the_daily_limit_and_their_words(self) -> None:
+        counted = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4)
+        outside = replace(counted, outside_daily_limit=ledger.OutsideDailyLimitSpend(
+            2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')))
+        spend = aws_spend.Spend((outside,), Decimal(10), Decimal(400))
+        tile = aws_page.day_tile('Today', '2026-11-30', spend, True)
+        self.assertEqual(tile['usd'], '$0.75')
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
+                                       + ' 2 outside. Day total $2.00.')
+        self.assertEqual((tile.get('inside'), tile.get('outside')),
+                         ('inside the daily limit', {'usd': '$1.25', 'label': 'outside the daily limit'}))
+        self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
+        plain = aws_page.day_tile('Today', '2026-11-30', replace(spend, days=(counted,)), True)
+        self.assertNotIn('title', plain)
+        self.assertNotIn('outside', plain)
+        self.assertNotIn('outside', plain['note'])
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
@@ -590,6 +620,36 @@ class AwsCombinedTableTests(PageCostFixture):
 """, quota_history=(
             {'region': 'eu-west-1', 'standard': {'state': 'no_request'}, 'gpu': gpu},
         ))
+
+    def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
+        self.run_browser_checks("", """
+    const click = selector => document.querySelector(selector).click();
+    click("#regions button:last-child");
+    const table = () => document.querySelector("#price-table table");
+    const empty = () => table().querySelector("[data-empty-result]");
+    const message = () => empty().querySelector('[role="status"]').textContent;
+    check(message() === "No item matches Regions: none.",
+          "The empty table names the region filter");
+    click("#show [data-measure='quota']");
+    click("#runs-chips [data-scope='both']");
+    check(message().includes("Show:") && message().includes("Runs: Both"),
+          "The empty Standard table names the Show and Runs filters");
+    click("#types [data-types='gpu']");
+    check(message().includes("Types: GPU") && !message().includes("Runs:"),
+          "The empty GPU table omits the Runs filter");
+    check(localStorage.getItem("aws-prices-regions") === "[]", "None saves an empty selection");
+    empty().querySelector("[data-reset-empty-filters]").click();
+    check(!table().querySelector("[data-empty-result]") && table().tBodies[0].rows.length === 3,
+          "Show all items restores the price rows");
+    check(document.activeElement === document.querySelector("#geographies button"),
+          "Show all items focuses the first filter");
+    check(localStorage.getItem("aws-prices-regions") === null, "Show all items clears the saved selection");
+    const params = new URLSearchParams(location.search);
+    check([...params.keys()].sort().join() === "runs,show,types", "The URL has no region selection");
+    check(params.get("show") === "spot,cost,quota", "Show all items restores all Show choices");
+    check(params.get("types") === "standard", "Show all items restores Standard types");
+    check(params.get("runs") === "gate", "Show all items restores the Gates run scope");
+""")
 
     def test_default_table_marks_and_shared_filters(self) -> None:
         self.run_browser_checks('?prices=cost', """
@@ -1240,7 +1300,7 @@ function words(node) {
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
         node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
-        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + script + check
+        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + record_table.EMPTY_RESULT_SCRIPT + script + check
         result = subprocess.run([node, '-'], input=source, capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

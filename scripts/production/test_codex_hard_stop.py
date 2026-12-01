@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import select
 import signal
@@ -416,15 +417,29 @@ class CodexHardStopTests(unittest.TestCase):
             13008: (13001, "/opt/claude", payload(b"/opt/claude", (account,), (b"claude",))),
             13009: (1, "/opt/codex", payload(b"/opt/codex", (account,))),
             13010: (1, "/opt/codex", payload(b"/opt/codex", (b"CODEX_HOME=relative",))),
+            # A short-lived process that exits during the read, and one read before its exec ends.
+            13011: (13001, "/usr/sbin/lsof", payload(b"/usr/sbin/lsof", (account,), (b"lsof",))),
+            13012: (13004, "/bin/zsh", payload(b"/bin/zsh", (elsewhere,), (b"zsh",))),
         }
         records = {pid: row[2] for pid, row in rows.items()}
         executables = {pid: row[1] for pid, row in rows.items()}
         targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, parent)
                    for pid, (parent, _, _) in rows.items()}
+        failed_reads: set[int] = set()
+
+        def identity(pid: int) -> codex_hard_stop.MacSignalTarget | process_start.Gone:
+            return process_start.Gone() if pid == 13011 and pid in failed_reads else targets[pid]
+
+        def arguments(pid: int) -> bytes:
+            if pid in (13011, 13012) and pid not in failed_reads:
+                failed_reads.add(pid)
+                raise OSError(errno.EIO, "kernel process record unavailable")
+            return records[pid]
+
         kill = mock.Mock()
-        reader = mock.Mock(pids=mock.Mock(return_value=tuple(rows)), identity=mock.Mock(side_effect=targets.__getitem__),
+        reader = mock.Mock(pids=mock.Mock(return_value=tuple(rows)), identity=mock.Mock(side_effect=identity),
                            executable=mock.Mock(side_effect=executables.__getitem__),
-                           arguments=mock.Mock(side_effect=records.__getitem__),
+                           arguments=mock.Mock(side_effect=arguments),
                            exits=mock.Mock(return_value={13001, 13002, 13003}), kill=kill)
 
         def before_signal(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:

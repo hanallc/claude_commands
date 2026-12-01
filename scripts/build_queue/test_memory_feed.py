@@ -6,6 +6,7 @@ from scripts.build_queue import admission_records, admission_service, execution_
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
+import ctypes
 import functools
 import json
 import io
@@ -22,6 +23,8 @@ from decimal import Decimal
 from http.client import HTTPConnection
 from pathlib import Path
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -35,13 +38,14 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
 from scripts.aws_target import config as aws_config, hana_result, ledger
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
 from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, machine_facts, parse, store
 from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace
+from scripts.build_queue import kill_action, memory_trace, rustc_cpu
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
@@ -60,7 +64,8 @@ from scripts.lint.memory_test_support import write_pressure_reading
 from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
-from scripts.lib.process_group import run_process_group
+from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
+from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE, GateJobNotRecorded, StepJob
 from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, read_step_names
@@ -124,6 +129,8 @@ def write_aws_cost_fixture(root: Path, *, unknown_unit: str = "", instant: int =
     settings = account_fixture_path(root)
     install_cost_settings(settings)
     text_setting(settings, "notification_recipient", PRIVATE_AWS_FIELDS["recipient"])
+    # One read settles the fixture bill, so the feed shows it as the bill.
+    numeric_settings(settings, {"cost_explorer_unchanged_reads": "1"})
     _ = (root / "build_steps.conf").write_text(
         "[names]\nnames.test-affected=test affected\nnames.integrate=integrate\nnames.merge-gate=gate\n")
     book = ledger.CostLedger(root / "target-state" / "aws")
@@ -766,6 +773,26 @@ class MemoryFeedTests(unittest.TestCase):
             rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
             unproved_command = next(row for row in rows if row["pid"] == 8200)
             self.assertNotIn("kill_ref", unproved_command)
+
+    def test_an_outside_row_below_a_test_run_shares_the_test_run_kill(self) -> None:
+        members = write_outside_queue_fixture(self.root, siblings=(8200,))
+        inputs = captured_reading().explanation.decided_from
+        run = kill_action.GateRunCandidate(8102, "8102", "runner-session", "test affected")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(9102, "9102"), staff.StaffId("builds"),
+                                            "builds, a showrunner", "builds", "showrunner")
+        owners = memory_feed.FeedStaff(members)
+        with (mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)),
+              mock.patch.object(kill_action, "gate_targets", return_value={run.reference: target}) as targets):
+            rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
+            self.assertEqual(rows[8102].get("kill_ref"), run.reference)
+            self.assertEqual(rows[8200].get("kill_ref"),
+                             kill_action.OutsideKillCandidate(8200, "8200", rows[8200]["command"]).reference)
+            targets.assert_called_once()
+            stale = kill_action.GateRunCandidate(8102, "1", "runner-session", "test affected")
+            targets.return_value = {stale.reference: replace(target, candidate=stale)}
+            rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
+            self.assertEqual(rows[8102].get("kill_ref"),
+                             kill_action.OutsideKillCandidate(8102, "8102", rows[8102]["command"]).reference)
 
     def test_outside_detached_kill_requires_a_registered_agent_ancestor(self) -> None:
         members = write_outside_queue_fixture(self.root)
@@ -1590,6 +1617,37 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual((row.get("caller"), row.get("machine"), row["state"]),
                          ("phases", "mac-linux", "running"))
 
+    def test_a_test_run_row_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010: the service names the copies.py run of a test run; Kill stops that run.
+        now = 200_000.0
+        step = GatePlacementStep("gate-session", "phases", "gate", "/fixture/claude_commands", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, unit="phases",
+            assignment_host="guest", assignment_target="mac-linux", job=StepJob("test-affected"),
+            placement_candidates=gate_candidates(placement.AllowedHost()),
+            owner_run=LiveBuildRun(4242, "77", 0.0))
+        run = kill_action.GateRunCandidate(4242, "77", "gate-session", "test affected")
+
+        def target(candidate: kill_action.GateRunCandidate, *_: object) -> kill_action.GateKillTarget:
+            self.assertEqual(candidate, run)
+            return kill_action.GateKillTarget(candidate, kill_action.GateChild(4243, "78"), staff.StaffId("phases-id"),
+                                              "phases, a unit director", "phases", "unit director")
+
+        def no_route(*_: object) -> kill_action.NoStopRoute:
+            return kill_action.NoStopRoute()
+
+        routes: tuple[tuple[Callable[..., object], str | None], ...] = ((target, run.reference), (no_route, None))
+        for route, expected in routes:
+            with (self.subTest(expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                    return_value=fixture_published_view(captured_reading(running=(step,)))),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(gate, "process_table", return_value={}),
+                  mock.patch.object(kill_action, "gate_target", side_effect=route)):
+                page = memory_feed.reading()
+            (row,) = (cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("guest_unconfirmed"))
+            self.assertEqual(row.get("kill_ref"), expected)
+
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
@@ -1666,6 +1724,25 @@ process.stdout.write($("leftover-rows").innerHTML);
                     "4242-99", ("natedev",), 1, "failed", failed_step=failed_step, position=1)
                 row = memory_feed.held_place_row(kept, UTC, names)
                 self.assertEqual((row["verify"], row["step"]), expected)
+
+    def test_kept_place_of_a_gate_run_names_its_job_and_never_gate(self) -> None:
+        # List 834: nate saw "gate" as the step of a kept place. A run row shows its job, such as "test all".
+        names = read_step_names()
+        for job, shown in (("test-all", "test all"), ("test-modules", "test named"), ("test-affected", "test affected")):
+            for failed_step in ("gate", "test-affected"):
+                with self.subTest(job=job, failed_step=failed_step):
+                    kept = admission_records.HeldPlace("linus", "claude_commands", job, 85, 90, 1890,
+                        "4242-99", ("natedev",), 1, "failed", failed_step=failed_step, position=1)
+                    row = memory_feed.held_place_row(kept, UTC, names)
+                    self.assertEqual((row["verify"], row["step"], row["failed_step"]), ("", shown, shown))
+        # A gate run that saved no job shows no step, never the program name.
+        kept = admission_records.HeldPlace("linus", "claude_commands", "", 85, 90, 1890,
+            "4242-99", ("natedev",), 1, "failed", failed_step="gate", position=1)
+        row = memory_feed.held_place_row(kept, UTC, names)
+        self.assertEqual((row["step"], row["failed_step"]), ("", ""))
+        kept = admission_records.HeldPlace("linus", "claude_commands", "verify-lint", 85, 90, 1890,
+            "4242-99", ("natedev",), 1, "failed", failed_step="mend", position=1)
+        self.assertEqual(memory_feed.held_place_row(kept, UTC, names)["failed_step"], "mend")
 
     def test_kept_place_follows_a_ci_job_that_started_before_it(self) -> None:
         from scripts.build_queue import build_queue
@@ -2547,6 +2624,23 @@ process.stdout.write(JSON.stringify({
             self.assertEqual(row["unit"], "—")
             self.assertTrue(row["name"].startswith("solo: "))
 
+    def test_type_check_verb_names_the_nightly_job_of_its_gate_command(self) -> None:
+        verb = ["python3", "/repo/scripts/copies/copies.py", "basedpyright", "--repo", "/repo", "--production", "builds"]
+        cases = (
+            (verb, StepJob("test-nightly", branch="main")),
+            ([*verb, "--branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
+            # Without a repo, the verb names no gate command.
+            ([*verb[:3], *verb[5:]], OTHER_COMMAND),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            for pid, (command, expected) in enumerate(cases, start=10):
+                with self.subTest(command=command):
+                    (proc / str(pid)).mkdir()
+                    _ = (proc / str(pid) / "cmdline").write_bytes(b"\0".join(part.encode() for part in command) + b"\0")
+                    # The queue checks the gate job of the copies.py owner with this reading.
+                    self.assertEqual(memory_feed.step_job("gate", pid, proc), expected)
+
     def test_gate_rows_name_the_job_from_the_command_arguments(self) -> None:
         gate_command = ["python3", "/repo/scripts/production/gate.py", "--merge-branch", "sdlc"]
         cases = (
@@ -2582,6 +2676,9 @@ process.stdout.write(JSON.stringify({
             (["gate.py", "--tests-only"], StepJob("test-all")),
             (["gate.py", "--tests-only", "--module=a", "--module", "b"], StepJob("test-modules", modules=2)),
             (["gate.py", "--nightly", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
+            # The daily type check keeps the nightly job name.
+            (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--merge-branch", "main"],
+             StepJob("test-nightly", branch="main")),
             (["gate.py", "--promote-only", "--merge-branch", "sdlc"], StepJob("promote", branch="sdlc")),
             (["python3", "-m", "scripts.production.gate", "--tests-only"], StepJob("test-all")),
             (["python3", "-m", "scripts.production.gate", "--tests-only", "--module=a"],
@@ -2809,6 +2906,44 @@ process.stdout.write(JSON.stringify({
                                       names=read_step_names())
         self.assertEqual((row.get("caller"), row.get("owner_text")), ("mac caller", "mac caller"))
         self.assertEqual(row["name"], "mac caller: nextest")
+
+    def test_a_mac_row_shows_cpu_only_from_an_exact_reading(self) -> None:
+        """List 661: no CPU line until the Mac reading counts the sccache compiles of the build."""
+        build = queue_view.mac_build_from_record(queue_view.mac_build_record(
+            queue_view.MacBuild(90082, "/private/hana", 0, "cargo nextest run", "hana")))
+        older = queue_view.mac_build_record(build)
+        del older["cpu_seconds"]
+        self.assertEqual(queue_view.mac_build_from_record(older), build)
+        for cpu, expected in ((queue_view.MacCpuUnavailable(), None), (1412.4, {"seconds": 1412.4})):
+            with self.subTest(cpu=cpu):
+                shown = replace(build, cpu_seconds=cpu)
+                self.assertEqual(queue_view.mac_build_from_record(queue_view.mac_build_record(shown)), shown)
+                row = memory_feed.mac_work_row(shown, queue_view.MacBuildReading(1, (shown,)),
+                                              unit_labels.UnitLabels("mac caller", "unregistered session"),
+                                              names=read_step_names())
+                self.assertEqual(row.get("cpu"), expected)
+
+    def test_a_running_step_cpu_adds_the_sccache_compiles_of_its_scope(self) -> None:
+        """List 661: the scope cpu.stat plus the compiles that the sccache server ran for the scope."""
+        self.assertIsNone(memory_feed.local_cpu_records())
+        _ = (self.root / ".cargo").mkdir()
+        _ = (self.root / ".cargo/config.toml").write_text(f'[build]\nrustc-wrapper = "{rustc_cpu.WRAPPER}"\n')
+        records = memory_feed.local_cpu_records()
+        self.assertEqual(records, self.root / rustc_cpu.RECORDS_FOLDER)
+        assert records is not None
+        scope = self.root / "cpu-fixture/run-p8102-i7.scope"
+        scope.mkdir(parents=True)
+        step = reservation_reading().view.running[0]
+        memory = step.measured
+        assert isinstance(memory, admission_records.MeasuredMemory)
+        self.assertIsNone(memory_feed.step_cpu_use(step, records))
+        step = replace(step, measured=replace(memory, anonymous_source=admission_records.ScopeSource(scope, frozenset())))
+        self.assertIsNone(memory_feed.step_cpu_use(step, records))
+        _ = (scope / "cpu.stat").write_text("usage_usec 151500000\n")
+        self.assertEqual(memory_feed.step_cpu_use(step, records), {"seconds": 151.5})
+        rustc_cpu.add_record(records, rustc_cpu.scope_record_name(scope), 20.25, time.time())
+        rustc_cpu.add_record(records, rustc_cpu.cargo_record_name(8102), 99.0, time.time())
+        self.assertEqual(memory_feed.step_cpu_use(step, records), {"seconds": 171.75})
 
     def test_mac_work_uses_the_observed_terminal_or_script_name(self) -> None:
         record = queue_view.mac_build_record(queue_view.MacBuild(90082, "/private/hana", 0, "cargo nextest run", "hana"))
@@ -3247,7 +3382,7 @@ process.stdout.write(JSON.stringify({
             record = {'profile': profile, 'temporary': os.environ['TMPDIR'], 'allocated': allocated}
             report = Path(os.environ['CHROME_REPORT'])
             report.write_text(json.dumps(record))
-            if os.environ['CHROME_END'] == 'request':
+            if os.environ['CHROME_END'] in ('request', 'hold'):
                 with socket.socket() as server:
                     server.bind(('127.0.0.1', 0))
                     server.listen(1)
@@ -3270,6 +3405,10 @@ process.stdout.write(JSON.stringify({
                         payload = bytes(value ^ mask[index % 4] for index, value in enumerate(stream.read(size)))
                         record['request'] = json.loads(payload)['method']
                         report.write_text(json.dumps(record))
+                        if os.environ['CHROME_END'] == 'hold':
+                            # Chrome holds its answer; the stop comes as the hang guard sends it.
+                            os.kill(os.getppid(), signal.SIGTERM)
+                            stream.read()
                         os.kill(os.getpid(), signal.SIGKILL)
             if os.environ['CHROME_END'] == 'kill':
                 os.kill(os.getpid(), signal.SIGKILL)
@@ -3277,7 +3416,7 @@ process.stdout.write(JSON.stringify({
         """))
         chrome.chmod(0o755)
         proof = self.root / "proof"
-        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ())):
+        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ())):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
@@ -3288,10 +3427,16 @@ process.stdout.write(JSON.stringify({
                 self.assertNotEqual(result.returncode, 0)
                 if ending == 'request':
                     self.assertRegex(result.stderr, "Chrome (closed during a debugger request|debugger connection closed)")
+                elif ending == 'hold':
+                    self.assertIn("page proof stopped: debugger open\nopen DevTools requests: Target.createTarget (",
+                                  result.stderr)
+                    # No proof tab is attached, so the stop names the stub's moves and reads no page state.
+                    self.assertIn("\nqueue move posts to the stub: 0, last none\n", result.stderr)
+                    self.assertNotIn("page state", result.stderr)
                 else:
                     self.assertIn("Chrome closed before its debugger started", result.stderr)
                 record = cast(dict[str, str], json.loads(report.read_text()))
-                if ending == 'request':
+                if ending in ('request', 'hold'):
                     self.assertEqual(record['request'], 'Target.createTarget')
                 profile, temporary, allocated = (Path(record[key]) for key in ("profile", "temporary", "allocated"))
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
@@ -3302,6 +3447,45 @@ process.stdout.write(JSON.stringify({
                 self.assertTrue(allocated.is_relative_to(temporary))
                 self.assertFalse(profile.exists())
                 self.assertEqual(list(caller.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "the parent death signal is Linux only")
+    def test_a_stopped_test_process_ends_its_shared_chrome_and_keeps_its_profile_in_its_temporary_folder(self) -> None:
+        # The holder outlives SIGTERM, so a group SIGTERM shows whether Chrome is in its group.
+        holder_source = textwrap.dedent("""
+            import signal, sys, unittest
+            from scripts.build_queue.test_memory_feed import shared_chrome_debugger
+            class Holder(unittest.TestCase):
+                pass
+            address = shared_chrome_debugger(Holder)
+            signal.signal(signal.SIGTERM, lambda *_: None)
+            print(address, flush=True)
+            sys.stdin.read()
+            """)
+        for stop in ("group SIGTERM", "test process SIGKILL"):
+            with self.subTest(stop=stop):
+                run = self.root / stop.replace(" ", "-")
+                run.mkdir()
+                holder = subprocess.Popen([sys.executable, "-c", holder_source], cwd=Path(__file__).resolve().parents[2],
+                                          env={**os.environ, "TMPDIR": str(run)}, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, text=True, start_new_session=True)
+                self.addCleanup(stop_process_group, holder)
+                assert holder.stdout is not None
+                address = cast(str, holder.stdout.readline())
+                found = re.search(r"ws://127\.0\.0\.1:(\d+)/", address)
+                assert found is not None, address
+                port = int(found[1])
+                self.assertTrue(debugger_answers(port))
+                if stop == "group SIGTERM":
+                    send_process_group(holder.pid, signal.SIGTERM)
+                else:
+                    holder.kill()
+                deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+                while debugger_answers(port) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertFalse(debugger_answers(port))
+                if stop == "group SIGTERM":
+                    self.assertIsNone(holder.poll())
+                self.assertTrue(any(folder.name.startswith("builds-page-chrome-") for folder in run.iterdir()))
 
     def test_live_aws_cost_proof_starts_chrome_without_python_fixture_setup(self) -> None:
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
@@ -4006,6 +4190,34 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(row.get("detail"), "between steps")
         self.assertEqual(row.get("name_parts"), [{"kind": "staff", "text": "panes"}])
         self.assertIn('data-color-text="role.unit-director"', page.get("staff_names", {}).get("panes", ""))
+
+    def test_a_verify_call_between_steps_keeps_the_kill_of_its_steps(self) -> None:
+        # List 1010 row f: the hold row of a Verify call between its steps keeps its Kill.
+        inputs = captured_reading().explanation.decided_from
+        run = LiveBuildRun(101, "retained-run", inputs.now - 60)
+        director = staff.StaffRow(staff.StaffId("panes"), "unit", "panes", staff.StaffRoot(),
+                                 current_session=staff.StaffId("director-session"))
+        facts = admission_records.EndedStepFacts("check", admission_records.PackageNotRecorded(),
+            admission_records.EndedStepFactNotRecorded(), "/fixture", director.id)
+        slot = admission_records.BetweenStepsSlot(run, "previous", admission_records.GIB, inputs.now + 10, facts)
+        reading = gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
+        leader = kill_action.GateRunCandidate(101, "retained-run", "director-session", "verify.sh")
+        target = kill_action.GateKillTarget(leader, kill_action.GateChild(101, "retained-run", "verify.sh"),
+                                            director.id, "panes, a unit director", "panes", "unit director")
+        for machine, route, expected in (("natedev", target, leader.reference),
+                                         ("natedev", kill_action.NoStopRoute(), None), ("mac", target, None)):
+            with (self.subTest(machine=machine, expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
+                  mock.patch.object(memory_feed, "host_name", return_value=machine),
+                  mock.patch.object(kill_action, "between_steps_target", return_value=route) as between):
+                page = memory_feed.reading()
+            row, = [row for row in page["walk"] if row.get("between_steps")]
+            self.assertEqual(row.get("kill_ref"), expected)
+            if machine == "natedev":
+                self.assertEqual(between.call_args.args[:2], (run, "director-session"))
+            else:
+                between.assert_not_called()
 
     def test_live_run_between_steps_shows_as_between_steps_not_unowned_processes(self) -> None:
         # List 718: the natedev owner of a guest run showed in the "unowned processes" group.
@@ -4790,6 +5002,31 @@ const refresh = createPageRefresh(tick);
         self.assertEqual((running_call["verb"], waiting_call["total"]), ("final", 2))
         self.assertNotIn("verify", direct)
 
+    def test_a_verify_call_under_copies_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010 row d: a Verify call that copies.py runs has no detached record of its own.
+        run = kill_action.GateRunCandidate(4242, "77", "session", "verify.sh")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(4243, "78", "verify.sh"), staff.StaffId("unit"),
+                                            "report, a unit director", "report", "unit director")
+        # List 1010 row b: a Verify call that a session shell started stops by TERM to its top verify.sh.
+        leader = kill_action.GateRunCandidate(4243, "78", "session", "verify.sh")
+        session = kill_action.GateKillTarget(leader, kill_action.GateChild(4243, "78", "verify.sh"),
+                                             staff.StaffId("unit"), "report, a unit director", "report", "unit director")
+        none = kill_action.NoStopRoute()
+        routes: tuple[tuple[kill_action.GateKillTarget | kill_action.NoStopRoute,
+                            kill_action.GateKillTarget | kill_action.NoStopRoute, str | None], ...] = (
+            (target, none, run.reference), (none, session, leader.reference), (none, none, None))
+        for route, session_route, expected in routes:
+            with (self.subTest(expected=expected),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(kill_action, "resolved_target", return_value=none),
+                  mock.patch.object(kill_action, "copies_verify_target", return_value=route) as copies,
+                  mock.patch.object(kill_action, "session_cargo_target", return_value=none),
+                  mock.patch.object(kill_action, "session_verify_target", return_value=session_route)):
+                page = self.verify_call_page()
+            running, = [row for row in page["walk"] if "verify" in row]
+            self.assertEqual(running.get("kill_ref"), expected)
+            copies.assert_called_once()
+
     def test_the_page_shortens_calls_without_changing_the_record(self) -> None:
         cases = (
             ("verify test " + " ".join(f"--filter check_{index}" for index in range(14)),
@@ -5164,6 +5401,18 @@ const refresh = createPageRefresh(tick);
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(reading, cloud=rows))),
               mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
             return memory_feed.reading()
+
+    def test_cloud_rows_of_a_run_outside_the_daily_limit_carry_its_words(self) -> None:
+        words = "run the ten box trials"
+        gate = ("python3", "/repo/scripts/copies/copies.py", "run", "--repo=/repo", "--",
+                "python3", "/repo/scripts/production/gate.py", "--affected")
+        for argv, expected in (((*gate, OUTSIDE_DAILY_LIMIT_FLAG, words), words),
+                               ((*gate, f"{OUTSIDE_DAILY_LIMIT_FLAG}={words}"), words), (gate, None)):
+            with self.subTest(argv=argv):
+                page = self.gate_job_page("gate", argv)
+                rows = [*(row for row in page["walk"] if row.get("kind") == "cloud"),
+                        *(row for row in page["waiters"] if row.get("kind") == "cloud")]
+                self.assertEqual([row.get("outside_daily_limit") for row in rows], [expected, expected])
 
     def test_unreadable_gate_rows_strip_the_showrunner_prefix_on_local_and_cloud_rows(self) -> None:
         merge_staff = unit_labels.make_labels("sdlc-merge-gate", unit_labels.UnderShowrunner("sdlc", "sdlc", ""),
@@ -7034,24 +7283,55 @@ class PageTextTests(unittest.TestCase):
                 self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 
 
-KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
+KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
+              "U1", "U2")
+
+
+def debugger_answers(port: int) -> bool:
+    """Return whether a Chrome debugger still accepts connections on the port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def end_with_this_thread() -> Callable[[], None]:
+    """Return a fork hook that ends the child with SIGKILL when the thread that starts it ends.
+
+    PR_SET_PDEATHSIG follows the starting thread, so the caller starts the child from the main thread.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    parent = os.getpid()
+
+    def set_death_signal() -> None:
+        # A parent that died before prctl already gave the child to another process; the child ends at once.
+        if cast(int, libc.prctl(1, signal.SIGKILL, 0, 0, 0)) != 0 or os.getppid() != parent:
+            os._exit(1)
+
+    return set_death_signal
 
 
 def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
-    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab."""
+    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab.
+
+    Chrome lives no longer than the test process: it stays in the test's process group, so a group stop
+    reaches it, and its parent death signal ends it when the test process dies. Its folders stay under
+    the run's TMPDIR, so a stopped run leaves nothing outside its own folder. Only its sockets use the
+    short browser socket folder, which the next sweep removes after a stopped run.
+    """
     names = ("google-chrome-stable", "google-chrome", "chromium")
     executable = os.environ.get("CHROME") or next((found for name in names if (found := shutil.which(name))), "")
     if not executable:
         raise AssertionError("No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.")
-    # Chrome needs a short path for its Unix sockets.
-    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-", dir="/tmp")))
-    temporary = profile / "tmp"
-    temporary.mkdir()
+    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-")))
+    environment = case.enterClassContext(browser_socket_environment())
     chrome = subprocess.Popen([executable, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                                "--no-first-run", "--disable-extensions", "--disable-background-networking",
                                "--remote-debugging-port=0", f"--user-data-dir={profile / 'profile'}", "about:blank"],
-                              env={**os.environ, "TMPDIR": str(temporary)}, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                              env=environment, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                              preexec_fn=end_with_this_thread() if sys.platform == "linux" else None)
     errors: IO[str] | None = chrome.stderr
     assert errors is not None
     case.addClassCleanup(errors.close)
@@ -7098,8 +7378,7 @@ class BuildsPageProofTests(unittest.TestCase):
         source = Path(__file__).resolve()
         executable = node_executable()
         proof = source.with_name("memory_page_proof.mjs")
-        # Chrome needs a short path for its Unix sockets.
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-", dir="/tmp")))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-")))
         command = [executable, str(proof), *(["--gate"] if gate else []), str(directory)]
         if mode is not None:
             command.append(mode)
@@ -7112,9 +7391,13 @@ class BuildsPageProofTests(unittest.TestCase):
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
         _ = write_config_fixture(directory / "review_links.conf")
         _ = write_config_fixture(directory / "user_zone.conf")
-        result = run_process_group(command,
-            env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
-            timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        try:
+            result = run_process_group(command,
+                env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
+                timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired as stopped:
+            # The proof names its open DevTools requests on the guard's stop; the failure keeps that text.
+            self.fail(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         verdict = cast(dict[str, object], json.loads(result.stdout.splitlines()[-1]))
         self.assertIs(verdict.get("pass"), True)
@@ -7148,6 +7431,13 @@ class BuildsPageProofTests(unittest.TestCase):
         directory, verdict = self.run_page_proof(gate=True, mode="--kill-control")
         self.assertEqual(verdict.get("proof"), "Kill control")
         self.assertEqual(list(directory.glob("*.png")), [])
+
+    def test_every_running_test_run_row_with_a_stop_route_shows_kill(self) -> None:
+        # List 1010: nate wants Kill on every run. The proof names the Mac row as the one gap left.
+        _, verdict = self.run_page_proof(gate=True, mode="--kill-every-row")
+        self.assertEqual(verdict.get("rows"), [["row:every-verify", "Kill this run"], ["row:every-aws", "Kill this run"],
+                                               ["row:every-guest", "Kill this run"], ["row:every-mac", None],
+                                           ["outside:ffff", "Kill this run"]])
 
     def check_kill_cell(self, cell: str) -> None:
         # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.
@@ -7203,6 +7493,12 @@ class BuildsPageProofTests(unittest.TestCase):
 
     def test_new_saved_kill_hides_the_refused_post_error(self) -> None:
         self.check_kill_cell("D3")
+
+    def test_undo_of_a_held_kill_keeps_the_run(self) -> None:
+        self.check_kill_cell("U1")
+
+    def test_a_held_kill_leaves_after_the_undo_time(self) -> None:
+        self.check_kill_cell("U2")
 
     def test_gate_flag_keeps_the_queue_rows_proof_mode(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--queue-rows")

@@ -295,6 +295,58 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
         self.assertEqual(self.git("rev-parse", "HEAD^1"), pushed)
         self.assertEqual(self.git("rev-parse", "HEAD^2"), third)
 
+    def merged_rows_with_failed_promotion(self) -> list[str]:
+        """Two rows that are merged and pushed, with the main promotion refused once."""
+        self.promotions = str(self.promote) + " — live checkout"
+        self.production_doc()
+        marker = self.root / "reject-main"
+        _ = marker.touch()
+        self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\nwhile read old new ref; do\n"
+                        + f'  if [ "$ref" = "refs/heads/main" ] && [ -e "{marker}" ]; then exit 1; fi\n'
+                        + "done\nexit 0\n")
+        first = self.checkpoint(content="alpha batch change\n")
+        second = self.beta_checkpoint("src/beta.txt", "beta batch change\n")
+        lines = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
+        failed = self.land_batch(lines)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("promote: failed", failed.stdout)
+        marker.unlink()
+        return lines
+
+    def assert_shared_publication_once(self, result: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count(f"into: {self.promote} (main)"), 1, result.stdout)
+        for unit in ("alpha", "beta"):
+            self.assertEqual(result.stdout.count(f"send {unit}: phase 2 merged and pushed as "), 1, result.stdout)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+
+    def test_resume_runs_the_shared_publication_steps_once_for_all_rows(self) -> None:
+        lines = self.merged_rows_with_failed_promotion()
+        self.assert_shared_publication_once(self.land_batch(lines))
+
+    def test_rerun_after_a_resume_stop_runs_the_shared_steps_for_the_rows_before_it(self) -> None:
+        lines = self.merged_rows_with_failed_promotion()
+        work_branch = merge_checkpoint.checkpoint_work_branch
+        calls: list[str] = []
+
+        def stop_second_row(request: merge_checkpoint.MergeRequest, *, already_merged: bool) -> str:
+            calls.append(request.unit.name)
+            if len(calls) == 2:
+                raise checkpoint_gate.Stop("merge", "failed", "fixture stop", "send this checkpoint again")
+            return work_branch(request, already_merged=already_merged)
+
+        with patch.object(merge_checkpoint, "checkpoint_work_branch", stop_second_row):
+            stopped = self.land_batch(lines)
+        self.assertEqual(calls, ["alpha", "beta"])
+        self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+        self.assertNotIn(f"into: {self.promote} (main)", stopped.stdout)
+        self.assertNotIn("merged and pushed", stopped.stdout)
+        self.assertIn("fixture stop; send this checkpoint again", stopped.stdout)
+        self.assertNotIn("send alpha", stopped.stdout)
+        self.assert_shared_publication_once(self.land_batch(lines))
+
     def test_main_conflict_returns_every_row_before_and_after_tests(self) -> None:
         for main_moves_after_tests in self.batch_cases((False, True)):
             with self.subTest(main_moves_after_tests=main_moves_after_tests):
@@ -1207,6 +1259,26 @@ raise SystemExit(1)
         self.assert_rolled_back(start)
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
+    def test_a_stop_signal_in_the_module_probes_resets_the_checkout_to_the_pushed_tip(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        gate = self.row_drop_gate([])
+
+        def stop(command: list[str], folder: Path, *, merge_head: str = "",
+                 raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+            if "--module" in command:
+                handler = signal.getsignal(signal.SIGTERM)
+                if not callable(handler):
+                    self.fail("the batch run has no stop handler")
+                # The bugU stop sent SIGTERM while the module probes ran.
+                handler(signal.SIGTERM, None)
+            return gate(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
+
+        with self.mock_row_drop_gate(stop):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("batch: stopped — the batch run was stopped", result.stdout)
+        self.assert_rolled_back(start)
+
     def test_a_stop_signal_in_a_resumed_batch_resets_the_checkout_to_the_pushed_tip(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()
@@ -1219,7 +1291,7 @@ raise SystemExit(1)
             _ = self.land_batch(rows)
         self.assertEqual([self.git("rev-parse", "HEAD^1^2"), self.git("rev-parse", "HEAD^2")], [alpha, beta])
 
-        def stop(*_: object, **__: object) -> tuple[str, ...]:
+        def stop(*_: object, **_kwargs: object) -> tuple[str, ...]:
             # The stop of a detached run sends SIGTERM while the resumed rows wait for their gate.
             handler = signal.getsignal(signal.SIGTERM)
             if not callable(handler):

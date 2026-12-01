@@ -25,7 +25,7 @@ from scripts.aws_target import cloud_gate, config as aws_config, console_help, l
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.review_links import console_theme, page_frame, record_table, review_link
 
 PAGE_NAME = 'aws_prices.html'
 # The user's order for the region filter, 2026-11-15: the groups in this order, then each group A to Z.
@@ -95,6 +95,16 @@ class SpendTile(TypedDict):
     label: str
     usd: str
     note: str
+    # nate's words for the runs outside the daily limit; absent on a day with none.
+    title: NotRequired[str]
+    # The label under `usd` when the day has runs outside the daily limit, and the amount beside it.
+    inside: NotRequired[str]
+    outside: NotRequired['OutsidePart']
+
+
+class OutsidePart(TypedDict):
+    usd: str
+    label: str
 
 
 class SpendData(TypedDict):
@@ -405,7 +415,18 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, limit: bool) -> Spend
         return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
     source = 'estimate' if found.source != 'AWS bill' else 'provisional bill' if found.provisional_bill else 'bill'
     of_limit = f' of the ${spend.daily_limit:.2f} daily limit' if limit else ''
-    return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    outside = found.outside_daily_limit
+    if not outside.runs:
+        return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    # bob, List 930: the large number is the cost that counts for the daily limit; the note gives the rest.
+    counted = max(found.usd - outside.usd, Decimal(0))
+    # nate approved image 6dab54f1c383: the inside and outside amounts side by side, the same size.
+    return {'label': label, 'usd': f'${counted:.2f}',
+            'note': f'UTC {day}, {source}{of_limit}. {found.runs - outside.runs} gate runs inside the limit, '
+                    + f'{outside.runs} outside. Day total ${found.usd:.2f}.',
+            'title': 'Outside the daily limit: ' + '; '.join(outside.words),
+            'inside': 'inside the daily limit',
+            'outside': {'usd': f'${outside.usd:.2f}', 'label': 'outside the daily limit'}}
 
 
 def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int) -> SpendData:
@@ -708,6 +729,7 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     gate_time_data = {'table': gate_time_price, 'regions': regions}
     source = console_theme.with_theme(Path(__file__).with_name(PAGE_NAME).read_text(encoding='utf-8'))
     requests = waiting_quota_requests(directory)
+    source = record_table.with_empty_result(source)
     # A '</' in a cell must not end the script element.
     data['render_seconds'] = time.perf_counter() - started
     page = (page_frame.template(source, 'AWS', 'aws')

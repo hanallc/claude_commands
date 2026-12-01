@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
@@ -221,9 +223,9 @@ child = subprocess.Popen([sys.executable, '-c',
 print(child.stdout.readline(), end='', flush=True)
 sys.stdin.read(1)
 """
-        leader = subprocess.Popen([sys.executable, "-c", source], env=self.environment,
+        leader = self.enterContext(launch_process([sys.executable, "-c", source], env=self.environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True)
+            text=True))
         member = 0
         try:
             output = leader.stdout
@@ -232,7 +234,9 @@ sys.stdin.read(1)
             recovery = gate.GateRecovery(self.state / "dead-gate.json", str(self.checkout),
                                                leader.pid, "ended-owner")
             recovery.add_group(leader.pid)
-            stdout, stderr = leader.communicate(input="x", timeout=TEST_HANG_GUARD_SECS)
+            assert leader.stdin is not None
+            _ = leader.stdin.write("x")
+            stdout, stderr = leader.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(leader.returncode, 0, stdout + stderr)
             folder = self.abandoned_gate(recovery)
             _ = self.git(self.checkout, "merge", "--no-edit", self.checkpoint)
@@ -320,9 +324,8 @@ sys.stdin.read(1)
                                         rollback_source=self.checkpoint)
             refused.save()
             resources = gate.GateRecovery(directory / "z-resources.json", str(self.checkout), os.getpid(), "ended-owner")
-            with subprocess.Popen(
-                    [sys.executable, "-c", "import signal; signal.pause()"], env=self.environment,
-                    stdin=subprocess.DEVNULL, start_new_session=True) as child:
+            with launch_process([sys.executable, "-c", "import signal; signal.pause()"], env=self.environment,
+                                stdin=subprocess.DEVNULL) as child:
                 try:
                     resources.add_group(child.pid)
                     descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)

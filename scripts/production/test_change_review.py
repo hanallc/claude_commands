@@ -23,7 +23,7 @@ import threading
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar, TextIO, cast, override
@@ -1855,6 +1855,57 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual((original / source["file"]).read_bytes(), expected.read_bytes())
         assert "before" in pair
         self.assertEqual((images / pair["id"] / pair["before"]).read_bytes(), before.read_bytes())
+
+    def test_list_ready_covers_a_line_whose_images_page_picture_is_approved(self) -> None:
+        images = self.root / "links" / image_store.IMAGES_FOLDER
+        saved = datetime(2026, 11, 20, 17, tzinfo=UTC).timestamp()
+        identities: dict[str, str] = {}
+        for name, answer in (("approved", image_store.APPROVED_ANSWER), ("held", image_store.APPROVED_ANSWER),
+                             ("feedback", "your image is not approved. The feedback follows.")):
+            shot = self.root / f"{name}.png"
+            _ = shot.write_bytes(f"{name} image".encode())
+            record = image_store.register_file(shot, images, name)
+            answers = image_store.new_answers(record)
+            answers["attempts"] = {"review:1": {"message": f"{image_store.ANSWER_PREFIX}{answer}\nWords.",
+                                                "answered": [], "recipients": ["unit"], "confirmed": ["unit"]}}
+            image_store.write_answers(images, answers)
+            shutil.rmtree(images / record["id"])
+            os.utime(images / f".review-link-image-answers-{record['id']}.json", (saved, saved))
+            identities[name] = record["id"]
+        _ = self.merge_change(f"Change-Review: Approved | Read | Result | image {identities['approved']}\n"
+            + f"Change-Review: Held | Read | Later | after restart | image {identities['held']}\n"
+            + f"Change-Review: Feedback | Read | Result | image {identities['feedback']}")
+        self.promote()
+        code, output, errors = self.ready()
+        self.assertEqual(code, 0)
+        for name in ("approved", "held"):
+            self.assertIn(f"covered: image {identities[name]} approved 2026-11-20", output)
+        self.assertIn(f"image {identities['feedback']} is unavailable", errors)
+        self.assertEqual(change_review.pending(self.listing), [])
+
+    def test_list_ready_covers_a_checkpoint_that_the_merge_of_an_edited_row_brought(self) -> None:
+        _ = self.listing.write_text("""## To review
+
+| # | Change | Merged | Review log | How to check | Notes |
+| --- | --- | --- | --- | --- | --- |
+""", encoding="utf-8")
+        _ = self.git("checkout", "-b", "unit-a")
+        _ = self.git("commit", "--allow-empty", "-m",
+                     pictured_review_lines("checkpoint(unit-a): change\n\nChange-Review: First words | Read | Result"))
+        self.record_unit_commit(self.git("rev-parse", "HEAD"), "unit-a")
+        _ = self.git("checkout", "-b", "other", "integration")
+        _ = self.git("merge", "--no-ff", "unit-a", "-m", "Merge unit-a into other")
+        brought = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "integration")
+        _ = self.git("merge", "--no-ff", "unit-a", "-m", "Merge unit-a into integration")
+        _ = self.git("merge", "--no-ff", "other", "-m", "Merge other into integration")
+        _ = self.git("push", "origin", "integration")
+        self.promote()
+        with self.listing.open("a", encoding="utf-8") as listing:
+            _ = listing.write(f"| C1 | Edited words | 2026-11-13 · {brought[:8]} | | Read | |\n")
+        code, _, errors = self.ready()
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Edited words"])
 
     def test_a_separate_promotion_makes_the_source_clone_add_each_row_once(self) -> None:
         merged = self.merge_change("Change-Review: First | Read | First result\n"
@@ -4043,6 +4094,85 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((status, error), (0, ""))
         self.assertIn("change-review/C76 | Font redraw | no verdict | new item: Font redraw", output)
         self.assertIn(f"change-review/C77 | Font redraw | no verdict | {item.id} (commit text)", output)
+
+    def test_backfill_write_links_matches_keeps_closed_rows_out_and_opens_open_rows_once(self) -> None:
+        linked = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, linked.id, ("change-review/C72",), source="test")
+        matched = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = self.path.write_text(LIST + "| C71 | Failed check | not works | 2026-10-13 |\n"
+                                 + "| C72 | Linked check | fine | 2026-10-13 |\n")
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text(f"key\titem\nchange-review/C77\t{matched.id}\nchange-review/C70\tnew\n")
+        args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
+                "--production", DOC)
+        self.assertEqual(run(*args, "--matches", str(matches)),
+                         (0, "change-review/C76 | new open item | L3 | Bug\nchange-review/C71 | new open item | L4 | Bug\n"
+                          + "1 before the List\n2 link\n2 new open Bug\n2 new open item\n", ""))
+        opened = the_list.load(KEEPER_ID, "L3")
+        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED, opened.item_type),
+                         ("Panels keep shields", ("change-review/C76",), False, the_list.ItemType.BUG))
+        rows = {row["#"]: row.get("Item") for row in (*change_review.review_snapshot(self.path).pending,
+                                                      *change_review.review_snapshot(self.path).reviewed)}
+        self.assertEqual(rows, {"C76": "L3", "C77": matched.id, "C70": change_review.BEFORE_LIST, "C71": "L4",
+                                "C72": linked.id})
+        self.assertEqual(run(*args), (0, "5 saved before\n", ""), "a rerun changes nothing")
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 4)
+
+    def test_backfill_write_finds_every_owner_before_it_writes_a_list(self) -> None:
+        first = self.path.parent / "change-review - first.md"
+        second = self.path.parent / "change-review - second.md"
+        _ = first.write_text(LIST)
+        _ = second.write_text(LIST)
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--owner", "first=demo"),
+                         (1, "", "second/C76: no owner; give --owner second=<name>\n"))
+        self.assertEqual((first.read_text(), second.read_text()), (LIST, LIST))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
+    def test_backfill_write_refuses_an_unsure_match_before_any_write(self) -> None:
+        _ = self.path.write_text(LIST)
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text("key\titem\nchange-review/C77\tunsure L28\n")
+        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
+                             "--production", DOC, "--matches", str(matches)),
+                         (1, "", f"{matches}: change-review/C77: write a List item such as L698, or new, not 'unsure L28'\n"))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
+    def test_backfill_write_refuses_an_unknown_owner_and_options_without_write(self) -> None:
+        _ = self.path.write_text(LIST)
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path)),
+                         (1, "", "change-review/C76: no owner; give --owner change-review=<name>\n"))
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path),
+                             "--owner", "change-review=nobody"),
+                         (1, "", "--owner change-review=nobody: give LIST=NAME with one showrunner or producer NAME\n"))
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--matches", "matches.tsv"),
+                         (1, "", "backfill-items takes --owner and --matches only with --write\n"))
+        self.assertEqual(run("backfill-items", "--write", "--dry-run", "--list", str(self.path)),
+                         (1, "", "backfill-items takes one of --write, --dry-run or --trial\n"))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
+    def test_backfill_trial_maps_rows_and_writes_slices_without_a_list_write(self) -> None:
+        closed = the_list.add_change_item("Shields", owner=staff.StaffId(DEMO_ID), review_key="change-review/C76",
+                                          source="test")
+        _ = the_list.close(KEEPER_ID, closed, "Change review verdict: works", source="test")
+        named = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = self.path.write_text(LIST.replace("| Change a font |", f"| Change a font, as in List {named.number} |")
+                                 + "| C71 | Failed check | not works | 2026-10-13 |\n")
+        folder = self.path.parent / "trial"
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--trial", str(folder), "--slices", "2"),
+                         (0, "change-review: 2 matched (1 reviews key, 1 row text), 2 left\n"
+                          + "2 matched, 2 left in 2 slices of 1 rows or fewer\n", ""))
+        self.assertEqual((folder / "trial.tsv").read_text().splitlines(), [
+            "key\tchange\tverdict\tcommits\titem\tmatch\tplan",
+            f"change-review/C76\tPanels keep shields\t\t\t{closed}\treviews key\tlink, item closed",
+            f"change-review/C77\tFonts redraw\t\t\t{named.id}\trow text\tlink, item open",
+            "change-review/C70\tOlder\tworks\t\t\t\tbefore the List",
+            "change-review/C71\tFailed check\tnot works\t\t\t\tnew item, open"])
+        self.assertEqual([(folder / f"slice-{number}.tsv").read_text() for number in (1, 2)],
+                         ["key\tchange\tverdict\tcommits\titem\nchange-review/C70\tOlder\tworks\t\t\n",
+                          "key\tchange\tverdict\tcommits\titem\nchange-review/C71\tFailed check\tnot works\t\t\n"])
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 2)
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--trial", str(folder)),
+                         (1, "", "backfill-items takes --trial and --slices together\n"))
 
     def test_backfill_reports_links_and_verdicts_without_writing(self) -> None:
         first = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})

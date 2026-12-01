@@ -469,6 +469,12 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
   A row in either section covers the same change when its merge contains the checkpoint.
   A row without a known merge also covers the change.
+  A row of another merge covers a checkpoint that its merge brought, with any words.
+  A merge brought the checkpoint when its first parent lacked it.
+  A line whose Images page picture has an approved last answer is covered.
+  That line adds no row and no verdict; the scan prints `covered: image <id> approved <date>`.
+  The date comes from the answer file time, in the user zone.
+  A line with an unavailable image and no approved answer keeps the image refusal.
   A later fix can add a new row with the same words.
   `_merge_covered` reserves text matches before pairing unused rows by this merge's hash.
   It pairs ready changes first, in commit order.
@@ -634,21 +640,32 @@ The log keeps dated changes in file order, newest last, with the source on each 
 The Added line preserves initial field values, including state, ETA, next step, and latest status.
 Quoted log values preserve line endings as JSON escapes.
 
-States are `New`, `Working`, `Scheduled`, `Blocked`, `Waiting for nate`, `Delivered`, `Done`, `Paused`, and `Closed`.
+States are `New`, `Working`, `Scheduled`, `Blocked`, `Needs me`, `Delivered`, `Done`, `Paused`, and `Closed`.
 Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
 
-Only `the_list.py deliver --id L<N> --how --where --proof` and the Studio **Works** button move an item to Delivered.
+Only `the_list.py deliver --id L<N> --how --where --proof` moves an ordinary item to Delivered.
+A report item goes to Delivered when its repair is ready to check, and the Studio **Works** button closes it.
 `deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Delivered <time>.` and `Proof:`.
 The script takes the time from the clock. It sets the next step to `Nothing is open.` and the ETA to `Delivered`.
-The Studio **Works** status says `When: Live since <time>`, with the time the item became Repaired.
+The Studio **Works** status says `When: Live since <time>`, with the time the report item became Delivered.
 An item that went Delivered without the fixed status gets it once from `deliver --proof`.
 That When line gives the time of the first log entry that set Delivered.
 Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
 `add` and `update` refuse `--state Delivered`.
+`add` and `update` follow the item model (item 941):
+
+- Only a Working item goes to Needs me, Blocked or Paused. `add` starts an item New, Working or Scheduled.
+- A Working item needs an owner and an ETA: a date, or `Waiting for nate`. A change of the state, owner or ETA checks it.
+- A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
+- A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
+- A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
+
+When an item becomes Delivered or Closed, each Blocked item that waits only for Delivered or Closed items goes to Working.
+That write uses the source of the write that finished the item.
 `update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
 `the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
-It accepts only a Delivered or Repaired report item and sets it to Working.
+It accepts only a Delivered report item and sets it to Working.
 It writes the Studio button's state change under the producer's name, never as nate's click.
 The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
 To change a Delivered item, move it to another state first.
@@ -685,7 +702,7 @@ Unknown opened and updated times remain empty.
 Other time fields accept offset ISO times and read a date as local midnight.
 An empty optional time removes that time.
 
-1. Add an item with `the_list.py add --owner <showrunner staff id> --title <text> --source <source>`.
+1. Add an item with `the_list.py add --item-type <type> --owner <showrunner staff id> --title <text> --source <source>`.
 2. Use `add --number <n>` as morty to advance the sequence to a specified number.
 3. Change fields with `update --id L<n> --source <source>` and the corresponding field options.
 4. Park or unpark an item with `park --id L<n> --until <condition> --source <source>`.
@@ -714,7 +731,7 @@ The List removes the button for the withdrawn ask. `go_check.py` refuses it.
 The List page Go closes the ask with its go id and logs a “Go given” line; see review-links.md, [Asks for nate's Go](review-links.md#asks-for-nates-go).
 When no ask that shows a box stays open, the item becomes read if it has no other unread change.
 An ask whose target has no staff row shows no box.
-A Go that leaves no ask with a box on a Waiting for nate item also sets Working and asks the producer for the next step, as Mark read does.
+A Go that leaves no ask with a box on a Needs me item also sets Working and asks the producer for the next step, as Mark read does.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
 
@@ -738,7 +755,7 @@ Use `following` after a run occurs to apply the change from the next run.
 Use `all` to change or remove the series.
 Use `--repeat ''` to remove the repeat and keep the pending run.
 Supply a new start if the pending start is in the past.
-Use scoped `update --state Working`, `park`, or `close` to remove a repeat schedule.
+Use scoped `update --state Working --eta <date>`, `park`, or `close` to remove a repeat schedule.
 A manual state change, including reopening, settles all runs awaiting confirmation in one save.
 The same save clears their deadlines.
 Runs awaiting the owner instruction keep their delivery state.
@@ -851,13 +868,13 @@ The limit applies when the CLI next sets that text. Existing text stays readable
 Either option with no values clears its field.
 References use numbers in the folder of the item that the command edits.
 On update, a producer can link its own item to another producer's item.
-The update writes only the item that the producer edits.
+A link update writes only the item that the producer edits.
 Add and update check references when they set dependency or related fields.
 The store refuses missing references, self-dependencies, and dependency cycles.
 Other changes, including mark-read, do not read referenced records.
-Closing a prerequisite preserves its dependents' conditions.
+Closing or delivering a prerequisite keeps its dependents' conditions and moves a Blocked dependent to Working (see the item model rules).
 
-Use `the_list.py tag --id L<n> --add <tag>` to add a tag.
+Use `the_list.py tag --id L<n> --add <tag>` to add a tag. An item has at most `max_tags` tags (`config/the_list.conf`, 3); a save refuses one more.
 Use `--remove <tag>` to remove it.
 Morty supplies `--source`. For other producers, the command uses the caller's staff name.
 The writer checks the assigned producer under the write lock.
@@ -897,7 +914,7 @@ Reopening creates a new unread update.
 Mark-read clears the unread time without sending a message.
 Update and park refuse Closed items until reopen restores them.
 The table uses `# | Owner | Producer | Item | State | Next step | ETA | Update`; Producer shows the producer's name.
-It sorts Waiting for nate first, unread items second, and next check times third.
+It sorts Needs me first, unread items second, and next check times third.
 State cells include the check time and identify overdue checks.
 Items with active parks and Closed items remain hidden by default.
 

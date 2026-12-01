@@ -50,7 +50,7 @@ from scripts.lib.transcripts import open_transcript
 from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_PASS, PaneWorkerResume, ResumeWorkers, Unavailable, launcher_prompt, resume_message
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
-from scripts.production import display_cells, holds, session_staff, staff, worker_admission
+from scripts.production import display_cells, hold_registry, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
 
@@ -3305,7 +3305,7 @@ class ParkedRestoreRequest:
     account: worker_panes.ConfiguredWorkerAccount | worker_panes.DestinationWorkerAccount | accounts.AccountSelection
     started_panes: dict[StaffId, str]
     codex: herdr.CodexConversations | herdr.CodexLaunchRead
-    held_workers: dict[StaffId, holds.Hold] = field(default_factory=dict)
+    held_workers: dict[StaffId, hold_registry.Hold] = field(default_factory=dict)
 
 
 class RestoreFromRunEvent(Enum):

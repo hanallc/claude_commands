@@ -72,6 +72,10 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #price-table th[aria-sort="ascending"]::before, #price-table th[aria-sort="descending"]::before {
   content: "▲"; margin-inline-end: 3px; font-size: 0.7rem; }
 #price-table th[aria-sort="descending"]::before { content: "▼"; }
+#price-table .scroll:has([data-empty-result]) { container-type: inline-size; }
+#price-table .empty-result-content {
+  position: sticky; inset-inline-start: 16px; max-width: calc(100cqw - 32px);
+}
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0 0; font-size: 0.82rem; color: var(--ink-2); }
 .swatch { display: inline-block; width: 30px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .swatch.scale { background: linear-gradient(to right, var(--scale-low), var(--scale-mid), var(--scale-high));
@@ -110,10 +114,18 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .tile-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
 .tile-usd { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tile-note { color: var(--ink-3); font-size: 0.82rem; }
+.tile-parts { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-bottom: 4px; }
+.tile-part { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; }
+.tile-outside .tile-usd, .tile-outside .tile-part { color: var(--warning); }
 #spend .note { margin-top: 12px; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
 #quota-help li + li { margin-top: 4px; }
+#accounts td { vertical-align: top; white-space: normal; }
+#accounts td:first-child { white-space: nowrap; }
+/* nate, List 951: a limit that is not in AWS yet says so until the List 950 deploy. */
+#accounts .later { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
+  color: var(--warning); font-size: 0.78rem; white-space: nowrap; }
 #quota-help a, #quota-requests a { color: var(--ink); overflow-wrap: anywhere; }
 #quota-help p, .quota-requests p { margin: 0; color: var(--ink-2); }
 #quota-help p + p { margin-top: 4px; }
@@ -190,6 +202,21 @@ __PAGE_TITLE__
 <section class="card" id="refused"></section>
 <section class="card" id="launched"></section>
 <section class="card" id="hours"></section>
+<section class="card" id="accounts">
+  <h2>Accounts</h2>
+  <p class="note">AWS refuses each action that an account does not list here.</p>
+  <table>
+    <thead><tr><th>Account</th><th>Used by</th><th>Can do</th></tr></thead>
+    <tbody>
+      <tr><td><code>build-scaler</code></td><td>The gate and the hourly jobs on natedev and the Mac</td><td>Start and stop gate boxes. Read prices, quotas and box state. Read and write gate files. Only the listed types in the listed regions. <span class="later">not in AWS yet</span></td></tr>
+      <tr><td><code>build-cost-reader</code> <span class="later">not in AWS yet</span></td><td>The hourly bill refresh</td><td>Read the AWS bill, at most 24 times a day. Nothing else.</td></tr>
+      <tr><td><code>build-admin</code></td><td>nate, by hand, with his passphrase</td><td>Make, change and remove the AWS setup. Ask AWS for a quota change.</td></tr>
+      <tr><td><code>aws-build-plan</code></td><td>The preview of a setup change</td><td>Show what a setup change will do. It changes nothing.</td></tr>
+      <tr><td><code>GateRole</code></td><td>Each gate box</td><td>Nothing. The box gets one signed link for each file that it reads or writes.</td></tr>
+      <tr><td><code>GateExpiryRole</code></td><td>The AWS timer for the box time limit</td><td>Find gate boxes and stop each box that is past its time limit.</td></tr>
+    </tbody>
+  </table>
+</section>
 </main>
 <script id="aws-prices-data" type="application/json">__AWS_PRICES_DATA__</script>
 <script id="aws-gate-time-data" type="application/json">__AWS_GATE_TIME_DATA__</script>
@@ -413,7 +440,17 @@ drawLaunchState();
 function drawSpend() {
   const tiles = data.spend.tiles.map(tile => {
     const box = element("div", undefined, "tile");
-    box.append(element("div", tile.label, "tile-label"), element("div", tile.usd, "tile-usd"), element("div", tile.note, "tile-note"));
+    const part = (usd, label, kind) => {
+      const node = element("div", undefined, kind);
+      node.append(element("div", usd, "tile-usd"));
+      if (label) node.append(element("div", label, "tile-part"));
+      return node;
+    };
+    const parts = element("div", undefined, "tile-parts");
+    parts.append(part(tile.usd, tile.inside ?? "", "tile-inside"));
+    if (tile.outside) parts.append(part(tile.outside.usd, tile.outside.label, "tile-outside"));
+    box.append(element("div", tile.label, "tile-label"), parts, element("div", tile.note, "tile-note"));
+    if (tile.title) box.title = tile.title;
     return box;
   });
   document.getElementById("spend-tiles").replaceChildren(...tiles);
@@ -736,8 +773,36 @@ function drawPrices() {
   }
   note.textContent = [...causes].join(" ");
   note.hidden = !note.textContent;
-  const content = rows.length ? pricesAndQuotas(quota, tables.spot, sources, rows, requests)
-    : element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
+  let content = pricesAndQuotas(quota, tables.spot, sources, rows, requests);
+  if (!rows.length) {
+    const labels = [];
+    if (shown.size !== data.regions.length) {
+      const geography = [...document.querySelectorAll("#geographies button:not(.all)[aria-pressed='true']")]
+        .map(chip => chip.textContent);
+      const regions = data.regions.filter(region => shown.has(region) && !geography.includes(geographyOf(region)));
+      if (geography.length) labels.push("Geography: " + geography.join(", "));
+      if (regions.length || !shown.size) labels.push("Regions: " + (regions.join(", ") || "none"));
+    }
+    const selectedMeasures = SHOW.filter(([key]) => measures.has(key));
+    if (selectedMeasures.length !== SHOW.length) {
+      labels.push("Show: " + (selectedMeasures.map(([, label]) => label).join(", ") || "none"));
+    }
+    if (types === "gpu") labels.push("Types: GPU");
+    const hasRunCosts = quota.headers.length > 2 && sources.some(source => source.table === tables.cost);
+    if (hasRunCosts && scopeCosts() !== data.runs[0]) labels.push("Runs: " + scopeCosts().label);
+    const filtered = updateEmptyResult(content.firstElementChild, {
+      empty: quota.rows.length > 0 || data.quotas[0].rows.length > 0, labels,
+      resetFilters: () => {
+        for (const [key] of SHOW) measures.add(key);
+        types = "standard";
+        scope = null;
+        showRegions(new Set(data.regions));
+        keepInUrl();
+        document.querySelector("#geographies button").focus({preventScroll: true});
+      },
+    });
+    if (!filtered) content = element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
+  }
   holder.replaceChildren(content);
   content.scrollLeft = scrollLeft;
   document.getElementById("gpu-gate-note").hidden = group === 0 || sources.length > 0 || !measures.has("cost");
@@ -917,7 +982,10 @@ function showRegions(next) {
   shown = next;
   markRegions();
   draw();
-  remember(REGIONS_KEY, JSON.stringify([...shown]));
+  try {
+    if (shown.size === data.regions.length) localStorage.removeItem(REGIONS_KEY);
+    else localStorage.setItem(REGIONS_KEY, JSON.stringify([...shown]));
+  } catch (error) { /* Keep the choice for this view only. */ }
 }
 function configureRegionFilter() {
   const geographies = [...new Set(data.regions.map(geographyOf))];

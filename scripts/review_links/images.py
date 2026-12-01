@@ -38,10 +38,10 @@ LOCK = image_store.LOCK
 SENDER = Path(__file__).stem
 # Each answer button and the first line of the message that it sends to the owner.
 # Feedback always means the image is not approved.
-ANSWERS = {"approved": "your image is approved.", "feedback": "your image is not approved. The feedback follows."}
+ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
 # A page loaded before the answer buttons existed can still post delete.
 ACTIONS = frozenset(("delete", "question", "retry", *ANSWERS))
-ANSWER_PREFIX = "From the user (via the Images page): "
+ANSWER_PREFIX = image_store.ANSWER_PREFIX
 
 
 NO_OPEN_QUESTIONS: Mapping[str, QuestionSendState] = MappingProxyType({})

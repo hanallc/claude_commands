@@ -773,6 +773,7 @@ class MemoryHoverTests(unittest.TestCase):
             "mac": ("#machine-apple", None, None),
             "mac-linux": ("#machine-linux", "#machine-apple", None),
             "aws": ("#machine-cloud", "#machine-linux", None),
+            "claude-aws": ("#machine-cloud", "#machine-linux", None),
             "hana-aws": ("#machine-cloud", None, "🌸"),
             "hana-gpu": ("#machine-cloud", None, "⚡"),
         }
@@ -3319,6 +3320,39 @@ document.querySelector('#result').textContent = JSON.stringify([
 ]);
 """)
         self.assertEqual(output, '[2,true,true,true,"#123456"]')
+
+    def test_a_long_test_name_breaks_only_after_a_separator(self) -> None:
+        """bob, 11-30 (List 937): a Top 3 costs name breaks after "::" or "_", never inside a word."""
+        self.assertEqual(self.page_expression("breakableName('a::b_<c> d_')", {}, walk=True),
+                         "a::<wbr>b_<wbr>&lt;c&gt; d_")
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the name break check.")
+        name = ("scripts.build_queue.test_memory_hover::MemoryHoverTests::"
+                + "test_a_long_test_name_breaks_only_after_a_separator_in_the_top_costs_dialog")
+        script = """
+const row = document.createElement('p'); row.className = 'report-top-row'; row.style.width = '240px';
+row.innerHTML = `<span class="action">${breakableName(__NAME__)}</span>`;
+document.body.append(row);
+const lines = node => { const range = document.createRange(); range.selectNodeContents(node);
+  return new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size; };
+const parts = [...row.querySelector('.action').childNodes].filter(node => node.nodeType === Node.TEXT_NODE);
+document.querySelector('#result').textContent = JSON.stringify([parts.map(lines), lines(row.querySelector('.action'))]);
+""".replace("__NAME__", json.dumps(name))
+        with tempfile.TemporaryDirectory(prefix="report-name-break-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        reading = cast(list[object], json.loads(output))
+        parts, total = cast(list[int], reading[0]), cast(int, reading[1])
+        # Each part between two separators stays on one line, and the name takes more than one line.
+        self.assertEqual(len(parts), name.count("::") + name.count("_") + 1)
+        self.assertEqual(set(parts), {1})
+        self.assertGreater(total, 1)
 
     def test_aws_staff_refresh_keeps_focus_on_controls_in_an_open_day(self) -> None:
         output = self.aws_focus_probe("""

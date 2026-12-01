@@ -9,7 +9,8 @@
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 48
+    "daily_limit_usd": 48,
+    "limit_reserve_usd": 56
   },
   "build_admission": {
     "cloud_gate_slots": 49,
@@ -44,7 +45,7 @@
   },
   "mac_test": {
     "free_floor_gib": 27,
-    "offload": 21,
+    "offload": 57,
     "probe_timeout_s": 26
   },
   "send": {

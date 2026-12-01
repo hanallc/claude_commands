@@ -366,9 +366,9 @@ def report_url(destination: investigation.ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
 
 
-def list_report_details(report: the_list.ListReport) -> str:
-    """Use the Review card renderers for the report words and picture."""
-    content = section(report.kind.value, report.words)
+def list_report_details(report: the_list.ListReport, *, words: bool = True) -> str:
+    """Use the Review card renderers for the report words and picture. The List leaves out words it shows above."""
+    content = section(report.kind.value, report.words) if words else ''
     if not report.evidence_key.startswith('investigation/'):
         return content
     try:
@@ -3539,6 +3539,11 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   availableForFilters(entry,filters) && ownerHasType(entry,filters)) ? filters.owner : '',
  shows:showValues,
  staffChipFilters:['owner'],
+ emptyFilters:(root,{keys})=>[
+  ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
+  ...(keys.size ? ['Linked reviews'] : []),
+ ],
+ firstFilter:root=>root.querySelector('#list-search'),
  visible:isListed,
  sortValues:data=>data.sortValues===undefined ? entrySortValues(data) : undefined,
  applied:(items,filters,{rows,matches,count})=>{

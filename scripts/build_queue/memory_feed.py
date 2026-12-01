@@ -48,10 +48,11 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
+from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
-from scripts.build_queue import remote_use
+from scripts.build_queue import remote_use, rustc_cpu
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import targets
@@ -81,8 +82,8 @@ from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import staff, staff_sources
-from scripts.lib import conf, process_start, waits
+from scripts.production import staff
+from scripts.lib import agent_program, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -343,7 +344,9 @@ def page_document(interval_seconds: float) -> str:
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
-    return page.replace('</head>', staff_names.script({}) + '</head>', 1)
+    # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
+    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
+    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
 
 
 page_html = page_document
@@ -943,6 +946,11 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
         facts.project if isinstance(facts.project, str) else "", facts.folder if isinstance(facts.folder, str) else "", names)
 
 
+class CpuUse(TypedDict):
+    """The CPU seconds of a running item: its own processes and the sccache compiles that it asked for."""
+    seconds: float
+
+
 class MachineRun(TypedDict):
     """One AWS machine of a run: when it started and ended (0 for the current machine or an unknown end)."""
     started_at: float
@@ -954,6 +962,7 @@ class MachineRun(TypedDict):
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
+    cpu: NotRequired[CpuUse]
     read_at: NotRequired[float]
     machine: NotRequired[str]
     vcpus: NotRequired[int | queue_view.UnknownCpuCount]
@@ -1215,11 +1224,14 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
                   else "same repository and job")
     verify = place.job.removeprefix("verify-") if place.job.startswith("verify-") else ""
-    step = build_row_step(place.failed_step, "", "", "", names)
+    # A run row names its job, such as "test all", and never its gate program (List 834).
+    job_name = "" if verify or not place.job else names.shown(place.job)
+    failed_step = job_name if place.failed_step in GATE_STEPS else place.failed_step
+    step = build_row_step(failed_step, "", "", "", names, what=job_name) if failed_step else ""
     row: HeldPlaceRow = {
         "kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
         "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
-        "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
+        "failed_step": public_queue_text(failed_step), "ended": place.ended, "match_rule": match_rule,
         "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
         "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
         "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
@@ -1237,6 +1249,7 @@ class TooltipOwnerOverride(TypedDict):
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kind: Literal["mac-build"]
     row_owner: QueueRowName
+    cpu: NotRequired[CpuUse]
     row_step: str
     repository: str
     gate_label: str
@@ -1284,6 +1297,8 @@ class CloudWorkRow(RowQueueNotes, NamedQueueRow):
     progress: RowProgress | NoProgress
     stale: bool
     late_age: str
+    # nate's words for a run outside the daily limit; absent on a counted run.
+    outside_daily_limit: NotRequired[str]
 
 
 class CloudRunRow(CloudWorkRow, RunFolderField):
@@ -1909,6 +1924,8 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
             row["mac_state"] = placement_notes["mac_state"]
         if "because_parts" in placement_notes:
             row["because_parts"] = placement_notes["because_parts"]
+    if isinstance(build.cpu_seconds, float):
+        row["cpu"] = {"seconds": build.cpu_seconds}
     return row
 
 
@@ -1946,6 +1963,8 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
     match reason:
         case admission_records.MachineChoiceWait():
             return "machine choice"
+        case admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()):
+            return admission_records.reason_phrase(reason, ())
         case admission_records.NeedsMemory():
             return "memory"
         case admission_records.BehindHead():
@@ -1954,6 +1973,8 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return "Cargo token"
         case admission_records.StartSpacingWait():
             return "its turn"
+        case admission_records.MemoryPressure(attempt=admission_records.RetryAfterMemoryStop()):
+            return admission_records.reason_phrase(reason, ())
         case admission_records.MemoryPressure():
             return "memory pressure"
         case placement.CargoFolderWait():
@@ -2955,6 +2976,8 @@ class OutsideQueueScan:
         self.boot_now = time.clock_gettime(time.CLOCK_BOOTTIME)
         self.groups: dict[int, Path | None] = {}
         self.for_table = for_table
+        self.running = inputs.running
+        self.gate_runs: dict[tuple[int, str], str] | None = None
         self.commands: dict[int, tuple[str, ...]] = {}
         self.native_sessions: dict[int, str | OutsideThreadHost | OutsideIdentityUnreadable] = {}
         self.herdr_pids: set[int] = set()
@@ -3045,7 +3068,7 @@ class OutsideQueueScan:
     def read_native_session(self, pid: int, command: tuple[str, ...]) -> str | OutsideThreadHost | OutsideIdentityUnreadable:
         if is_claude_process(command):
             native = self.claude_sessions.get((pid, self.processes[pid].start), "")
-        elif staff_sources.codex_thread_host(list(command)):
+        elif agent_program.codex_thread_host(list(command)):
             process = self.current_process(pid)
             return OutsideThreadHost() if process is not None and not process.zombie else OutsideIdentityUnreadable()
         else:
@@ -3138,7 +3161,7 @@ class OutsideQueueScan:
         over_limit = [command.row["pid"] for command in rows if command.over_limit]
         ancestors = {ancestor for pid in over_limit for ancestor in self.ancestors(pid) if ancestor != pid}
         self.herdr_pids.update(pid for pid in ancestors if is_codex_agent(argv := self.command(pid))
-                               and not staff_sources.codex_thread_host(list(argv)))
+                               and not agent_program.codex_thread_host(list(argv)))
         for index, command in enumerate(rows):
             row = command.row
             pid = row["pid"]
@@ -3148,8 +3171,22 @@ class OutsideQueueScan:
                 row["unit"] = staff_unit(owner)
                 row["owner"] = public_queue_text(owner.session)
             if self.for_table and pid > 1:
-                row["kill_ref"] = kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference
+                row["kill_ref"] = (self.gate_run_reference(pid)
+                                   or kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference)
             rows[index] = replace(command, caller=caller)
+
+    def gate_run_reference(self, pid: int) -> str:
+        """A row below a test run with a stop route stops through that run, so both rows share one Kill (List 1010)."""
+        if self.gate_runs is None:
+            try:
+                targets = kill_action.gate_targets(self.running, host_name(), lambda: self.staff_members.members,
+                                                   lambda: gate.process_table(PROC))
+            except (OSError, ValueError):
+                targets = {}
+            self.gate_runs = {(target.candidate.row_pid, target.candidate.row_start): reference
+                              for reference, target in targets.items()}
+        return next((reference for ancestor in self.ancestors(pid)
+                     if (reference := self.gate_runs.get((ancestor, self.processes[ancestor].start)))), "")
 
     def has_queue_work(self, pids: Iterable[int], scopes: set[Path]) -> bool:
         return any(pid in self.queued or pid in self.queue_ancestors or (
@@ -3274,8 +3311,8 @@ def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: fl
     return rows
 
 
-def detached_cpu_seconds(scope: Path) -> float:
-    """Read the CPU time charged to the detached scope."""
+def cgroup_cpu_seconds(scope: Path) -> float | None:
+    """Read the CPU time charged to a cgroup, or None when its cpu.stat cannot be read."""
     stat = scope / "cpu.stat"
     gate.check_memory_reading(stat)
     try:
@@ -3285,7 +3322,32 @@ def detached_cpu_seconds(scope: Path) -> float:
                 return int(value) / 1_000_000
     except (OSError, ValueError):
         pass
-    return 0.0
+    return None
+
+
+def detached_cpu_seconds(scope: Path) -> float:
+    """Read the CPU time charged to the detached scope."""
+    seconds = cgroup_cpu_seconds(scope)
+    return 0.0 if seconds is None else seconds
+
+
+def local_cpu_records() -> Path | None:
+    """The sccache compile records, or None until cargo sends its compiles through the recorder (List 661)."""
+    home = Path.home()
+    return rustc_cpu.records_folder(home) if rustc_cpu.wrapper_active(home) else None
+
+
+def step_cpu_use(step: admission_records.RunningStep, records: Path) -> CpuUse | None:
+    """The step scope's own CPU time plus the sccache compiles that the scope asked for."""
+    if not isinstance(step.measured, admission_records.MeasuredMemory):
+        return None
+    source = step.measured.anonymous_source
+    if not isinstance(source, admission_records.ScopeSource):
+        return None
+    seconds = cgroup_cpu_seconds(source.directory)
+    if seconds is None:
+        return None
+    return {"seconds": seconds + rustc_cpu.recorded_seconds(records, rustc_cpu.scope_record_name(source.directory))}
 
 
 def outside_detached_row(scope: Path, scan: OutsideQueueScan, limit: float) -> OutsideCommand | None:
@@ -3790,10 +3852,37 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.resolved_target(run, members.members, processes)
+            target = kill_action.queued_target(run, members.members, processes)
         except (OSError, ValueError):
             return ""
-        return target.candidate.reference if isinstance(target, kill_action.KillTarget) else ""
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def between_steps_kill_reference(run: LiveBuildRun, session: str) -> str:
+        """A Verify call between its steps keeps the Kill of its steps (List 1010 row f)."""
+        nonlocal processes
+        if machine != "natedev":
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.between_steps_target(run, session, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def gate_kill_reference(step: admission_records.RunningStep) -> str:
+        """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
+        nonlocal processes
+        run = kill_action.gate_candidate(step, machine, names)
+        if not isinstance(run, kill_action.GateRunCandidate):
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.gate_target(run, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return target.candidate.reference if isinstance(target, kill_action.GateKillTarget) else ""
 
     def local_call_notes(step: admission_records.RunningStep | admission_records.WaitingStep) -> CallNotes:
         nonlocal processes
@@ -3857,6 +3946,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                       if gate.slot_in_force(state, explanation.now)),
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
     walk: list[RunRow] = []
+    cpu_records = local_cpu_records()
     for hold in captured.runs:
         running = by_owner.get(hold.memory.owner)
         if running is None:
@@ -3916,11 +4006,20 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      **(local_call_notes(step) if step is not None else CallNotes()),
                      **(job_notes(job, names, step=step.step, verify=step.verify, ci=bool(ci_label))
                         if step is not None else job_notes(job, names, kind="between-steps"))})
+        if (cpu_records is not None and step is not None and step_host == machine
+                and (cpu := step_cpu_use(step, cpu_records)) is not None):
+            walk[-1]["cpu"] = cpu
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
             if (isinstance(stop_candidate, kill_action.KillCandidate)
                     and (reference := running_kill_reference(stop_candidate, running[0]))):
                 walk[-1]["kill_ref"] = reference
+        elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
+              and isinstance(held.identity, admission_records.EndedStepFacts)
+              and isinstance(held.identity.staff_id, str)
+              and (reference := between_steps_kill_reference(
+                  held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
+            walk[-1]["kill_ref"] = reference
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:
@@ -4024,6 +4123,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
+            if reference := gate_kill_reference(step):
+                remote_row["kill_ref"] = reference
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
@@ -4265,12 +4366,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 information.modules if isinstance(cloud.counter, progress.ProgressCounter) else "", chart_status)))
             reported_stage = cloud.progress.stage if isinstance(cloud.progress, cloud_progress.CloudProgress) else ""
             activity = reported_stage or ("testing" if isinstance(cloud.counter, progress.ProgressCounter) else information.state)
+            owner_arguments = live_process_arguments(PROC / str(cloud.owner.pid), cloud.owner.start_time)
             values: CloudWorkRow = {"kind": "cloud", **queue_row_labels(title_step, display_name, unit=unit, caller=caller),
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                 **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,
                              "" if isinstance(cloud.identity.verify, admission_records.VerifyCall)
-                             else recorded_process_call(cloud.owner.pid, cloud.owner.start_time)),
+                             or not isinstance(owner_arguments, list) else build_command_call(owner_arguments)),
                 "detail": identity.unit, "machine": "" if isinstance(cloud.wait, wire.CloudSlotWait) else "aws",
                 "vcpus": information.vcpus,
                 "state": information.state, "status": status, "chart_status": chart_status,
@@ -4285,6 +4387,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     if isinstance(information.update, queue_view.CloudUpdateLate)
                     and not isinstance(cloud.wait, wire.CloudSlotWait) else "",
                 **job_notes(job, names, step=cloud.identity.step, verify=cloud.identity.verify)}
+            daily_limit = command_daily_limit(owner_arguments) if isinstance(owner_arguments, list) else None
+            if isinstance(daily_limit, OutsideDailyLimit):
+                values["outside_daily_limit"] = daily_limit.words
             limit_cloud_names[cloud.owner] = values["name"]
             gate_reasons = (gate_target_reasons(cloud.identity.gate_targets, (), ("aws",))
                 if cloud.identity.gate_targets is not None or old_claude_gate(cloud.identity.step, cloud.identity.folder)
