@@ -99,7 +99,7 @@ def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.
         destination = the_list.file_report(
             route.keeper, report, " ".join(item.title.split()),
             owner=item.owner or the_list.UnassignedOwner.NOT_RECORDED, producer=route.producer,
-            unit=route.unit, source=decision.source, state=the_list.ItemState.WORKING)
+            unit=route.unit, source=decision.source)
         the_list.verify_report_destination(destination, report)
         filed.append(destination)
 

@@ -2525,7 +2525,7 @@ function installCardTransport(view){
                           '0 List items of closed efficiencies close.'])
         opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         efficiency = the_list.Tag('efficiency')
-        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.WORKING, (efficiency,)))
+        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.NEW, (efficiency,)))
         self.assertEqual((closed.state, closed.tags, closed.closing_words),
                          (the_list.ItemState.CLOSED, (efficiency,), 'The efficiency ledger records: declined.'))
         self.assertEqual([row.report for row in (opened, closed)],
@@ -2549,7 +2549,7 @@ function installCardTransport(view){
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
         self.assertIn('0 List items of closed efficiencies close.', output.getvalue().splitlines())
-        self.assertIs(the_list.load(keeper.id, 'L3').state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.load(keeper.id, 'L3').state, the_list.ItemState.NEW)
         _ = the_list.close(keeper.id, 'L3', 'Done with it.', source='morty')
         self.assertTrue(ledger.read_text().splitlines()[2].endswith(' — proposed'))
         _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
@@ -2581,10 +2581,10 @@ function installCardTransport(view){
         opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         proposal = the_list.Tag('proposal')
         self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
-                         [('Fewer checks', the_list.ItemState.WORKING, (proposal,)),
+                         [('Fewer checks', the_list.ItemState.NEW, (proposal,)),
                           ('Old idea', the_list.ItemState.CLOSED, (proposal,)),
-                          ('Some later idea', the_list.ItemState.WORKING, (proposal,)),
-                          ('Tidy logs', the_list.ItemState.WORKING, (proposal,))])
+                          ('Some later idea', the_list.ItemState.NEW, (proposal,)),
+                          ('Tidy logs', the_list.ItemState.NEW, (proposal,))])
         self.assertEqual(declined.closing_words, 'You declined the proposal.')
         self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later, logs)
                           if isinstance(row.report, the_list.ListReport)],
@@ -2604,7 +2604,7 @@ function installCardTransport(view){
         self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
         self.assertEqual(issue.value('unit'), self.fixture.unit.id)
         self.assertIn('Approve: List item 1 assigned to', proposal_issue.review_log(issue)[-1].words)
-        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
         _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
         logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
         self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
@@ -2618,7 +2618,7 @@ function installCardTransport(view){
                          ['0 proposals move: 0 open, 0 closed.', '0 List items of proposals get the tag proposal.',
                           '1 List items of closed proposals close.', 'List item 3: closed'])
         self.assertEqual(the_list.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
-        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.WORKING)
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
 
     def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
         issue, efficiency = self.decisions()

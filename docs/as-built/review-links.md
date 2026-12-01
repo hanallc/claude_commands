@@ -1430,7 +1430,7 @@ That file is keyed by the `E<n>` id and holds only the log and the mark, never a
 `move <kind> --write` files each ledger line or proposal that has no List item as a List item.
 The item gets the tag `efficiency` or `proposal`.
 The item holds an Efficiency or Proposal report with the Review key, so the Review page shows no card for it.
-An open record becomes a Working item; a closed record becomes a Closed item that names its outcome.
+An open record becomes a New item with no ETA; a closed record becomes a Closed item that names its outcome.
 Each run also tags each List item that an earlier move filed without the tag.
 Each run also closes the open List item of each record closed without an approval.
 A rerun files only the records that still have no item.
