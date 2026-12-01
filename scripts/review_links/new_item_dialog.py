@@ -1170,7 +1170,7 @@ def render() -> str:
      <input type="checkbox" name="include_page" checked><span>Include a screenshot</span>
     </label>
     <div class="capture-slot" data-capture-slot hidden>
-     <a data-shot target="_blank" rel="noopener" hidden>
+     <a data-shot data-image-zoom target="_blank" rel="noopener" hidden>
       <img alt="Screenshot of this page">
       <span>Open full size ↗</span>
      </a>
