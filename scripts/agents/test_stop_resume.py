@@ -5657,6 +5657,32 @@ class StopResumeTests(unittest.TestCase):
         command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
         self.assertEqual(command[command.index("resume") + 1], str(new / "crates"))
 
+    def test_saved_launch_resume_moves_the_conversation_to_the_moved_folder_project(self) -> None:
+        from scripts.worktree import worktree_links, worktrees
+
+        old = self.root / "old checkout"
+        new = self.root / "new checkout"
+        (old / "crates").mkdir(parents=True)
+        self.entry["cwd"] = str(old / "crates")
+        pane_record.write("agents", self.entry)
+        identity = self.entry["session_id"]
+        earlier = self.root / ".claude3" / "projects" / worktree_links.project_folder(old / "crates")
+        earlier.mkdir(parents=True)
+        for transcript in (self.root / ".claude3" / "projects").glob(f"*/{identity}.jsonl"):
+            _ = transcript.rename(earlier / transcript.name)
+        folder_identity = worktrees.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktrees.WorktreeMove(old, new, "origin", "alpha", "test", worktrees.MoveOutput.LIVE_UNIT)
+        journal = worktrees.MoveJournal(move, folder_identity, folder_identity, "", Path(".git"), (),
+                                        worktrees.MoveStage.FINISHED)
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktrees")}):
+            worktrees.write_move(journal)
+            result = stop_resume.resume("alpha", why="account move")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        destination = self.root / ".claude3" / "projects" / worktree_links.project_folder(new / "crates")
+        self.assertTrue((destination / f"{identity}.jsonl").is_file())
+        self.assertFalse((earlier / f"{identity}.jsonl").exists())
+
     def test_resume_uses_the_saved_folder_with_an_incomplete_move_record(self) -> None:
         from scripts.worktree import worktrees
 
