@@ -14437,6 +14437,7 @@ addEventListener('DOMContentLoaded', async () => {
         git('commit', '--allow-empty', '-m', 'Move the production branch')
         self.assertIsNot(cache.read(case.root, members), first)
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+
     def test_list_fills_a_linked_change_beside_a_missing_key_from_one_read(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
