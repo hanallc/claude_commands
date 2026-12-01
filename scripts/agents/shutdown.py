@@ -79,9 +79,11 @@ from scripts.message import review_hold, sessions, session_send, send_budget, se
 from scripts.production import (
     staff,
     staff_sources,
+    session_staff,
     unit_config,
     unit_move,
     production_admission,
+    production_log,
     showrunners,
     worker,
     unit_names,
@@ -3820,7 +3822,6 @@ class DocBranchMove:
 @dataclass(frozen=True)
 class LiveDocBranchMove(DocBranchMove):
     integration: Path
-    log: Path
 
 
 @dataclass(frozen=True)
@@ -3882,12 +3883,12 @@ def rename_check_branch(checkout: Path, target: str) -> str:
     return branch
 
 
-def _live_rename(source: Path, destination: Path, branch: str, name: str) -> LiveDocBranchMove | KeepDocBranch:
+def _live_rename(source: Path, destination: Path, branch: str, row: staff.StaffRow) -> LiveDocBranchMove | KeepDocBranch:
     if source != destination and source.exists() and unit_move.exists(destination):
         raise RenameRefused(f"destination already exists: {destination}")
     path = source if source.exists() else destination
     try:
-        production = read_new_production(path, name)
+        production = read_new_production(path, row.name, log=row.showrunner_log)
     except Refusal as error:
         raise RenameRefused(str(error)) from error
     main = production.enrolled_main
@@ -3901,7 +3902,7 @@ def _live_rename(source: Path, destination: Path, branch: str, name: str) -> Liv
     if source == destination and actual == branch:
         return KeepDocBranch()
     return LiveDocBranchMove(source, destination, main, actual, branch, False, NoStagedDocumentBlob(),
-                             production.checkout, production.log)
+                             production.checkout)
 
 
 def _has_merge_checkout(document: Path) -> bool:
@@ -3919,7 +3920,7 @@ def _require_rename_confirmation(row: staff.StaffRow, name: str) -> None:
     part = re.compile(rf"(^|[-_.]){re.escape(row.name)}(?=$|[-_.])")
     filename = part.sub(lambda match: match[1] + name, source.name)
     if isinstance(doc, staff.LiveDoc) and _has_merge_checkout(source):
-        branch = read_new_production(source, row.name).merge_branch
+        branch = read_new_production(source, row.name, log=row.showrunner_log).merge_branch
     else:
         try:
             branch = git_files.current_branch(source.parent)
@@ -3987,7 +3988,7 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
     if isinstance(doc, staff.LiveDoc):
         document = source if source.exists() else destination
         if _has_merge_checkout(document):
-            return RenamePlan(row, new, _live_rename(source, destination, to_branch, row.name))
+            return RenamePlan(row, new, _live_rename(source, destination, to_branch, row))
     if bool(to_doc) != bool(to_branch):
         raise RenameRefused("--to-doc and --to-branch are required together")
     checkout = unit_move.checkout_folders(source.parent).toplevel
@@ -4043,7 +4044,8 @@ def _rename_move_doc(request: RenamePlan, move: DocBranchMove) -> bool:
     production_admission.prepare_document_rebind(row, binding)
     if isinstance(move, LiveDocBranchMove):
         notes = f"{NOTES_DIRECTORY}/{request.member.id}/"
-        for relative in dict.fromkeys((source, destination, move.log.relative_to(move.checkout).as_posix(), notes)):
+        log = session_staff.showrunner_log(document, row.showrunner_log, move.checkout)
+        for relative in dict.fromkeys((source, destination, log.relative_to(move.checkout).as_posix(), notes)):
             git_exclude.ensure_exact_excluded(move.checkout, relative)
         if source != destination:
             remember_document_rename(move.checkout, row.id, move.source, move.destination)
@@ -4172,12 +4174,71 @@ def rename_qualified_workers(owner: staff.StaffRow) -> bool:
     return changed
 
 
+def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> staff.StaffRow:
+    """Keep the original log accessible until the staff row points to its new name."""
+    folder = session_staff.showrunner_folder(document)
+    with exclusive(live_paths_lock_file(folder)), ExitStack() as locks:
+        current = staff.by_id(row.id)
+        if current is None or (current.name, current.showrunner_log, current.doc) != (row.name, row.showrunner_log, row.doc):
+            raise RenameRefused(f"{row.id}: the staff name, log, or document changed during rename")
+        source = session_staff.showrunner_log(document, row.showrunner_log, folder)
+        if source.parent.is_dir():
+            locks.enter_context(production_log.log_lock(source))
+        part = re.compile(rf"(^|[-_.]){re.escape(row.name)}(?=$|[-_.])")
+        filename, replacements = part.subn(lambda match: match[1] + name, source.name)
+        if not replacements or row.name == name:
+            filename = f"{name}-log{source.suffix}"
+        target = source.with_name(filename)
+        if target == source:
+            return staff.rename(row.id, name, showrunner_log=staff.ShowrunnerLog(source.relative_to(folder)))
+        binding = staff.ShowrunnerLog(target.relative_to(folder))
+        if session_staff.showrunner_log(document, binding, folder) != target:
+            raise RenameRefused(f"{target}: the new log path is a symbolic link")
+        relative = binding.path.as_posix()
+        linked = False
+        if target.exists():
+            if not source.is_file() or not target.samefile(source):
+                raise RenameRefused(f"destination already exists: {target}")
+        git_exclude.ensure_exact_excluded(folder, relative)
+        if source.exists() and not target.exists():
+            if not source.is_file():
+                raise RenameRefused(f"{source}: the log must be a regular file")
+            os.link(source, target)
+            linked = True
+            sync_folder(source.parent)
+        try:
+            renamed = staff.rename(row.id, name, showrunner_log=binding)
+        except BaseException:
+            saved = staff.by_id(row.id)
+            if saved is not None:
+                if saved.showrunner_log == binding:
+                    source.unlink(missing_ok=True)
+                elif linked and saved.showrunner_log == row.showrunner_log:
+                    target.unlink()
+            raise
+        if source.exists():
+            source.unlink()
+            sync_folder(source.parent)
+        return renamed
+
+
+def log_name_differs(log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, name: str) -> bool:
+    """Say if a <name>-log.md log carries another name. A log with another file name, such as a handoff, stays."""
+    return (isinstance(log, staff.ShowrunnerLog) and log.path.name.endswith("-log.md")
+            and log.path.name != f"{name}-log.md")
+
+
 def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
     """Keep the old owner name until every worker pane has its new name."""
     client = herdr.Herdr(herdr.shared_session())
     if row.name != name:
         client.mark_tab_rename(row.id)
     worker_panes.rename_workers(replace(row, name=name), client)
+    if (row.kind == "showrunner" and not isinstance(row.doc, staff.DocUnfilled)
+            and (row.name != name or log_name_differs(row.showrunner_log, name))):
+        if row.doc.machine != remote.local_machine():
+            raise RenameRefused(f"{row.name}: the staff document must be on this machine to rename its log")
+        return rename_showrunner_log(row, name, row.doc.path)
     return staff.rename(row.id, name) if row.name != name else row
 
 

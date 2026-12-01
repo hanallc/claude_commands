@@ -21,7 +21,7 @@ from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
-from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_requests, run_cost, spend as aws_spend, spot_table
+from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_amounts, quota_requests, run_cost, spend as aws_spend, spot_table
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
@@ -30,6 +30,18 @@ from scripts.review_links import console_theme, page_frame, review_link
 PAGE_NAME = 'aws_prices.html'
 # The user's order for the region filter, 2026-11-15: the groups in this order, then each group A to Z.
 REGION_GROUPS = ('us', 'eu', 'ap', 'ca', 'sa')
+# The names the AWS console gives each region.
+AWS_REGION_NAMES = {
+    'us-east-1': 'US East (N. Virginia)', 'us-east-2': 'US East (Ohio)',
+    'us-west-1': 'US West (N. California)', 'us-west-2': 'US West (Oregon)',
+    'ca-central-1': 'Canada (Central)', 'sa-east-1': 'South America (São Paulo)',
+    'eu-central-1': 'Europe (Frankfurt)', 'eu-west-1': 'Europe (Ireland)', 'eu-west-2': 'Europe (London)',
+    'eu-west-3': 'Europe (Paris)', 'eu-south-1': 'Europe (Milan)', 'eu-south-2': 'Europe (Spain)',
+    'eu-north-1': 'Europe (Stockholm)', 'ap-south-1': 'Asia Pacific (Mumbai)',
+    'ap-northeast-1': 'Asia Pacific (Tokyo)', 'ap-northeast-2': 'Asia Pacific (Seoul)',
+    'ap-northeast-3': 'Asia Pacific (Osaka)', 'ap-southeast-1': 'Asia Pacific (Singapore)',
+    'ap-southeast-2': 'Asia Pacific (Sydney)',
+}
 
 
 def region_filter_key(region: str) -> tuple[int, str]:
@@ -83,6 +95,16 @@ class SpendTile(TypedDict):
     label: str
     usd: str
     note: str
+    # nate's words for the runs outside the daily limit; absent on a day with none.
+    title: NotRequired[str]
+    # The label under `usd` when the day has runs outside the daily limit, and the amount beside it.
+    inside: NotRequired[str]
+    outside: NotRequired['OutsidePart']
+
+
+class OutsidePart(TypedDict):
+    usd: str
+    label: str
 
 
 class SpendData(TypedDict):
@@ -209,7 +231,8 @@ class QuotaRequestColumns(TypedDict):
 
 class GpuQuotaSummary(TypedDict):
     target_vcpus: int
-    regions_by_outcome: dict[QuotaRequestOutcome, list[str]]
+    # Each region whose newest G and VT request AWS still shows open, in every row, shown or not.
+    open_regions: list[str]
 
 
 class QuotaHistoryData(TypedDict):
@@ -253,6 +276,9 @@ class PageData(TypedDict):
     settled_notes: list[str]
     # Every region a table shows, for the region filter.
     regions: list[str]
+    region_names: dict[str, str]
+    # The request amounts the user saved on the page, by type group and region.
+    quota_amounts: quota_amounts.Amounts
     snapshot: list[SnapshotLine]
     prices: list[TableRowsData]
     placement_scores: TableData
@@ -389,7 +415,18 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, limit: bool) -> Spend
         return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
     source = 'estimate' if found.source != 'AWS bill' else 'provisional bill' if found.provisional_bill else 'bill'
     of_limit = f' of the ${spend.daily_limit:.2f} daily limit' if limit else ''
-    return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    outside = found.outside_daily_limit
+    if not outside.runs:
+        return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    # bob, List 930: the large number is the cost that counts for the daily limit; the note gives the rest.
+    counted = max(found.usd - outside.usd, Decimal(0))
+    # nate approved image 6dab54f1c383: the inside and outside amounts side by side, the same size.
+    return {'label': label, 'usd': f'${counted:.2f}',
+            'note': f'UTC {day}, {source}{of_limit}. {found.runs - outside.runs} gate runs inside the limit, '
+                    + f'{outside.runs} outside. Day total ${found.usd:.2f}.',
+            'title': 'Outside the daily limit: ' + '; '.join(outside.words),
+            'inside': 'inside the daily limit',
+            'outside': {'usd': f'${outside.usd:.2f}', 'label': 'outside the daily limit'}}
 
 
 def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int) -> SpendData:
@@ -464,8 +501,6 @@ def launch_evidence(records: Sequence[Mapping[str, object]]) -> NoLaunchEvidence
 class QuotaRequestOutcome(StrEnum):
     GRANTED = 'granted'
     OPEN = 'open'
-    CLOSED_NOT_GRANTED = 'closed, not granted'
-    CLOSED_QUOTA_UNKNOWN = 'closed, quota unknown'
     STATUS_UNKNOWN = 'status unknown'
 
 
@@ -477,9 +512,6 @@ def quota_request_outcome(request: quota_requests.QuotaRequest, applied: Decimal
                           wanted: Decimal) -> QuotaRequestOutcome:
     if isinstance(applied, Decimal) and applied >= wanted:
         return QuotaRequestOutcome.GRANTED
-    if request.status in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES:
-        return (QuotaRequestOutcome.CLOSED_NOT_GRANTED if isinstance(applied, Decimal)
-                else QuotaRequestOutcome.CLOSED_QUOTA_UNKNOWN)
     if request.status is quota_requests.QuotaRequestStatus.UNKNOWN:
         return QuotaRequestOutcome.STATUS_UNKNOWN
     return QuotaRequestOutcome.OPEN
@@ -510,15 +542,16 @@ def quota_request_note(reason: str) -> str:
 
 def quota_request_columns(reading: quota_requests.QuotaRequestReading,
                           applied: Decimal | AppliedQuotaUnavailable, now: int) -> QuotaRequestColumns:
-    if isinstance(reading, quota_requests.QuotaRequest):
+    # The columns show only a request that AWS has not closed.
+    if isinstance(reading, quota_requests.QuotaRequest) and reading.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES:
         wanted = reading.requested_vcpus
         outcome = quota_request_outcome(reading, applied, wanted)
         columns: QuotaRequestColumns = {'wanted': f'{wanted:f}', 'request': outcome, 'age': quota_request_age(reading, now)}
-        if outcome in (QuotaRequestOutcome.CLOSED_QUOTA_UNKNOWN, QuotaRequestOutcome.STATUS_UNKNOWN):
+        if outcome is QuotaRequestOutcome.STATUS_UNKNOWN:
             columns.update(request='not measured', detail=outcome)
         return columns
     unavailable: QuotaRequestColumns = {'wanted': '—', 'request': 'not measured', 'age': '—'}
-    if isinstance(reading, quota_requests.NoQuotaRequest):
+    if isinstance(reading, quota_requests.NoQuotaRequest | quota_requests.QuotaRequest):
         unavailable['request'] = '—'
     elif isinstance(reading, quota_requests.QuotaRequestReadFailed):
         unavailable['detail'] = 'request read failed'
@@ -535,27 +568,18 @@ def quota_history_data(tables: spot_table.SpotTables, now: int) -> QuotaHistoryD
          for row, numbers in zip(table.rows, table.values, strict=True)}
         for table in tables.quotas
     )
-    regions_by_outcome: dict[QuotaRequestOutcome, list[str]] = {
-        QuotaRequestOutcome.GRANTED: [],
-        QuotaRequestOutcome.OPEN: [],
-        QuotaRequestOutcome.CLOSED_NOT_GRANTED: [],
-    }
-    needed = Decimal(tables.gpu_quota_needed)
+    open_regions: list[str] = []
     data: QuotaHistoryData = {'standard': {}, 'gpu': {},
-                             'gpu_summary': {'target_vcpus': tables.gpu_quota_needed,
-                                             'regions_by_outcome': regions_by_outcome}}
+                             'gpu_summary': {'target_vcpus': tables.gpu_quota_needed, 'open_regions': open_regions}}
     for history in tables.quota_requests:
         region = history.region
-        applied = gpu[region]
         request = history.gpu
         data['standard'][region] = quota_request_columns(history.standard, standard[region], now)
-        data['gpu'][region] = quota_request_columns(request, applied, now)
-        if isinstance(applied, Decimal) and applied >= needed:
-            regions_by_outcome[QuotaRequestOutcome.GRANTED].append(region)
-        elif isinstance(request, quota_requests.QuotaRequest) and request.requested_vcpus >= needed:
-            outcome = quota_request_outcome(request, applied, needed)
-            if outcome in regions_by_outcome:
-                regions_by_outcome[outcome].append(region)
+        data['gpu'][region] = quota_request_columns(request, gpu[region], now)
+        if (isinstance(request, quota_requests.QuotaRequest)
+                and request.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES
+                and request.status is not quota_requests.QuotaRequestStatus.UNKNOWN):
+            open_regions.append(region)
     return data
 
 
@@ -565,7 +589,8 @@ GATE_SWITCH_ON = aws_config.AwsOn()
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               launch_records: Sequence[Mapping[str, object]] = (), settled_notes: Sequence[str] = (),
-              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON) -> PageData:
+              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON,
+              saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
     # The billed hours table can add a region that is no longer a candidate.
     placement = placement_score_table(tuple(read.region for read in tables.regions), placement_readings, now)
     regions = {row[0] for row in placement.rows} | tables.hours.checked_regions
@@ -585,6 +610,8 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'spend': spend,
         'settled_notes': list(settled_notes),
         'regions': sorted(regions, key=region_filter_key),
+        'region_names': {region: AWS_REGION_NAMES[region] for region in regions if region in AWS_REGION_NAMES},
+        'quota_amounts': saved_amounts or quota_amounts.empty(),
         'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows],
         'prices': [table_rows_data(table) for table in tables.prices],
         'placement_scores': table_data(placement),
@@ -688,8 +715,14 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     values = cloud_gate.settings()
     gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, values, configuration)
     tables = spot_table.spot_tables(directory, now, settings_path=settings_path, gate_pricing=gate_pricing)
+    try:
+        saved_amounts = quota_amounts.read(directory)
+    except (OSError, ValueError) as error:
+        print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
+        saved_amounts = None
     data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
-                     settled_notes=settled_amount_notes(watched), gate_switch=aws_config.aws_switch(values))
+                     settled_notes=settled_amount_notes(watched), gate_switch=aws_config.aws_switch(values),
+                     saved_amounts=saved_amounts)
     comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))
     regions = sorted(set(data['regions']).union(row[0] for row in gate_time_price['rows']), key=region_filter_key)

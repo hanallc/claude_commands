@@ -37,6 +37,9 @@ from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, fetch_account_charges
 from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
     gate_regions, read_settings)
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
+                                           daily_limit_scope)
+from scripts.aws_target.gate_pin import BOX_TYPE_PIN, NO_PIN, REGION_PIN, GatePin, saved_pin
 from scripts.aws_target.run_cost import GateLaunchVariant as GateLaunchVariant
 from scripts.build_queue import (admission_client, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile,
     queue_place, remote_use, snapshot_codec)
@@ -101,6 +104,8 @@ class CloudAttempt:
     interruptions: int = 0
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE
+    daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
+    pin: GatePin = NO_PIN
 
 
 @dataclass(frozen=True)
@@ -126,6 +131,21 @@ class RetryableCloudFailure(StrEnum):
     SPOT = 'interrupted'
     BOX = 'box-failed'
     NONE = 'no retry'
+
+
+def spot_notice_code(text: str) -> str:
+    """Return the Spot interruption code of the AWS notice in a box log, or an empty text when the log has none."""
+    for line in text.splitlines():
+        if not line.startswith(gate_box.SPOT_NOTICE_PREFIX):
+            continue
+        try:
+            notice = cast(object, json.loads(line.removeprefix(gate_box.SPOT_NOTICE_PREFIX)))
+        except ValueError:
+            continue
+        if isinstance(notice, dict):
+            action = cast(dict[str, object], notice).get('action')
+            return 'Server.SpotInstanceTermination' if action == 'terminate' else 'Server.SpotInstanceShutdown'
+    return ''
 
 
 def retryable_cloud_failure(outcome: dict[str, object]) -> RetryableCloudFailure:
@@ -186,8 +206,12 @@ class _AvailabilitySpending(local):
 _availability_spending = _AvailabilitySpending()
 
 
-def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable | placement.EvidenceNeeded:
+def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                 pin: GatePin = NO_PIN) -> Available | Unavailable | placement.EvidenceNeeded:
     """Check local deployment, capacity and spending evidence without reserving resources.
+
+    A run outside the daily limit gets the spending answer of its own booking.
+    A pinned run checks only the rows of its pin, so it waits until its own type and region have room.
 
     A cost file that changes during the spending check gives no answer, so the next reading reads the files again.
     """
@@ -210,6 +234,9 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         variants = run_cost.deployed_gate_variants({**deployment, 'regions': regions}, values.words('instance_types')).variants
         if not variants:
             return Unavailable('image or stack is absent for configured gate types')
+        variants = tuple(variant for variant in variants if pin.admits(variant))
+        if not variants:
+            return Unavailable(f'No deployed gate subnet matches {pin.words()}')
         reader = _availability_spending.reader(directory)
         snapshot = reader.read_snapshot()
         checked_at = time.time()
@@ -230,7 +257,8 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         zones = history.cooling_zones
         if all((variant.region, variant.instance_type, variant.zone) in zones for variant in ready):
             return Unavailable('All gate variants with Spot quota room are in a zone refusal cooldown')
-        proposed = ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60)
+        proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
+                           daily_limit=daily_limit)
         try:
             reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
         except ledger.SpendingInputsChanged:
@@ -724,6 +752,8 @@ class GateWorker:
         self.pause = pause
         self.dispatch = dispatch
         self.size_vcpus: int = 0
+        self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
+        self.kept_modules: int = 0
         self.price_read_evidence: tuple[dict[str, object], ...] = ()
         self._cli_timing: _GateAttemptCliTimings | _NoGateCliTiming = _NoGateCliTiming()
 
@@ -736,7 +766,9 @@ class GateWorker:
         text = (folder / 'gate.log').read_text()
         counter = log_progress(text)
         if isinstance(counter, progress_profile.ProgressCounter):
-            progress_profile.publish_counter(self.sidecar, counter)
+            # The modules that passed on a box that AWS ended stay counted, so the row does not go back to 0.
+            progress_profile.publish_counter(self.sidecar, replace(counter, done=counter.done + self.kept_modules,
+                                                                   total=counter.total + self.kept_modules))
         cloud_progress.publish(self.sidecar, replace(log_cloud_progress(text, self.size_vcpus, self.clock()),
             region=self.box_region, zone=self.box_zone))
         self.publish_use(text)
@@ -748,13 +780,18 @@ class GateWorker:
         """
         vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
         used, pid = log_box_use(log)
-        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region))
+        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region,
+                                                               spot=self.spot))
 
     def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
         now = int(self.clock())
         def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
             policy = read_settings(self.settings_path)
-            readings = fetch_account_charges(self.api, start, end, now, policy.cost_explorer_read_usd)
+            try:
+                readings = fetch_account_charges(self.api, start, end, now, policy.cost_explorer_read_usd)
+            except ledger.ChargeReadError as error:
+                record_query(error.query_usd)
+                raise
             record_query(sum((reading.query_usd for reading in readings), Decimal(0)))
             return readings
         _ = self.book.refresh_charges(self.settings_path, now, fetch)
@@ -933,7 +970,8 @@ class GateWorker:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
-            'vcpus': self.size_vcpus, 'result': result, 'mode': gate.SuiteMode.step(str(request['mode'])), 'region': self.box_region}
+            'vcpus': self.size_vcpus, 'result': result, 'mode': gate.SuiteMode.step(str(request['mode'])), 'region': self.box_region,
+            **saved_pin(request).fields()}
         if result != 'finished' and self.price_read_evidence:
             row['spot_price_reads'] = self.price_read_evidence
         if result == 'finished':
@@ -999,7 +1037,7 @@ class GateWorker:
 
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
                       live_prices: Sequence[ledger.RegionalSpotPrice] = ()) -> list[GateLaunchVariant]:
-        """Prefer available capacity, then the lowest expected USD per run, then the configured type order.
+        """Prefer available capacity, then the lowest Spot USD per hour, then the configured type order.
 
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
@@ -1035,12 +1073,11 @@ class GateWorker:
         prices = run_cost.deployed_gate_prices(eligibility.variants, zone_prices)
         if not prices:
             return sorted(eligibility.variants, key=capacity_order)
-        pricing = run_cost.GateRunPricing.from_config(values, evidence, self.api.region, (mode,))
+        # The lowest Spot USD per hour wins; a full or refused region falls to the next cheapest.
         def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool], bool, Decimal, int, int]:
             position, variant = item
             price = prices.get(variant)
-            cost = pricing.expected_usd(price, variant.instance_type, variant.region) if price is not None else Decimal(0)
-            return capacity_order(variant), price is None, cost, type_rank(variant), position
+            return capacity_order(variant), price is None, price or Decimal(0), type_rank(variant), position
         return [variant for _, variant in sorted(enumerate(eligibility.variants), key=order)]
 
     def launch_switch(self, request: dict[str, object]) -> AwsOn | CloudDeclined:
@@ -1115,7 +1152,11 @@ class GateWorker:
             if len(deployed.unsupported_types) == len(sizes) and not resuming:
                 self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                 return CloudDeclined('The stack allows no configured gate type; run deploy.py up')
-        variants: Sequence[GateLaunchVariant] = deployed.variants
+        pin = saved_pin(request)
+        variants: Sequence[GateLaunchVariant] = tuple(variant for variant in deployed.variants if pin.admits(variant))
+        if not variants and not resuming:
+            self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+            return CloudDeclined(f'No deployed gate subnet matches {pin.words()}')
         if not resuming:
             if 'retry_launch' in request:
                 launch = ledger.mapping(request['retry_launch'])
@@ -1381,6 +1422,7 @@ class GateWorker:
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)
+        self.spot = request_spot_retry(request)
         api, apis = self.api, self.apis
         self._cli_timing = timing
         self.api = timing.timed_api(api)
@@ -1393,6 +1435,8 @@ class GateWorker:
 
     def _execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         attempt = ledger.text(request, 'attempt')
+        if request.get('task') != 'paired':
+            self.kept_modules = len(kept_passes(request))
         row: dict[str, object] = {}
         interruption_code = ''
         interruption_confirmed = False
@@ -1418,7 +1462,9 @@ class GateWorker:
                 if request.get('task') != 'paired':
                     self.charges()
                 offered = ledger.gate_booking(settings(), attempt, int(self.clock()), ledger.instant(request, 'expires'))
-                reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or '')))
+                reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or ''),
+                    daily_limit=daily_limit_scope(ledger.text(request, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in request
+                    else COUNTED_IN_DAILY_LIMIT))
                 if isinstance(reservation, (ledger.GateCapReached, ledger.GateAttemptEnded)):
                     return {'status': 'fallback', 'reason': reservation.reason}
             identity = process_start(os.getpid())
@@ -1528,6 +1574,10 @@ class GateWorker:
                         if result_key not in etags and log_changed and self.download(bucket, log_key, folder / 'gate.log'):
                             downloaded_log_etag = log_etag
                             self.publish_log(folder)
+                            if request.get('task') != 'paired' and (notice_code := spot_notice_code((folder / 'gate.log').read_text())):
+                                # AWS ends the box in two minutes, so the next box starts now.
+                                stop_code = notice_code
+                                stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
                             if not began and 'Runner: ' in (folder / 'gate.log').read_text():
                                 began = time.monotonic()
                                 deadline = began + limit if limit else float('inf')
@@ -1640,8 +1690,11 @@ def decode_requested_run(row: dict[str, object], request: dict[str, object]) -> 
 
 
 def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
-    modules = ['scripts/' + job.suite + '/' + job.module for job in run.jobs]
-    if (any(job.kind is not gate.GateJobKind.TEST_MODULE for job in run.jobs)
+    """Accept each requested module once, and one type check only when the request names type_dirs."""
+    tests = [job for job in run.jobs if job.kind is gate.GateJobKind.TEST_MODULE]
+    checks = [job for job in run.jobs if job.kind is gate.GateJobKind.TYPE_CHECK]
+    modules = ['scripts/' + job.suite + '/' + job.module for job in tests]
+    if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
 
@@ -1707,7 +1760,7 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
             run = gate_box.decode_run(row['gate'])
             gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at,
                 cast(list[gate_record.ModuleRun], record['modules']), gate_box.execution_records(run))
-            store.append_locked(handle, record)
+            store.append_locked(handle, gate_record.row_with_kept_read_sets(record, destination.parent))
     from scripts.buildlog.record import keep_result
     imported: dict[str, object] = {'id': record_id}
     try:
@@ -1839,6 +1892,104 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
     return sorted(modules, key=lambda name: Path(name).parts)
 
 
+# Each box that ended with no gate result: its times, whether AWS ended it, and its kept passes.
+LOST_BOXES = 'lost_boxes'
+
+
+def lost_box_passes(text: str, modules: Sequence[str]) -> dict[str, float]:
+    """Return the seconds of each requested module that passed on a box that AWS ended.
+
+    A module with a red or stopped result on that box runs again on the next box with the first-run rules.
+    """
+    requested = set(modules)
+    passed: dict[str, float] = {}
+    red: set[str] = set()
+    for line in text.splitlines():
+        result = re.fullmatch(r'(\S+) exit=(-?\d+) seconds=(\d+\.\d+)( stopped)?', line)
+        if result is None or 'scripts/' + result[1] not in requested:
+            continue
+        module = 'scripts/' + result[1]
+        if int(result[2]) or result[4]:
+            red.add(module)
+        else:
+            passed[module] = float(result[3])
+    return {module: seconds for module, seconds in passed.items() if module not in red}
+
+
+def lost_box(folder: Path, *, aws_ended: bool) -> dict[str, object]:
+    """Describe a box that ended with no gate result.
+
+    A box that AWS ended keeps its passed modules, so the next box does not run them again.
+    A box that failed for another cause keeps none.
+    """
+    launch = folder / 'launch.json'
+    log = folder / 'gate.log'
+    outcome = folder / 'outcome.json'
+    saved = read(launch)
+    request = read(folder / 'request.json')
+    passes = (lost_box_passes(log.read_text() if log.exists() else '', cast(list[str], request['modules']))
+              if aws_ended else {})
+    # The worker writes launch.json when AWS accepts the box, and gate.log when it reads a new push.
+    ended = log if log.exists() else outcome
+    return {'attempt': folder.name, 'region': saved.get('region', ''), 'zone': saved.get('zone', ''),
+            'launched_at': int(launch.stat().st_mtime) if launch.exists() else 0,
+            'ended_at': int(ended.stat().st_mtime) if ended.exists() else 0, 'aws_ended': aws_ended,
+            'kept': [{'module': module, 'seconds': seconds} for module, seconds in sorted(passes.items())]}
+
+
+def kept_passes(request: dict[str, object]) -> dict[str, tuple[str, float]]:
+    """Return the attempt and seconds of each module that passed on a lost box and that this box does not run."""
+    open_modules = set(cast(list[str], request['modules']))
+    kept: dict[str, tuple[str, float]] = {}
+    for box in ledger.rows(request, LOST_BOXES) if LOST_BOXES in request else ():
+        for entry in ledger.rows(box, 'kept'):
+            module = ledger.text(entry, 'module')
+            if module not in open_modules and module not in kept:
+                kept[module] = (ledger.text(box, 'attempt'), float(str(entry['seconds'])))
+    return kept
+
+
+def keep_lost_passes(request: dict[str, object], lost_boxes: Sequence[dict[str, object]]) -> None:
+    """Remove the modules that passed on the lost boxes from the next box's request.
+
+    When every module passed, the next box runs them all, so a gate result always comes from a box.
+    """
+    if not lost_boxes:
+        return
+    modules = cast(list[str], request['modules'])
+    passed = {ledger.text(entry, 'module') for box in lost_boxes for entry in ledger.rows(box, 'kept')}
+    open_modules = [module for module in modules if module not in passed]
+    if open_modules:
+        request['modules'] = open_modules
+    request[LOST_BOXES] = list(lost_boxes)
+
+
+def kept_jobs(request: dict[str, object]) -> tuple[gate.GateJobResult, ...]:
+    """Return a passed result for each module that a lost box passed."""
+    jobs: list[gate.GateJobResult] = []
+    for module, (attempt, seconds) in sorted(kept_passes(request).items()):
+        _, suite, name = module.split('/', 2)
+        jobs.append(gate.GateJobResult(suite, name, 0, seconds, f'Passed on AWS box {attempt} before AWS ended that box.\n',
+                                       times=gate_record.NoModuleTimes(f'passed on AWS box {attempt}, which AWS ended')))
+    return tuple(jobs)
+
+
+def join_kept_passes(request: dict[str, object], run: gate.GateRun,
+                     record: dict[str, object]) -> tuple[gate.GateRun, dict[str, object]]:
+    """Add the lost boxes' passed modules to the run and to its buildlog record."""
+    kept = kept_jobs(request)
+    if not kept:
+        return run, record
+    joined = replace(run, jobs=kept + run.jobs, executions=kept + (run.executions or run.jobs))
+    modules = cast(list[gate_record.ModuleRun], record['modules'])
+    added = gate_record.module_runs(gate_box.execution_records(gate.GateRun(kept, 0.0, 0.0)), gate_record.slow_test_s())
+    suites = cast(list[dict[str, object]], record.get('suites', []))
+    named = {str(suite['suite']) for suite in suites}
+    new_suites = [{'suite': suite, 'wall_s': max(job.seconds for job in kept if job.suite == suite), 'status': 0}
+                  for suite in sorted({job.suite for job in kept} - named)]
+    return joined, {**record, 'modules': [*modules, *added], 'suites': sorted([*suites, *new_suites], key=lambda suite: str(suite['suite']))}
+
+
 def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
     """Give the Builds page row a module count from the start, as a natedev run has.
 
@@ -1854,7 +2005,8 @@ def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
 
 
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
-                    selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES) -> dict[str, object]:
+                    selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
+                    type_dirs: Sequence[str] = ()) -> dict[str, object]:
     head = gate.checked_git(repo, 'rev-parse', 'HEAD')
     tree, dirty = working_tree(repo)
     require_selected_tree(repo, tree, selected)
@@ -1873,6 +2025,10 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         'mode': mode.wire, 'modules': modules, 'source_key': '',
         'expires': int(time.time()) + settings().whole('lifetime_minutes') * 60,
         'module_time_limit_s': min(limit, settings().number('module_time_limit_s'))}
+    if type_dirs and (checker := gate.type_checker_requirement()):
+        # The box installs natedev's type checker and runs the check; natedev runs it when the result has none.
+        request['type_dirs'] = list(type_dirs)
+        request['type_checker'] = checker
     return request
 
 
@@ -1885,9 +2041,21 @@ def read_saved_request(repo: Path, path: Path, tree: str,
     request = read(path)
     if request.get('attempt', path.parent.name) != path.parent.name:
         raise ValueError('The saved request differs from the current cloud attempt')
-    if request.get('modules') != request_test_modules(repo, tree, selected):
+    modules = request_test_modules(repo, tree, selected)
+    kept = kept_passes(request) if isinstance(request.get('modules'), list) else {}
+    if not set(kept) <= set(modules) or request.get('modules') != [module for module in modules if module not in kept]:
         raise IncompatibleSavedGateRequest('The saved request has a different module list')
     return request
+
+
+def request_spot_retry(request: dict[str, object]) -> remote_use.SpotRetry | remote_use.NoSpotRetry:
+    """Read the Spot retry facts that the retry loop saved in the attempt request."""
+    boxes = ledger.rows(request, 'lost_boxes') if 'lost_boxes' in request else ()
+    lost = tuple(remote_use.LostMachine(float(str(box.get('launched_at', 0))), float(str(box.get('ended_at', 0))),
+                                        box.get('aws_ended') is True) for box in boxes)
+    if not lost:
+        return remote_use.NoSpotRetry()
+    return remote_use.SpotRetry(lost, float(str(request.get('box_started_at', 0))))
 
 
 def gate_attempt_command(operation: Literal['--worker', '--cleanup'], folder: Path,
@@ -2055,9 +2223,9 @@ def settle_incompatible_attempt(folder: Path, book: ledger.CostLedger,
 def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
             selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
             gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
-            source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE
-            ) -> dict[str, object]:
-    request = prepare_request(repo, folder, mode, limit, selected=selected)
+            source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE,
+            type_dirs: Sequence[str] = ()) -> dict[str, object]:
+    request = prepare_request(repo, folder, mode, limit, selected=selected, type_dirs=type_dirs)
     commit, base = (ledger.text(request, key) for key in ('commit', 'origin_main'))
     if isinstance(source, gate_source.CurrentFilesSource):
         request['source_form'] = gate_source.SOURCE_FORM
@@ -2105,14 +2273,16 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
         gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
         service: Callable[[Sequence[str]], int] = run_user_service,
-        dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> CloudDeclined | CloudCompleted:
+        dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
+        type_dirs: Sequence[str] = (), daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+        pin: GatePin = NO_PIN) -> CloudDeclined | CloudCompleted:
     # Record the final failure here so worker replies and service errors produce one row.
     directory = (dispatch.binding.directory if isinstance(dispatch, AssignedCloudGate)
                  else target_config.ssh_target_state_directory('aws'))
-    attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch)
+    attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch, daily_limit=daily_limit, pin=pin)
     try:
         outcome = run_cloud(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                            selected=selected, service=service, attempt=attempt)
+                            selected=selected, service=service, attempt=attempt, type_dirs=type_dirs)
     except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError,
             GateRefused, affected_modules.GraphError) as error:
         if isinstance(dispatch, AssignedCloudGate) and isinstance(dispatch.outcome, CloudCompleted):
@@ -2126,8 +2296,8 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         try:
             append_launch(attempt.directory, {'time': time.time(), 'attempt': attempt.identifier,
                 'instance_type': '', 'vcpus': 0, 'result': 'fallback', 'mode': attempt.mode.value, 'region': '',
-                'availability_zone': '', 'error_code': launch_error_code(outcome.reason), 'reason': outcome.reason},
-                gate_job=attempt.gate_job)
+                'availability_zone': '', 'error_code': launch_error_code(outcome.reason), 'reason': outcome.reason,
+                **attempt.pin.fields()}, gate_job=attempt.gate_job)
         except OSError as error:
             detail = ' '.join(str(error).split())
             print('Cloud gate fallback row was not written: ' + detail, file=sys.stderr, flush=True)
@@ -2192,7 +2362,8 @@ def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, obje
 
 def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
               service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
-              selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES) -> CloudDeclined | CloudCompleted:
+              selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
+              type_dirs: Sequence[str] = ()) -> CloudDeclined | CloudCompleted:
     switch = aws_switch(settings())
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
@@ -2289,6 +2460,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
         box_failures = int(str(previous.get('box_failures', 0))) if retrying else 0
         counted_box_failure = str(previous.get('counted_box_failure', '')) if retrying else ''
         last_box_failure = str(previous.get('last_box_failure', '')) if retrying else ''
+        lost_boxes = list(ledger.rows(previous, LOST_BOXES)) if retrying and LOST_BOXES in previous else []
         values = settings()
         retry_limit = values.whole('spot_interruption_retries')
         box_retry_limit = values.whole('box_failure_retries')
@@ -2302,7 +2474,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     'spot_interruptions': attempt.interruptions, 'counted_interruption': counted_interruption,
                     'retry_launch': retry_launch, 'spot_retry_limit': retry_limit,
                     'box_failures': box_failures, 'counted_box_failure': counted_box_failure,
-                    'box_retry_limit': box_retry_limit, 'last_box_failure': last_box_failure}
+                    'box_retry_limit': box_retry_limit, 'last_box_failure': last_box_failure, LOST_BOXES: lost_boxes}
                 save(current, state)
                 result_path = folder / 'outcome.json'
                 result = read(result_path) if result_path.exists() else {}
@@ -2328,7 +2500,11 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     saved_deployment = folder / 'deployment.json'
                     attempt_deployment = read(saved_deployment) if saved_request and saved_deployment.is_file() else deployment
                     request = saved_request or prepare(repo, folder, mode, module_time_limit_s,
-                        selected=selected, gate_job=attempt.gate_job, source=gate_source.deployment_source(attempt_deployment))
+                        selected=selected, gate_job=attempt.gate_job, source=gate_source.deployment_source(attempt_deployment),
+                        type_dirs=type_dirs)
+                    if not saved_request:
+                        # The new box does not run again what passed on a box that AWS ended.
+                        keep_lost_passes(request, lost_boxes)
                     if request['tree'] != identity['tree'] or request['head'] != identity['commit']:
                         raise GateRefused('The checkout changed between cloud attempts')
                     if not accepts_suite_mode(repo, ledger.text(request, 'commit'), mode):
@@ -2344,8 +2520,16 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         request['module_time_limit_s'] = values.whole('lifetime_minutes') * 60
                     if retry_launch:
                         request['retry_launch'] = retry_launch
+                    if lost_boxes:
+                        # The Builds page tooltip shows the run time on each machine; this is when the new one began.
+                        _ = request.setdefault('box_started_at', time.time())
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id
+                    if isinstance(attempt.daily_limit, OutsideDailyLimit):
+                        request[OUTSIDE_DAILY_LIMIT] = attempt.daily_limit.words
+                    for key in (BOX_TYPE_PIN, REGION_PIN):
+                        _ = request.pop(key, None)
+                    request.update(attempt.pin.fields())
                     publish_first_counter(reservation.sidecar, request)
                     save(folder / 'request.json', request)
                     save(saved_deployment, attempt_deployment)
@@ -2370,11 +2554,13 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     if counted_interruption != folder.name:
                         attempt.interruptions += 1
                         counted_interruption = folder.name
+                        lost_boxes.append(lost_box(folder, aws_ended=True))
                 else:
                     last_box_failure = outcome.reason
                     if counted_box_failure != folder.name:
                         box_failures += 1
                         counted_box_failure = folder.name
+                        lost_boxes.append(lost_box(folder, aws_ended=False))
                 launch = read(folder / 'launch.json')
                 next_variant = ledger.instant(launch, 'variant') + 1
                 retry_launch = {key: launch[key] for key in ('variants', 'spot_price_reads') if key in launch}
@@ -2382,7 +2568,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                 save(current, {**state, 'spot_interruptions': attempt.interruptions,
                                'counted_interruption': counted_interruption, 'retry_launch': retry_launch,
                                'box_failures': box_failures, 'counted_box_failure': counted_box_failure,
-                               'last_box_failure': last_box_failure})
+                               'last_box_failure': last_box_failure, LOST_BOXES: lost_boxes})
                 if attempt.interruptions > retry_limit:
                     return CloudDeclined('The Spot interruption retry limit is reached')
                 if box_failures > box_retry_limit:
@@ -2513,7 +2699,8 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         validate_result(row, request)
         head = ledger.text(request, 'head')
         selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
-        completed = CloudCompleted(gate_box.decode_run(row['gate']))
+        run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
+        completed = CloudCompleted(run)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return CloudDeclined(str(error))
     if gate.checked_git(repo, 'rev-parse', 'HEAD') != head:
@@ -2522,8 +2709,8 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         if request.get('placement_claim') != dispatch.binding.claim.claim_id:
             return CloudDeclined('The verdict names a different AWS claim')
         dispatch.outcome = completed
-    record = {**ledger.mapping(row['record']), 'selection': selection}
-    import_record(folder, {**row, 'record': record})
+    record = {**box_record, 'selection': selection}
+    import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
     print((folder / 'gate.log').read_text(), end='', flush=True)
     return completed
 
@@ -2634,7 +2821,9 @@ def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch:
 
 def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                    assignment: placement.PlacementAssignment, selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
-                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED) -> gate.GateRun:
+                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
+                   type_dirs: Sequence[str] = (), daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                   pin: GatePin = NO_PIN) -> gate.GateRun:
     """Use the assignment once and report its verdict or its lack of a verdict."""
     dispatch = begin_assigned_gate(assignment)
     settlement = None
@@ -2647,7 +2836,8 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
                 report = False
                 raise
             outcome = run(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                          selected=selected, gate_job=gate_job, dispatch=dispatch)
+                          selected=selected, gate_job=gate_job, dispatch=dispatch, type_dirs=type_dirs,
+                          daily_limit=daily_limit, pin=pin)
             # Enter the mask inside the try so a signal during entry still reports.
             settlement_signals.enter_context(cancellation.defer_cleanup_signals())
             if not isinstance(dispatch.outcome, CloudCompleted):

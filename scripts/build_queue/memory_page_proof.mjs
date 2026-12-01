@@ -21,11 +21,13 @@
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
 // Use --guest-memory after the output folder for the dark chart with a guest and an AWS wait.
+// It also saves unsampled-dark.png: the same card when the rows have no memory sample.
 // Use --standing-orders to check the current page with real-shape rows. A fourth argument adds a rendered baseline.
 
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
 // Use <output-folder> --running-tip to capture the running step tooltip and its row.
+// Use --handler-tip after the output folder to capture the handler tooltip.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
@@ -37,7 +39,7 @@
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
-import {accessSync, constants, statSync} from 'node:fs';
+import {accessSync, constants, statSync, writeSync} from 'node:fs';
 import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
@@ -85,6 +87,7 @@ const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const limitsEditProof = previousPage === '--limits-edit';
 const queueDragProof = previousPage === '--queue-drag';
+const queueConflictProof = previousPage === '--queue-conflict';
 const newItemProof = previousPage === '--new-item-focus';
 const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
@@ -93,6 +96,7 @@ const guestTipProof = previousPage === '--guest-tip';
 const runningTipProof = previousPage === '--running-tip';
 const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
+const handlerTipProof = previousPage === '--handler-tip';
 const killShot = previousPage === '--kill-shot';
 const killVerifyShot = previousPage === '--kill-verify-shot';
 const killControlProof = previousPage === '--kill-control';
@@ -100,13 +104,14 @@ const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : u
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
-const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || guestMemoryProof || runningTipProof || standingProof || outsideQueueProof || limitsEditProof || killProof || newItemProof
-  || swapFocusProof || parentSpaceProof;
+const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
+  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
+  || outsideQueueProof || limitsEditProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
-const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
-const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU','Moved'];
+// nate, 11-30 (List 919): the Moved column is removed from both tables.
+const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens'];
+const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU'];
 
 function waitForMoveHandle(evaluate, rowId) {
   return evaluate(`new Promise((resolve, reject) => {
@@ -230,16 +235,19 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           const {left,width} = cell.getBoundingClientRect();
           return [left,width];
         });
+        const vcpuEdges = groups.map(([headingRow]) =>
+          table.querySelector(headingRow + ' > th.vcpus').getBoundingClientRect().right);
         const right = positions();
         for (const cell of leftBefore) cell.style.textAlign = 'left';
         fitLabels();
         const left = positions();
         for (const cell of leftBefore) cell.style.removeProperty('text-align');
         fitLabels();
-        return {mismatches,fourIcons:true,right,left};
+        return {mismatches,fourIcons:true,vcpuEdges,right,left};
       })()`);
       assert.deepEqual(alignment.mismatches, [], `The numeric cells do not align at ${width} px.`);
       assert.ok(alignment.fourIcons, 'The proof needs a waiting row with four machine icons.');
+      assert.equal(alignment.vcpuEdges[0], alignment.vcpuEdges[1], `The vCPU headers have different right edges at ${width} px.`);
       assert.deepEqual(alignment.right, alignment.left, `Numeric alignment moves a column at ${width} px.`);
     }
     assert.deepEqual(shown.headers.filter(header => ['Unit', 'Slot'].includes(header)), [],
@@ -623,7 +631,8 @@ try {
       const ordered = rows.filter(row => row.move);
       const {members} = fixtureMoveLine(queueFixture);
       const line = () => ({...fixtureMoveLine(queueFixture), members});
-      if (revision !== queueFixture.move_revision) return json(409, {reason:'The queue changed.', line:line()});
+      assert.ok(revision);
+      if (!members.some(item => item.row_id === row_id)) return json(409, {reason:'That step left the queue.', line:line()});
       const undo = request.kind === 'QueueUndoRequest';
       if (!undo) assert.equal(request.kind, 'QueueMoveRequest');
       assert.deepEqual(Object.keys(request).sort(), undo
@@ -648,8 +657,10 @@ try {
       let indexShown = 0;
       setQueueWaiters(rows.map(item => item.move ? shown[indexShown++] : item));
       queueFixture.move_revision += '1';
+      // Readings of this fixture written after the answer hold the move.
+      queueFixture.read_at += 1;
       confirmedQueueLine = line();
-      return json(200, {line:confirmedQueueLine});
+      return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
     }
     if (req.url === killPath || req.url.startsWith(killPath + '?')) {
       res.setHeader('Content-Type','application/json');
@@ -749,6 +760,8 @@ try {
       let targetId;
       let ws;
       let debuggerError;
+      // Set when the proof tab is attached; the stop reads the page state through it.
+      let readPageState;
       const pending = new Map();
       const events = new Map();
       const rejectPending = error => {
@@ -760,6 +773,23 @@ try {
       };
       chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
       chrome?.once('error', rejectPending);
+      // The test's hang guard stops the proof with SIGTERM. The proof then names what it still waits for.
+      process.once('SIGTERM', () => {
+        const opened = Date.now();
+        const requests = [...pending.values()].map(request =>
+          `${[request.method, request.detail].filter(Boolean).join(' ')} (${Math.round((opened - request.sent) / 1000)} s)`);
+        const lines = [`page proof stopped: debugger ${ws ? ['connecting', 'open', 'closing', 'closed'][ws.readyState] : 'not started'}`,
+          `open DevTools requests: ${requests.length ? requests.join('; ') : 'none'}`,
+          `open DevTools events: ${events.size ? [...events.keys()].join('; ') : 'none'}`];
+        lines.push(`queue move posts to the stub: ${queuePostCount}, last ${queuePost?.kind ?? 'none'}`);
+        writeSync(2, lines.join('\n') + '\n');
+        // The open requests fail, so the proof ends through its own cleanup.
+        const stop = () => rejectPending(new Error('The page proof was stopped.'));
+        if (!readPageState || ws?.readyState !== 1) return stop();
+        // Chrome still answers a new request beside one that waits; the guard's SIGKILL ends a page that does not.
+        readPageState().then(state => writeSync(2, `page state: ${JSON.stringify(state)}\n`),
+          error => writeSync(2, `page state unread: ${error.message}\n`)).finally(stop);
+      });
       browserProof: try {
         const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
           let output = '';
@@ -791,7 +821,8 @@ try {
         const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
           if (debuggerError) { reject(debuggerError); return; }
           const next = ++id;
-          pending.set(next, {resolve,reject});
+          const detail = method === 'Runtime.evaluate' ? JSON.stringify(params.expression.trim().slice(0, 240)) : '';
+          pending.set(next, {resolve,reject,method,detail,sent:Date.now()});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
         // A tab behind another tab in its window is hidden, and its animation frames never run.
@@ -799,6 +830,16 @@ try {
         ({targetId} = await send('Target.createTarget', {url:'about:blank',newWindow:true}));
         const {sessionId} = await send('Target.attachToTarget', {targetId,flatten:true});
         const call = (method,params) => send(method,params,sessionId);
+        // The page's own queue state, for the stop report: the status line, the move controls and the pending moves.
+        readPageState = async () => (await call('Runtime.evaluate', {returnByValue:true, expression:`({
+          path:location.pathname,
+          status:document.querySelector('#queue-status')?.textContent ?? null,
+          action:(button => button ? (button.hidden ? '' : button.textContent) : null)(document.querySelector('#queue-action')),
+          handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
+          drag:typeof queueDrag === 'undefined' ? null : Boolean(queueDrag),
+          moves:typeof queueMoves === 'undefined' ? null : queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+          ready:typeof displayedQueue === 'undefined' || !displayedQueue ? null : displayedQueue.queueReady !== false
+        })`})).result.value;
         // Only one window has the input focus; the focus checks need it in this window.
         await call('Emulation.setFocusEmulationEnabled', {enabled:true});
         const evaluate = async expression => {
@@ -1142,6 +1183,45 @@ try {
           console.log(JSON.stringify({pass:true, proof:'Build limits', output:folder}));
           break browserProof;
         }
+        if (handlerTipProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          const handlerTooltip = async reading => {
+            servedReading = reading;
+            await navigate('memory_live.html');
+            const proof = await evaluate(`(() => {
+              const mac = latest.walk.find(row => row.kind === 'mac-build');
+              const key = 'row:' + mac.key;
+              const row = document.querySelector('tr[data-tip="' + CSS.escape(key) + '"]');
+              row.scrollIntoView({block:'center'});
+              showTip(key, 0, 0, row);
+              const tip = document.querySelector('#tip');
+              const {left,top,width,height} = tip.getBoundingClientRect();
+              return {text:tip.innerText, width:innerWidth, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+                clip:{x:left+scrollX,y:top+scrollY,width,height,scale:1}};
+            })()`);
+            assert.equal(proof.width, 1440);
+            assert.ok(proof.dark);
+            return proof;
+          };
+          const unknown = await handlerTooltip(readings.handler_tip_unknown);
+          assert.match(unknown.text, /^handler · nextest\n/);
+          assert.doesNotMatch(unknown.text, /(?:^|\n)Showrunner(?:\n|$)/);
+          const sameStep = await handlerTooltip(readings.handler_tip_same_step);
+          assert.match(sameStep.text, /^handler\n/);
+          assert.match(sameStep.text, /\nShowrunner\nrelease\.service\n/);
+          const compound = await handlerTooltip(readings.handler_tip_compound);
+          assert.match(compound.text, /\nShowrunner\nrelease\.service · builds\n/);
+          const proof = await handlerTooltip(readings.handler_tip);
+          assert.match(proof.text, /^handler · Phase 56c pass 2 stage CPU\n/);
+          assert.match(proof.text, /\nShowrunner\ncargo-liner\n/);
+          assert.doesNotMatch(proof.text, /\n(?:Worker|Caller)\n/);
+          assert.doesNotMatch(proof.text, /unregistered session/);
+          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:proof.clip});
+          const output = join(folder, 'handler-tooltip-dark.png');
+          await writeFile(output, Buffer.from(shot.data,'base64'));
+          console.log(JSON.stringify({pass:true,shot:output}));
+          break browserProof;
+        }
         if (awsCostShots) {
           servedReading = liveAwsCostSource ? base : readings.aws_costs;
           await navigate('memory_live.html');
@@ -1270,8 +1350,12 @@ try {
           const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build' && row.unit === 'trunk' && !row.started_by);
           const awsWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
             unit:'admin-console', showrunner:'builds', title:{unit:'admin-console',step:'nextest'}};
+          // An AWS run has one box, so the box memory is the memory of the run.
+          const {guest_run: _guestRun, ...guestFields} = guest;
+          const aws = {...guestFields, key:'proof-aws-run', scaler_run:{target:'claude-aws'}, machine:'claude-aws',
+            unit:'testcut', title:{unit:'testcut',step:'test affected'}, used:2.5, vcpus:32, pid:3200};
           servedReading = {...base, staff_names:readings.verify_calls.staff_names,
-            walk:[local, guest, mac], waiters:[awsWait], held_places:[]};
+            walk:[local, guest, mac, aws], waiters:[awsWait], held_places:[]};
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const rowCells = `(kind, index) => {
@@ -1315,6 +1399,11 @@ try {
           assert.deepEqual(tooltipMemory[0].map(([label]) => label), tooltipMemory[1].map(([label]) => label));
           assert.deepEqual(tooltipMemory[0][0], ['Uses','1.5 GiB']);
           assert.deepEqual(tooltipMemory[0][2], ['In queue cap','no']);
+          const awsMemory = await evaluate(`(${rowCells})('row',3)`);
+          assert.deepEqual([awsMemory.memory, awsMemory.text], ['seg-remote', '2.5 GiB']);
+          assert.deepEqual(await evaluate(`tooltipRows(proofTip('row',3), latest)
+            .filter(row => ['Uses','Reading age','In queue cap','Started by'].includes(row.label))
+            .map(({label,value}) => [label,value])`), [['Uses','2.5 GiB'], tooltipMemory[0][1], ['In queue cap','no']]);
           assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr.wait td.machine .machine-icon.dim')]
             .map(icon => [icon.dataset.machine, ...[...icon.querySelectorAll('use')].map(use => use.getAttribute('href'))])`),
           [['aws','#machine-cloud','#machine-linux']]);
@@ -1324,14 +1413,19 @@ try {
           })()`) : null;
           const shot = clip && await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
           const unavailable = await evaluate(`(() => {
+            latest.walk[0].used = {kind:'RunUseUnavailable', reason:'memory.stat is missing'};
             latest.walk[1].used = {kind:'RunUseUnavailable'};
             delete latest.walk[1].read_at;
             latest.walk[2].used = {kind:'MacMemoryUnavailable'};
             fitLabels();
             return ${memoryCells};
           })()`);
-          assert.deepEqual(unavailable.slice(1).map(({text,memory}) => [text,memory]),
-            [['Used unavailable',null],['Used unavailable',null]]);
+          // List 913: a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
+          // The local natest row has no Stage, so its memory column is empty.
+          assert.deepEqual(unavailable.map(({text,memory}) => [text,memory]),
+            [['',null],['testing',null],['building',null]]);
+          assert.ok(!(await evaluate("document.querySelector('#walk').innerText")).includes('unavailable'),
+            'A Builds row says unavailable.');
           const unavailableGuest = await evaluate(`(() => {
             const key = proofTip('row',1);
             const trigger = document.querySelector('tr[data-tip="' + key + '"] .machine-icon');
@@ -1343,10 +1437,30 @@ try {
             const {text,memory} = (${rowCells})('row',1);
             return {text,memory,fields};
           })()`);
-          assert.equal(unavailableGuest.text, 'Used unavailable');
+          assert.equal(unavailableGuest.text, 'testing');
           assert.equal(unavailableGuest.memory, null);
           assert.equal(unavailableGuest.fields['In queue cap'], 'no');
           assert.equal(unavailableGuest.fields.Uses, undefined);
+          const unavailableAws = await evaluate(`(() => {
+            latest.walk[3].used = {kind:'RunUseUnavailable', reason:'remote memory is unavailable'};
+            delete latest.walk[3].read_at;
+            fitLabels();
+            return (${rowCells})('row',3);
+          })()`);
+          assert.deepEqual([unavailableAws.text, unavailableAws.memory], ['testing', null]);
+          assert.notEqual(unavailableAws.text, 'Used unavailable');
+          if (guestMemoryProof) {
+            // List 913: the same card with no memory samples shows the Stage words.
+            const unsampled = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
+            await writeFile(join(folder, 'unsampled-dark.png'), Buffer.from(unsampled.data,'base64'));
+          }
+          // With no known state, the memory column is empty.
+          const unknownAws = await evaluate(`(() => {
+            delete latest.walk[3].progress;
+            fitLabels();
+            return (${rowCells})('row',3);
+          })()`);
+          assert.deepEqual([unknownAws.text, unknownAws.memory], ['', null]);
           await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
           const compactBadges = await evaluate(`(() => {
             fitLabels();
@@ -1360,7 +1474,7 @@ try {
                   badge.getBoundingClientRect().right <= cell.getBoundingClientRect().right];
               });
           })()`);
-          assert.deepEqual(compactBadges, [['mac-linux',true],['aws',true]],
+          assert.deepEqual(compactBadges, [['mac-linux',true],['claude-aws',true],['aws',true]],
             'Each SVG badge must fit in its compact Machine cell.');
           if (guestMemoryProof) {
             const path = join(folder, 'after-dark.png');
@@ -1638,7 +1752,7 @@ try {
             assert.equal(confirmation.unavailable,'Kill is not available for this run yet');
             assert.deepEqual(confirmation.labels,['Run','Pid','Progress','Started by']);
             assert.deepEqual(confirmation.fields,
-              ['unit-board · check','2712994 and its child processes','6.5% done after 11 min','impl3, a worker of unit-board']);
+              ['unit-board · check','2712994 and its child processes','6.5% done after 11m','impl3, a worker of unit-board']);
             assert.equal(confirmation.unit,'unit-board');
             assert.equal(confirmation.unitWeight,'700');
             assert.equal(confirmation.preview,killOffer.message);
@@ -1727,7 +1841,7 @@ try {
                 preview:document.querySelector('#kill-message').textContent, submit:document.querySelector('#kill-submit').textContent};
             })()`);
             assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',label:'Kill this run',
-              fields:['queue · gate.py','8102 and its child processes','5 min','test, a worker of queue'],
+              fields:['queue · gate.py','8102 and its child processes','5m','test, a worker of queue'],
               unit:'queue',unitWeight:'700',
               labels:['Run','Pid','Age','Started by'],warning:killWarning(outsideRow.owner),wordsLabel:killWordsLabel,
               belowTable:true,fits:true,preview:outsideOffers[outsideRef].message,submit:'Kill the run'});
@@ -1857,9 +1971,9 @@ try {
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
           assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
           assert.deepEqual(result.rows, [
-            {cells:['verify_cache_test.py', 'builds', '8112', '5 min', '25%', '153 s'],
+            {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
               color:'role.showrunner'},
-            {cells:['gate.py', 'queue · test', '8102', '5 min', '75%', '139 s'],
+            {cells:['gate.py', 'queue · test', '8102', '5m', '75%', '139 s'],
               color:'role.unit-director'},
           ]);
           assert.equal(await evaluate(`(() => {
@@ -1954,8 +2068,8 @@ try {
               toolsRow:!!document.querySelector('#walk [data-tip="tools"]'),
               title:document.querySelector('#walk-title').textContent,
               rows:[...document.querySelectorAll('#walk .wrow[data-run]')].map(row => row.dataset.run),
-              taken:document.querySelector('#walk-sum').textContent,
-              totals:Object.fromEntries(tooltipRows('walksum', latest).map(({label,value}) => [label,value])),
+              taken:document.querySelector('#tv-taken').textContent,
+              totals:Object.fromEntries(tooltipRows('taken', latest).map(({label,value}) => [label,value])),
               serviceRow:!!document.querySelector('#walk td.pid') && Array.from(
                 document.querySelectorAll('#walk td.pid')).some(cell => cell.textContent === ${JSON.stringify(String(service?.pid))}),
               cargo:document.querySelector('tr[data-tip="row:ci-cargo-proof"] td.pid')?.textContent,
@@ -1970,7 +2084,8 @@ try {
           const taken = memoryTenths(proof.totals.Builds)
             + memoryTenths(proof.totals['+ Build reserved'] ?? proof.totals['+ Full reserve']);
           assert.equal(memoryTenths(proof.totals.Taken), taken);
-          assert.ok(proof.taken.startsWith(`${(taken/10).toFixed(1)} of `));
+          // The user, 11-30 (List 891): the taken amount shows on the taken bar under the Memory bar.
+          assert.equal(proof.taken, (taken/10).toFixed(1));
           assert.equal(proof.cargo, '701002');
           assert.equal(proof.serviceRow, false);
           assert.equal(proof.legend, false);
@@ -2260,7 +2375,7 @@ try {
               assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name => [name, ...expectedIcon(name)]));
               assert.deepEqual(rows.colors, Array.from({length:3},()=>['role.unit-director','role.showrunner']));
               assert.equal(rows.heading, 'Waiting, in queue order');
-              assert.equal(rows.runAge, `${runAgeMinutes} min`);
+              assert.equal(rows.runAge, `${runAgeMinutes}m`);
               assert.equal(rows.keptDeadline, `until ${keptUntil.split(' ', 1)[0]}`);
               if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
@@ -2335,20 +2450,14 @@ try {
               const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:rows.clip});
               await writeFile(output, Buffer.from(shot.data,'base64'));
               if (!shootBefore && width === 1440) {
+                // A row with a saved move shows no Moved cell, no bump mark and no bump key.
                 const bump = await evaluate(`(() => {
                   const card = document.querySelector('#walk').closest('.card');
-                  card.scrollIntoView({block:'center'});
-                  const mark = card.querySelector('td.moved .move-mark');
-                  showTip(mark.dataset.tip, 0, 0, mark);
-                  const tip = document.querySelector('#tip');
-                  const box = card.getBoundingClientRect();
-                  return {text:tip.innerText,
-                    clip:{x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1}};
+                  return {moved:card.querySelectorAll('.moved, .move-mark, [data-tip^="moved:"]').length,
+                    key:document.querySelector('#bump-key') !== null, text:card.innerText};
                 })()`);
-                assert.match(bump.text, /Moved by\s+nate/);
-                assert.ok(bump.text.includes(bumpTime), 'The bump tooltip shows the wrong time.');
-                const withBump = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:bump.clip});
-                await writeFile(join(folder, 'moved-dark-5.png'), Buffer.from(withBump.data,'base64'));
+                assert.deepEqual([bump.moved, bump.key], [0, false], 'The Moved column or the bump mark is back.');
+                assert.ok(!bump.text.includes(bumpTime), 'The page shows the saved move time.');
               }
             }
           }
@@ -2441,33 +2550,16 @@ try {
               await call('Input.dispatchKeyEvent', {type:'keyUp', key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
               assert.equal(await evaluate('Boolean(tips.key())'), false, 'Escape did not close the tooltip.');
 
-              await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
-              const bumpBefore = await evaluate(`(async () => {
-                setPaused(true);
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                const mark = document.querySelector('#walk td.moved .move-mark');
-                mark.scrollIntoView({block:'center', inline:'nearest'});
-                mark.focus({preventScroll:true});
-                return {left:mark.getBoundingClientRect().left, key:mark.dataset.tip,
-                  open:tips.key(), tight:document.querySelector('#walk').classList.contains('tight')};
-              })()`);
-              assert.equal(bumpBefore.open, bumpBefore.key, 'Focus did not open the bump tooltip.');
-              assert.ok(bumpBefore.tight, 'The bump resize proof needs compact gaps at 800 px.');
-
-              await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
-              const bumpAfter = await evaluate(`(async () => {
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                const mark = document.querySelector('#walk td.moved .move-mark').getBoundingClientRect();
-                const tip = document.querySelector('#tip.on > .tip').getBoundingClientRect();
-                return {left:mark.left, gap:Math.max(mark.left - tip.right, tip.left - mark.right),
-                  topDifference:tip.top - mark.top, open:tips.key(),
-                  tight:document.querySelector('#walk').classList.contains('tight')};
-              })()`);
-              assert.equal(bumpAfter.open, bumpBefore.key, 'Resize closed the bump tooltip.');
-              assert.ok(!bumpAfter.tight && Math.abs(bumpAfter.left - bumpBefore.left) > 8,
-                'Resize did not move the bump mark out of the compact layout.');
-              assert.ok(Math.abs(bumpAfter.gap - 8) <= 1 && Math.abs(bumpAfter.topDifference + 4) <= 1,
-                'The tooltip is outside the expected position beside the resized bump mark.');
+              // nate, 11-30 (List 919): no bump mark exists at the compact or the wide width.
+              for (const width of [800, 1440]) {
+                await call('Emulation.setDeviceMetricsOverride', {width,height:1100,deviceScaleFactor:1,mobile:false});
+                const marks = await evaluate(`(async () => {
+                  setPaused(true);
+                  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                  return document.querySelectorAll('#walk td.moved, #walk .move-mark').length;
+                })()`);
+                assert.equal(marks, 0, `The bump mark shows at ${width} px.`);
+              }
             }
           } finally {
             queueFixture = null;
@@ -2513,6 +2605,11 @@ try {
             break browserProof;
           }
           await call('Emulation.setDeviceMetricsOverride', {width:gateMode ? 1400 : 1600,height:1200,deviceScaleFactor:1,mobile:false});
+        }
+        if (queueConflictProof) {
+          await checkLongQueueDrag(navigate, evaluate, call);
+          console.log(JSON.stringify({pass:true,proof:'Queue conflict'}));
+          break browserProof;
         }
         await checkQueueDrag(navigate, evaluate, call);
         await checkLongQueueDrag(navigate, evaluate, call);
@@ -2630,19 +2727,36 @@ try {
         await evaluate('renderReading({...latest, read_at:latest.read_at+1}); true');
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
-        const waitForLine = line => evaluate(`new Promise(resolve => {
-          const node = document.querySelector('#queue-status');
-          const ready = () => node.textContent === ${JSON.stringify(line)};
-          if (ready()) return resolve(true);
-          const observer = new MutationObserver(() => {
-            if (ready()) { observer.disconnect(); resolve(true); }
-          });
-          observer.observe(node, {childList:true, characterData:true, subtree:true});
-        })`);
+        // The page writes the line in the same event as the drop, the key or the click. When the page has
+        // no drag and no move waits for its answer, another line is a failure: it ends at once with the page state.
+        const waitForLine = async line => {
+          const shown = await evaluate(`new Promise(resolve => {
+            const node = document.querySelector('#queue-status');
+            const ready = () => node.textContent === ${JSON.stringify(line)};
+            if (ready()) return resolve(true);
+            const observer = new MutationObserver(() => {
+              if (ready()) { observer.disconnect(); resolve(true); }
+            });
+            observer.observe(node, {childList:true, characterData:true, subtree:true});
+            // The action that writes the line also ends its drag, so an open drag here is part of the failure.
+            void queueSends.then(() => new Promise(next => setTimeout(next))).then(() => {
+              if (ready()) return;
+              observer.disconnect();
+              resolve({line:node.textContent, handles:[...document.querySelectorAll('.queue-grip')].map(grip => grip.dataset.moveId),
+                drag:queueDrag?.row.move.row_id ?? null, moves:queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+                ready:displayedQueue?.queueReady ?? null});
+            });
+          })`);
+          assert.equal(shown, true, `The queue line is not ${JSON.stringify(line)}: ${JSON.stringify(shown)}`);
+        };
+        // Each move waits for its answer before the next step, so no answer changes the fixture during a step.
+        const sent = () => evaluate('queueSends.then(() => true)');
         await waitForLine('typesafe · test affected moved from 5 to 2');
+        await sent();
         assert.equal((await snapshot()).action,'Undo');
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('typesafe · test affected moved from 2 to 5');
+        await sent();
         assert.deepEqual((await snapshot()).handles, units);
         unnamedPlace = 0;
         queueFixture.move_revision += 'head';
@@ -2657,6 +2771,7 @@ try {
         assert.equal((await snapshot()).line, 'Place 1');
         await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
         await waitForLine('unit-board · test affected moved from 3 to 1');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unit-board', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
@@ -2685,12 +2800,20 @@ try {
           name:'remote startup', machine:'mac', targets:['mac'], reason:'remote startup',
           move:{row_id:'remote-start', movable:false}}, ...queueFixture.waiters]);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...moveTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('The queue changed.');
-        assert.deepEqual((await snapshot()).handles, []);
-        assert.ok(await evaluate('queueReading(latest).move_revision !== ' + JSON.stringify(queueFixture.move_revision)));
+        const changed = ['natemerge', 'typesafe', 'aws', 'unit-board', 'postmaster'];
+        await waitForLine('typesafe · test affected moved from 5 to 2');
+        assert.deepEqual((await snapshot()).handles, changed);
+        await sent();
+        // A reading written before the answer keeps the move on the page.
+        await evaluate('pageRefresh.refresh(true)');
+        assert.deepEqual((await snapshot()).handles, changed);
+        assert.equal(await evaluate('queueMoves.length'), 1);
         servedReading = queueFixture;
         await evaluate('pageRefresh.refresh(true)');
-        assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
+        assert.deepEqual((await snapshot()).handles, changed);
+        assert.equal(await evaluate('queueMoves.length'), 0);
+        assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
+          document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
         queueFixture.move_revision += 'new-unit';
         setQueueWaiters(queueFixture.waiters.toSpliced(2, 0, {...template, key:'new-unit', unit:'new-unit', pid:650,
           name:'test affected', since:fixtureTime - 60, title:{unit:'new-unit', step:'test affected'},
@@ -2701,12 +2824,13 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...retryStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 7 to 3');
+        await waitForLine('typesafe · test affected moved from 4 to 3');
+        await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
         const nextStart = await grip('typesafe');
-        const nextTarget = await cell('postmaster', 'machine');
+        const nextTarget = await cell('aws', 'machine');
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...nextStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...nextTarget, button:'left', buttons:1});
         queueFixture = {...queueFixture, move_revision:queueFixture.move_revision + 'left'};
@@ -2716,12 +2840,14 @@ try {
         assert.ok(await evaluate('!latest.waiters.some(row => row.key === "remote-start")'));
         assert.ok(await evaluate(`Boolean(document.querySelector('tr[data-tip="wait:remote-start"]'))`));
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...nextTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('The queue changed.');
-        assert.equal(await evaluate(`document.querySelector('tr[data-tip="wait:typesafe"] .place').textContent`), '2');
+        await waitForLine('typesafe · test affected moved from 3 to 4');
+        await sent();
+        assert.deepEqual((await snapshot()).handles, ['natemerge', 'new-unit', 'aws', 'typesafe', 'unit-board', 'postmaster']);
+        assert.ok(await evaluate('!document.querySelector(\'tr[data-tip="wait:remote-start"]\')'));
 
         queueFixture.move_revision += 'mac-only';
         // The waiting row uses its eligible targets to select the dim icons.
-        setQueueWaiters(queueFixture.waiters.toSpliced(3, 0, {...template, key:'mac-only', pid:652,
+        setQueueWaiters(queueFixture.waiters.toSpliced(2, 0, {...template, key:'mac-only', pid:652,
           name:'Speculative Mac copy', since:fixtureTime - 75, machine:'mac', targets:['mac'], reason:'waiting for mac', why:'target',
           order_note:'Newest eligible copy starts first',
           move:{row_id:'mac-only', movable:false}}));
@@ -2731,7 +2857,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...macStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...macTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...macTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 2 to 1');
+        await waitForLine('typesafe · test affected moved from 5 to 1');
         assert.deepEqual(await evaluate(`['typesafe', 'natemerge', 'new-unit', 'mac-only'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '2', '3', '4']);
         assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr[data-tip="wait:mac-only"] td.machine .machine')]
@@ -2752,10 +2878,12 @@ try {
           return true;
         })()`);
         await waitForLine('typesafe · test affected moved from 1 to 3');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unnamed-wait', 'natemerge', 'typesafe']);
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('typesafe · test affected moved from 3 to 1');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['typesafe', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles.slice(0, 2), ['typesafe', 'natemerge']);
@@ -2791,22 +2919,23 @@ try {
         const mouse = (type, position) => call('Input.dispatchMouseEvent', {
           type, ...position, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
         });
-        const start = async (held, align = 'center', id = moving) => {
+        const start = async (held, align = 'center', id = moving, place = '26') => {
           unnamedPlace = -1;
           queuePost = null;
           queuePostCount = 0;
           queueFixture = {...structuredClone(readings.spacing), move_revision:'fixture-long',
             held_places:[{kind:'held', key:'drag-held', unit:'held',
               position:held, verify:'', step:'', kept_until:'12:00 UTC', targets:['natedev']}],
-            waiters:Array.from({length:27}, (_, index) => {
+            waiters:Array.from({length:queueConflictProof ? 25 : 27}, (_, index) => {
               const unit = `drag-${index + 1}`;
+              const machine = queueConflictProof && index === 9 ? 'mac' : 'natedev';
               return {...template, key:unit, unit, detail:unit, name:'test affected', title:{unit, step:'test affected'},
-                machine:'natedev', move:{row_id:unit, kept_before:Number(index + 1 >= held)}};
+                machine, move:{row_id:unit, movable:machine === 'natedev', kept_before:Number(index + 1 >= held)}};
             })};
           servedReading = queueFixture;
           await navigate('memory_live.html');
           await waitForMoveHandle(evaluate, id);
-          assert.equal(await movingPlace(id), '26');
+          assert.equal(await movingPlace(id), place);
           await evaluate(`document.querySelector('.queue-grip[data-move-id="${id}"]')
             .scrollIntoView({block:'${align}'}); true`);
           await mouse('mousePressed', await grip(id));
@@ -2817,16 +2946,40 @@ try {
         const movingPlace = id => evaluate(`document.querySelector(${JSON.stringify(placeCell(id))}).textContent`);
         const release = async position => {
           await mouse('mouseReleased', position);
-          const message = await evaluate(`new Promise(resolve => {
-            const status = document.querySelector('#queue-status');
-            if (!queueSending) return resolve(status.textContent);
-            const observer = new MutationObserver(() => {
-              if (!queueSending) { observer.disconnect(); resolve(status.textContent); }
-            });
-            observer.observe(status, {childList:true});
-          })`);
+          const message = await evaluate(`queueSends.then(() => document.querySelector('#queue-status').textContent)`);
           return {destination:queuePost?.destination ?? null, message};
         };
+
+        if (queueConflictProof) {
+          const id = 'drag-11';
+          await start(5, 'center', id, '12');
+          const target = await point(placeCell('drag-7'));
+          await mouse('mouseMoved', target);
+          assert.equal(await movingPlace(id), '8');
+          // The moved row leaves the queue during the drag; only that refuses a move (List 944).
+          await evaluate('window.render = window.renderReading; true');
+          queueFixture.move_revision += 'left';
+          queueFixture.read_at += 1;
+          setQueueWaiters(queueFixture.waiters.filter(row => row.key !== id));
+          assert.deepEqual(await release(target), {
+            destination:{kind:'QueueDrop', neighbor:'drag-7', side:'before'},
+            message:'That step left the queue.',
+          });
+          assert.ok(await evaluate(`(() => {
+            const {top, bottom, height} = document.querySelector('#queue-feedback').getBoundingClientRect();
+            return height > 0 && top >= 0 && bottom <= innerHeight;
+          })()`), 'The refusal reason must be visible at the drop position.');
+          assert.ok(await evaluate(`new Promise(resolve => {
+            const started = performance.now();
+            const check = () => {
+              if (!document.querySelector(${JSON.stringify(placeCell(id))})) resolve(true);
+              else if (performance.now() - started > 5000) resolve(false);
+              else setTimeout(check, 50);
+            };
+            check();
+          })`), 'The row that left must leave the page after the refusal.');
+          return;
+        }
 
         const edgeRow = 'drag-26';
         await start(27, 'end', edgeRow);
@@ -2930,7 +3083,7 @@ try {
           progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
           run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
             path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
-          program_memory:programMemory};
+          program_memory:programMemory, cpu:{seconds:1412.4}};
         servedReading = {...base, walk:[run], waiters:[], held_places:[]};
         try {
           for (const width of [1440, 390]) {
@@ -2979,6 +3132,7 @@ try {
                   tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
                   fitsValue('dd.folder') && fitsValue('dd.call'),
                 charts:card.querySelectorAll('.program-memory svg').length,
+                cpu:labels.find(label => label.textContent === 'CPU used')?.nextElementSibling?.textContent,
                 chartEdges:(() => {
                   const right = bounds(card).right - parseFloat(getComputedStyle(card).paddingRight);
                   return [...card.querySelectorAll(':scope > dd.program-memory, .program-phase svg')]
@@ -2991,6 +3145,7 @@ try {
                   height:Math.ceil(Math.max(tipBox.bottom,rowBox.bottom,chartBox.bottom))-top,scale:1}};
             })()`);
             if (runningTipProof) console.log(JSON.stringify(layout));
+            assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
             assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
             if (width === 1440) {
@@ -3110,7 +3265,7 @@ try {
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2 h 22 min 52 s/);
+        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m 52s/);
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -3312,12 +3467,12 @@ try {
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
         assert.deepEqual([result.count,result.missing,result.runCount,result.rawRows], [18,'no record',84,196]);
         assert.deepEqual(result.zero, ['$0.00','Billed, not final']);
-        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9 min 34 s','~$0.02']);
-        assert.equal(result.hanaTime, '21 s');
+        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m 34s','~$0.02']);
+        assert.equal(result.hanaTime, '21s');
         assert.equal(result.hanaPerRun, '—');
-        assert.equal(result.totalTime, '29 h 39 min 45 s');
-        assert.deepEqual(result.hanaDetails, ['0 s','1 s','2 s','3 s','4 s','5 s','6 s','2 h 22 min 55 s']);
-        assert.deepEqual(result.idleTimes, Array(3).fill('2 h 22 min 55 s'));
+        assert.equal(result.totalTime, '29h 39m 45s');
+        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m 55s']);
+        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m 55s'));
         assert.deepEqual(result.regions, ['us-east-1','us-west-2']);
         assert.deepEqual(result.machines, ['c7i.8xlarge','m7a.8xlarge']);
         assert.deepEqual(result.units, ['report','Unit not recorded']);
@@ -3545,7 +3700,7 @@ try {
               short:ago(latest.read_at-15,latest.read_at),
               waiting:[...document.querySelectorAll('tr[data-tip^="wait:"] .duration')].map(cell=>cell.textContent)
             })`);
-            assert.equal(timeCells.short,'<1 min');
+            assert.equal(timeCells.short,'15s');
             assert.ok(timeCells.waiting.length>0);
             assert.ok(timeCells.waiting.every(text=>!text.startsWith('waits ')));
             const proof = await evaluate(`(() => {
@@ -3606,7 +3761,7 @@ try {
                   return room.getClientRects().length?room.textContent:null;
                 })(),
                 machine:table.querySelector('td.machine')?.textContent,
-                capText:text('#cap-value'), legendCap:text('#v-cap'), room:text('#v-room'),
+                capValue:!!document.querySelector('#cap-value'), capBrace:text('#bv-cap'), legendCap:text('#v-cap'), room:text('#v-room'),
                 roomBar:rect(document.querySelector('#s-room')), roomColor:color('--room'),
                 rowLeft:rect(row.querySelector('.row-label')).left,
                 headingLeft:rect(card.querySelector('.section-head')).left,
@@ -3648,7 +3803,7 @@ try {
             assert.equal(proof.roomRow,'','The table room row is empty beside the chart.');
             assert.equal(proof.machine, 'fixture');
             assert.match(proof.room, /GiB/);
-            for (const age of ['45 min','19 h','2 d']) assert.ok(proof.leftover.includes(age), age);
+            for (const age of ['45m','19h','2d']) assert.ok(proof.leftover.includes(age), age);
             assert.match(proof.leftover,/pid 46/);
             assert.ok(!/pid (70|80)\b/.test(proof.leftover), 'The leftover list includes a live build or compiler service.');
             assert.ok(!proof.history.includes('Build history'));
@@ -3671,7 +3826,9 @@ try {
             assert.match(proof.swapText.at(-1), /All swap used7\.8 GiB/);
             assert.equal(proof.swapBytes.slice(0,-1).reduce((sum,bytes)=>sum+bytes,0),proof.swapBytes.at(-1));
             assert.equal(proof.swapBytes.at(-1),base.swap.used_bytes);
-            assert.equal(proof.capText,'Queue cap '+proof.legendCap);
+            // The user, 11-30 (List 891): the Memory table shows the cap once, on the cap brace under the bar.
+            assert.equal(proof.capValue,false,'The Memory head still shows the cap.');
+            assert.equal(proof.capBrace+' GiB',proof.legendCap);
             assert.ok(!proof.legacySwapBar, 'The page repeats the swap bar.');
             assert.equal(proof.swapBars, 3);
             for (const ratio of proof.reservedRatios) assert.ok(ratio >= 3, 'The reservation contrast is below 3:1.');
@@ -3803,7 +3960,8 @@ try {
                   width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
             })()`);
             assert.deepEqual(tokenColumn.tokens,['6','—']);
-            assert.deepEqual(tokenColumn.lastColumns, [['tokens','moved','row-action'],['tokens','moved','row-action']]);
+            // List 919: no Moved cell sits between Tokens and the row action.
+            assert.deepEqual(tokenColumn.lastColumns, [['vcpus','tokens','row-action'],['vcpus','tokens','row-action']]);
             assert.deepEqual(tokenColumn.pool,[['Total','31'],['Available','4']]);
             assert.deepEqual(tokenColumn.poolAlignment,['right','right']);
             if(comparisonImages&&theme==='dark'&&width===1400) {
@@ -3914,7 +4072,7 @@ try {
                   chartHeight:chart.getBoundingClientRect().height,rowHeight:row.getBoundingClientRect().height};
               })()`);
               assert.equal(detailProof.stage,stage,'The AWS Stage differs.');
-              assert.equal(detailProof.text,'1 failed module · no update for 2 min','The AWS detail text differs.');
+              assert.equal(detailProof.text,'1 failed module · no update for 2m','The AWS detail text differs.');
               assert.equal(detailProof.fields.Where,location || undefined,'The AWS tooltip location differs.');
               const stageLabel=stage[0].toUpperCase()+stage.slice(1);
               assert.equal(detailProof.fields[stageLabel],'7 of 12 modules','The AWS tooltip module count differs.');
@@ -3939,8 +4097,8 @@ try {
             }
 
             for(const [name,lateAge,modules,failed] of [
-              ['cloud','2 min','7 of 12 modules','1 failed module'],
-              ['cloud_zero','2 d','123456 of 999999 modules','123456 failed modules']]) {
+              ['cloud','2m','7 of 12 modules','1 failed module'],
+              ['cloud_zero','2d 7h','123456 of 999999 modules','123456 failed modules']]) {
             await show(readings[name]);
             const cloudRow=readings[name].walk.find(row=>row.kind==='cloud');
             assert.equal(cloudRow.late_age,lateAge);
@@ -4206,27 +4364,41 @@ try {
             assert.equal(overBar.tip['Not covered'],'4.0 GiB');
             assert.equal(await evaluate(`document.getElementById('s-ci') === null`),true);
             proof.overBar=overBar;
-            const overHeader=await evaluate(`(() => ({sum:document.querySelector('#walk-sum').textContent,
-              sumColor:getComputedStyle(document.querySelector('#walk-sum')).color,hover:tipText('walksum',latest)[1],rows:tooltipRows('walksum',latest),
-              cap:getComputedStyle(document.querySelector('#walk .walk-bud .cap-part')||document.querySelector('#walk .walk-bud')).borderLeftColor}))()`);
+            // The user, 11-30 (List 891): taken past the cap runs over the dashed cap line, with a callout for the part over the cap.
+            const overHeader=await evaluate(`(() => {
+              const box=id=>document.getElementById(id).getBoundingClientRect();
+              return {taken:document.querySelector('#tv-taken').textContent,over:document.querySelector('#tv-over').textContent,
+                overShown:!document.querySelector('#taken-over').hidden,cap:document.querySelector('#bv-cap').textContent,
+                overColor:getComputedStyle(document.querySelector('#taken-over')).borderTopColor,
+                capColor:getComputedStyle(document.querySelector('#b-cap')).borderLeftColor,
+                takenRight:box('taken').right,overLeft:box('taken-over').left,capLine:box('cap-line').left+1,capRight:box('b-cap').right,
+                hover:tipText('taken',latest)[1],rows:tooltipRows('taken',latest)};
+            })()`);
             // Taken counts the full reserve, so it reads 4 GiB more than the cap.
-            assert.match(overHeader.sum,/ · 4\.0 GiB over cap$/);
-            assert.equal(overHeader.sumColor,overHeader.cap,'The over-cap total is not in the cap color.');
+            assert.equal(overHeader.overShown,true,'The over-cap callout is hidden.');
+            assert.equal(overHeader.over,'4.0');
+            assert.equal(overHeader.overColor,overHeader.capColor,'The over-cap part is not in the cap color.');
+            assert.ok(Math.abs(overHeader.overLeft-overHeader.capLine)<=2,'The over-cap part does not start at the cap line. '+JSON.stringify(overHeader));
+            assert.ok(Math.abs(overHeader.capRight-overHeader.capLine)<=2,'The cap line is not at the cap brace end. '+JSON.stringify(overHeader));
+            assert.ok(overHeader.takenRight>overHeader.capLine+10,'The taken bar does not pass the cap line. '+JSON.stringify(overHeader));
             const fields=Object.fromEntries(overHeader.rows.map(row=>[row.label,row.value]));
-            assert.equal(overHeader.sum,`${fields.Taken.split(' ')[0]} of ${fields['Queue cap']} taken · 4.0 GiB over cap`);
+            assert.equal(overHeader.taken,fields.Taken.split(' ')[0]);
+            assert.equal(overHeader.cap,fields['Queue cap'].split(' ')[0]);
             assert.equal(fields['Over cap'],'4.0 GiB');
             assert.equal(fields['+ Full reserve'],overBar.tip['Target']);
             assert.ok(!('+ Build reserved' in fields),overHeader.hover);
             // Taken includes the full reserve. The difference from the cap is the uncovered reserve.
-            const number=(text,pattern)=>Number.parseFloat(text.match(pattern)[1]);
-            const header={taken:number(overHeader.sum,/^([0-9.]+) of/),cap:number(overHeader.sum,/of ([0-9.]+) GiB/),over:number(overHeader.sum,/· ([0-9.]+) GiB over cap/)};
+            const header={taken:Number.parseFloat(overHeader.taken),cap:Number.parseFloat(overHeader.cap),over:Number.parseFloat(overHeader.over)};
             const tip={builds:parseFloat(fields.Builds),reserved:parseFloat(fields['+ Full reserve']),
               taken:parseFloat(fields.Taken),over:parseFloat(fields['Over cap']),cap:parseFloat(fields['Queue cap'])};
             assert.ok(Math.abs(tip.builds+tip.reserved-tip.taken)<=0.15,'Builds + Build reserved is not Taken. '+JSON.stringify(tip));
             assert.ok(Math.abs(tip.taken-tip.cap-tip.over)<=0.15,'Taken - Queue cap is not the amount over the cap. '+JSON.stringify(tip));
-            assert.deepEqual([header.taken,header.cap,header.over],[tip.taken,tip.cap,tip.over],'The header and its tooltip differ.');
-            const plainHeader=await (async()=>{await show(base);return evaluate(`document.querySelector('#walk-sum').textContent`);})();
-            assert.ok(!plainHeader.includes('over cap'),'The header names an over-cap amount when nothing is over the cap.');
+            assert.deepEqual([header.taken,header.cap,header.over],[tip.taken,tip.cap,tip.over],'The taken bar and its tooltip differ.');
+            const plainHeader=await (async()=>{await show(base);return evaluate(`(() => ({overShown:!document.querySelector('#taken-over').hidden,
+              takenRight:document.getElementById('taken').getBoundingClientRect().right,
+              capLine:document.getElementById('cap-line').getBoundingClientRect().left+1}))()`);})();
+            assert.equal(plainHeader.overShown,false,'The taken bar shows an over-cap part when nothing is over the cap.');
+            assert.ok(plainHeader.takenRight<=plainHeader.capLine+2,'The taken bar passes the cap line under the cap. '+JSON.stringify(plainHeader));
             assert.equal(await evaluate(`document.querySelectorAll('.short-reserve').length`),0,'A reserve has a red outline when nothing is short.');
             proof.overHeader=overHeader;
             // The cap line shows with cloud rows on the page.
@@ -4259,7 +4431,8 @@ try {
                 card:card ? {x:Math.floor(card.left),y:Math.floor(card.top+scrollY),width:Math.ceil(card.width)+1,height:Math.ceil(card.height)+1} : undefined};
             })()`);
             assert.ok(barMark.present,'The memory bar has no queue cap brace.');
-            assert.match(barMark.label,new RegExp(capReading.cap.toFixed(1).replace('.','\\.')+'$'));
+            // The user, 11-30 (List 891): the cap brace label carries its unit, since the Memory head no longer shows the cap.
+            assert.match(barMark.label,new RegExp(capReading.cap.toFixed(1).replace('.','\\.')+' GiB$'));
             assert.ok(barMark.below,'The queue cap brace is not under the bar.');
             assert.ok(Math.abs(barMark.left-barMark.barLeft)<=1.5,'The queue cap does not start at 0. '+JSON.stringify(barMark));
             assert.ok(Math.abs(barMark.right-barMark.expected)<=1.5,'The queue cap brace is off the cap value. '+JSON.stringify(barMark));
@@ -4333,7 +4506,7 @@ try {
                 const table=document.querySelector('.walk-table tr[data-tip="'+key+'"]');
                 const chart=document.querySelector('.wrow[data-tip="'+key+'"]');
                 return {table:!!table,chart:!!chart,stage:table?.querySelector('.place').textContent,
-                  taken:document.querySelector('#walk-sum').textContent,ci:latest.ci_ram,
+                  taken:document.querySelector('#tv-taken').textContent,ci:latest.ci_ram,
                   builds:document.querySelector('#v-g-builds').textContent,
                   reserved:document.querySelector('#v-reserved').textContent,cap:document.querySelector('#v-cap').textContent};
               })()`);
@@ -4341,7 +4514,7 @@ try {
               assert.equal(ciProof.chart,false);
               assert.equal(ciProof.ci,0.125);
               const takenTenths=memoryTenths(ciProof.builds)+memoryTenths(ciProof.reserved);
-              assert.equal(ciProof.taken,(takenTenths/10).toFixed(1)+' of '+ciProof.cap.replace(' GiB','')+' GiB taken');
+              assert.equal(ciProof.taken,(takenTenths/10).toFixed(1));
             }
             await show(base);
 
@@ -4584,21 +4757,19 @@ try {
                   covered:document.querySelector('#v-reserved').textContent};
               })()`);
               assert.ok(headProof.removed,'The removed Head line returns.');
-              assert.deepEqual(Object.keys(headProof.values),['Queue cap','Builds','Build reserved','Free']);
-              for(const [label,value] of Object.entries(headProof.values)) {
-                assert.ok(headProof.hover.includes(label+'  '+value),'The head tooltip omits the term: '+label);
-              }
+              // The user, 11-30 (List 880): the waiting tooltip shows no Queue cap terms; the legend shows them.
+              assert.deepEqual(Object.keys(headProof.values),[],'The head tooltip shows a queue cap term.');
+              for(const label of ['Queue cap','Builds','Build reserved','Free'])
+                assert.ok(!headProof.hover.includes(label+'  '),'The head tooltip shows the term: '+label);
               const tenths=memoryTenths;
-              assert.ok(Math.abs(tenths(headProof.values['Queue cap'])-tenths(headProof.values.Builds)
-                -tenths(headProof.values['Build reserved'])-tenths(headProof.values.Free))<=2);
-              for(const [label,value] of Object.entries(headProof.values))
-                assert.equal(value,headProof.legend[label].value,'The head changes a legend amount: '+label);
+              assert.ok(Math.abs(tenths(headProof.legend['Queue cap'].value)-tenths(headProof.legend.Builds.value)
+                -tenths(headProof.legend['Build reserved'].value)-tenths(headProof.legend.Free.value))<=2);
               assert.ok(!headProof.hover.includes('Safety net') && !headProof.hover.includes('Swap coming back'));
               assert.ok(!headProof.capHover.includes('Safety net') && !headProof.capHover.includes('Swap coming back'));
               const ram=readings[name].ram;
               assert.ok(!headProof.hover.includes('outside the cap'),'The head tooltip explains the queue cap: '+headProof.hover);
               assert.ok(headProof.capHover.includes('What builds may use'),'The queue cap tooltip omits its caption');
-              assert.equal(headProof.values['Build reserved'],(ram.build_covered_bytes/gib).toFixed(1)+' GiB');
+              assert.equal(headProof.legend['Build reserved'].value,(ram.build_covered_bytes/gib).toFixed(1)+' GiB');
               assert.ok(ram.build_target_bytes>ram.build_covered_bytes,'The fixture has no uncovered build reserve.');
               if(name==='head_swap_shortfall') assert.ok(ram.swap_target_bytes>ram.swap_covered_bytes);
               if(name==='head_memory'&&theme==='dark'&&width===1400) {
@@ -4631,9 +4802,9 @@ try {
             for (const name of ['old_cap','missing_cap','missing_use']) {
               await show(readings[name]);
               const state=await evaluate(`({rows:document.querySelectorAll('.wrow[data-run]').length,
-                cap:document.querySelector('#cap-value').textContent, note:document.querySelector('#cap-reason').textContent,
+                cap:!document.querySelector('#b-cap').hidden || !document.querySelector('#cap-line').hidden, note:document.querySelector('#cap-reason').textContent,
                 room:document.querySelector('#v-room').textContent})`);
-              assert.equal(state.cap, 'Queue cap unavailable', 'The missing cap has a value.');
+              assert.equal(state.cap, false, 'The missing cap has a cap brace or cap line.');
               assert.ok(state.rows > 0);
               assert.equal(state.room, proof.room);
               const [reason, ...amounts] = state.note.split('; ');
@@ -5341,7 +5512,12 @@ try {
                 assert.notEqual(comparison.remoteColor,comparison.localColor);
                 assert.equal(comparison.remoteColor,comparison.awsColor);
                 const rgb = hex => 'rgb('+hex.slice(1).match(/../g).map(part=>parseInt(part,16)).join(', ')+')';
-                assert.equal(comparison.remoteColor,rgb(review.colors[theme].remote_memory));
+                // The user, 11-30 (List 893): the remote bar is the configured color at 35% opacity.
+                const dim = comparison.remoteColor.match(/^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+) \/ ([\d.]+)\)$/);
+                assert.ok(dim, comparison.remoteColor);
+                const configured = review.colors[theme].remote_memory.slice(1).match(/../g).map(part => parseInt(part, 16));
+                dim.slice(1, 4).forEach((channel, index) => assert.ok(Math.abs(Number(channel) * 255 - configured[index]) < 0.5, comparison.remoteColor));
+                assert.equal(Number(dim[4]), 0.35);
                 assert.deepEqual(comparison.machineColors,['natedev','mac','aws'].map(machine=>rgb(review.colors[theme].machines[machine])));
                 assert.equal(new Set(comparison.machineColors).size,3);
                 assert.equal(comparison.ciVisible,false);
@@ -5412,7 +5588,7 @@ try {
           })()`);
           if(version==='after') {
             assert.equal(state.title,'fps: nextest');
-            assert.equal(state.duration,'running 10 min');
+            assert.equal(state.duration,'running 10m');
           }
           await saveScreenshot(`macroute-${version}-running-desktop`);
           await capture(`macroute-${version}-running-tip`,'#tip');
@@ -5482,21 +5658,24 @@ try {
             assert.equal(buildsTotal,31);
             assert.deepEqual(buildsParts.sort(),[10,21]);
             const wait=amounts(review['wait:fractional-wait']);
-            assert.equal(wait['Short by'],'<0.1 GiB');
+            // The user, 11-30 (List 880): a waiting row's tooltip keeps Needs and shows no other memory terms.
+            const waitMemory=['Queue cap','− Builds','− Build reserved','= Free','Free','− Held elsewhere','+ Released','Short by'];
+            assert.ok(waitMemory.every(label=>!(label in wait)),JSON.stringify(wait));
+            assert.match(wait.Needs,/^<?\d+\.\d GiB$/,JSON.stringify(wait));
             const cap=amounts(review.cap);
             assert.equal(cap.Builds,review.legend.builds);
             assert.equal(cap['+ Build reserved'],review.legend.reserved);
             assert.equal(cap['+ Free'],review.legend.room);
             for(const [label,capLabel] of [['Queue cap','Queue cap'],['− Builds','Builds'],
-              ['− Build reserved','+ Build reserved'],['= Free','+ Free']]) assert.equal(wait[label],cap[capLabel]);
+              ['− Build reserved','+ Build reserved'],['= Free','+ Free']]) assert.ok(!(label in wait) && capLabel in cap,label);
             for(const key of ['cap','room','wait:fractional-wait']) assert.ok(!review[key].some(row=>/Safety net|Swap coming back/.test(row.label)));
             assert.equal(review.swap.find(row=>row.kind==='caption').value,'RAM held for swap that comes back');
             const swap=amounts(review['swap-pool:outside']);
             assert.equal(swap['Swap coming back'],'1.0 GiB');
             assert.equal(swap.Target,'2.0 GiB');
             assert.equal(amounts(review.walkhead).Priority,'research, cables');
-            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 123 · 2 min'));
-            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 456 · 2 min'));
+            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 123 · 2m'));
+            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 456 · 2m'));
             const reserveProof = await evaluate(`(() => {
               const cases=[];
               for(const [key,reserve] of [['reserved','build'],['safety','safety'],
@@ -5525,7 +5704,7 @@ try {
               [['Room to grow','5.0 GiB'],['× Share held','80.0%'],['+ Between steps','1.0 GiB'],['= Target','5.0 GiB']]);
             assert.deepEqual(basisProof.swap.filter(row=>row.kind!=='title'&&row.kind!=='caption')
               .map(row=>[row.label,row.value]),
-              [['Lookback','10 min'],['Swap-in','10.0 GiB'],['× Share held','20.0%'],['= Target','2.0 GiB']]);
+              [['Lookback','10m'],['Swap-in','10.0 GiB'],['× Share held','20.0%'],['= Target','2.0 GiB']]);
             for(const {key,target,rows} of reserveProof) {
               const title=rows.find(row=>row.kind==='title');
               const targetRow=rows.find(row=>row.label==='Target');
@@ -5548,7 +5727,7 @@ try {
               ram.available_bytes=ram.build_covered_bytes+ram.room_bytes+ram.safety_covered_bytes+ram.swap_covered_bytes;
               ram.total_bytes=ram.build_tools_bytes+ram.available_bytes+ram.desktop_bytes+ram.unattributed_bytes;
               window.renderReading(reading);
-              const keys=['tools','g-builds','cap','walksum','g-free','g-else','budget'];
+              const keys=['tools','g-builds','cap','taken','g-free','g-else','budget'];
               return {tips:Object.fromEntries(keys.map(key=>[key,tooltipRows(key,reading)])),
                 legend:Object.fromEntries(['tools','g-builds','g-free','g-else','unattributed','cap']
                   .map(key=>[key,document.querySelector('#v-'+key).textContent]))};
@@ -5560,7 +5739,7 @@ try {
               if(key in leafProof.legend) assert.equal(rows[0].value,leafProof.legend[key]);
             }
             assert.equal(leafProof.tips.cap[0].value,'3.1 GiB');
-            assert.equal(leafProof.tips.walksum[0].value,'2.0 GiB');
+            assert.equal(leafProof.tips.taken[0].value,'2.0 GiB');
             assert.equal(leafProof.tips['g-else'][0].value,'9.0 GiB');
             assert.equal(leafProof.legend.unattributed,'-1.0 GiB');
             assert.equal(leafProof.tips.tools[0].value,amounts(leafProof.tips['g-builds'])['Build tools']);
@@ -5632,8 +5811,8 @@ try {
             assert.equal(tip.text.split(localReason).length-1,1,tip.text);
             assert.ok(!tip.text.includes('Mac: no,'),tip.text);
             const memory=await evaluate(`Object.fromEntries(tooltipRows(proofTip('wait', 2),latest).map(row=>[row.label,row.value]))`);
-            // The queue admits one step at a time, so a step after the first shows only what it needs.
-            assert.ok(memory.Needs && !('Free' in memory) && !('Short by' in memory),`A later step shows its room: ${tip.text}`);
+            // The user, 11-30 (List 880): a waiting row's tooltip keeps Needs and shows no other memory terms.
+            assert.ok(memory.Needs && !('Free' in memory) && !('Short by' in memory),`A waiting step shows only Needs: ${tip.text}`);
             assert.ok(tip.left>=0 && tip.right<=width,JSON.stringify(tip));
             if (comparisonImages) comparisons.push({localReason:true,theme,width,...tip});
           }
@@ -5732,13 +5911,13 @@ try {
           await capture(name,'#tip',comparisonImages || tipDesignComparison);
           console.log(JSON.stringify({tooltip:name,rows:rows.map(({label,value})=>[label,value]),dark:shape.dark}));
           const amounts=Object.fromEntries(rows.map(row=>[row.label,row.value]));
-          if(name==='waiting') assert.deepEqual([amounts['Place in line'],amounts.Free,amounts['Short by']],
-            ['1','0.0 GiB','1.0 GiB']);
+          if(name==='waiting') assert.deepEqual([amounts['Place in line'],/^<?\d+\.\d GiB$/.test(amounts.Needs),amounts.Free,amounts['Short by']],
+            ['1',true,undefined,undefined]);
           const tenths=memoryTenths;
           if(amounts.Free||amounts['= Free']) assert.equal(tenths(amounts['Short by']||'0'),
             Math.max(0,tenths(amounts.Needs)-tenths(amounts.Free||amounts['= Free'])));
-          if(name==='first-in-line') assert.equal(tenths(amounts['= Free']),
-            tenths(amounts['Queue cap'])-tenths(amounts['− Builds'])-tenths(amounts['− Build reserved']));
+          if(name==='first-in-line') assert.ok(['Queue cap','− Builds','− Build reserved','= Free','Short by']
+            .every(label=>!(label in amounts)) && /^<?\d+\.\d GiB$/.test(amounts.Needs),name);
           if(name==='running') assert.equal(tenths(amounts['= In queue cap']),tenths(amounts.Uses)+tenths(amounts['+ Build reserved']));
           if(name==='queue-cap') assert.equal(tenths(amounts['Queue cap']),
             tenths(amounts.Builds)+tenths(amounts['+ Build reserved'])+tenths(amounts['+ Free']));

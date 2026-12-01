@@ -13,13 +13,16 @@ A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
 Ask a follow-up uses the same route and names its recipient on the button.
-An open follow-up puts the item under Producer answering.
+An open follow-up puts the item under Working.
 
 The producer starts work in Working.
-After testing, the producer sets Repaired and records one line on how to check the result.
-Needs me shows those instructions with **Works** and **Not fixed**.
-**Works** sets Delivered.
+After testing, the producer sets Delivered and records one line on how to check the result.
+The Delivered chip shows those instructions with **Works** and **Not fixed**.
+**Works** sets Closed with the closing words `Works` and writes the fixed Done status.
+How is the repair instruction. When is the time the item became Delivered. Proof is the time nate pressed Works.
+A record from before item 941 reads Repaired as Delivered and Done as Closed at its last update.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
+A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
 
 Review files a Change when the user sends feedback or returns the change to a team.
 **Ask showrunner to check** files a Validation with the showrunner as owner.
@@ -27,6 +30,9 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
+A close of an Efficiency or Proposal report item records `declined` in its source record while the record is open.
+A new owner of an open Efficiency or Proposal report item records it as approved.
+The List saves the item first; a failed record write prints a warning and keeps the item as saved.
 If no item holds the key, Review uses the `Item` cell when it names an open item.
 If the cell has no open item, Review uses an open report for the same change or creates an item.
 When Review adds a report to an item, it keeps the New, Working, and Closed states.
@@ -43,12 +49,19 @@ When a Review action files on the new holder, it updates the saved `Item` cell.
 A join records that it moved the List links for an old key.
 Publication can then reuse a link added after the join.
 The link can point to an open or Closed item.
-The saved Item can be Closed.
-The item in the `Item` cell records the user's verdict words in its log.
+The item in the `Item` cell records the user's **Does not work** words in its log.
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
+It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
+Plain log notes keep their old text.
 Each report keeps its original evidence key in storage.
+Destination rows keep their numbers in a join, so an old destination key never names another change.
+A source row takes a new number when the destination used that number.
+A dropped duplicate row gives its number to the retained row.
+A join keeps a same-title row as its own row when either row is the evidence of a List report.
+Then each report shows only its own reply and check result.
+A reply or verdict command written before a join follows `joined_rows` to the moved row.
 If a join drops a duplicate row, it uses the holder of the retained row's original key.
 If the retained row's original key has no holder, the joined row has no holder.
 The retained row keeps its own `Item` cell.
@@ -57,19 +70,54 @@ If an unreadable item names any joined row in its review links, the join stops b
 The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
+When standalone Review files a report on a **Needs me** or **Delivered** item, the item moves to **Working**.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
 The item with the report shows its reply regardless of the review link location.
 
+The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
+The section counts the changes with a **Works** verdict.
+Both verdicts stay available while a change waits for a reply.
+A verdict ends a pending showrunner check.
+An open question can still receive its reply after either verdict.
+**Works** closes the change and keeps the List item in its current state.
+**Does not work** keeps the change open and returns the List item to **Working**.
+The List shows a failed standalone Review verdict as an open change.
+A verdict preserves the linked change's image and other row fields.
+Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.
+Each verdict record sends the words once.
+The linked item dialog updates the selected thumb, the count of closed changes, and the item state after the save.
+While the dialog is open, List refreshes update its Changes section and keep the current draft.
+The change card keeps each question and shows its answer below it, including questions from older logs.
+A follow-up preserves the earlier exchange and its saved read state.
+An unread change answer marks the change and the List item with **New answer**.
+An unparked item appears under **Answers** until the user selects **Mark read** on the item.
+**Mark read** reads the item's answers and the linked change answers shown on the item.
+Reading a linked change answer keeps the item state and saves no next-step notice.
+When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
+After a title conflict, the next save uses the current title as its starting value.
+A Question that waits for nate offers **Mark read** when either source has an unread answer.
+The List refuses **Mark read** if a linked answer arrives after the form loads.
+A parked item with an unread change answer appears under **Needs me**.
+
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.
 An interrupted command with the same words resumes the filing until it prints the ID.
+
+Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
+It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
+a Needs me item without a sentence, a Working item without an owner or a dated ETA, a Blocked item without
+item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
 The command retains the native record and adds `moved to List item <n>` to its log.
 A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.
 Native replies appear with the List report and stay out of Review counts and `/next`.
+
+Studio shows readable List rows when a record fails to load.
+The page names the unavailable source and offers **Retry**.
+A refresh clears a failed action notice when the saved row changes or leaves the List.
 
 ## Go requests
 

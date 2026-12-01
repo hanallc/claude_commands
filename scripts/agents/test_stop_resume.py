@@ -28,7 +28,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Lock, local
@@ -45,7 +45,9 @@ from scripts.agents import (member_account, producer_creation, producer_transfer
                             stop_resume, stop_results)
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lib.fixture_test_support import FixtureConfiguration
 from scripts.herdr import worker_panes
 from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_state_root
 
@@ -76,6 +78,8 @@ SAVE_PANE_RECORD = pane_record.save
 WRITE_PANE_RECORD = pane_record.write
 SEED_PANE_RECORDS = pane_record.seed
 SEND_MOVE_PUSH = stop_resume._send_move_push  # pyright: ignore[reportPrivateUsage]
+WRITE_CONFIG_FIXTURE = write_config_fixture
+WRITE_MACHINE_CONFIG = write_machine_config
 
 
 class ProducerAdmissionWorld:
@@ -239,6 +243,27 @@ def confirmed_fixture_move(result: stop_resume.ClaudeUp, _requester: str, _why: 
 
 class ResumeClock(local):
     elapsed: float = 0.0
+
+
+def write_stop_resume_configuration(configuration: Path) -> None:
+    for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
+        _ = write_config_fixture(configuration / source.name)
+    write_machine_config(configuration)
+    _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
+    _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
+    _ = write_registry(configuration / "models.conf", {"producers": {
+        "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
+        "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
+        "own-codex": "codex:gpt-test:high"}})
+
+
+@cache
+def stop_resume_configuration() -> FixtureConfiguration:
+    """Prepare the common configuration once for the private test folders."""
+    with tempfile.TemporaryDirectory() as folder:
+        configuration = Path(folder)
+        write_stop_resume_configuration(configuration)
+        return FixtureConfiguration.capture(configuration)
 
 
 class WorkerResumeTests(unittest.TestCase):
@@ -1202,6 +1227,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_shutdown_uses_committed_values_and_keeps_the_recovery_warning(self) -> None:
         config = self.root / "committed-config"
+        write_session_retries_fixture(config)
         path = config / "shutdown.conf"
         atomic_file.write_text_atomic(path, "# range: 5e-324..\nstop_grace_seconds=.2\n# range: 5e-324..\nkill_grace_seconds=.3\n")
         for args in (("init", "-q"), ("add", "shutdown.conf"),
@@ -1776,8 +1802,7 @@ class StopResumeTests(unittest.TestCase):
         pane_record.write("agents", self.entry)
         _ = fixture.fixture_git(fixture.root, "init", "-q")
         doc = fixture.root / "production.md"
-        atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n"
-            + "- **Log:** `log.md`\n")
+        atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n")
         owner = fixture_member("showrunner", name="owner", runtime_id=self.entry["session_id"],
                                doc=staff.LiveDoc(remote.local_machine(), doc))
         _ = staff.set_home(owner.id, staff.SessionHome(self.root / ".claude3"))
@@ -2930,15 +2955,10 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
-        write_machine_config(configuration)
-        _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
-        _ = write_registry(configuration / "models.conf", {"producers": {
-            "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
-            "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
-            "own-codex": "codex:gpt-test:high"}})
+        if write_config_fixture is WRITE_CONFIG_FIXTURE and write_machine_config is WRITE_MACHINE_CONFIG:
+            stop_resume_configuration().copy_to(configuration)
+        else:
+            write_stop_resume_configuration(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration)})))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
@@ -3108,6 +3128,20 @@ class StopResumeTests(unittest.TestCase):
     def alive_until_kill(self, _pid: int, _generation: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
         return (sessions.LiveSessionProcess(123) if call(123, signal.SIGKILL) not in self.kill.call_args_list
                 else sessions.SessionNotLive())
+
+    def test_a_codex_producer_tab_gets_no_claude_session_folder(self) -> None:
+        caller = str(self.root / "session" / "caller")
+        prepared = herdr.PreparedAgentEnvironment(self.root, {"TMPDIR": caller, "CODEX_HOME": "home"})
+        client = herdr.Herdr("agents")
+        with (patch.dict(os.environ, {"TMPDIR": caller, "CLAUDE_SESSION_FOLDER": "caller"}),
+              patch.object(herdr, "prepare_agent_environment", return_value=prepared),
+              patch.object(client, "open_tab", return_value="w1:p1") as open_tab,
+              patch.object(client, "pane_row", return_value={"pane_id": "w1:p1", "terminal_id": "t1"})):
+            _ = stop_resume._reserve_producer_pane(  # pyright: ignore[reportPrivateUsage]
+                stop_resume.ProducerFirstStart("alpha", self.root), "codex", self.root / ".codex", client)
+        environment = cast(dict[str, str], open_tab.call_args.args[3])
+        self.assertNotIn("TMPDIR", environment)
+        self.assertEqual(environment["CODEX_HOME"], "home")
 
     def test_review_resume_keeps_the_lens_and_task_with_the_current_folder(self) -> None:
         run = str(self.root / "worker run")

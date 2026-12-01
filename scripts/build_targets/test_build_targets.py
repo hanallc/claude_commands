@@ -1593,7 +1593,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                  mock.patch.object(build_hold, "process_start_time", REAL_PROCESS_START_TIME), \
                  mock.patch.object(os, "getpid", return_value=pid):
                 with mock.patch.object(build_hold, "caller_processes", wraps=build_hold.caller_processes) as lineage:
-                    holds = build_hold.natedev_holds(self.holders)
+                    holds = build_hold.home_holds(self.holders)
                     self.assertEqual(build_targets.caller_waits_on_hold(holds, self.holders), not admitted)
                     lineage.assert_called_once_with(proc, pid)
                 if admitted:

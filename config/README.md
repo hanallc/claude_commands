@@ -38,6 +38,8 @@
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
    Use `# one of: a, b` for a closed text choice.
    Use `# agent: claude` or `# agent: codex` to check an `agent[:effort]` value against that family in `config/models.conf`.
+   Use `# text: <form>` to state the form of a text value. Its reader checks the form; `conf.py` does not.
+   A text value that looks like a number, such as a color or an account ID, needs this line directly above it.
 7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
    Read values at use on each pass.
    Keep cached values within the pass and define defaults in config.
@@ -82,10 +84,18 @@ Recovery prefers a value that also passes the current setting's limit.
 With no usable value, it raises `conf.Unusable`.
 `ConfigRead.origin(key, convert)` distinguishes a usable live value, a recovered value and an unavailable value without a warning.
 
-`/tune` makes an approved value live on both machines.
-It commits the value on main and pulls main on the Mac.
+`/tune` and `/zone` make an approved value live on both machines at once.
+They do not push. The row waits for main: the next merge push adds it under
+the main push lock that the merge holds, and pulls main on the Mac. When no
+merge runs, the notes timer adds it. Main never moves under a running merge
+because of a Save.
 
 ## accounts.conf
+
+`trust.folders` lists the folders to trust in Claude homes.
+`accounts.py` reads the list before a trust or setup operation.
+Separate paths with a colon. Use absolute paths or paths that start with `~`.
+Leave the value empty for no folders.
 
 `login_sitting_first` sets the first sitting and its time zone offset.
 `login_sitting_interval_days` sets the number of days between sittings.
@@ -93,6 +103,27 @@ Each sitting selects the account with the earliest unreported login end.
 `login_safety_margin_days` sets the number of days before a login end that requires a safety reminder.
 Only the safety reminder can name more than one account.
 `login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
+
+## session_retries.conf
+
+`registry_reads` counts the initial read and all retries.
+`registry_delay_seconds` sets the delay between reads.
+`scripts/message/session_records.py` reads both keys for each registry operation.
+
+## agent_notes.conf
+
+`job.interval_seconds` records the job interval. The systemd timer sets the schedule.
+`job.timeout_seconds` limits each job pass.
+The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
+The `mac_usage` keys set the Mac usage intervals.
+The `vault` and `watchdog` keys control the work inside those parts.
+The job reads the current settings on each pass.
+
+## herdr_upkeep.conf
+
+`job.interval_seconds` sets the minimum time after a successful run before the next run.
+`job.timeout_seconds` limits one upkeep run.
+`scripts/maintenance/herdr_upkeep.py` reads both keys on each pass.
 
 ## waits.conf
 
@@ -126,10 +157,15 @@ an agent family; `[<function>.<family>]` maps each subtask to an
 `agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
 allowed efforts. Omit `:effort` to use the agent CLI's default.
 
+Each `[section]` line comes before the comment of its first key block.
+A registry write adds the first row of a section below that comment.
+
 `config/models.conf` is the shared registry on both machines; there is no
 local override file. `/default_models` and `/showrunner:effort` write the edit live at once,
 then publish a `config(models): …` commit containing only this path to origin.
-A publication that fails keeps the edit live; the notes timer publishes it later.
+While a merge runs, the edit does not publish: the merge push adds it to main.
+A publication that fails keeps the edit live; the notes timer publishes it later
+when no merge runs.
 The publisher fetches and fast-forwards, and replays all pending
 local row changes on a newer remote tip if a push races another writer (three
 tries). Repeating an interrupted edit finishes its publication, even when the
@@ -161,7 +197,7 @@ The per-call message uses `context_usage.conf`.
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
 `[assignments]` in `models.conf` selects the active family.
-`/default_models` publishes CLI rows through the `/tune` publisher.
+`/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
 ## codex_daemon.conf
@@ -197,7 +233,8 @@ The hook reads the file on each call through `scripts.lib.conf`.
 The hook uses `transcript.tail_bytes` for the first scan.
 If this value is unusable, the hook scans once with the 4 MiB retry limit.
 Tests select a temporary config folder with `CONF_DIR`.
-The hook still reads the transcript and writes its debug log.
+The hook still reads the transcript.
+It writes a debug log only when `CLAUDE_CONTEXT_HOOK_DEBUG=1`, in the session folder.
 Compaction runs by itself during work.
 
 ## context_deferral.conf
@@ -430,7 +467,7 @@ The installed account file supplies these settings:
 - Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_reserve_usd`, `limit_action`, and `accounting_zone`.
 - Estimates: `fallback_usd_per_hour`, `fixed_usd_per_month`, `retained_storage_usd_per_month`, `root_storage_usd_per_month`, and `ipv4_usd_per_month`.
 - Other estimates: `gp3_iops_usd_per_month`, `gp3_throughput_usd_per_month`, `instance_type`, `spot_max_usd_per_hour`, and `box_minimum_seconds`.
-- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, and `cost_explorer_read_usd`.
+- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, and `paid_calls.cost_explorer.daily_limit`.
 - Notices: `notification_recipient`, `notification_timeout_s`, and `notification_retry_s`.
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
@@ -472,6 +509,9 @@ The reader makes one scheduled query each day.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
+`paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
+A read past the cap is refused, and gate starts use the last good costs.
+The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
 Both the controller and the gate worker use one Cost Explorer reader.

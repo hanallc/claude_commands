@@ -32,6 +32,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+from scripts.lib import ssh_text
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.fork_test_support import forked_main
@@ -241,17 +242,18 @@ NEW_INTERPRETER_PROC_DIR = tmp_sweep.PROC_DIR
 
 def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, str],
                      timeout: float) -> subprocess.CompletedProcess[str]:
-    """Run `python3 worktrees.py ...` in a forked child instead of a new interpreter.
+    """Run worktrees.main in a child with the script's startup settings."""
+    no_bytecode = arguments[:1] == ["-B"]
+    argv = arguments[1:] if no_bytecode else arguments
 
-    The child gets the process folder of a new interpreter and the changes of the script's own start.
-    """
     def prepare() -> None:
         tmp_sweep.PROC_DIR = NEW_INTERPRETER_PROC_DIR
-        if "--dry-run" in arguments:
+        if no_bytecode or "--dry-run" in argv:
             sys.dont_write_bytecode = True
+        if "--dry-run" in argv:
             _ = os.environ.pop("CONF_READ_LOG", None)
 
-    return forked_main(worktrees.main, arguments, environment, folder, timeout=timeout, prepare=prepare)
+    return forked_main(worktrees.main, argv, environment, folder, timeout=timeout, prepare=prepare)
 
 
 class SessionTempMoveTests(unittest.TestCase):
@@ -436,6 +438,127 @@ class SessionTempMoveTests(unittest.TestCase):
         self.assertFalse(self.second_session.parent.exists())
 
 
+    def test_background_jobs_name_each_task_output_a_process_holds(self) -> None:
+        tasks = self.first_session / "project" / "moved-session/tasks"
+        tasks.mkdir(parents=True)
+        running, finished = tasks / "brunning.output", tasks / "bfinished.output"
+        for path in (running, finished):
+            _ = path.write_text("")
+        pid = 102
+        process = self.proc / str(pid)
+        (process / "fd").mkdir(parents=True)
+        other_uid = os.geteuid() + 1
+        _ = (process / "status").write_text(f"State:\tS\nUid:\t{other_uid}\t{other_uid}\nThreads:\t1\n")
+        (process / "root").symlink_to(self.root)
+        (process / "cwd").symlink_to(self.root)
+        (process / "fd/1").symlink_to(running)
+        _ = (process / "cmdline").write_bytes(b"/bin/zsh\0-c\0gate.py --affected\0")
+
+        self.assertEqual(worktree_links.session_background_jobs("moved-session"),
+                         (worktree_links.BackgroundJob("brunning", "/bin/zsh -c gate.py --affected"),))
+        self.assertEqual(worktree_links.session_background_jobs("other-session"), ())
+
+    def test_session_conversation_moves_to_the_project_folder_of_the_new_checkout(self) -> None:
+        # List 921: hana's conversation stayed in a folder named for an earlier launch folder.
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier/docs")
+        other = earlier / "other-session.jsonl"
+        transcript = earlier / "moved-session.jsonl"
+        tool_results = earlier / "moved-session/tool-results/result.txt"
+        tool_results.parent.mkdir(parents=True)
+        for path in (other, transcript, tool_results):
+            _ = path.write_text(path.name)
+        destination = self.destination(self.projects)
+
+        worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        self.assertEqual((destination / "moved-session.jsonl").read_text(), "moved-session.jsonl")
+        self.assertEqual((destination / "moved-session/tool-results/result.txt").read_text(), "result.txt")
+        self.assertEqual(sorted(path.name for path in earlier.iterdir()), ["other-session.jsonl"])
+
+    def test_compressed_session_conversation_moves(self) -> None:
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
+        compressed = earlier / "moved-session.jsonl.zst"
+        compressed.parent.mkdir(parents=True)
+        _ = compressed.write_bytes(b"compressed")
+        destination = self.destination(self.projects)
+
+        worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        self.assertEqual((destination / "moved-session.jsonl.zst").read_bytes(), b"compressed")
+        self.assertEqual(list(earlier.iterdir()), [])
+
+    def test_failed_move_returns_the_session_conversation_and_removes_the_new_folder(self) -> None:
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
+        transcript = earlier / "moved-session.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+        session_folder = earlier / "moved-session"
+        session_folder.mkdir()
+        real_rename = os.rename
+
+        def fail_folder(source: Path, destination: Path) -> None:
+            if source == session_folder:
+                raise OSError(errno.EACCES, "fixture rename failure")
+            real_rename(source, destination)
+
+        with (patch.object(os, "rename", side_effect=fail_folder), self.assertRaises(OSError)):
+            worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        self.assertEqual(transcript.read_text(), "conversation")
+        self.assertTrue(session_folder.is_dir())
+        self.assertFalse(os.path.lexists(self.destination(self.projects)))
+
+    def test_session_conversation_joins_the_side_folder_claude_already_made(self) -> None:
+        # List 921: after a move, Claude writes new side entries in the new folder and keeps the old file.
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
+        transcript = earlier / "moved-session.jsonl"
+        old_result = earlier / "moved-session/tool-results/old.txt"
+        old_result.parent.mkdir(parents=True)
+        destination = self.destination(self.projects)
+        new_result = destination / "moved-session/tool-results/new.txt"
+        new_result.parent.mkdir(parents=True)
+        for path in (transcript, old_result, new_result):
+            _ = path.write_text(path.name)
+
+        move = worktree_links.conversation_move("moved-session", self.new)
+        move.apply()
+
+        self.assertEqual((destination / "moved-session.jsonl").read_text(), "moved-session.jsonl")
+        self.assertEqual(sorted(path.name for path in new_result.parent.iterdir()), ["new.txt", "old.txt"])
+        self.assertEqual(list(earlier.iterdir()), [])
+        move.restore()
+        self.assertEqual(transcript.read_text(), "moved-session.jsonl")
+        self.assertEqual(old_result.read_text(), "old.txt")
+        self.assertEqual(sorted(path.name for path in new_result.parent.iterdir()), ["new.txt"])
+
+    def test_same_named_side_file_keeps_the_conversation_in_place(self) -> None:
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
+        transcript = earlier / "moved-session.jsonl"
+        old_result = earlier / "moved-session/result.txt"
+        old_result.parent.mkdir(parents=True)
+        new_result = self.destination(self.projects) / "moved-session/result.txt"
+        new_result.parent.mkdir(parents=True)
+        for path in (transcript, old_result, new_result):
+            _ = path.write_text(str(path))
+
+        with self.assertRaisesRegex(FileExistsError, "different conversation entry"):
+            worktree_links.conversation_move("moved-session", self.new).apply()
+        self.assertEqual(transcript.read_text(), str(transcript))
+        self.assertEqual(old_result.read_text(), str(old_result))
+
+    def test_session_conversation_already_in_its_folder_stays(self) -> None:
+        destination = self.destination(self.projects)
+        transcript = destination / "moved-session.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+
+        with patch.object(os, "rename") as rename:
+            worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        rename.assert_not_called()
+        self.assertEqual(transcript.read_text(), "conversation")
+
+
 class WorktreeLifecycleTests(unittest.TestCase):
     helper_tree: ClassVar[Path]
     fixture_base: ClassVar[Path]
@@ -478,7 +601,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.state = self.root / "worktrees-state"
         template = type(self).template
         if template is not None:
-            _ = shutil.copytree(template, self.root, symlinks=True)
+            # Copy the helper files, Git metadata, and links in one command.
+            _ = subprocess.run(["cp", "-a", "--", str(template), str(self.root)], check=True)
             self.base = type(self).template_base
         else:
             self.root.mkdir()
@@ -608,6 +732,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         fields = cast(dict[str, object], json.loads(staff_file.read_text()))
         runner = cast(list[dict[str, object]], fields["rows"])[0]
         cast(dict[str, object], runner["doc"])["path"] = str(doc)
+        runner["showrunner_log"] = "docs/fixture-log.md"
         _ = staff_file.write_text(json.dumps(fields))
         _ = self.commit(self.merge_tree, "landed.txt", "landed\n")
         self.publish(self.merge_tree, "integration")
@@ -2913,7 +3038,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             commands.append(arguments[0])
             result = self.command(CHECKOUT, [sys.executable, "-m", "scripts.production.staff", *arguments, "--json"])
             self.assertEqual(result.returncode, 0, result.stderr)
-            return cast(object, json.loads(result.stdout))
+            return cast(object, json.loads(ssh_text.unpack(result.stdout) if "--gzip" in arguments else result.stdout))
 
         with (patch.dict(os.environ, self.environment, clear=True),
               patch.object(remote, "local_machine", return_value="mac"),
@@ -4545,7 +4670,11 @@ raise SystemExit(2)
                     _ = source_rc.write_bytes(b"export FIXTURE=modified\n" if name == "different" else original)
                 _ = log.write_text("")
                 command = [sys.executable, "-B", str(WORKTREES), "make", "origin", "demo", name]
-                result = self.command(self.repository, command)
+                # Check the script start in the equal case. The other cases check the direnv behavior.
+                if name == "equal":
+                    result = self.command(self.repository, command)
+                else:
+                    result = forked_worktrees(command[1:], self.repository, self.environment, timeout=20)
                 if name in {"source-symlink", "checkout-symlink"}:
                     _ = self.git(source, "restore", source_rc.name)
                 tree = self.trees / "origin/demo" / name
@@ -5073,6 +5202,62 @@ raise SystemExit(2)
                 self.assertTrue(self.record_path(tree).is_file())
                 self.assertEqual(self.git(self.origin, "rev-parse", f"refs/heads/{branch}"), before)
 
+    def test_end_landed_reads_the_origin_heads_once_for_all_present_worktrees(self) -> None:
+        trees = [self.trees / name for name in ("first", "second", "third")]
+        for tree in trees:
+            self.make(tree, tree.name)
+            checkpoint = self.commit(tree, f"{tree.name}.txt", "landed\n")
+            self.publish(tree, tree.name)
+            _ = self.git(self.merge_tree, "cherry-pick", "-x", checkpoint)
+        self.publish(self.merge_tree, "integration")
+        reads: list[tuple[str, ...]] = []
+        run_git = worktrees.git
+
+        def counted(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if arguments[:2] == ("ls-remote", "--heads"):
+                reads.append(arguments)
+            return run_git(repo, *arguments, check=check, input_text=input_text)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
+            results = worktrees.end_landed(self.repository, "integration")
+
+        self.assertCountEqual([(result.path, result.reason) for result in results if isinstance(result, worktrees.Kept)],
+                              [(tree, "the checkout landed and requires manual review") for tree in trees])
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_end_landed_reads_the_origin_heads_once_for_all_absent_records(self) -> None:
+        # A batch resume scans the absent records once for each row. A network read for each record made a row take minutes.
+        trees = [self.trees / name for name in ("first", "second", "third")]
+        tips: dict[Path, str] = {}
+        for tree in trees:
+            self.make(tree, tree.name)
+            tips[tree] = self.commit(tree, f"{tree.name}.txt", "landed\n")
+            self.publish(tree, tree.name)
+            self.land(tree.name)
+            if tree is trees[0]:
+                _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+            _ = self.git(self.repository, "worktree", "remove", str(tree))
+        reads: list[tuple[str, ...]] = []
+        run_git = worktrees.git
+
+        def counted(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if "ls-remote" in arguments and "--get-url" not in arguments:
+                reads.append(arguments)
+            return run_git(repo, *arguments, check=check, input_text=input_text)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
+            results = worktrees.end_landed(self.repository, "integration", present=False)
+
+        self.assertCountEqual(
+            [(type(result).__name__, result.path) for result in results],
+            [("Ended", trees[0]), ("Kept", trees[1]), ("Kept", trees[2])])
+        self.assertCountEqual(
+            [result.reason for result in results if isinstance(result, worktrees.Kept)],
+            [f"{tree.name}: work has not reached main (local, origin): {tips[tree]}" for tree in trees[1:]])
+        self.assertEqual(len(reads), 1, reads)
+
     def test_cherry_picked_content_ends_under_a_different_commit_hash(self) -> None:
         tree, branch = self.trees / "cherry", "cherry"
         self.make(tree, branch)
@@ -5145,7 +5330,27 @@ raise SystemExit(2)
             self.assertTrue(mark.is_file())
             self.assertTrue(tree.is_dir())
 
-    def test_end_landed_keeps_a_record_and_branch_for_another_merge_branch(self) -> None:
+    def test_end_landed_keeps_a_present_record_and_branch_for_another_merge_branch(self) -> None:
+        tree, branch, path, saved, tip = self.landed_on_main_for_another_merge_branch()
+
+        self.assertEqual(self.finish_landed(), [])
+
+        self.assertEqual(worktree_records.read_record(path), saved)
+        for repository in (self.repository, self.origin):
+            self.assertEqual(self.git(repository, "rev-parse", f"refs/heads/{branch}"), tip)
+        self.assertTrue(tree.is_dir())
+
+    def test_end_landed_ends_an_absent_record_of_another_merge_branch_on_main(self) -> None:
+        # A unit's merge branch can stop running checkpoints; another production's run still ends it.
+        tree, branch, path, _saved, _tip = self.landed_on_main_for_another_merge_branch()
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+        self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
+
+        self.assert_ended(tree, branch)
+        self.assertFalse(path.exists())
+
+    def landed_on_main_for_another_merge_branch(self) -> tuple[Path, str, Path, worktree_records.WorktreeRecord, str]:
         tree, branch = self.trees / "other-production", "other-production"
         self.make(tree, branch)
         path = self.record_path(tree)
@@ -5155,13 +5360,8 @@ raise SystemExit(2)
         tip = self.commit(tree, "code.txt", "checkpoint\n")
         self.publish(tree, branch)
         self.land(branch)
-        _ = self.git(self.repository, "worktree", "remove", str(tree))
-
-        self.assertEqual(self.finish_landed(), [])
-
-        self.assertEqual(worktree_records.read_record(path), saved)
-        for repository in (self.repository, self.origin):
-            self.assertEqual(self.git(repository, "rev-parse", f"refs/heads/{branch}"), tip)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        return tree, branch, path, saved, tip
 
     def landed_cargo_worktree(self) -> tuple[Path, Path]:
         tree, branch = self.trees / "legacy-output", "legacy-output"

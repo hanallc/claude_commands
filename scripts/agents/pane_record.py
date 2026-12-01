@@ -45,12 +45,15 @@ from scripts.lib.transcripts import open_transcript, transcript_paths, transcrip
 from scripts.message import sessions
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
-    CLAUDE_VALUE_FLAGS as CLAUDE_VALUE_FLAGS,
     KEPT_NAMES as KEPT_NAMES,
     MODEL_FLAGS as MODEL_FLAGS,
     NAME_FLAGS as NAME_FLAGS,
+)
+from scripts.lib.claude_flags import (
+    CLAUDE_VALUE_FLAGS as CLAUDE_VALUE_FLAGS,
     RESUME_FLAGS as RESUME_FLAGS,
     ClaudeArguments as ClaudeArguments,
+    LaunchArguments,
     parse_claude_arguments as parse_claude_arguments,
     parse_claude_flags as parse_claude_flags,
 )
@@ -110,7 +113,7 @@ def resume_launch(entry: PaneLaunch) -> pane_launch.CurrentLaunch:
 
 
 def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, str],
-           arguments: pane_launch.LaunchArguments, *, kind: Literal["claude", "codex"] = "claude") -> pane_launch.CurrentLaunch:
+           arguments: LaunchArguments, *, kind: Literal["claude", "codex"] = "claude") -> pane_launch.CurrentLaunch:
     """Retain plugin paths only in the shutdown restore record."""
     entry = pane_launch.launch(pane_id, session_id, cwd, legacy_identity.without_legacy_identity(environment), arguments, kind=kind)
     if kind == "claude":

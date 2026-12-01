@@ -1507,9 +1507,6 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             run_histories[path] = plan_history.read_run_history(path)
         return run_histories[path]
 
-    def read_run(path: Path) -> list[dict[str, object]]:
-        return read_history(path).events
-
     def read_plan(path: Path) -> list[plan_history.PlanPhase]:
         if path not in plans:
             try:
@@ -1622,6 +1619,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     owner_machine = remote.local_machine()
     no_workers = quota_state.no_worker_mode()
     states: list[UnitBoardState] = []
+    unavailable: list[str] = []
     table_rows: list[tuple[str, ...]] = []
     show_plan_eta = False
     for index, unit in sorted(enumerate(units), key=lambda pair: pair[1].unit.casefold()):
@@ -1646,14 +1644,18 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             hold = hold_text(member, now=now, zone=zone)
             run = newest.get(member.id)
             if run is not None:
-                run_events = read_run(run.path)
+                history_read = read_history(run.path)
+                run_events = history_read.events
+                if isinstance(history_read, plan_history.IncompleteRunHistory):
+                    unavailable.append(f"run history for {unit.unit}")
                 open_phases: list[dict[str, object]] = []
                 if (isinstance(member.run, staff.OpenRun) and member.run.path.name == run.path.stem
                         and not run_is_finished(run_events)):
                     active_run = True
                     try:
                         open_phases = recorder_state.read_open_phases(member.run.path)
-                    except ValueError as error:
+                    except (OSError, ValueError) as error:
+                        unavailable.append(f"run phases for {unit.unit}")
                         session_staff.report_anomaly(str(error))
                 planless = not plan_phase_rows(record_fields(record))
                 if planless:
@@ -1746,6 +1748,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             fallback = next_item.first.reason
         readable = (not isinstance(queue, UnreadableWorkQueue) and "unavailable" not in record_fields(record)
                     and not isinstance(view, census.CensusFailed))
+        if "unavailable" in record_fields(record):
+            unavailable.append(f"plan for {unit.unit}")
         current = max((phase for phase in phases if isinstance(open_sent[phase.phase], NoSentWork)),
                       key=lambda phase: phase.started, default=None)
         current_work = work_name(current.phase, current.title) if current is not None else ""
@@ -1757,6 +1761,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     counts = {bucket: sum(state.bucket == bucket for state in states) for bucket in buckets}
     summary = " · ".join(f"{bucket} {counts[bucket]}" for bucket in buckets if bucket != "unknown" or counts[bucket])
     summary += f" · {len(states)} units"
+    if unavailable:
+        summary += "\nUnavailable sources · " + ", ".join(dict.fromkeys(unavailable)) + "."
     if not states:
         return summary
     return "\n\n".join((summary, status_table(table_rows, machines=bool(machines), show_plan_eta=show_plan_eta,
@@ -1788,7 +1794,7 @@ def production_records(doc: Path) -> dict[str, object]:
                     except phase_table.NoPlan as error:
                         plans[path] = {"unavailable": str(error)}
                 records[member.name] = plans[path]
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             records[member.name] = {"unavailable": str(error)}
     return records
 
@@ -1873,7 +1879,10 @@ def main(arguments: list[str], columns: int | None = None) -> int:
                     records = (cast(dict[str, object], json.loads(phase_table.show_production(doc)))
                                if style else production_records(doc))
                     listing = sessions.result()
-                    census_read = tiles.result() if tiles is not None else census.CensusFailed("style production")
+                    try:
+                        census_read = tiles.result() if tiles is not None else census.CensusFailed("style production")
+                    except (OSError, ValueError) as error:
+                        census_read = census.CensusFailed(f"Worker census unavailable: {error}")
                     units = sorted(listing.units, key=lambda unit: unit.unit.casefold())
                 configured: set[str] = set()
                 if not style and style_config.has_style_units(doc.read_text().splitlines()):

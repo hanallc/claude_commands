@@ -594,7 +594,9 @@ class ForYouNotifierTests(unittest.TestCase):
             with self.subTest(available=available), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot((), failures)):
                 answer = console.for_you_payload()
                 self.assertEqual(answer["available"], available)
-                self.assertEqual(answer, {"available": True, "count": 0, "entries": []} if available else {"available": False})
+                expected: console.ForYouPayload = ({"available": True, "count": 0, "entries": []} if available
+                                                  else {"available": False, "unavailable": ["fixture"]})
+                self.assertEqual(answer, expected)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for notifier controls.")
     def test_notifier_controls_on_desktop_and_phone(self) -> None:
@@ -619,7 +621,7 @@ Object.defineProperty(document,'visibilityState',{get:()=>visibility});
 window.setInterval=(run,ms)=>{const id=timers.size+1;timers.set(id,{run,ms});return id;};
 window.clearInterval=id=>timers.delete(id);
 const entries=[{key:'rebuild/natedev',kind:'rebuild',title:'Apply the new console settings',command:'rebuild',
- machine:'natedev',requested_by:'watcher',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Drebuild%252Fnatedev'},
+ machine:'natedev',requested_by:'',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Drebuild%252Fnatedev'},
  {key:'action/demo',kind:'action',title:'Restore GitHub access',command:'github-warmup',machine:'mac',requested_by:'sdlc',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Daction%252Fdemo'}];
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
 window.fetch=async(url,options)=>{
@@ -650,6 +652,8 @@ try{
  check(!panel.hidden && trigger.getAttribute('aria-expanded')==='true','the button opens the panel');
  check(trigger.textContent.includes('2') && panel.querySelectorAll('article').length===2,'the count and two entries appear');
  check(panel.textContent.includes('natedev') && panel.textContent.includes('mac'),'the entries name each machine');
+ check([...panel.querySelectorAll('[data-entry-machine]')].map(n=>n.textContent).join('|')==='natedev|mac · sdlc',
+  'a machine line shows no dot before an empty requester');
  check(panel.getBoundingClientRect().right<=innerWidth && panel.getBoundingClientRect().left>=0,'the panel fits the viewport');
  const copy=panel.querySelector('[data-copy-code]');copy.focus();copy.click();await flush();
  check(copied==='rebuild' && !copy.querySelector('[data-copied-icon]').hasAttribute('hidden'),'Copy writes the command and shows a check');

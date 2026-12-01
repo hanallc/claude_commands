@@ -188,7 +188,7 @@ def drain(checkout: Path | None, *, pulled: PurePosixPath | None) -> list[str]:
 
 
 def set_zone(name: str) -> int:
-    """Write the zone live on both machines and tell every session; the commit, push and Mac pull follow."""
+    """Write the zone live on both machines and tell every session; the row waits for main."""
     if platform.system() == "Darwin":
         raise Refusal("run /zone on natedev: the Mac pulls ~/.claude main from there")
     zone = resolve(name)
@@ -217,13 +217,9 @@ def set_zone(name: str) -> int:
                 _ = mac_wake.start()
                 delivered, summary = broadcast(text, here=True)
             print(f"broadcast: {summary}")
-    try:
-        lines = live_settings.publish(checkout, wait=True) or []
-    except (Refusal, OSError) as error:
-        print(f"zone: {' '.join(str(error).split())}", file=sys.stderr)
-        print(f"zone: {zone} stays live; main does not have it; the notes timer tries again", file=sys.stderr)
-        return 2
-    for line in [*lines, *drain(checkout, pulled=None)]:
+    if not isinstance(saved, live_settings.UnchangedSave):
+        print("main: waiting; the next merge or the notes timer adds this row")
+    for line in drain(checkout, pulled=None):
         print(line)
     return 0 if delivered else 1
 

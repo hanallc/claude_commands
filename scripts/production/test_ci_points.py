@@ -23,7 +23,7 @@ from typing import ClassVar, TypedDict, cast, final, override
 from scripts.agents import remote
 from scripts.production import ci_points, production_lifecycle, promotion
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.merge_checkpoint import merge_lock
+from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -336,7 +336,7 @@ class CiPointsTests(unittest.TestCase):
             "# Production — example", "", "> **Status: PRODUCTION — running.** Example production.",
             "", "## Production Context", "", "- **Merge branch:** `production`",
             "- **Showrunner session:** test-showrunner",
-            "- **Log:** `production.log`", "- **User zone:** America/Los_Angeles",
+            "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes", "- **Push:** git", "",
             "## Production rules", "", "- CI runs on the production branch.", "",
         )))

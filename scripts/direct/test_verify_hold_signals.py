@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import json
 import fcntl
 import subprocess
@@ -58,7 +60,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         send_process_group(process.pid, signum)
         # Drain the log pipes while the coordinator records the interrupted call.
         code, output = self.finish(process)
-        survivors = self.wait_for_owned_exit(TEST_HANG_GUARD_SECS)
+        survivors = self.wait_for_owned_exit(process, TEST_HANG_GUARD_SECS)
         elapsed = time.monotonic() - started
         remaining = self.memory_queue_pids()
         diagnostic = (f"{signum.name}: exit={code}, elapsed={elapsed:.3f}s, "
@@ -74,6 +76,8 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def test_group_signals_end_memory_wait_and_all_children(self) -> None:
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with self.subTest(signal=signum.name):
+                if signum == signal.SIGINT and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+                    self.skipTest("The caller ignores SIGINT.")
                 if signum != signal.SIGTERM:
                     self.assertTrue(self.doCleanups(), "the preceding signal fixture did not stop")
                     self.setUp()
@@ -137,12 +141,12 @@ placement_once
 '''
         )
         step_record = self.fixture.verify_script.with_name("step_record.py")
-        process = subprocess.Popen(
+        process = self.enterContext(launch_process(
             ["bash", "-c", harness, "verify-placement", str(step_record)],
             cwd=self.fixture.root, env=self.fixture.environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
-        )
+            text=True,
+        ))
         self.addCleanup(self.stop_process, process)
         placement_pid = wait_for_pid(hold / "placement-pid", processes=(process,))
         process.send_signal(signal.SIGINT)
@@ -203,9 +207,9 @@ printf '%s\n' "${RUN_LOG_PIDS[*]}" >&3
 read -r command
 '''
             with (
-                subprocess.Popen(["bash", "-c", harness, "test", str(log)],
-                                 env=verify_test_environment(), stdin=subprocess.PIPE, stdout=write_fd,
-                                 stderr=subprocess.PIPE, start_new_session=True, text=True) as process,
+                launch_process(["bash", "-c", harness, "test", str(log)],
+                               env=verify_test_environment(), stdin=subprocess.PIPE, stdout=write_fd,
+                               stderr=subprocess.PIPE, text=True) as process,
                 ExitStack() as cleanup,
             ):
                 descriptors: list[int] = []

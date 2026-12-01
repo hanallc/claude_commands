@@ -228,7 +228,7 @@ If `bwrap` is missing, the route declines before it sends the source.
   Guest recovery and assigned GPU services use the same rule.
   `target_config` supplies the absolute root. The launchers pass it through `systemd-run --setenv`.
 - Four locks: `state.lock` covers `claim`, `release` and each claim watcher read and write, and never waits on `gh`, ssh or a message; `control.lock` covers `block`, `unblock`, `status` and each block watcher pass; `watch.lock` keeps one block watcher (a `systemd-run --user --collect` unit named `mac-test-watch-<pid>`) at a time; `claim_watch.lock` keeps one claim watcher (`mac-test-claim-watch-<pid>`) at a time.
-- **Claim files and scopes.** `claims/<repo>.json` holds one repository's claim; `run.json` holds a claim whose worktree is in no repository. `claim_scope(worktree)` names the repository through `offload.repository_identity` (`sweep.repo_name`, the folder holding the shared repository directory), else `WHOLE_MAC`: `ClaimScope = RepositoryScope(name) | WholeMacScope`, and `claim_path(paths, scope)` maps it to its file. `scopes_overlap` is true when either side is the whole Mac or both name the same repository. `read_claims(paths) -> tuple[HeldClaim(scope, path, record), ...]` reads every file, oldest `since` first; a `claims/<repo>.json` scope comes from its file name, a `run.json` scope from its worktree, so a machine-wide `run.json` from an older install covers the repository its worktree is in, or every repository when that worktree is in none. A file it cannot read raises `ClaimStateUnreadable(path)`, a `StateReadError`. `live_claims` removes each claim whose owner ended and returns the rest. A cleanup releases a claim only through `claim_state.cleanup_scope_matches`: a `run.json` claim with a relative worktree and no `repo_name` keeps its whole-Mac scope for admission but matches no cleanup. When the owner of such a kept claim ends, no tool releases it; a person releases it with `mac_test.py release --pid <pid> --claim-id <id> --episode <episode> --attempt <attempt>`, with the values from `run.json`.
+- **Claim files and scopes.** `claims/<repo>.json` holds one repository's claim; `run.json` holds a claim whose worktree is in no repository. `claim_scope(worktree)` names the repository through `offload.repository_identity` (`sweep.repo_name`, the folder holding the shared repository directory), else `WHOLE_MAC`: `ClaimScope = RepositoryScope(name) | WholeMacScope`, and `claim_path(paths, scope)` maps it to its file. `scopes_overlap` is true when either side is the whole Mac or both name the same repository. `read_claims(paths) -> tuple[HeldClaim(scope, path, record), ...]` reads every file, oldest `since` first; a `claims/<repo>.json` scope comes from its file name, a `run.json` scope from its worktree, so a machine-wide `run.json` from an older install covers the repository its worktree is in, or every repository when that worktree is in none. A file it cannot read raises `ClaimStateUnreadable(path)`, a `StateReadError`. `live_claims` removes each claim whose owner ended and returns the rest. A cleanup releases a claim only through `claim_state.cleanup_scope_matches`: a `run.json` claim with a relative worktree and no `repo_name` keeps its whole-Mac scope for admission but matches no cleanup. When the owner of such a kept claim ends, the claim watcher of a macOS target releases it after `claim_idle_minutes` with no run on the Mac (`test_idle_release_frees_a_kept_legacy_claim_with_a_relative_worktree`). On another target, a person releases it with `mac_test.py release --pid <pid> --claim-id <id> --episode <episode> --attempt <attempt>`, with the values from `run.json`.
 Each claim records `claim_id`, `episode`, `attempt`, `submitting_session`, `pid`, `proc_start`, job details, worktree, and queue time.
 A mac-linux guest claim id starts with `MAC_LINUX_CLAIM_ID_PREFIX` (`mac-linux-`). `mac_test.claim_kind` reads the kind from this prefix, and the record has no other kind marker.
 A remote-bound claim also records `remote_host` and its applicable host generation.
@@ -630,7 +630,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 - `eligibility.ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
   It sets `ServerAliveCountMax` from `unreachable_wait_seconds` divided by 15, rounded up.
   `offload.ssh_options` is the same function. `eligibility.mac_ssh_options()` reads the Mac settings for it.
-  The SSH and scp calls to the Mac in `mac_gate.py`, `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
+  The SSH and scp calls to the Mac in `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
   A long call (a clone, a removal, a copy) has no time limit; the keepalive ends it when the Mac stops answering.
   A short call (a probe, a folder create, a commit check, a stop) also has the probe time limit.
 - Each offload `rsync` call gets `--timeout=<stall_timeout_seconds>` from `config/build_targets.conf` (120 s).
@@ -716,26 +716,10 @@ An interrupted run stops and reaps both log readers after recording its result. 
 
 - Routing reads configured targets through `targets.py`. `verify.sh` waits on held natedev, or tries the Mac while natedev is held; it never falls back to a held target. While both are unavailable it prints `verify.sh: natedev is held by <holder> for <reason>.` and `verify.sh: waiting for the Mac (<reason>) or natedev's release.`, once and again only on change. A local run prints `verify.sh: running on natedev`. Calls carry `mac`, `mac_reason`, `local_reason`, `mac_s`, `mac_holder`, `target` and `hold_wait_s`; `BUILDLOG_MAC_HOLDER` carries the busy holder, is never exported, and is cleared when a later answer is no longer busy. An interrupted retry keeps the earlier decline and holder.
 
-### Mac gate cleanup
+### Ended run callbacks
 
-An active Mac gate uses the lifecycle script that started the run.
-Preparation prints `mac_gate_started=<attempt>` when the queue places the run.
-The gate time limit (`MAC_TIME_LIMIT_S`, 3600 s) starts at that line, so the queue wait does not count.
-At the limit, the gate sends SIGINT to the queue call, as a cancel does.
-The queue call then runs its cleanup, returns its place and removes its receipts.
-SIGKILL follows only if the queue call does not end within the same limit.
-A failed, stopped or lost Mac run writes its full queue output to stderr after `Mac queue output:`.
-The caller's run log keeps it under the detached run log rule; the returned reason keeps only the last line.
-Its close hook stops the attempt with the script uploaded to the Mac during preparation.
-Each preparation records its own Mac attempt directory.
-A retry uses a fresh directory even if cleanup retains the previous checkout.
-When a later queue run finds an ended gate, it calls the installed natedev lifecycle script.
+When a later queue run finds an ended run, it calls the installed natedev lifecycle script.
 The saved script name identifies the callback.
-The current callback invokes the installed Mac gate script to stop the attempt.
-It checks the saved checkout path even if the attempt folder is absent.
-For older inline checkouts without a journal, it checks for test processes before removal.
-Cleanup checks the disk device and mount before it makes one detach attempt per gate image.
-A failed detach reports the error and keeps the gate folder.
 Custom callbacks use their saved path.
 The queue removes its run record and receipt after the callback confirms cleanup.
 

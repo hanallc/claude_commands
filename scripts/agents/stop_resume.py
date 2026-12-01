@@ -188,6 +188,8 @@ def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", 
     prepared = herdr.prepare_agent_environment(str(request.folder), environment)
     if isinstance(prepared, nix_env.Refused):
         raise OSError(str(prepared))
+    if kind == "codex":
+        prepared = herdr.codex_environment(prepared)
     pane = client.open_tab(workspace, request.name, str(request.folder), prepared.env)
     row = client.pane_row(pane)
     if isinstance(row, herdr.NoPane):
@@ -639,7 +641,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
-            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind) + shell_setup], terminal=pending.terminal)
+            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind, {}) + shell_setup], terminal=pending.terminal)
             folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
                              else session_folder.FolderOwner.UNSTAFFED)
             outcome = herdr.start_agent(client.session, pending.pane, kind,
@@ -3014,7 +3016,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
                   action=f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.",
                   body=f"These sessions did not finish their move {destination}: " + ", ".join(names) + ".")
     try:
-        needs_shorter_body = len(push.message) > pushover.phone_message_limit(push.sender, push.id)
+        needs_shorter_body = len(push.phone_message) > pushover.phone_message_limit(push.sender, push.id)
     except conf.Unusable:
         needs_shorter_body = False
     if needs_shorter_body:

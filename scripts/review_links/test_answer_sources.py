@@ -347,7 +347,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn(f"  {key} Pick a route -> {KEEPER.id}/L1", applied)
         item, = the_list.records(KEEPER.id)
         self.assertEqual([exchange.exchange_id for exchange in item.filed_exchanges], ["initial"])
-        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
         self.assertTrue(review_items.on_list(self.review_card(key)))
         before = self.files()
         self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
@@ -399,9 +399,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(item.native_question, the_list.NativeQuestionItem(
             the_list.QuestionItemKind.FROM_NATE, f"submission/question/{request}"))
         self.assertIs(item.state, the_list.ItemState.WORKING)
-        self.assertIs(list_page.list_chip(item.state, parked=False, open_question=the_list.has_open_question(item),
-                                          open_followup=the_list.has_open_followup(item), question_item=True),
-                      list_page.ListChip.PRODUCER_ANSWERING)
+        self.assertIs(list_page.list_chip(item.state, parked=False, question_item=True), list_page.ListChip.WORKING)
         self.assertTrue(review_items.on_list(self.review_card(card)))
         before = self.files()
         self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
@@ -675,7 +673,9 @@ class AnswerSourceTests(unittest.TestCase):
 
         def read_during_retry(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
             if path.suffix == ".saved":
-                list_html = list_page.render(self.review, include_counts=False)
+                current = the_list.load(KEEPER.id, row.id)
+                list_html = list_page.render_item_detail(self.review, list_page.ListRecord(KEEPER.id, current),
+                    status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)
                 snapshot = review_page.build_snapshot(self.review)
                 observed.append((list_html, {entry["key"] for entry in snapshot.entries}))
             atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
@@ -1457,7 +1457,7 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native("answered-after-filing", fields)
         self.assertEqual(self.migrate(apply=True)[0], 0)
         before, = the_list.records(KEEPER.id)
-        self.assertIs(before.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(before.state, the_list.ItemState.NEEDS_ME)
         self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"state": before.state}))
         command = ["close", "--id", before.id, "--words", "Used plan A.", "--source", ASKER.name]
         with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(io.StringIO()):
@@ -1646,7 +1646,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(self.migrate(apply=True)[0], 0)
         items = {item.filed_exchanges[0].source_key: item for item in the_list.records(KEEPER.id, include_closed=True)}
         closed = items[closed_key]
-        self.assertIs(items[open_key].state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(items[open_key].state, the_list.ItemState.NEEDS_ME)
         self.assertIs(closed.question_kind, the_list.QuestionItemKind.TO_NATE)
         self.assertIs(closed.state, the_list.ItemState.CLOSED)
         self.assertEqual(closed.log[-1].what, the_list.FieldChange(
@@ -1929,7 +1929,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn("staff-question: sources=0 exchanges=0 linked=0 new-rows=0 unchanged=1", output)
         item, = the_list.records(KEEPER.id, include_closed=True)
         self.assertEqual((item.number, item.reviews, item.native_question), (number, (), native))
-        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
 
     def test_move_review_wait_question_report_keeps_its_destination_and_ordinary_workflow(self) -> None:
         request = f"r6-{'3' * 32}-question-{OWNER.id}"
@@ -2139,9 +2139,11 @@ class AnswerSourceTests(unittest.TestCase):
         answered = the_list.load(KEEPER.id, item.id)
         self.assertIs(answered.state, the_list.ItemState.ANSWERED)
         self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
-        page = list_page.render(self.review, include_counts=False, query="show=answers")
+        page = list_page.render(self.review, include_counts=False, query="show=needs-me")
         self.assertIn(b'data-question-read', page)
-        self.assertIn(b'value="read">Mark read</button>', page)
+        detail = list_page.render_item_detail(self.review, list_page.ListRecord(KEEPER.id, answered),
+            status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)
+        self.assertIn(b'value="read">Mark read</button>', detail)
         read = the_list.mark_read(KEEPER.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertIs(read.state, the_list.ItemState.WORKING)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
@@ -3729,7 +3731,9 @@ class AnswerSourceTests(unittest.TestCase):
         hidden = visible = 0
         unknown_with_copy = unknown_without_copy = 0
         for number in range(1, 65):
-            with self.subTest(case=number):
+            case_state = self.state / f"case-{number}"
+            with (self.subTest(case=number),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(case_state)})):
                 historical_tag = choices.choice(("", "historical"))
                 reply_tag = question_path.answer_log_id(historical_tag) if historical_tag and choices.choice((True, False)) else ""
                 log = (ReviewLog(START, "nate", "question: Which side?", historical_tag),
@@ -3843,6 +3847,37 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertGreater(visible, 0)
         self.assertGreater(unknown_with_copy, 0)
         self.assertGreater(unknown_without_copy, 0)
+
+        # File identical replies from different investigations in one List.
+        reply = (ReviewLog(FIRST_REPLY, OWNER.id, "Answer: East."),)
+        reports: dict[str, review_items.ReviewItem] = {}
+        for number in (2, 4):
+            key = self.legacy_report(number, reply, answer="East.",
+                                     kind=investigation.InvestigationKind.INVESTIGATION)
+            path = investigation.review_record_path(OWNER.id, f"I{number}")
+            record = investigation.read_review_record(path)
+            item = review_items.investigation_item(record, MEMBERS, path)
+            reports[key] = item
+            with patch.object(review_items, "read_current", return_value=item):
+                answer_sources.file_saved_review(item, MEMBERS)
+        rows = the_list.records(KEEPER.id)
+        self.assertCountEqual(
+            [(exchange.source_key, exchange.answerer, exchange.answer.text, exchange.answer.time)
+             for row in rows for exchange in row.filed_exchanges
+             if isinstance(exchange.answer, list_exchange.ExchangeAnswer)],
+            [(key, OWNER.id, "East.", FIRST_REPLY) for key in reports],
+        )
+        projected_reports = answer_sources.apply_review_handoffs(list(reports.values()), user_zone(), members=MEMBERS)
+        handoffs = {item.key: item.exchange_handoff for item in projected_reports}
+        for key in reports:
+            (row, exchange), = ((row, exchange) for row in rows for exchange in row.filed_exchanges
+                                 if exchange.source_key == key)
+            destination = investigation.ListDestination(KEEPER.id, row.number)
+            actual = the_list.confirmed_exchanges(key, destination, row.filed_exchanges)
+            self.assertEqual(actual, {exchange}, key)
+            handoff = handoffs[key]
+            hides_card = isinstance(handoff, review_items.FiledReviewExchange) and handoff.hides_card
+            self.assertTrue(hides_card, key)
 
     def test_shared_verifier_applies_conflicts_to_all_reply_proofs(self) -> None:
         tag = "Q1"

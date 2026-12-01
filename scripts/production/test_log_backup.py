@@ -46,7 +46,8 @@ class LogBackupTests(unittest.TestCase):
             with (isolated_staff_file(root / "staff.json", {}),
                   patch.dict(os.environ, {"HOME": str(root), "SHOWRUNNER_STATE_DIR": str(state)})):
                 owner = fixture_member("showrunner", name="backup-owner",
-                                       doc=staff.LiveDoc(remote.local_machine(), document))
+                                       doc=staff.LiveDoc(remote.local_machine(), document),
+                                       showrunner_log=staff.ShowrunnerLog(log.relative_to(document.parent)))
                 legacy = state / owner.id / LEGACY_COPIES
                 backup_root = production_backup_root()
                 migrated = backup_root / owner.id / LEGACY_COPIES
@@ -60,7 +61,7 @@ class LogBackupTests(unittest.TestCase):
                          ("after wrap", "wrapped", 2, 2),
                          ("while paused", "paused", 1, 2))
                 with self.subTest(stage="wrap while the first copy holds the lock"):
-                    _ = document.write_text("- **Merge branch:** `integration`\n- **Log:** `LOG.md`\n")
+                    _ = document.write_text("- **Merge branch:** `integration`\n")
                     _ = log.write_bytes(b"LOG during wrap\n")
                     state_file = state / owner.id / "state.json"
                     state_file.parent.mkdir(parents=True)
@@ -104,7 +105,7 @@ class LogBackupTests(unittest.TestCase):
                             expected = {path.name: path.read_bytes() for path in legacy.iterdir()}
                             self.assertEqual({path.name: path.read_bytes() for path in migrated.iterdir()}, expected)
                         _ = document.write_text(f"> **Status: PRODUCTION — {status}.**\n"
-                                                + "- **Merge branch:** `integration`\n- **Log:** `LOG.md`\n")
+                                                + "- **Merge branch:** `integration`\n")
                         _ = log.write_text(stage)
                         result = subprocess.run(["zsh", str(check), owner.id], capture_output=True, text=True,
                                                 env={**os.environ, "XDG_STATE_HOME": str(root)},
@@ -125,7 +126,7 @@ class LogBackupTests(unittest.TestCase):
             log = checkout / "LOG.md"
             notes = root / "staged-notes"
             notes.mkdir()
-            document_bytes = b"- **Merge branch:** `integration`\r\n- **Log:** `LOG.md`\r\n"
+            document_bytes = b"- **Merge branch:** `integration`\r\n"
             _ = document.write_bytes(document_bytes)
             _ = log.write_bytes(b"First entry\r\n")
             note = notes / "review.txt"
@@ -146,7 +147,8 @@ class LogBackupTests(unittest.TestCase):
 
             with isolated_staff_file(root / "staff.json", {}), patch.dict(os.environ, {"HOME": str(root)}):
                 owner = fixture_member("showrunner", name="backup-owner",
-                                       doc=staff.LiveDoc(remote.local_machine(), document))
+                                       doc=staff.LiveDoc(remote.local_machine(), document),
+                                       showrunner_log=staff.ShowrunnerLog(log.relative_to(document.parent)))
                 live = staff.local_snapshot()
                 legacy = state / owner.id / LEGACY_COPIES
                 legacy.mkdir(parents=True)

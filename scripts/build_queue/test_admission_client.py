@@ -92,6 +92,16 @@ def setUpModule() -> None:
 
 
 class ClientTests(unittest.TestCase):
+    def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
+        for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
+            with self.subTest(replies=replies):
+                events: list[str] = []
+                output = client.WaitOutput(on_event=events.append)
+                for exclusions in replies:
+                    output.placement_notices(wire.PlacementWait("episode", 0.0, 1, (), WAIT,
+                                                                mac_disk_exclusions=exclusions), placement_events=True)
+                self.assertEqual(events, expected)
+
     def test_stale_outer_markers_do_not_refuse_admission(self) -> None:
         for case in ("other-queue", "dead-holder", "released", "reused-pid"):
             with self.subTest(case=case), AdmissionFixture() as fixture:
@@ -639,7 +649,7 @@ class ClientTests(unittest.TestCase):
 
     def test_a_ci_step_waits_through_a_natedev_hold_and_starts_after_the_release(self) -> None:
         # CI run 43737288332 refused four steps 60 s into the fps hold on 2026-11-15.
-        held = wait_reply(records.NatedevHeld("fps", "Phase 3 timing"), 3, "",
+        held = wait_reply(records.HomeHeld("fps", "Phase 3 timing"), 3, "",
                           "natedev is held by fps for Phase 3 timing; waiting for release")
         for reason, granted in ((held.reason, True), (records.ReadingUnavailable("natedev hold state is unreadable"), False)):
             with self.subTest(reason=type(reason).__name__), AdmissionFixture() as fixture:

@@ -13,7 +13,7 @@ import shutil
 import signal
 import socket
 import subprocess
-from subprocess import Popen as start_staff_owner
+from scripts.lib.process_supervisor import launch as start_staff_owner
 from subprocess import run as run_fixture_git
 import sys
 import tempfile
@@ -95,6 +95,7 @@ FixtureMachine = Literal["natedev", "mac"]
 UNFILLED_WORKTREE = staff.WorktreeUnfilled()
 UNFILLED_DOC = staff.DocUnfilled()
 CLAUDE_BACKEND = staff.ClaudeBackend()
+DEFAULT_SHOWRUNNER_LOG = Path("production.log")
 
 
 @contextmanager
@@ -302,6 +303,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
                    parent: staff.StaffId | staff.ReportsTo | staff.StaffRoot | None = None,
                    worktree: staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled = UNFILLED_WORKTREE,
                    doc: staff.LiveDoc | staff.WrappedDoc | staff.DocUnfilled = UNFILLED_DOC,
+                   showrunner_log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
                    runtime_id: str = "",
                    backend: staff.ClaudeBackend | staff.CodexBackend = CLAUDE_BACKEND) -> staff.StaffRow:
     """Publish the identity returned by the private fixture backend, never live evidence."""
@@ -312,6 +314,10 @@ def fixture_member(kind: staff.Kind, *, name: str,
                 if row.name == name and row.parent == relationship]
     identity = runtime_id or (existing[0].current_session if len(existing) == 1 else
                               fixture_runtime_id(f"{kind}:{parent_id or ''}:{name}"))
+    if (kind == "showrunner" and not isinstance(doc, staff.DocUnfilled)
+            and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
+            and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
+        showrunner_log = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
     if kind == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")
@@ -327,7 +333,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
                                worktree=worktree, doc=doc, runtime_id=identity)
             return fixture_unit_saved_name(row, name)
     return staff.ensure(kind, name=name, parent=relationship,
-                        worktree=worktree, doc=doc, runtime_id=identity)
+                        worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
 
 
 def fixture_worker(name: str, parent: staff.StaffId, *, runtime_id: str = "",
@@ -502,12 +508,17 @@ def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
         return staff.move(child.id, destination) if child.parent != destination else child
 
 
-def recorded_showrunner(name: str, doc: Path, parent: str = "") -> staff.StaffRow:
+def recorded_showrunner(name: str, doc: Path, parent: str = "", *,
+                        log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
     """Record the document that identifies one private production owner."""
     rows = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == name]
     row = rows[0] if rows and not parent else showrunner_relationship(name, parent)
     location = staff.LiveDoc(remote.local_machine(), doc)
-    return row if row.doc == location else staff.set_doc(row.id, location)
+    if row.doc != location:
+        row = staff.set_doc(row.id, location)
+    if isinstance(row.showrunner_log, staff.ShowrunnerLog):
+        return row
+    return staff.ensure("showrunner", name=row.name, parent=row.parent, showrunner_log=staff.ShowrunnerLog(log))
 
 
 def fixture_unit_location(owner: staff.StaffRow, unit: str, location: Path) -> staff.StaffRow:
@@ -799,9 +810,8 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-parent_pid = int(sys.argv[1])
-if os.getppid() != parent_pid:
-    raise SystemExit
+# The launch guardian is the parent. It ends this server when the test ends, and the server stops when it is gone.
+parent_pid = os.getppid()
 close_token = os.environ.pop('STAFF_TEST_OWNER_CLOSE_TOKEN')
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
@@ -926,10 +936,9 @@ class SharedStaffOwner:
         write_text_atomic(script, STAFF_OWNER_SERVER)
         errors = self.lifetime.enter_context((self.root / "fake-staff-owner.log").open("w"))
         process = self.lifetime.enter_context(start_staff_owner(
-            [sys.executable, str(script), str(os.getpid())], cwd=self.root,
+            [sys.executable, str(script)], cwd=self.root,
             env={**os.environ, "TMPDIR": str(self.root), "STAFF_TEST_OWNER_CLOSE_TOKEN": close_token},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True,
-            start_new_session=True,
         ))
         self.pid = process.pid
         port = ""
@@ -1124,9 +1133,9 @@ class StaffTestCase(unittest.TestCase):
         identity = row.id
         write_text_atomic(timer, f"TARGET=session:{identity}\nCHECK=zsh /fixture/production_check.sh {row.id}\n")
 
-    def record_production(self, production_name: str, doc: Path) -> staff.StaffRow:
+    def record_production(self, production_name: str, doc: Path, *, log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
         """Register the timer and record its private owner document."""
-        row = recorded_showrunner(production_name, doc)
+        row = recorded_showrunner(production_name, doc, log=log)
         self.register_production(production_name, doc, name=row.name)
         return row
 
@@ -1211,8 +1220,7 @@ class StaffTestCase(unittest.TestCase):
     def separated_unit_folders(self) -> RowProductionFixture:
         """Add a log path to the document in the showrunner checkout."""
         fixture = self.row_production()
-        text = fixture.doc.read_text().replace("# Production\n", "# Production\n"
-                            + "- **Log:** `production.log`\n")
+        text = fixture.doc.read_text().replace("# Production\n", "# Production\n")
         _ = fixture.doc.write_text(text)
         return fixture
 

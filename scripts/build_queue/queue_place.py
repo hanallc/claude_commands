@@ -488,7 +488,8 @@ def request_place(request: QueueRequest | RefreshedLaunch, output: admission_cli
 def local_context(local: wire.AdmitRequest) -> wire.LocalAdmissionContext:
     """The local part of a placement request: what a local grant admits."""
     return wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call, local.test_width,
-                                      local.fresh_test, local.token_back_at, trace_sampling=local.trace_sampling)
+                                      local.fresh_test, local.token_back_at, trace_sampling=local.trace_sampling,
+                                      memory_kill_retry=local.memory_kill_retry)
 
 
 PlacementEnd = wire.LocalPlacementGranted | wire.Assignment | wire.DispatchStatus | admission_client.LeftQueue

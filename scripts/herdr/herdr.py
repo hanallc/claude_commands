@@ -53,7 +53,7 @@ from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import worker_lifecycle
-from scripts.lib import conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
+from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
 from scripts.lib import legacy_identity
@@ -2957,8 +2957,8 @@ class Herdr:
             return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane)
 
     def _claude_pane_member(self, name: str, arguments: list[str]) -> session_folder.Member | session_folder.FolderOwner:
-        flags = pane_launch.parse_claude_flags(arguments[:arguments.index("--")] if "--" in arguments else arguments)
-        reference = flags.value(pane_launch.RESUME_FLAGS | {"--session-id"})
+        flags = claude_flags.parse_claude_flags(arguments[:arguments.index("--")] if "--" in arguments else arguments)
+        reference = flags.value(claude_flags.RESUME_FLAGS | {"--session-id"})
         membership = _tab_staff()
         owner = membership.resolve_member_reference(reference) if reference else membership.resolve_member_reference(name)
         if not isinstance(owner, staff.StaffRow) and reference:
@@ -3926,7 +3926,15 @@ def _linux_codex_thread_rows(codex: Sequence[tuple[dict[str, object], list[str]]
     rows = {_foreground_pid(process): process for process, _ in codex}
     if len(rows) != len(codex):
         raise HerdrFailure("foreground Codex PID appears twice")
-    groups = {pid: _linux_thread_group(root / str(pid) / "status") for pid in rows}
+    groups: dict[int, int] = {}
+    for pid in rows:
+        try:
+            groups[pid] = _linux_thread_group(root / str(pid) / "status")
+        except HerdrFailure as error:
+            others = [other for other in rows if other != pid]
+            if not (root / str(pid)).exists() and len(others) == 1:
+                raise _CodexForegroundProcessGone(others[0], "a foreground Codex process exited") from error
+            raise
     threads: list[dict[str, object]] = []
     for tid, leader in groups.items():
         if tid == leader:
@@ -3946,14 +3954,29 @@ def _linux_codex_fork_children(codex: Sequence[tuple[dict[str, object], list[str
     for pid, arguments in arguments_by_pid.items():
         try:
             state = _linux_process_state(pid, fresh=True)
-            if state.exited or state.parent == pid or arguments_by_pid.get(state.parent) != arguments:
-                continue
+        except (FileNotFoundError, ProcessLookupError) as error:
+            others = [other for other in arguments_by_pid if other != pid]
+            if len(others) == 1:
+                raise _CodexForegroundProcessGone(others[0], "a foreground Codex process exited") from error
+            continue
+        except (OSError, ValueError, IndexError):
+            continue
+        if state.parent == pid or arguments_by_pid.get(state.parent) != arguments:
+            continue
+        if state.exited:
+            children.add(pid)
+            continue
+        try:
             child = root / str(pid)
             parent = root / str(state.parent)
             command = b"\0".join(os.fsencode(argument) for argument in arguments) + b"\0"
-            if ((child / "exe").samefile(parent / "exe")
-                    and all((process / "cmdline").read_bytes() == command for process in (child, parent))):
+            if (child / "cmdline").read_bytes() != command:
+                # The fork ran exec after the pane report; a fresh report shows its new program.
+                raise _CodexForegroundProcessGone(state.parent, "a forked Codex child ran exec")
+            if (child / "exe").samefile(parent / "exe") and (parent / "cmdline").read_bytes() == command:
                 children.add(pid)
+        except (FileNotFoundError, ProcessLookupError) as error:
+            raise _CodexForegroundProcessGone(state.parent, "a forked Codex child exited") from error
         except (OSError, ValueError, IndexError):
             continue
     return children
@@ -7247,9 +7270,29 @@ class LaunchClientSource(Enum):
     NEW = "create a client for this launch"
 
 
-def agent_alias_script(kind: str) -> str:
-    """Clear the agent alias before the shell starts the agent."""
-    return f"unalias {kind} 2>/dev/null; "
+def agent_alias_script(kind: str, environment: Mapping[str, str]) -> str:
+    """Clear the agent alias, and for Codex an inherited session folder, before the shell starts the agent."""
+    script = f"unalias {kind} 2>/dev/null; "
+    if kind == "codex":
+        marker = session_folder.FOLDER_ENV
+        script += f'if [ -n "${{{marker}:-}}" ]; then unset TMPDIR {marker}; '
+        if "TMPDIR" in environment:
+            script += f'export TMPDIR={shlex.quote(environment["TMPDIR"])}; '
+        script += "fi; "
+    return script
+
+
+def codex_environment(prepared: PreparedAgentEnvironment) -> PreparedAgentEnvironment:
+    """A Codex agent never uses a Claude session folder: drop the folder TMPDIR and its marker."""
+    environment = dict(prepared.env)
+    inherited = (os.environ.get(session_folder.FOLDER_ENV)
+                 and environment.get("TMPDIR") == os.environ.get("TMPDIR"))
+    if not (environment.get(session_folder.FOLDER_ENV) or inherited):
+        return prepared
+    _ = environment.pop("TMPDIR", None)
+    _ = environment.pop(session_folder.FOLDER_ENV, None)
+    return replace(prepared, env=environment,
+                   unset_environment=prepared.unset_environment | {"TMPDIR", session_folder.FOLDER_ENV})
 
 
 def _resume_prompt_failure(outcome: PromptNotSubmitted, pane: str) -> PromptNotSubmitted:
@@ -7269,14 +7312,9 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
     """Launch the prepared environment. Use agent for staff lookup and agent_name for the server name."""
     with reboot_lock():
         environment = {**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))}
-        removals = prepared.unset_environment - {"PYTHONPATH"}
-        if kind == "codex" and (environment.get(session_folder.FOLDER_ENV) or
-                               (os.environ.get(session_folder.FOLDER_ENV) and
-                                environment.get("TMPDIR") == os.environ.get("TMPDIR"))):
-            removals |= {"TMPDIR", session_folder.FOLDER_ENV}
-            _ = environment.pop("TMPDIR", None)
-            _ = environment.pop(session_folder.FOLDER_ENV, None)
-        prepared = replace(prepared, env=environment, unset_environment=removals)
+        prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {"PYTHONPATH"})
+        if kind == "codex":
+            prepared = codex_environment(prepared)
         return _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
                                       codex=codex, client=client)
@@ -7366,13 +7404,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     try:
         if isinstance(destination, SplitPane):
             client.label_pane(pane, destination.label)
-        script = agent_alias_script(kind)
-        if kind == "codex":
-            marker = session_folder.FOLDER_ENV
-            script += f'if [ -n "${{{marker}:-}}" ]; then unset TMPDIR {marker}; '
-            if "TMPDIR" in prepared.env:
-                script += f'export TMPDIR={shlex.quote(prepared.env["TMPDIR"])}; '
-            script += "fi; "
+        script = agent_alias_script(kind, prepared.env)
         if isinstance(destination, (ExistingPane, ForkTab)) or isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
             # Set the environment in the selected shell before the agent starts.
             environment = _pane_environment(prepared.env)

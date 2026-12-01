@@ -6,7 +6,6 @@ import math
 import os
 import stat
 import time
-import tomllib
 from collections.abc import Callable, Generator, Iterable, Iterator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -99,17 +98,9 @@ class SessionRetryPolicy:
 
 
 def retry_policy() -> SessionRetryPolicy:
-    """Read tuning at use; a missing or invalid setting never invents a retry budget."""
-    path = conf.repository_root() / "config/session_retries.toml"
-    with path.open("rb") as source:
-        values = cast(dict[str, object], tomllib.load(source))
-    count = values.get("registry_reads")
-    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
-        raise ValueError(f"{path}: registry_reads must be a positive integer")
-    delay = values.get("registry_delay_seconds")
-    if not isinstance(delay, (int, float)) or isinstance(delay, bool) or not 0 <= delay < float("inf"):
-        raise ValueError(f"{path}: registry_delay_seconds must be finite and nonnegative")
-    return SessionRetryPolicy(count, float(delay))
+    """Read the retry policy when a registry operation needs it."""
+    settings = conf.read("session_retries")
+    return SessionRetryPolicy(settings.whole("registry_reads"), settings.number("registry_delay_seconds"))
 
 
 @dataclass(frozen=True)

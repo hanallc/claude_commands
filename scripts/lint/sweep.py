@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import resource
 import select
 import shlex
 import signal
@@ -58,6 +59,7 @@ from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.display_text import display_field
+from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
 from scripts.lib.cargo_target_config import (
     NoCargoManifest,
@@ -118,6 +120,9 @@ MAC_BUILD_PS_TIMEOUT = 10
 MAC_TARGET_ARGUMENT = re.compile(rf"(?:^|\s){TARGET_DIR_FLAG}(?:=|\s+)(\S+)")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 FINGERPRINT_DIR = ".fingerprint"
+BUILD_DIR = "build"
+# Cargo's newer layout keeps a build script unit in build/<package>/<hash>/, with this fingerprint folder inside.
+UNIT_FINGERPRINT_DIR = "fingerprint"
 INCREMENTAL_DIR = "incremental"
 # The hashed directory a unit's own file stays in, and the directory, relative
 # to the build tree, that cargo copies it up into.
@@ -951,6 +956,44 @@ def unit_hash(name: str) -> UnitHash | NoUnitHash:
     if not separator or len(suffix) != HASH_LENGTH or not set(suffix) <= HEX_DIGITS:
         return NoUnitHash()
     return UnitHash(suffix)
+
+
+def is_unit_hash(name: str) -> bool:
+    return len(name) == HASH_LENGTH and set(name) <= HEX_DIGITS
+
+
+@dataclass(frozen=True)
+class HashedUnitEntry:
+    """One entry of a unit in a hashed Cargo directory, and the fingerprint folder that dates the unit's last use."""
+
+    entry: os.DirEntry[str]
+    digest: UnitHash
+    fingerprint: os.DirEntry[str] | None
+
+
+def hashed_unit_entries(tree: str, hashed: str, observations: ScanDirectoryObservations) -> Iterator[HashedUnitEntry]:
+    """Each unit entry in one hashed directory: <name>-<hash>, or build/<package>/<hash> in Cargo's newer layout.
+
+    A unit folder of the newer layout is one entry, so a removal takes its fingerprint, out and run folders together.
+    """
+    for entry in observations.entries(os.path.join(tree, hashed)):
+        digest = unit_hash(entry.name)
+        if isinstance(digest, UnitHash):
+            fingerprint = entry if hashed == FINGERPRINT_DIR and entry.is_dir(follow_symlinks=False) else None
+            yield HashedUnitEntry(entry, digest, fingerprint)
+        elif hashed == BUILD_DIR and entry.is_dir(follow_symlinks=False):
+            for unit in observations.entries(entry.path):
+                if is_unit_hash(unit.name) and unit.is_dir(follow_symlinks=False):
+                    fingerprint = next((child for child in observations.entries(unit.path)
+                                        if child.name == UNIT_FINGERPRINT_DIR and child.is_dir(follow_symlinks=False)),
+                                       None)
+                    yield HashedUnitEntry(unit, UnitHash(unit.name), fingerprint)
+
+
+def fingerprint_first(path: str) -> tuple[bool, str]:
+    """Put a unit's fingerprint first: a stopped removal then leaves no unit that Cargo calls fresh."""
+    parts = Path(path).parts
+    return (FINGERPRINT_DIR not in parts and parts[-1:] != (UNIT_FINGERPRINT_DIR,), path)
 
 
 def copied_name(name: str) -> str:
@@ -1814,10 +1857,8 @@ def group_roots(trees: list[str], scan: Scan, *,
                 break
         hashed_entries: dict[str, os.DirEntry[str]] = {}
         for hashed in HASHED_DIRS:
-            for entry in scan.observations.entries(os.path.join(tree, hashed)):
-                digest = unit_hash(entry.name)
-                if isinstance(digest, NoUnitHash):
-                    continue
+            for unit_entry in hashed_unit_entries(tree, hashed, scan.observations):
+                entry, digest = unit_entry.entry, unit_entry.digest
                 group = shared_units.get((workspace, profile, digest.value))
                 if group is None:
                     group = Group(kind="unit", build_tree=tree)
@@ -1826,8 +1867,12 @@ def group_roots(trees: list[str], scan: Scan, *,
                 units[digest.value] = group
                 attach(entry.path, group, roots)
                 hashed_entries[entry.path] = entry
-                if hashed == FINGERPRINT_DIR and entry.is_dir(follow_symlinks=False):
-                    used, compiled = newest_times(entry, scan.observations)
+                if unit_entry.fingerprint is not None:
+                    if unit_entry.fingerprint is not entry:
+                        # Its own entry, so the removal takes it before the unit's outputs.
+                        attach(unit_entry.fingerprint.path, group, roots)
+                        hashed_entries[unit_entry.fingerprint.path] = unit_entry.fingerprint
+                    used, compiled = newest_times(unit_entry.fingerprint, scan.observations)
                     group.last_used = max(group.last_used, used)
                     group.compiled = max(group.compiled, compiled)
                 if hashed in candidates:
@@ -3210,11 +3255,6 @@ def target_last_use(root: str, groups: list[Group], discovered: Sequence[str] = 
     return max(stamp_used, max((group.last_used for group in groups), default=0.0))
 
 
-def free_bytes(path: str) -> int:
-    stat = os.statvfs(path)
-    return stat.f_bavail * stat.f_frsize
-
-
 def floor_setting_key(keys: Collection[str], base: str, host: str) -> str:
     override_key = f"{base}.{conf.host_key_name(host)}"
     return override_key if override_key in keys else base
@@ -3924,7 +3964,7 @@ def fit_disk_floor_push(free: int, floor: int, choices: FolderChoices, *,
     limit = lint_settings.whole("sweep_push_text_limit")
     for candidate in (choices, UNAVAILABLE_FOLDER_CHOICES):
         rendered = disk_floor_push(free, floor, candidate, machine=machine)
-        if len(rendered.message) < limit:
+        if len(rendered.phone_message) < limit:
             return rendered
     print("lint sweep: phone text exceeds sweep_push_text_limit", file=sys.stderr)
     return NO_PHONE_ALERT
@@ -4330,6 +4370,8 @@ class MacOutputRemoval(Enum):
     REPOSITORY_BUSY = "a run or claim prevents further removal in this repository"
 
 
+# Tests keep scratch checkouts in CARGO_TARGET_TMPDIR. The trim keeps that folder: the guard never removes Git work.
+MAC_TARGET_TMP_DIR = "tmp"
 MAC_LOOSE_CARGO_DIRS = (FINGERPRINT_DIR, "build", "deps", INCREMENTAL_DIR)
 
 
@@ -4479,6 +4521,9 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
             folder_info = os.fstat(descriptor)
             if folder_info.st_dev != checked.info.st_dev or removal_guard.mount_id(descriptor) != checked.mount:
                 raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path.parent / directory))
+            if directory == os.path.join(path.name, MAC_TARGET_TMP_DIR):
+                folders.clear()
+                continue
             if any(name.casefold() in (GIT_DIR, "cargo.toml") for name in (*folders, *files)):
                 raise removal_guard.ChangedEntry("the output contains a source checkout")
             observed_folder = path.parent / directory
@@ -4585,7 +4630,10 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
 
 
 def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf.ConfigRead) -> Scan:
-    """Give each loose file in a Cargo directory its own group."""
+    """Give each loose file directly in a Cargo directory its own group.
+
+    A file deeper down with no unit stays: removing it alone could leave its unit's fingerprint over a missing output.
+    """
     trees = _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings,
                          profile_markers=MAC_LOOSE_CARGO_DIRS)
     scan = Scan(discovered_targets=(root,))
@@ -4595,9 +4643,10 @@ def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf
         directory = path
         while directory != root and directory not in owners:
             if directory in loose_roots:
-                group = Group(kind="orphan", build_tree=loose_roots[directory])
-                attach(path, group, owners)
-                scan.groups.append(group)
+                if os.path.dirname(path) == directory:
+                    group = Group(kind="orphan", build_tree=loose_roots[directory])
+                    attach(path, group, owners)
+                    scan.groups.append(group)
                 break
             directory = os.path.dirname(directory)
     walk(root, None, owners, scan, lint_settings=lint_settings)
@@ -4648,7 +4697,8 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
         reached_floor = stop()
         if reached_floor:
             break
-        paths = tuple(Path(path) for path in sorted(set(group.entries)) if path in group.observed)
+        paths = tuple(Path(path) for path in sorted(set(group.entries), key=fingerprint_first)
+                      if path in group.observed)
         if not paths:
             continue
         result = remove_group(output, outputs[output], group, paths)
@@ -4668,6 +4718,23 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
     return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
 
 
+def raise_mac_open_file_limit() -> None:
+    """Let the trim hold every directory of a large group open: a Mac process starts with 256 open files."""
+    if sys.platform != "darwin":
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        reading = subprocess.run(["sysctl", "-n", "kern.maxfilesperproc"], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+    except subprocess.SubprocessError as error:
+        raise OSError(f"cannot read kern.maxfilesperproc: {removal_guard.single_line(error)}") from error
+    if not reading.isdecimal():
+        raise OSError(f"invalid kern.maxfilesperproc: {reading!r}")
+    ceiling = int(reading) if hard == resource.RLIM_INFINITY else min(hard, int(reading))
+    if soft < ceiling:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (ceiling, hard))
+
+
 def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
     """Trim only the registered mirror that the caller still leases."""
     try:
@@ -4681,6 +4748,7 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
         if not marker.is_file() or marker.is_symlink():
             print(display_field(f"missing or invalid mirror mark (kept {target})"))
             return 1
+        raise_mac_open_file_limit()
         with ExitStack() as mirror_lease:
             try:
                 _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE))

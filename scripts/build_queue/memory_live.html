@@ -11,7 +11,6 @@ html { overflow-anchor: none; }
   --used: var(--accent); --cap: var(--error); --block: var(--warning);
   --res-a: #427caf; --res-b: #6b91b7;
   --building: #007e78; --testing: #b00079;
-  --bump: #9c381d; --bump-bg: rgba(156, 56, 29, .09); --bump-ring: rgba(156, 56, 29, .30);
   --remote-memory: var(--remote-memory-light); --machine-natedev: var(--machine-natedev-light);
   --machine-mac: var(--machine-mac-light); --machine-aws: var(--machine-aws-light);
   --machine-icon-width: 28px; --machine-badge-outset: 7px;
@@ -23,7 +22,6 @@ html { overflow-anchor: none; }
   :root:not([data-theme="light"]) {
     --res-a: #719fd8; --res-b: #567ca8;
     --building: #27c6b8; --testing: #ca458f;
-    --bump: #f08a6b; --bump-bg: rgba(240, 138, 107, .12); --bump-ring: rgba(240, 138, 107, .35);
     --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
     --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
     --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -34,7 +32,6 @@ html { overflow-anchor: none; }
 :root[data-theme="dark"] {
   --res-a: #719fd8; --res-b: #567ca8;
   --building: #27c6b8; --testing: #ca458f;
-  --bump: #f08a6b; --bump-bg: rgba(240, 138, 107, .12); --bump-ring: rgba(240, 138, 107, .35);
   --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
   --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
   --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -54,14 +51,13 @@ __PAGE_FRAME_STYLE__
 .answer .big { font-size: 2.6rem; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
 .answer .big small { font-size: 1.1rem; font-weight: 600; color: var(--ink-2); }
 .answer .sub { color: var(--ink-2); }
-.answer .cap-value { color: var(--cap); font-weight: 600; font-variant-numeric: tabular-nums; cursor: help; }
 .answer .room-why { flex-basis: 100%; font-weight: 600; }
 .answer .last-reading { flex-basis: 100%; color: var(--ink-2); font-weight: 600; }
 .ram-disagree, .ram-missing { margin: 10px 0 0; font-weight: 600; }
 .swap-reserve { margin: 10px 0 0; font-weight: 600; cursor: help; }
 .hatch { background: repeating-linear-gradient(135deg, var(--res-a) 0 3px, var(--res-b) 3px 6px); }
 :root { --amt: 7rem; --gap: 10px; --details: 0px; --bar-details: 0px; }
-.bar-wrap { position: relative; padding: 52px 0 26px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
+.bar-wrap { position: relative; padding: 52px 0 54px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
 .bar { display: flex; gap: 0; height: 44px; }
 .bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis 0.6s ease; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .lbl { flex: none; font-size: 0.85rem; font-weight: 700; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--card) 82%, transparent); color: var(--ink); white-space: nowrap; pointer-events: none; transition: opacity 0.2s ease; }
@@ -174,6 +170,15 @@ button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(-
 .brace.l1 { top: 0; height: 50px; }
 .brace.l2 { top: 26px; height: 24px; }
 .brace.cap { top: auto; bottom: 0; height: 24px; border: 2px solid var(--cap); border-top: none; border-radius: 0 0 6px 6px; color: var(--cap); line-height: 18px; }
+/* The user, 11-30 (List 891): the taken part of the queue cap shows under the bar. Taken past the cap runs over the dashed cap line, and the part over the cap has its own callout. */
+.taken { position: absolute; left: 0; bottom: 28px; height: 22px; display: flex; font-size: 0.8rem; line-height: 20px; cursor: help; }
+.taken > div { position: relative; box-sizing: border-box; height: 100%; text-align: center; white-space: nowrap; color: var(--ink); }
+.taken-in { background: color-mix(in srgb, var(--cap) 30%, transparent); border: 1px solid var(--cap); border-radius: 0 0 0 6px; }
+.taken-over { flex: 1; border: 2px solid var(--cap); border-left: none; border-radius: 0 0 6px 0; font-weight: 700;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--cap) 75%, transparent) 0 5px, color-mix(in srgb, var(--cap) 25%, transparent) 5px 10px); }
+.taken-over .taken-label { padding: 0 6px; border-radius: 4px; background: var(--card); }
+.taken-label.outside { position: absolute; left: calc(100% + 6px); top: 0; }
+.cap-line { position: absolute; top: 52px; bottom: 0; width: 0; margin-left: -1px; border-left: 2px dashed var(--cap); pointer-events: none; }
 .brace.free { border-color: var(--room); color: var(--room); }
 /* A reserve that free RAM does not fill. A reserve that holds 0 still shows as a thin block. */
 .bar > .short-reserve { box-shadow: inset 0 0 0 2px var(--error); min-width: 8px; }
@@ -229,6 +234,12 @@ button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(-
 .tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
+/* The user, 11-30 (List 875): a tooltip with machine run times keeps each line on one line. */
+#tip > .tip:has(dd.machine-run) { max-width: min(40rem, var(--tip-width, 40rem)); }
+.tip:has(dd.machine-run) :is(dt, dd) { max-width: none; white-space: nowrap; overflow-wrap: normal; }
+/* Targets show the Machine column icons, with a gap that leaves room for each badge. */
+.tip dt.target-icons { align-self: center; }
+.tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
 @media (min-width: 20rem) {
   .tip[data-build-tools-tip] dt { min-width: max-content; }
 }
@@ -263,7 +274,8 @@ button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(-
   .tip .program-memory { min-width: 0; }
 }
 .program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
-.seg-remote { background: var(--remote-memory); }
+/* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
+.seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
 /* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
    mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
@@ -370,8 +382,7 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
 .bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
 .walk-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
-.walk-sum { margin-left: auto; color: var(--ink-2); font-size: 0.86rem; }
-.walk-tokens { display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
+.walk-tokens { margin-left: auto; display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
 .walk-tokens dl { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 6px; margin: 0; }
 .walk-tokens dt { text-align: left; }
 .walk-tokens dd { margin: 0; text-align: right; }
@@ -410,7 +421,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-emphasis.lift { outline: 1px solid #4f8ff0; box-shadow: 0 6px 18px #0005; transform: translateY(-2px); }
 .queue-feedback { display: inline-flex; align-items: baseline; gap: 12px; margin: 8px 0 0; padding: 6px 12px;
   border-radius: 7px; background: var(--ink); color: var(--card); font-size: 0.88rem; }
-.queue-feedback.cancelled { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
+.queue-feedback:is(.cancelled, .conflict) { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
   z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
 .queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
@@ -456,13 +467,9 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
-.move-mark { display: inline-flex; align-items: center; gap: 5px; border-radius: 6px;
-  padding: 0 7px 0 5px; font-size: 12px; line-height: 18px; white-space: nowrap;
-  color: var(--bump); background: var(--bump-bg); box-shadow: 0 0 0 1px var(--bump-ring); }
-.move-mark svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor;
-  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.move-mark[data-tip] { cursor: help; }
-.walk-table .move-mark { vertical-align: middle; }
+/* Keep the shared cell in the table grid. Show only its vCPU part. */
+.walk-table .vcpus[colspan="2"] { position: relative; right: var(--tokens-width, 0px);
+  clip-path: inset(0 0 0 var(--tokens-width, 0px)); }
 .kill-run { position: relative; display: inline-flex; vertical-align: middle; align-items: center; justify-content: center;
   width: 26px; height: 26px; margin-left: 4px; padding: 0; border: 0; border-radius: 6px;
   color: var(--ink-3); background: transparent; cursor: pointer; }
@@ -533,8 +540,7 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 /* The last machine badge extends 7 px past its icon. */
 .walk.tight .walk-table td.machine:has(> .machine-icon[data-badge]:last-child,
   > .machine-icon:last-child > .machine-badge) { padding-right: var(--machine-badge-outset); }
-.walk.has-cap.tight .walk-table :is(th, td):not(:last-child, .machine, .moved) { padding-right: 3px; }
-.walk.has-cap.tight .walk-table .moved { padding-right: 0; }
+.walk.has-cap.tight .walk-table :is(th, td):not(:last-child, .machine) { padding-right: 3px; }
 .walk.tight .walk-table .row-action { padding-left: 4px; }
 .queue-error { display: none; min-height: 60vh; align-items: center; justify-content: center; text-align: center; font-size: 1.1rem; }
 body.queue-unavailable .queue-error { display: flex; }
@@ -557,7 +563,6 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .track .b.waitb { background: transparent; border: 2px dashed var(--ink-3); }
 .walk.has-cap .track .b.waitb { border-right: 0; border-radius: 3px 0 0 3px; }
 .track .b.over-cap { border-radius: 3px 0 0 3px; box-shadow: inset -3px 0 0 var(--cap); }
-.walk-sum.over-cap { color: var(--cap); font-weight: 600; }
 .track:hover .b { filter: brightness(1.12); }
 .walk-axis { font-size: 0.75rem; color: var(--ink-2); margin-top: 4px; }
 /* The labels are absolute; the line height keeps them inside the 16px row. */
@@ -566,7 +571,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .card { padding: 14px 12px; }
   .walk-head { flex-wrap: wrap; gap: 4px; }
-  .walk-sum { margin-left: 0; }
+  .walk-tokens { margin-left: 0; }
   .gauge { grid-template-columns: minmax(0, 1fr); row-gap: 6px; font-size: 0.75rem; }
   .gauge .gt { grid-column: 1 / -1; grid-row: 2; }
   .swaprows .row { flex-wrap: wrap; }
@@ -577,7 +582,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .answer .big { font-size: 2.2rem; }
 }
-.brace[hidden], .cap-value[hidden], .bar-wrap[hidden], .scale[hidden], .bar > div[hidden] { display: none; }
+.brace[hidden], .taken[hidden], .taken-over[hidden], .cap-line[hidden], .bar-wrap[hidden], .scale[hidden], .bar > div[hidden] { display: none; }
 .reserved-amount { color: var(--ink-2); }
 .room-value { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pressure-reason { color: var(--ink-2); overflow-wrap: anywhere; }
@@ -749,7 +754,6 @@ small .aws-point { cursor: help; }
     <div class="answer">
       <div class="big num" data-tip="room"><span id="room">–</span> <small id="room-unit"></small></div>
       <div class="sub" id="answer" data-tip="room">Free for the next step</div>
-      <span class="cap-value" id="cap-value" data-tip="cap"></span>
       <div class="room-why" id="room-why" hidden></div>
       <div class="last-reading" id="last-reading" hidden></div>
     </div>
@@ -777,7 +781,12 @@ small .aws-point { cursor: help; }
         <div class="seg-cache" id="s-cache" data-tip="cache"><span class="lbl" id="l-cache"></span></div>
         <div class="seg-unattributed" id="s-unattributed" data-tip="unattributed"><span class="lbl" id="l-unattributed"></span></div>
       </div>
-      <div class="brace cap" id="b-cap" data-tip="cap"><span class="brace-label"><span class="bn">queue cap </span><b id="bv-cap"></b></span></div>
+      <div class="taken" id="taken" data-tip="taken" hidden>
+        <div class="taken-in" id="taken-in"><span class="taken-label"><b id="tv-taken"></b> taken</span></div>
+        <div class="taken-over" id="taken-over" hidden><span class="taken-label"><b id="tv-over"></b> over cap</span></div>
+      </div>
+      <div class="brace cap" id="b-cap" data-tip="cap"><span class="brace-label"><span class="bn">queue cap </span><b id="bv-cap"></b><span class="bn"> GiB</span></span></div>
+      <div class="cap-line" id="cap-line" hidden></div>
     </div>
     <div class="scale num" id="scale"><div class="ticks" id="ticks-top" data-tip="budget"></div></div>
 
@@ -821,7 +830,7 @@ small .aws-point { cursor: help; }
 
   <section class="card">
     <div id="kill-results" role="status" aria-live="polite"></div>
-    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><span class="walk-sum num" id="walk-sum" data-tip="walksum"></span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
+    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
     <div class="walk-scroll"><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
@@ -831,7 +840,6 @@ small .aws-point { cursor: help; }
     <div class="walk-key">
       <span class="key" data-tip="waiting"><span class="sw waiting"></span>Waiting step, memory it needs</span>
       <span class="key" data-tip="progress">Progress: <span class="sw progress building"></span>building, <span class="sw progress testing"></span>testing</span>
-      <span class="key"><span id="bump-key"></span>someone moved the run to the top of the line</span>
     </div>
     <div class="machine-key" id="machine-key" aria-hidden="true"></div>
   </section>
@@ -901,7 +909,8 @@ function roleLabel(role, text) {
 }
 function nameParts(parts) {
   return parts.map(part => part.kind === 'staff' ? staffName(part.text, part.reference)
-    : part.kind === 'machine' ? machineName(part.text) : esc(part.text)).join('');
+    : part.kind === 'machine' ? machineName(part.text)
+    : part.kind === 'machine-icon' ? machineIcon(part.text) : esc(part.text)).join('');
 }
 // A machine name shows in its machine color (the .machine rules).
 function machineName(name) {
@@ -930,6 +939,12 @@ function machineParts(text) {
 }
 function machineField(label, text) {
   return {...field(label, text), valueParts: machineParts(text)};
+}
+// The user, 11-30 (List 875): Targets show the Machine column icons. The text form keeps "a or b".
+function targetsField(text) {
+  const parts = machineParts(text).filter(part => part.text !== ' or ')
+    .map(part => part.kind === 'machine' ? {...part, kind: 'machine-icon'} : {...part, text: part.text.trim()});
+  return {...field('Targets', text, 'target-icons'), valueParts: parts};
 }
 function partsText(parts) { return parts.map(part => part.text).join(''); }
 function groupRows(rows) {
@@ -1694,7 +1709,7 @@ function awsUnitNote(day, unitStart) {
 
 function awsRunTime(seconds) {
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
-  return [hours && `${hours} h`, minutes && `${minutes} min`, `${seconds % 60} s`].filter(Boolean).join(" ");
+  return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(" ");
 }
 
 function awsTable(headers, rows, numeric) {
@@ -1869,7 +1884,7 @@ const TIPS = {
   queuehead: d => [field('Queued', d.waiters.length, 'title'),
     ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
     field('Order', 'submission order')],
-  walksum: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
+  taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
     ...breakdownRows(d.memory.taken),
     ...(d.overCapBytes > 0 ? [field('Queue cap', d.memory.cap.text), field('Over cap', d.memory.overCap.text)] : [])],
     hasCap(d) ? d.memory.taken.text : 'unavailable'),
@@ -2048,8 +2063,7 @@ function macRow(row) {
 function ciRow(row) { return row.ci || !!row.ci_label; }
 // A placed row is the queue row of a run that the queue placed on mac-linux or on a scaler machine.
 // A mac-linux gate consumed the launch permission. An unconfirmed row has no confirmed guest attempt yet.
-function guestRow(row) { return !!row.guest_run || !!row.guest_unconfirmed; }
-function placedRow(row) { return guestRow(row) || !!row.scaler_run; }
+function placedRow(row) { return !!row.guest_run || !!row.guest_unconfirmed || !!row.scaler_run; }
 const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiting"};
 function ownerText(text) {
   const shown = publicText(text || '');
@@ -2062,6 +2076,11 @@ function stageText(row) {
   return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
+// bob, 11-30 (List 913): a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
+function unsampledState(row) {
+  const stage = stageText(row);
+  return stage === "—" ? "" : stage;
+}
 function doneText(row) {
   const progress = row.progress;
   if (!progress || progress.kind !== "RowProgress") return "—";
@@ -2070,7 +2089,8 @@ function doneText(row) {
   return recorded(percent) ? formatPercent(percent, progress.done === progress.total) : "—";
 }
 function ownerFields(row) {
-  const showrunner = ownerText(row.showrunner);
+  const override = row.tooltip_owner_override;
+  const showrunner = override?.showrunner || ownerText(row.showrunner);
   const fields = [staffField('Showrunner', [showrunner], 'showrunner')];
   if (row.runner === 'worker') fields.push(staffField('Worker', [ownerText(row.worker)], 'worker'));
   if (row.caller) fields.push(field('Caller', row.caller));
@@ -2085,6 +2105,11 @@ function olderStepTitle(row) {
 }
 function stepTitle(row, value) {
   const {unit, step} = row.title ?? olderStepTitle(row);
+  const override = row.tooltip_owner_override;
+  if (override) {
+    const shownStep = unit ? step : row.row_step || step;
+    return staffTitle(override.unit, value, override.step_is_unit ? '' : ' · ' + shownStep);
+  }
   return unit ? staffTitle(unit, value, ' · ' + step) : field(step, value, 'title');
 }
 function detailRows(label, value, parts) {
@@ -2147,12 +2172,12 @@ function stepTooltip(key, data) {
   const unavailableLocation = placed ? placedFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');
   const namedTargets = !waiting && (placed || namesGuest)
-    ? [machineField('Named targets', row.runs_on || row.targets?.join(' or ') || '')] : [];
+    ? [targetsField(row.runs_on || row.targets?.join(' or ') || '')] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
     ? detailRows('Because', row.because, row.because_parts) : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
-    : stepTitle(row, unavailable && !placedRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
+    : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
   if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
@@ -2175,6 +2200,7 @@ function stepTooltip(key, data) {
       return {...field(partsText(parts), group.parts[index][1].text), labelParts:parts};
     }))];
   rows.push(...ownerFields(row), ...detailFields, ...stepFields);
+  if (row.outside_daily_limit) rows.push(field('Outside the daily limit', row.outside_daily_limit));
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
@@ -2182,34 +2208,16 @@ function stepTooltip(key, data) {
     if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
-    if (row.kind !== 'cloud' && row.why !== 'target') {
-      const reading = data.waitReadings.get(row);
-      const {head, earlier} = reading;
-      if (head) {
-        const {cap, builds} = data.memory;
-        rows.push(...groupRows([field('Queue cap', cap.text), field('− Builds', builds.text),
-          field('− Build reserved', data.reserves.build.covered.text),
-          ...earlier.map(([label, amount]) => field(label, amount.text)), field(head.label, reading.free.text, 'sum')]));
-      }
-      const need = [field('Needs', reading.need.text)];
-      // Only the next step shows the memory it can use.
-      if (row.first_in_line) {
-        if (!head) {
-          need.push(field('Free', data.memory.room.text));
-          if (reading.difference > 0) need.push(field('− Held elsewhere', reading.adjustment.text));
-          if (reading.difference < 0) need.push(field('+ Released', reading.adjustment.text));
-        }
-        if (reading.shortage.bytes > 0) need.push(field('Short by', reading.shortage.text));
-      }
-      rows.push(...groupRows(need));
-    }
+    // The user, 11-30 (List 880): a waiting row keeps only Needs, a reminder to look for the memory detail.
+    if (row.kind !== 'cloud' && row.why !== 'target')
+      rows.push(...groupRows([field('Needs', data.waitReadings.get(row).need.text)]));
   } else {
     rows.push(...(placed ? placedFields : runningLocation), ...namedTargets, ...runningReasons);
     if (row.kind === 'cloud') {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
       if (row.failed_modules) rows.push(field('Failed modules', row.failed_modules));
-    } else if (macRow(row) || guestRow(row) && recorded(row.used)) {
+    } else if (macRow(row) || placedRow(row) && recorded(row.used)) {
       rows.push(...groupRows([field('Uses', data.stepReadings.get(row).used.text),
         ...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
         field('In queue cap', 'no')]));
@@ -2219,6 +2227,10 @@ function stepTooltip(key, data) {
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
+    // List 661: the exact CPU seconds of a running item. The feed leaves cpu out when no exact number exists.
+    if (row.cpu) rows.push(...groupRows([field('CPU used', `${Math.round(row.cpu.seconds).toLocaleString('en-US')} s`)]));
+    // The user, 11-30 (List 875): show the run time on each machine and the total.
+    if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));
   }
   rows.push(...callFields);
@@ -2229,6 +2241,21 @@ function stepRow(key, data) {
   const identity = key.slice(kind.length + 1);
   return (kind === 'row' ? data.walk : kind === 'wait' ? data.waiters : [])?.find(row => row.key === identity);
 }
+// Each machine's run time, the time spent waiting for machines, and the total: the parts add to the Dur column.
+function machineRunRows(row, data) {
+  const runs = row.machine_runs, last = runs.length - 1;
+  const seconds = runs.map((machine, index) => index === last ? data.read_at - machine.started_at
+    : machine.ended_at ? machine.ended_at - machine.started_at : null);
+  const known = seconds.every(value => value !== null);
+  const waiting = known ? data.read_at - row.started_at - seconds.reduce((sum, value) => sum + value, 0) : 0;
+  return [
+    ...runs.map((machine, index) => field(`Machine ${index + 1}`, index === last ? `${durationMinutes(seconds[index] / 60)}, running`
+      : `${seconds[index] === null ? 'time unknown' : durationMinutes(seconds[index] / 60)}, `
+        + `${machine.aws_ended ? 'ended by AWS' : 'failed'}${machine.ended_text ? ` at ${machine.ended_text}` : ''}`, 'machine-run')),
+    ...(waiting >= 60 ? [field('Waiting for machines', durationMinutes(waiting / 60))] : []),
+    field('Total', ago(row.started_at, data.read_at), known ? 'sum' : undefined),
+    field('', 'The run continued with the tests that had not passed', 'long')];
+}
 function tipDuration(key, row, data) {
   const since = key.startsWith('wait:') ? row.since : row.started_at;
   return recorded(since) ? ago(since, data.read_at) : '';
@@ -2238,16 +2265,6 @@ function tooltipRows(key, rawData) {
   const [kind, index] = key.split(':');
   if (kind === 'aws-cost') return awsCostTip(index);
   if (kind === 'row' || kind === 'wait') return stepTooltip(key, data);
-  if (kind === 'moved') {
-    const row = stepRow(key.slice("moved:".length), data);
-    const move = row?.last_move;
-    if (move?.kind !== "bump") return [];
-    const place = row.place ?? move.to_place;
-    const actor = {kind:"staff", text:move.who, reference:move.who_id};
-    return [field("Bump", `place ${place}`, "title"), {...field("Moved by", move.who), valueParts:[actor]},
-      field("From", move.from_place > 0 ? `place ${move.from_place}` : "place not recorded"),
-      field("To", "the top"), field("At", move.at)];
-  }
   if (kind === 'held') {
     const row = data.held_places?.find(place => place.key === index);
     if (!row) return [];
@@ -2275,11 +2292,6 @@ function tooltipRows(key, rawData) {
 function tooltipHtml(key, data) {
   const rows = tooltipRows(key, data);
   return rows.length ? tipRowsHtml(rows, key === 'tools' && data.ram?.ci_services?.length > 0) : '';
-}
-function bumpMark(who, tip = "", whoId = who) {
-  return `<span class="move-mark"${tip ? ` data-tip="${esc(tip)}" tabindex="0"` : ""}>` +
-    '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14M18 13l-6-6-6 6M12 7v14"/></svg>' +
-    `<span>${tip ? staffName(who, whoId) : esc(who)}</span></span>`;
 }
 function tipRowsHtml(rows, withCIServices = false) {
   return `<dl class="tip"${withCIServices ? ' data-build-tools-tip=""' : ''}>${tipCellsHtml(rows)}</dl>`;
@@ -2390,7 +2402,9 @@ function rowMemory(tip, note = "") {
     `<div class="amounts">${esc(note)}</div></div>`;
 }
 function cloudStatus(row, tip) {
-  const status = row.chart_status ?? row.status;
+  // nate, List 930: a run outside the daily limit says so on its row; the tooltip gives his words.
+  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '']
+    .filter(Boolean).join(' · ');
   return `<div class="row-memory cloud-status" data-tip="${tip}"><div class="track" data-tip="${tip}"></div><div class="amounts">${esc(status)}` +
     (row.stale ? `${status ? " · " : ""}<span class="cap">no update for ${esc(row.late_age)}</span>` : "") + `</div></div>`;
 }
@@ -2400,12 +2414,15 @@ function reserveDescription(description, reserve) {
 function ago(then, now) {
   return durationMinutes((now - then) / 60);
 }
+// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
 function durationMinutes(minutes) {
-  const m = Math.max(0, Math.round(minutes));
-  if (m < 1) return "<1 min";
-  if (m < 60) return `${m} min`;
+  const seconds = Math.max(0, Math.round(minutes * 60));
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.round(seconds / 60);
+  if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);
-  return h < 24 ? `${h} h ${m % 60} min` : `${Math.floor(h / 24)} d ${h % 24} h`;
+  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
+  return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
 function placeTipAt(tip, x, y, fit, anchor) {
@@ -2497,7 +2514,7 @@ const programMemoryMarkup = new WeakMap();
 const programChartWidth = () => globalThis.matchMedia?.('(min-width: 900px)')?.matches === true ? 552 : 344;
 // The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
 const programPlotRight = width => width - 106;
-function programSeconds(ms) { return `${Math.round(ms / 1000)} s`; }
+function programSeconds(ms) { return durationMinutes(ms / 60000); }
 function programSwatch(series) { return `<span class="program-swatch ${series}" aria-hidden="true"></span>`; }
 function programValues(live, past, amounts, hanaDuration = null) {
   const last = live.segments.at(-1)?.at(-1);
@@ -2572,7 +2589,7 @@ function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memo
   return `<dd class="program-memory group"><section class="program-phase">
     <div class="program-heading"><h2>${name}</h2></div>
     ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak, width)}
-    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0 s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
+    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
   </section></dd>` + tipCellsHtml(rows);
 }
 function programMemoryHtml(memory, amounts) {
@@ -2620,20 +2637,13 @@ const tips = hoverTips(tip, key => {
   const host = document.querySelector("dialog[open]") ?? document.body;
   if (tip.parentElement !== host) host.append(tip);
   return currentBuildsTooltip(key);
-}, undefined, trigger => trigger?.classList.contains("move-mark") ? trigger : undefined);
+});
 const showTip = tips.show, hideTip = tips.hide;
 document.getElementById("pill").addEventListener("click", hideTip);
 function placeTip(x, y) { placeTipAt(tip, x, y); }
 const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
 const $ = (id) => document.getElementById(id);
-$("bump-key").innerHTML = bumpMark("bump");
-document.addEventListener("focusin", ({target}) => {
-  if (target.classList.contains("move-mark") && target.dataset.tip) showTip(target.dataset.tip, 0, 0, target);
-});
-document.addEventListener("focusout", ({target}) => {
-  if (target.dataset.tip?.startsWith("moved:") && tips.key() === target.dataset.tip) hideTip();
-});
 $("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
   .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("");
 // The widest supported gate wait has one icon for each machine family.
@@ -2693,9 +2703,6 @@ function restoreReportView(view) {
     if ((tipKey.startsWith('row:') || tipKey.startsWith('wait:')) && !stepRow(tipKey, latest)) {
       hideTip();
       tip.replaceChildren();
-    } else if (tipKey.startsWith("moved:")) {
-      const mark = $("walk").querySelector(`.move-mark[data-tip="${CSS.escape(tipKey)}"]`);
-      if (mark) tips.refresh(currentBuildsTooltip(tipKey), mark); else hideTip();
     } else tips.refresh(currentBuildsTooltip(tipKey));
   }
 }
@@ -2746,7 +2753,6 @@ function render(d) {
   const kernelNote = compressedSwapNote(memory.kernel);
   $("kernel-note").textContent = kernelNote;
   $("kernel-note").hidden = !kernelNote;
-  $("cap-value").textContent = !hasCap(d) ? "Queue cap unavailable" : `Queue cap ${shown.memory.cap.text}`;
   const freeShown = groupBytes(r, "free");
   const capBytes = hasCap(d) ? d.cap * GIB : 0;
   const roomAt = builds + build.raw.covered;
@@ -3248,7 +3254,7 @@ function outsideQueueKey(row) { return `outside:${row.pid}:${row.start_time}`; }
 function validOutsideQueuePid(pid) { return Number.isInteger(pid) && pid > 1 && pid <= 2147483647; }
 function outsideQueueAge(row) {
   if (!Number.isFinite(row.age_seconds) || row.age_seconds < 0) return "—";
-  return row.age_seconds < 60 ? `${Math.floor(row.age_seconds)} s` : durationMinutes(row.age_seconds / 60);
+  return durationMinutes(Math.floor(row.age_seconds) / 60);
 }
 function outsideQueueCpu(row) { return row.current_cpu == null ? "—" : `${row.current_cpu.toFixed(0)}%`; }
 function outsideQueueTotal(row) { return `${row.cpu_seconds.toFixed(0)} s`; }
@@ -3483,7 +3489,7 @@ function renderReport(report) {
   const days = report.days;
   $("cost-window").textContent = `Last ${report.recent_days} days: ${reportDate(report.start, report.zone)} – ${reportDate(report.end, report.zone)} · ${report.zone}`;
   $("top-costs").innerHTML = report.top.length ? report.top.map(row =>
-    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${esc(row.action)}</span></p>`).join("") : "No data yet for this window.";
+    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${breakableName(row.action)}</span></p>`).join("") : "No data yet for this window.";
   restoreReportView(view);
 }
 
@@ -3575,19 +3581,21 @@ const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
 let queueAccess = null;
 let queueDrag = null;
-let queueSending = false;
-let queueReply = null;
+// Moves show at once and stay until a reading written after the service answered them (List 944).
+let queueMoves = [];
+let queueSends = Promise.resolve();
 let queueHighlight = "";
 let queueHighlightTimer;
 let queueMessageTimer;
 let queueAction = null;
 
-function queueMessage(text, action = null) {
+function queueMessage(text, action = null, conflict = false) {
   clearTimeout(queueMessageTimer);
   const feedback = $("queue-feedback");
   const cancelled = text === queueOutsideMessage;
   feedback.hidden = !text;
   feedback.classList.toggle("cancelled", cancelled);
+  feedback.classList.toggle("conflict", conflict);
   $("queue-status").textContent = text;
   const button = $("queue-action");
   button.hidden = !action;
@@ -3596,14 +3604,17 @@ function queueMessage(text, action = null) {
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
 }
 
+// The reading with each move the person made that the reading does not hold yet.
 function queueReading(d) {
-  if (!queueReply || !d.move_revision) return d;
-  if (!queueReply.previousRevisions.includes(d.move_revision)) {
-    queueReply = null;
-    return d;
+  if (!d.move_line || !queueMoves.length) return d;
+  let line = d.move_line;
+  for (const move of queueMoves) {
+    const ids = queueLineIds(line);
+    if (ids.includes(move.rowId) && (move.drop.kind === "QueueHeadDrop" || ids.includes(move.drop.neighbor))) {
+      line = lineWithMove(line, move.rowId, move.drop);
+    }
   }
-  if (queueReply.conflict) return {...d, queueReady:false};
-  return queueWithOrder(d, queueReply.line);
+  return queueWithOrder(d, line);
 }
 
 function showQueue(d) {
@@ -3612,7 +3623,12 @@ function showQueue(d) {
     void fetch(queueMovePath, {cache:"no-store"}).then(response => response.ok ? response.json() : {})
       .then(access => { queueAccess = access; if (latest) showQueue(latest); }).catch(() => {});
   }
-  if (!queueDrag && !queueSending) showWalk(queueReading(d));
+  if (d.move_line) {
+    // A reading written after the service answered a move holds it; a row that left ends its move.
+    const ids = queueLineIds(d.move_line);
+    queueMoves = queueMoves.filter(move => ids.includes(move.rowId) && !(move.answeredAt && d.read_at > move.answeredAt));
+  }
+  if (!queueDrag) showWalk(queueReading(d));
 }
 
 function showWalk(d) {
@@ -3629,7 +3645,7 @@ function showWalk(d) {
 }
 
 function beginQueueDrag(id, pointer) {
-  if (!latest || queueSending || !queueAccess?.token) return false;
+  if (!latest || !queueAccess?.token) return false;
   const reading = queueReading(latest);
   if (!reading.move_line || reading.queueReady === false) return false;
   const row = queueItems(reading).find(item => item.move.row_id === id);
@@ -3647,7 +3663,7 @@ function queueItems(reading) {
 
 // The move line after one row moves. The full order holds the waiting members, hidden ones included,
 // and the kept places, as the service orders them (List 835).
-function lineWithMove(line, rowId, drop) {
+function queueLineOrder(line) {
   const kept = line.kept ?? [], keptRuns = line.kept_runs ?? [];
   const order = [];
   let placed = 0;
@@ -3659,6 +3675,15 @@ function lineWithMove(line, rowId, drop) {
     order.push({member});
   }
   placeKept(keptRuns.length);
+  return order;
+}
+
+function queueLineIds(line) {
+  return queueLineOrder(line).map(item => item.member?.row_id);
+}
+
+function lineWithMove(line, rowId, drop) {
+  const order = queueLineOrder(line);
   const [moving] = order.splice(order.findIndex(item => item.member?.row_id === rowId), 1);
   order.splice(drop.kind === "QueueHeadDrop" ? 0
     : order.findIndex(item => item.member?.row_id === drop.neighbor) + Number(drop.side === "after"), 0, moving);
@@ -3685,7 +3710,7 @@ function previewQueueMove(neighbor) {
   drag.destination = to === 0 ? {kind:"QueueHeadDrop"}
     : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
   const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
-  const place = queuePlace(preview, drag.row.move.row_id, preview.move_revision);
+  const place = queuePlace(preview, drag.row.move.row_id);
   queueMessage(drag.pointer === null ? `Place ${place}` : "");
   showWalk(preview);
 }
@@ -3699,10 +3724,9 @@ function finishQueueDrag(commit, message = "") {
   if (drag.pointer !== null && walk.hasPointerCapture(drag.pointer)) walk.releasePointerCapture(drag.pointer);
   const moved = drag.pointer === null
     ? drag.items.indexOf(drag.row) !== queueItems(drag.reading).indexOf(drag.row)
-    : queuePlace(displayedQueue, drag.row.move.row_id, drag.reading.move_revision)
-      !== queuePlace(drag.reading, drag.row.move.row_id, drag.reading.move_revision);
+    : queuePlace(displayedQueue, drag.row.move.row_id) !== queuePlace(drag.reading, drag.row.move.row_id);
   if (commit && drag.destination && moved) {
-    void sendQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination});
+    addQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination}, drag.destination);
   } else {
     queueMessage(message);
     if (latest) showQueue(latest);
@@ -3713,60 +3737,73 @@ function queueRequestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function queuePlace(reading, id, revision) {
-  if (reading.queueReady === false || reading.move_revision !== revision) return 0;
+function queuePlace(reading, id) {
+  if (reading.queueReady === false) return 0;
   const row = queueItems(reading).find(item => item.move.row_id === id);
   return (row?.kind === "held" ? row.position : row?.place) ?? 0;
 }
 
-async function sendQueueMove(row, reading, request, id = queueRequestId()) {
-  const revision = reading.move_revision;
-  if (queueSending) return;
-  queueSending = true;
+function queueRowLabel(row) {
+  const {unit, step} = row.kind === "held" ? {unit:row.unit, step:"kept place"} : row.title ?? olderStepTitle(row);
+  return [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
+}
+
+// The drop that puts a row back after the row above it in the line before the move.
+function queueRestoreDrop(line, rowId) {
+  const ids = queueLineIds(line);
+  const above = ids.slice(0, ids.indexOf(rowId)).reverse().find(Boolean);
+  return above ? {kind:"QueueDrop", neighbor:above, side:"after"} : {kind:"QueueHeadDrop"};
+}
+
+// Show the move at once; the service confirms it behind the page, in the order the person made the moves.
+function addQueueMove(row, reading, request, drop, id = queueRequestId()) {
+  const rowId = row.move.row_id;
+  const move = {id, rowId, drop, answeredAt:0};
+  queueMoves.push(move);
+  const shown = queueReading(latest);
+  const from = queuePlace(reading, rowId), to = queuePlace(shown, rowId);
+  const label = queueRowLabel(row);
   const undo = request.kind === "QueueUndoRequest";
-  const previousRevisions = queueReply?.line.revision === revision
-    ? [...queueReply.previousRevisions, revision] : [revision];
-  queueMessage(undo ? "Restoring the queue place…" : "Saving the queue place…");
+  queueHighlight = rowId;
+  clearTimeout(queueHighlightTimer);
+  queueHighlightTimer = setTimeout(() => {
+    queueHighlight = "";
+    if (latest) showQueue(latest);
+  }, queueAccess.highlight_seconds * 1000);
+  queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
+    undo ? null : {label:"Undo", run:() => {
+      const current = queueReading(latest);
+      if (current.queueReady === false || !queueItems(current).some(item =>
+        item.move.row_id === rowId && item.move.movable !== false)) {
+        queueMessage("Undo not available");
+        return;
+      }
+      addQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id}, queueRestoreDrop(reading.move_line, rowId));
+    }});
+  if (!queueDrag) showWalk(shown);
+  queueSends = queueSends.then(() => sendQueueMove(move, row, reading.move_revision, request, drop));
+}
+
+async function sendQueueMove(move, row, revision, request, drop) {
+  const retry = reason => {
+    queueMoves = queueMoves.filter(item => item !== move);
+    queueMessage(reason, {label:"Retry", run:() => addQueueMove(row, queueReading(latest), request, drop, move.id)});
+  };
   try {
     const response = await fetch(queueMovePath, {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:id, row_id:row.move.row_id, revision, token:queueAccess.token})});
+      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})});
     const result = await response.json();
-    if (response.status === 409) {
-      if (result.line.revision !== revision) queueReply = {line:result.line, previousRevisions, conflict:true};
-      queueMessage(result.reason);
-    } else if (response.ok) {
-      queueReply = {line:result.line, previousRevisions};
-      queueHighlight = row.move.row_id;
-      clearTimeout(queueHighlightTimer);
-      queueHighlightTimer = setTimeout(() => {
-        queueHighlight = "";
-        if (latest) showQueue(latest);
-      }, queueAccess.highlight_seconds * 1000);
-      const {unit, step} = row.kind === "held" ? {unit:row.unit, step:"kept place"} : row.title ?? olderStepTitle(row);
-      const label = [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
-      const updated = queueReading(latest);
-      const from = queuePlace(reading, row.move.row_id, revision);
-      const to = queuePlace(updated, row.move.row_id, result.line.revision);
-      queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
-        undo ? null : {label:"Undo", run:() => {
-          const current = queueReading(latest);
-          if (current.queueReady === false || !current.move_revision || !queueItems(current).some(item =>
-            item.move.row_id === row.move.row_id && item.move.movable !== false)) {
-            queueMessage("Undo not available");
-            return;
-          }
-          void sendQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id});
-        }});
+    if (response.ok) {
+      move.answeredAt = result.answered_at;
     } else if (response.status === 503) {
-      queueMessage(result.reason, {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
+      retry(result.reason);
     } else {
-      queueMessage(result.reason || "The queue move was refused.");
+      queueMoves = queueMoves.filter(item => item !== move);
+      queueMessage(result.reason || "The queue move was refused.", null, true);
     }
   } catch {
-    queueMessage("The queue could not confirm the move.",
-      {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
+    retry("The queue could not confirm the move.");
   } finally {
-    queueSending = false;
     if (latest) showQueue(latest);
     void pageRefresh.refresh(true);
   }
@@ -4079,7 +4116,7 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="pid">Pid</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="2"'}>vCPU</th>` +
-    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="moved">Moved</th><th scope="col" class="row-action"></th>';
+    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
   const targetCell = (machine, named, state) => {
@@ -4089,9 +4126,8 @@ function renderWalk(d) {
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
-  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", move = null, actionName = "", killRef = "") => {
+  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", actionName = "", killRef = "") => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
-    const moved = move?.kind === "bump" ? bumpMark(move.who, `moved:${tip}`, move.who_id) : "—";
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
@@ -4099,7 +4135,7 @@ function renderWalk(d) {
       `<td class="duration">${esc(duration || "—")}</td><td class="verify">${esc(labels.verify)}</td><th scope="row" class="step"><span class="cell-text">${stepText(labels.step, waiting)}</span></th><td class="pid"${kill}>${kept ? "" : typeof pid === "number" ? pid : "—"}</td>` +
       target + `<td class="vcpus"${waiting ? ' colspan="2"' : ""}>${typeof vcpus === "number" ? vcpus : waiting ? "" : "—"}</td>` +
       (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
-      `<td class="moved">${moved}</td><td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
+      `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
   };
   const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
@@ -4108,12 +4144,12 @@ function renderWalk(d) {
     const labels = queueRowLabels(r);
     const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.last_move, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, r.scaler_run ? `on ${r.machine}` : "")) + `</div>`;
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
-  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "moved", "row-action"];
+  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "row-action"];
   tableRows.push(`<tr class="room" data-tip="room">${columnClasses.map(column => `<td class="${column}"></td>`).join("")}</tr>`);
   rows.push(`<div class="wrow room">${rowLabel({name: "Free"})}` + rowMemory("room") + `</div>`);
   const notices = $("bump-notices");
@@ -4155,7 +4191,7 @@ function renderWalk(d) {
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : []);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.last_move, w.name);
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.name);
     const reason = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
@@ -4178,10 +4214,24 @@ function renderWalk(d) {
   $("ticks").innerHTML = lowerTicks.join("");
   $("ticks-top").innerHTML = ticks.join("");
   const shown = shownReading(d);
-  $("walk-sum").textContent = !hasCap(d) ? `${shown.memory.taken.text} taken · cap unavailable`
-    : `${shown.memory.taken.text.split(" ")[0]} of ${shown.memory.cap.text} taken${shown.overCapBytes > 0 ? ` · ${shown.memory.overCap.text} over cap` : ""}`;
-  $("walk-sum").classList.toggle("over-cap", shown.overCapBytes > 0);
+  renderTaken(shown);
   $("walk-tokens").innerHTML = tokenPoolRows(d.tokens).map(row => `<dt>${esc(row.label)}</dt><dd>${esc(row.value)}</dd>`).join('');
+}
+// The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.
+function renderTaken(shown) {
+  const total = recorded(shown.ram.total_bytes) ? shown.ram.total_bytes : 0;
+  const {taken, overCap} = shown.memory;
+  const capBytes = hasCap(shown) ? shown.cap * GIB : 0;
+  const over = shown.overCapBytes > 0;
+  $("taken").hidden = !total || !(taken.bytes > 0);
+  $("taken").style.width = `${pctOf(taken.bytes, total)}%`;
+  $("taken").classList.toggle("over-cap", over);
+  $("taken-in").style.width = `${over ? capBytes / taken.bytes * 100 : 100}%`;
+  $("tv-taken").textContent = taken.text.split(" ")[0];
+  $("taken-over").hidden = !over;
+  $("tv-over").textContent = over ? overCap.text.split(" ")[0] : "";
+  $("cap-line").hidden = !total || !capBytes;
+  $("cap-line").style.left = `${pctOf(capBytes, total)}%`;
 }
 
 function queueWithOrder(reading, line) {
@@ -4466,6 +4516,8 @@ function fitWalkDetails() {
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
+    const tokensWidth = table.querySelector("thead .tokens").getBoundingClientRect().width;
+    table.style.setProperty("--tokens-width", `${tokensWidth}px`);
     queueRow.style.height = queueSpacer.style.height = "";
     const height = Math.ceil(Math.max(queueRow.getBoundingClientRect().height, queueSpacer.getBoundingClientRect().height));
     queueRow.style.height = queueSpacer.style.height = `${height}px`;
@@ -4506,12 +4558,11 @@ function placeMemoryBars(d) {
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
   for (const row of document.querySelectorAll(".wrow[data-run]")) {
     const run = d.walk.find(run => run.key === row.dataset.run);
-    if (run.scaler_run) continue;
     const amount = shown.stepReadings.get(run);
     let bars = "";
     const amounts = [];
-    if (macRow(run) || guestRow(run)) {
-      if ((run.kind === "mac-build" || guestRow(run)) && recorded(run.used)) {
+    if (macRow(run) || placedRow(run)) {
+      if ((run.kind === "mac-build" || placedRow(run)) && recorded(run.used)) {
         const useWidth = Math.min(row.querySelector(".track").clientWidth, run.used * unit);
         bars = box(0, useWidth, "seg-remote");
         amounts.push({kind: "used-amount", left: 0, text: amount.used.text});
@@ -4539,8 +4590,7 @@ function placeMemoryBars(d) {
     if (run.kind !== "cloud") {
       placeAmounts(row, amounts);
       if (run.kind === "mac-unavailable") row.querySelector(".amounts").textContent = run.status;
-      else if (!recorded(run.used)) row.querySelector(".amounts").textContent =
-        macRow(run) || guestRow(run) ? "Used unavailable" : `Use unavailable: ${run.used.reason}`;
+      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = unsampledState(run);
     }
   }
   const roomTrack = document.querySelector(".wrow.room .track");
@@ -4664,12 +4714,22 @@ function fitLabels() {
     if (lbl.offsetWidth + 6 > seg.clientWidth) lbl.classList.add("tight");
     lbl.classList.toggle("hide", lbl.offsetWidth + 2 > seg.clientWidth);
   }
+  // A taken label that does not fit its part shows to the right of it.
+  for (const part of document.querySelectorAll("#taken > div")) {
+    const label = part.querySelector(".taken-label");
+    label.classList.remove("outside");
+    if (label.offsetWidth + 8 > part.clientWidth) label.classList.add("outside");
+  }
   placeOutsideKillDialog();
 }
 window.addEventListener("resize", fitLabels);
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+// bob, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
+function breakableName(text) {
+  return String(text).split(/(?<=::|_)(?=.)/).map(esc).join("<wbr>");
 }
 
 const consoleHidden = () => window.frameElement?.hidden === true;

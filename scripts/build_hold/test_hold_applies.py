@@ -136,7 +136,7 @@ class HoldAppliesTest(TemporaryHoldTest):
             with self.subTest(caller_pid=pid), mock.patch.object(build_hold, "PROC_ROOT", proc), \
                  mock.patch.object(os, "getpid", return_value=pid):
                 self.assertEqual(hold_applies.hold_applies(), refusal)
-                holds = build_hold.natedev_holds(self.holders)
+                holds = build_hold.home_holds(self.holders)
                 self.assertTrue(holds.in_force)
                 self.assertEqual(build_targets.caller_waits_on_hold(holds, self.holders), bool(refusal))
 
@@ -189,7 +189,7 @@ class HoldAppliesTest(TemporaryHoldTest):
         self.hold()
         with mock.patch.object(build_targets, "caller_waits_on_hold", return_value=False) as waits:
             self.assertEqual(hold_applies.hold_applies(), "")
-            waits.assert_called_once_with(build_hold.natedev_holds(self.holders), self.holders)
+            waits.assert_called_once_with(build_hold.home_holds(self.holders), self.holders)
 
     def test_main_returns_diagnostic(self) -> None:
         self.unreadable()

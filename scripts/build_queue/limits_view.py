@@ -97,7 +97,7 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     records.ReadingUnavailable: WaitWords("1 run waits because the queue cannot check whether it can start.",
         "{count} runs wait because the queue cannot check whether they can start."),
     records.MachineChoiceWait: WaitWords("1 run waits for a machine choice.", "{count} runs wait for a machine choice."),
-    records.NatedevHeld: WaitWords("1 run waits for the hold on natedev to end.",
+    records.HomeHeld: WaitWords("1 run waits for the hold on natedev to end.",
         "{count} runs wait for the hold on natedev to end."),
     records.MemoryPressure: WaitWords("1 run waits while other work on the machine needs memory.",
         "{count} runs wait while other work on the machine needs memory."),

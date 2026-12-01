@@ -30,7 +30,7 @@ from scripts.lib import land_main, main_publish
 from scripts.message import sessions
 
 from scripts.production.merge_checkpoint import promote, request_from
-from scripts.production import behavior_check, merge_checkpoint, production_doc, promotion, showrunners, staff
+from scripts.production import behavior_check, gate, merge_checkpoint, production_doc, promotion, showrunners, staff
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.agents import remote
 from scripts.production import change_review
@@ -122,6 +122,38 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                     approval=promotion.CollectedCi(self.doc), label="fixture", local_only=True)
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), main)
+
+    def advance_production(self) -> str:
+        self.write(self.checkout, "README.md", "advanced\n")
+        _ = self.git("commit", "-am", "advance production", cwd=self.checkout)
+        _ = self.git("push", "origin", "production", cwd=self.checkout)
+        tip = self.git("rev-parse", "HEAD", cwd=self.checkout)
+        _ = save_promotion_verdict(Path(self.env["SHOWRUNNER_STATE_DIR"]), self.doc, tip)
+        return tip
+
+    def publish_checkpoint(self, tip: str) -> None:
+        def install(approved: promotion.ApprovedPromotion) -> None:
+            self.assertIsInstance(merge_checkpoint.promote_local_checkout(self.promote, "production", approved),
+                                  merge_checkpoint.PromotionAdvanced)
+
+        _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
+
+    def test_checkpoint_promotion_advances_main_after_the_promotion_checks(self) -> None:
+        tip = self.advance_production()
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.publish_checkpoint(tip)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+
+    def test_an_export_failure_names_its_own_next_step(self) -> None:
+        tip = self.advance_production()
+        error = subprocess.CalledProcessError(128, ["git", "archive"])
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()), mock.patch.object(
+                gate, "export_tree", side_effect=error), self.assertRaises(checkpoint_gate.Stop) as stop:
+            self.publish_checkpoint(tip)
+        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        self.assertIn(f"could not export {tip}", stop.exception.detail)
+        self.assertEqual(stop.exception.message,
+                         "check that the tip exists in the source repository, then rerun this checkpoint")
 
     def test_hook_failure_warns_without_stopping_either_promotion_path(self) -> None:
         self.write(self.promote, land_main.HOOK_PATH, "#!/bin/sh\nexit 9\n")
@@ -851,7 +883,7 @@ with lock.open("a") as held:
             source = self.root / "integration"
             _ = self.git("worktree", "add", str(source), "production", cwd=primary)
             doc = primary / "cargo-liner-production.md"
-            self.write(primary, doc.name, f"- **Merge checkout:** `{source}`\n- **Log:** `production.log`\n")
+            self.write(primary, doc.name, f"- **Merge checkout:** `{source}`\n")
             name = "cargo-liner"
             policy = "cargo-liner"
             with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
