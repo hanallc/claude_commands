@@ -1,13 +1,13 @@
 """Hold each Accounts fault; a fault that stays becomes one List bug for brain.
 
 Each notes pass gives every fault a fixed key. A fault must stay for `fault_bug.after_minutes`.
-Then the watch files one List bug with the tag `fault:<key id>`. A repeat rewrites the one evidence line.
+Then the watch files one List bug with a plain title. The state file keeps the bug number; the List shows no fault key.
+A repeat read rewrites the one evidence line with no log entry and no unread mark.
 A closed bug and the same fault again make a new bug, related to the closed one.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Iterable
@@ -37,10 +37,6 @@ class _EntryDocument(TypedDict):
 class Fault:
     key: str
     note: str
-
-    @property
-    def tag(self) -> str:
-        return "fault:" + hashlib.sha256(self.key.encode()).hexdigest()[:10]
 
 
 @dataclass(frozen=True)
@@ -85,12 +81,12 @@ class ClosedBug:
 
 @dataclass(frozen=True)
 class NoBug:
-    """No List item carries the fault tag."""
+    """The fault has no List bug yet, or its bug cannot be read."""
 
 
 class FaultList(Protocol):
-    def find(self, tag: str) -> OpenBug | ClosedBug | NoBug: ...
-    def add(self, title: str, evidence: str, tag: str, related: ClosedBug | NoBug) -> int: ...
+    def find(self, number: int) -> OpenBug | ClosedBug | NoBug: ...
+    def add(self, title: str, evidence: str, related: ClosedBug | NoBug) -> int: ...
     def update(self, bug: OpenBug, evidence: str) -> None: ...
 
 
@@ -179,7 +175,11 @@ def evidence(entry: Entry, zone: tzinfo) -> str:
 
 
 def title(fault: Fault) -> str:
-    return f"Bug: Accounts fault: {fault.note}"
+    """Plain words for nate: what is wrong and where, without the cause and step clauses."""
+    head = fault.note.split(";", 1)[0].strip()
+    subject, separator, wrong = head.partition(": ")
+    words = f"{subject} {wrong}" if separator and ";" in fault.note else head
+    return f"Accounts page: {words.rstrip(':')} on {machine(fault.key)}"
 
 
 def watch(found: Iterable[Fault], now: datetime, zone: tzinfo, bugs: FaultList, *,
@@ -203,21 +203,20 @@ def watch(found: Iterable[Fault], now: datetime, zone: tzinfo, bugs: FaultList, 
             if now - entry.first < hold:
                 entries[key] = entry
                 continue
-            bug = bugs.find(fault.tag)
+            bug = bugs.find(entry.bug) if entry.bug else NoBug()
             if isinstance(bug, OpenBug):
-                # An open bug from an earlier state file also takes this count.
                 entry = Entry(entry.first, now, entry.count, fault.note, True, bug.number)
                 bugs.update(bug, evidence(entry, zone))
             elif entry.filed:
-                # The bug closed and the fault is back: start a new hold.
-                entry = Entry(now, now, 1, fault.note, False)
+                # The bug closed or is gone and the fault is back: start a new hold, related to a closed bug.
+                entry = Entry(now, now, 1, fault.note, False, bug.number if isinstance(bug, ClosedBug) else 0)
                 entries[key] = entry
                 continue
             else:
                 number = bugs.add(title(fault), evidence(Entry(entry.first, now, entry.count, fault.note, True), zone),
-                                  fault.tag, bug)
+                                  ClosedBug(entry.bug) if entry.bug else NoBug())
                 entry = Entry(entry.first, now, entry.count, fault.note, True, number)
-                lines.append(f"account faults: filed List {number} for {fault.tag}")
+                lines.append(f"account faults: filed List {number}")
             entries[key] = entry
         _write_state(path, now, entries)
     return lines
@@ -242,22 +241,21 @@ class BrainList:
         members = staff.snapshot()
         return the_list.producer_id(members, "morty"), the_list.producer_id(members, "brain")
 
-    def find(self, tag: str) -> OpenBug | ClosedBug | NoBug:
+    def find(self, number: int) -> OpenBug | ClosedBug | NoBug:
         from scripts.production import the_list
 
         keeper, _ = self._ids()
-        tagged = the_list.select_by_tags(the_list.records(keeper, include_closed=True), (the_list.Tag(tag),))
-        open_items = [item.number for item in tagged if item.state is not the_list.ItemState.CLOSED]
-        if open_items:
-            return OpenBug(max(open_items))
-        return ClosedBug(max(item.number for item in tagged)) if tagged else NoBug()
+        try:
+            item = the_list.load(keeper, f"L{number}")
+        except (OSError, ValueError):
+            return NoBug()
+        return ClosedBug(number) if item.state is the_list.ItemState.CLOSED else OpenBug(number)
 
-    def add(self, title: str, evidence: str, tag: str, related: ClosedBug | NoBug) -> int:
+    def add(self, title: str, evidence: str, related: ClosedBug | NoBug) -> int:
         from scripts.production import the_list
 
         keeper, brain = self._ids()
-        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence,
-                                         "tags": (the_list.Tag(tag),)}
+        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence}
         if isinstance(related, ClosedBug):
             changes["related_to"] = (related.number,)
         return the_list.add(keeper, title, owner=brain, source=SOURCE,
@@ -278,7 +276,7 @@ class BrainList:
         from scripts.production import the_list
 
         keeper, _ = self._ids()
-        _ = the_list.update(keeper, f"L{bug.number}", {"evidence": evidence}, source=SOURCE)
+        _ = the_list.refresh_evidence(keeper, f"L{bug.number}", evidence)
 
 
 def hold_time() -> timedelta:

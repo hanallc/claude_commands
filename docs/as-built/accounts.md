@@ -1238,9 +1238,15 @@ Only natedev runs the fault watch, because the List lives there.
 `~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
 It also holds each fault key with its first time, last time, read count, filed flag and bug number.
 A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
-A fault that stays makes one List bug: owner and producer brain, kept by morty, tag `fault:<10 hex of the key hash>`.
-Its evidence line is `<count> reads, first <time>, last <time>: <note>`. Each later read of the fault rewrites that line.
+A fault that stays makes one List bug: owner and producer brain, kept by morty, with no tag.
+Its title is plain words: `Accounts page: <subject> <what is wrong> on <machine>`, without the cause and step clauses.
+The state file keeps the bug number. The watch finds the bug by that number, never by a tag.
+Its evidence line is `<count> reads, first <time>, last <time>: <note>`.
+Each later read rewrites that line through `the_list.refresh_evidence()`, with no log entry and no unread mark.
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
+A bug that cannot be read starts a new hold, and the new bug has no relation.
+An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
+Its step gives the command: `run <label> in a terminal, then /login as <label>`.
 A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.

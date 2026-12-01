@@ -7596,7 +7596,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed",
                     "detail": "probe exited with status 7"}} if failed else {}))
                 cause = "no login token" + ("; a probe session at 08:11 failed" if failed else "")
-                step = "log in on it by hand" if failed else "start a session on it"
+                step = "run claude2 in a terminal, then /login as claude2" if failed else "start a session on it"
                 expected = f"claude2: usage unavailable; {cause}; {step}"
                 for flags in ((), ("--json",)):
                     with self.subTest(platform=platform, failed=failed, flags=flags), patch.object(sys, "platform", platform):
@@ -7635,10 +7635,13 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         path = accounts.login_renewals_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed", "detail": "probe exited with status 7"}}))
-        note = "claude2: usage unavailable; login token expired; a probe session at 08:11 failed; log in on it by hand"
+        note = ("claude2: usage unavailable; login token expired; a probe session at 08:11 failed; "
+                "run claude2 in a terminal, then /login as claude2")
         code, output, error = self.run_cli("status", "--stored")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("* " + note, output)
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertIn("* " + note, reading.hand_steps)
         code, output, error = self.run_cli("status", "--stored", "--json")
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
