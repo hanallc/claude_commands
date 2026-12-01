@@ -25,6 +25,7 @@ from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_client, first_step, placement, queue_wait
+from scripts.build_queue.admission_wire import RunIdentity
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
@@ -201,6 +202,35 @@ class RunCopyTests(unittest.TestCase):
                 else:
                     self.assertEqual(targets, [placed])
                     self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+
+    def test_join_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        command = ["python3", "scripts/production/gate.py", "--affected"]
+        joins: list[tuple[RunIdentity, ...]] = []
+        run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
+        admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
+
+        @contextmanager
+        def command_copy(*_: object, join: tuple[RunIdentity, ...], **_options: object
+                         ) -> Generator[copies.AdmittedCommandCopy]:
+            joins.append(join)
+            yield copies.AdmittedCommandCopy(tree, admitted)
+
+        cases = ((("--join", "11:22", "--join", "33:44"), command, ""),
+                 (("--join", "11",), command, "--join 11 is not a run id"),
+                 (("--join", "11:22"), ["verify.sh", "check"], "--join takes a gate or program run"))
+        for options, run_command, refusal in cases:
+            with self.subTest(options=options, command=run_command[0]), redirect_stderr(io.StringIO()) as errors, \
+                 mock.patch.object(copies, "caller_owner", return_value="fixture"), \
+                 mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())), \
+                 mock.patch.object(copies, "_command_copy", side_effect=command_copy):
+                result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", *options, "--", *run_command])
+            if refusal:
+                self.assertNotEqual(result, 0)
+                self.assertIn(refusal, errors.getvalue())
+            else:
+                self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+        self.assertEqual(joins, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
 
 
 @final

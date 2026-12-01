@@ -50,6 +50,7 @@ from scripts.lib.copy_record import (
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
 from scripts.lib.build_copies import CopyGitFailure, source_checkout
+from scripts.build_queue.admission_wire import RunIdentity
 from scripts.build_queue.admission_records import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
@@ -1603,7 +1604,7 @@ def gate_command_source_check(command: Sequence[str], *,
 def _command_copy(
     owner: str, repo: str | Path, policy: SourcePolicy, command: Sequence[str], *,
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
-    check_source: Callable[[Path], None] | None = None,
+    check_source: Callable[[Path], None] | None = None, join: tuple[RunIdentity, ...] = (),
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
     from scripts.build_queue import first_step
@@ -1625,7 +1626,7 @@ def _command_copy(
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
                 admission = first_step.admitted_run(command, source, targets=gate_targets,
-                                                    place_unnamed_gate=place_unnamed_gate)
+                                                    place_unnamed_gate=place_unnamed_gate, join=join)
                 admitted = scope.enter_context(admission)
                 tree = scope.enter_context(standing(owner, source, policy, merge=merge, step=label, command=command))
                 admitted.handoff(tree)
@@ -3045,6 +3046,19 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
         return subprocess.CompletedProcess(command, wait_command_child(start))
 
 
+def joined_runs(values: Sequence[str]) -> tuple[RunIdentity, ...]:
+    """Read the --join run ids; each is pid:start, as the submit reply prints it (List 590)."""
+    from scripts.build_queue import admission_client
+
+    runs: list[RunIdentity] = []
+    for value in values:
+        run = admission_client.parse_run_identity(value)
+        if not isinstance(run, RunIdentity):
+            raise CopyError(f"--join {value} is not a run id; a run id is pid:start, as the submit reply prints it")
+        runs.append(run)
+    return tuple(runs)
+
+
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
     from scripts.build_queue import first_step
@@ -3062,6 +3076,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     source = Path(args.repo or "").expanduser().resolve()
     check_source = gate_command_source_check(command, numbered_copy=True)
     verification = verify_command(command)
+    join = joined_runs(args.join)
+    if join and isinstance(verification, VerifyCommand):
+        raise CopyError("--join takes a gate or program run; a verify run takes its place in verify.sh")
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
@@ -3092,7 +3109,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                     raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
                 targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
-                                                         gate_targets=targets, check_source=check_source))
+                                                         gate_targets=targets, check_source=check_source,
+                                                         join=join))
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
@@ -3495,6 +3513,7 @@ class CopyArguments(argparse.Namespace):
     merge: str | None = None
     publish: list[str] = []
     targets: str = ""
+    join: list[str] = []
     lease_fd: list[int] = []
     command: list[str] = []
     source: str = ""
@@ -3585,6 +3604,8 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
     _ = run.add_argument("--targets", default="", help="name the gate targets in a comma-separated list")
+    _ = run.add_argument("--join", action="append", default=[], metavar="RUN_ID",
+                         help="combine with a waiting run of your unit and keep the earliest place (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",
                          help="copy a built relative path into a scratch folder")
     _ = run.add_argument("command", nargs=argparse.REMAINDER)

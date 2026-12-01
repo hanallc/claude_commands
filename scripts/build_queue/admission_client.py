@@ -31,7 +31,7 @@ import uuid
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
@@ -817,15 +817,17 @@ class NamedMachinesRefused(wire.AdmissionUnavailable):
 
 
 def replaced_line(reason: str, unit: str) -> str | None:
-    """Give the line for a refusal that ends a replaced run, or None for another refusal."""
-    if reason != REPLACED_REASON:
-        return None
-    return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
+    """Give the line for a refusal that ends a replaced or withdrawn run, or None for another refusal."""
+    if reason == WITHDRAWN_REASON:
+        return f"Withdrawn: {unit or 'this unit'} removed this waiting run with queue_place.py withdraw."
+    if reason == REPLACED_REASON:
+        return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
+    return None
 
 
 def _refused(reason: str, *, checker: bool = False) -> wire.Refused:
-    # The client of a replaced run knows its unit, so it shows the replaced line itself.
-    if reason != REPLACED_REASON:
+    # The client of a replaced or withdrawn run knows its unit, so it shows that line itself.
+    if reason not in (REPLACED_REASON, WITHDRAWN_REASON):
         text = f"memory admission check failed ({reason}); step refused" if checker else reason
         print(text, file=sys.stderr)
     return wire.Refused(reason)
@@ -1650,6 +1652,12 @@ def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refus
                                               lambda waiting: None))
 
 
+def withdraw_run(run: wire.RunIdentity, unit: str) -> wire.Ok | wire.Refused:
+    """Remove one waiting run of the unit from the line (List 590)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.RunWithdrawRequest(uuid.uuid4().hex, run, unit),
+                                              lambda waiting: None, report_refusal=False))
+
+
 def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
     """Ask the service to reload in place; only a producer or a showrunner session can (List 1066)."""
     return cast(wire.Ok | wire.Refused, _call(wire.ServiceReloadRequest(uuid.uuid4().hex, session, words),
@@ -1763,6 +1771,56 @@ def first_hana_image_notice() -> bool:
     return True
 
 
+def team_runs_lines(waiting: tuple[records.WaitingStep, ...], run: wire.RunIdentity) -> list[str]:
+    """Name the other waiting runs of this run's unit and repository, and how to combine or withdraw them (List 590)."""
+    from scripts.build_queue import admission_records as records
+    from scripts.build_queue.scope_activity import LiveBuildRun
+
+    places: dict[tuple[int, str], tuple[int, records.WaitingStep]] = {}
+    for place, step in enumerate(waiting, start=1):
+        if isinstance(step.run, LiveBuildRun):
+            _ = places.setdefault((step.run.pid, step.run.start_time), (place, step))
+    own = places.get((run.pid, run.start_time))
+    if own is None or not own[1].unit:
+        return []
+    own_place, mine = own
+    others = [(place, step, f"{pid}:{start}") for (pid, start), (place, step) in places.items()
+              if (pid, start) != (run.pid, run.start_time) and step.unit == mine.unit and step.project == mine.project]
+    if not others:
+        return []
+    runs = "run" if len(others) == 1 else "runs"
+    lines = [f"{mine.unit} has {len(others)} other waiting {runs}; the line holds {len(waiting)} waiting steps."]
+    for place, step, name in others:
+        job = records.run_job_name(step.job, step.verify) or step.step
+        lines.append(f"  Run {name}: {job}, place {place}. Combine with --join {name} to keep place {min(place, own_place)}.")
+    lines.append("Remove a waiting run with: queue_place.py withdraw <run id>.")
+    return lines
+
+
+@dataclass(frozen=True)
+class NoTeamRunsHint:
+    """This wait names no other runs of its unit."""
+
+    def __call__(self) -> list[str]:
+        return []
+
+
+NO_TEAM_RUNS_HINT = NoTeamRunsHint()
+
+
+@dataclass(frozen=True)
+class TeamRunsHint:
+    """At the first wait of a submitted run, name the other waiting runs of its unit (List 590)."""
+    run: wire.RunIdentity
+
+    def __call__(self) -> list[str]:
+        try:
+            waiting = view().view.waiting
+        except (wire.AdmissionUnavailable, OSError, ValueError):
+            return []
+        return team_runs_lines(waiting, self.run)
+
+
 @dataclass
 class WaitOutput:
     started: float = field(default_factory=lambda: CLOCK.monotonic())
@@ -1780,6 +1838,8 @@ class WaitOutput:
     announced_hana_image_stale: bool = False
     status_open: bool = False
     local_reason: str = field(default_factory=lambda: os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
+    team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
+    team_shown: bool = False
 
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
@@ -1929,6 +1989,11 @@ class WaitOutput:
                  f"runs on natedev: {self.local_reason}" if self.local_reason else "",
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
+        if first and not self.team_shown:
+            self.team_shown = True
+            if lines := self.team_hint():
+                self.end_status()
+                print("\n".join(lines), file=sys.stderr, flush=True)
 
     def elapsed_seconds(self, *, at: float | None = None) -> int:
         if isinstance(self.last_resource, wire.PlacementResourceWait):
@@ -1985,6 +2050,7 @@ def owned_identity(step: str, worktree: str, owner: records.QueueCaller | record
     identity = records.waiter_identity(step, worktree, owner)
     return wire.Identity(identity["session_id"], identity["session_name"], identity["step"],
                          identity["folder"], identity.get("unit", ""))
+
 
 
 OWNER_REFUSAL = ("build queue refused the step: it does not say who started it ({program}). "
