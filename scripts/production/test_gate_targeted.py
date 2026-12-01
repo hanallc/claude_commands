@@ -152,7 +152,8 @@ argparse.ArgumentParser.exit = checked_exit
             seconds = r"[0-9]+\.[0-9] s"
             self.assertRegex(result.stdout, rf"\), 1 changed files, selected in {seconds} "
                              + rf"\(cache \d+ hits, (\d+) misses; read {seconds}, extract \1 files {seconds}, "
-                             + rf"graph {seconds}, other {seconds}; lock taken(?:, published)?\)\nhooks/test_first\.py\n")
+                             + rf"graph {seconds}, other {seconds}; lock taken(?:, published)?\)\n"
+                             + r"read records: newest full run [^\n]+, \d+ h old; limit \d+ h\nhooks/test_first\.py\n")
             self.assertIn("message: skipped (not affected)", result.stdout)
             self.assertNotIn("tests reused from", result.stdout)
         self.assertEqual([record["kind"] for record in self.pass_records()], ["full", "affected", "affected"])
