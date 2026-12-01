@@ -5835,5 +5835,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(queue_order.read(RUNNER.id), ())
 
 
+    def test_start_takes_no_time_yet_and_update_keeps_its_rule(self) -> None:
+        started, updated = self.add("Started item"), self.add("Updated item")
+        no_time: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_TIME_YET}
+        saved = the_list.start_item(MORTY.id, started.id, no_time, source="runner")
+        self.assertEqual((saved.state, saved.eta), (the_list.ItemState.WORKING, the_list.EtaStatus.NO_TIME_YET))
+        code, _, errors = self.command("update", "--id", updated.id, "--state", "Working", "--eta", "No time yet",
+                                       "--source", "morty")
+        self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.WORKING_FIELDS))
+
 if __name__ == "__main__":
     _ = unittest.main()

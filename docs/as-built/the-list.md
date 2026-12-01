@@ -132,6 +132,7 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py move <item> --before <item>` changes the order. Both items are Queued for the same owner.
   The move writes only the order file.
 - `the_list.py start <item> --eta <eta> [--work-group <branch>]` sets Working and takes the item out of the order.
+  The ETA can be `No time yet` here. `the_list.py update` still refuses a Working item with that ETA.
 - `the_list.py update` refuses a move to Queued and names the queue command.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.

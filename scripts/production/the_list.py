@@ -6882,7 +6882,9 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         if item.state not in _QUEUE_FROM:
             raise ListError(f"Only a New, Queued or Working item can start. {item.id} is {item.state}.")
         changed = replace(item, **fields)
-        _require_model_state(item.state, changed, fields)
+        # The queue starts an item with no date ETA as No time yet (List 1103, morty 12-01). Update keeps its rule.
+        if changed.eta is not EtaStatus.NO_TIME_YET or changed.owner is UnassignedOwner.NOT_RECORDED:
+            _require_model_state(item.state, changed, fields)
         _validate(changed)
         return changed
 
