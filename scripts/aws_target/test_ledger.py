@@ -734,6 +734,19 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
 
+    def test_a_refused_gate_booking_sends_one_limit_notice_each_day(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '1'})
+        for attempt in ('first', 'second'):
+            request = ledger.GateReservation(attempt, self.start, self.start + 3600, Decimal(2), Decimal(0),
+                                             region='us-east-2')
+            self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        events = self.book.read_snapshot().events
+        self.assertEqual([event.event_id for event in events], ['daily:2026-01-15'])
+        self.assertEqual(events[0].delivery, ledger.DeliveryState.DELIVERED)
+        self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
+
     def test_repeated_observations_and_restart_charge_each_running_second_once(self) -> None:
         self.running(self.start)
         sample = ledger.PriceSample(self.start, Decimal("0.75"), "Spot fixture")

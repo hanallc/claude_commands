@@ -21,6 +21,9 @@ The configuration files remain the source for cap values.
 The spending guard reads `notification_recipient` and `notification_timeout_s` for each limit notice it attempts to send.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
+A refused gate booking and a refused Hana start also save and send the notice, after the ledger lock is released.
+The Hana daily budget saves its notice with the period `Hana daily` and the same text.
+One notice is saved for each limit and period, so a second refusal on the same day sends nothing.
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
 The guard rounds the saved retry deadline up to a whole second for older readers.
 When a notice's period ends in `accounting_zone`, the guard marks the pending notice as expired on its next check.

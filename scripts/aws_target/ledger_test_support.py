@@ -247,10 +247,14 @@ class AwsSettingsFixture(unittest.TestCase):
     root: Path = Path()
     settings: Path = Path()
     state: Path = Path()
+    limit_notices: list[ledger.LimitEvent] = []
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # A limit refusal sends its notice at once; the fixture keeps it instead of the real sender.
+        self.limit_notices = []
+        _ = self.enterContext(mock.patch.object(ledger, 'send_limit_event', side_effect=self.keep_limit_notice))
         # The fixture state lives in a temporary folder, so a sync to disk only costs time.
         _ = self.enterContext(fsync_skipped())
         self.settings = account_fixture_path(self.root)
@@ -270,6 +274,10 @@ class AwsSettingsFixture(unittest.TestCase):
         _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
         # A test tick must not start a real price read process.
         _ = self.enterContext(mock.patch('scripts.aws_target.aws_target.start_price_read'))
+
+    def keep_limit_notice(self, event: ledger.LimitEvent) -> bool:
+        self.limit_notices.append(event)
+        return True
 
     def fixture_environment(self) -> dict[str, str]:
         return {"CONF_DIR": str(self.root)}

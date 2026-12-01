@@ -79,6 +79,15 @@ class HanaSpendTests(CostFixture):
         self.assertEqual(self.book.read_snapshot().hana_compute, [])
         self.assertEqual(self.book.read_snapshot().hana_storage, [])
 
+    def test_hana_budget_refusal_sends_one_limit_notice_each_day(self) -> None:
+        self.controller.settings = replace(self.workload, daily_budget_usd=self.workload.storage_usd_per_month / 60)
+        day = datetime.fromtimestamp(self.start, UTC).date().isoformat()
+        for _attempt in range(2):
+            self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('hana_daily_budget_usd'))
+        self.assertEqual([event.event_id for event in self.book.read_snapshot().events], [f'Hana daily:{day}'])
+        self.assertEqual([(notice.event_id, notice.period) for notice in self.limit_notices],
+                         [(f'Hana daily:{day}', ledger.HANA_DAILY_PERIOD)])
+
     def test_gate_spend_and_hana_share_the_unchanged_account_limit(self) -> None:
         account = config.read_settings(self.settings)
         self.assertEqual(account.daily_limit_usd, Decimal('35'))
