@@ -10650,11 +10650,21 @@ document.body.append(result);
         self.assertEqual(markup.count("data-ask="), 1)
         self.assertIn("natemerge, the merge director of sdlc", text(without_role_colors(markup)))
         self.assertRegex(markup, r'Pressing Go sends your go to <span[^>]*data-color-text="role.unit-director"[^>]*>natemerge</span>\.')
+        sent = "Go sent to natemerge. This log shows when natemerge starts and when it is done."
+        # The open Go box holds the line only in its template; the page shows it after the Go.
+        self.assertEqual((markup.count("<template data-go-sent>"), markup.count('class="list-go-sent"')), (1, 1))
         _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn("data-ask=", markup)
         self.assertIn("Go — nate: Merge needsme to main. → natemerge", text(without_role_colors(markup)))
+        # List 1059: a given Go names where it went until the target starts it; then the log says it runs.
+        self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
+        _ = the_list.start_go(MORTY.id, item.id, ask.ask_id, "0" * 32, caller=merge.id)
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertNotIn(sent, text(without_role_colors(markup)))
+        self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=the_list.AskKind.GO, target=merge.id, what="Merge.",
                              why="It needs nate.", config=False, requester=MORTY.id, source="morty")

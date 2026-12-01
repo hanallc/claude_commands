@@ -2594,6 +2594,10 @@ const settle=async (done,message)=>{
   words.dispatchEvent(new win.Event('input',{bubbles:true}));
   button.click();
   await settle(()=>!box.isConnected && row.hidden,'A Go closes the box and the item leaves Needs me.');
+  // List 1059: the Go box becomes the line that says where the Go went.
+  check(win.recordDetails(row).querySelector('.list-go-sent')?.textContent===
+   'Go sent to sdlc. This log shows when sdlc starts and when it is done.',
+   'The Go box changes to the Go sent line.');
   doc.getElementById('filter-show-all').click();
   await settle(()=>!row.hidden,'All shows the saved item.');
   row.querySelector('.list-toggle').click();

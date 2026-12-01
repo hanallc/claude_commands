@@ -2707,7 +2707,9 @@ An accepted click does these steps in this order:
    If no ask holds this go id, the server removes the ledger record, and the page shows “The Go could not be saved. Try again.”
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At each server start, the server reads the item of each kept record. It removes the record when no ask holds its go id, and keeps it when the read fails.
-3. The server answers the page. The page removes the box and applies the saved state, so a Working row leaves Needs me in place.
+3. The server answers the page. The page applies the saved state, so a Working row leaves Needs me in place.
+   A Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
+   An Approved box goes away.
 4. The server sends the target and morty one message through the List Tell sender.
    The message names What and includes the go id and the check command.
    The message includes any text from the box under `Nate's words:`.
@@ -2719,6 +2721,11 @@ An accepted click does these steps in this order:
    A failed send alerts the item's showrunners with the title “List Go needs attention”.
    It also adds the log line “Go not delivered to <agent>”, so nate sees it.
    The alert and the log line occur once for each recipient of a Go.
+
+The green line stays while the Go ask is given, also after a reload.
+When the target runs the Go check, the ask becomes running and the line goes away.
+The log then shows “Go request A1 is running — <agent>”, and later “Go request A1 is done: <result>” or refused.
+The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
 The retry shows the ask's **What** text beside the saved words and recipients.
