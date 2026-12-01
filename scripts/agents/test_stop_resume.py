@@ -63,6 +63,7 @@ from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, session_records, sessions
 from scripts.message import sessions as runtime_sessions
 from scripts.notify import pushover
+from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
 from scripts.notify.push_texts import RenderedPush, render
 from scripts.production import unit_lookup, test_worker
 from scripts.direct import progress_history, step_record
@@ -6664,8 +6665,8 @@ class StopResumeTests(unittest.TestCase):
             push = render("alert.decision", **values)
             full = render(push.id, **(values | {"body": "These sessions did not finish their move for showrunners: "
                                                 + ", ".join(row.name for row in rows) + "."}))
-            self.assertGreater(len(full.message), pushover.phone_message_limit(full.sender, full.id))
-            self.assertLessEqual(len(full.message), pushover.MESSAGE_MAX)
+            self.assertGreater(len(full.message), phone_message_limit(full.sender, full.id))
+            self.assertLessEqual(len(full.message), MESSAGE_MAX)
             with (patch.object(pushover, "read_keys", return_value={"user": "fixture", "token": "fixture"}),
                   patch.object(pushover, "log"), redirect_stdout(io.StringIO())):
                 self.assertEqual(pushover.post_message(push.sender, "1", push.title, push.message,
@@ -6707,7 +6708,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("stop_resume.py result", shown)
         self.assertIn("10 sessions did not finish their move for showrunners.", shown)
         self.assertTrue(shown.endswith("Sent by: shutdown · Template: alert.decision"))
-        self.assertLessEqual(len(shown), pushover.MESSAGE_MAX)
+        self.assertLessEqual(len(shown), MESSAGE_MAX)
         self.assertEqual(len(moves.pending_move_requests()), len(rows))
         for row in rows:
             self.assertIn(f"{row.name}: group:showrunners", result.getvalue().splitlines())
