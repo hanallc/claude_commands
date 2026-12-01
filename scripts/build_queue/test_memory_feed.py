@@ -1690,7 +1690,9 @@ process.stdout.write($("leftover-rows").innerHTML);
                         tips, table = self.render_assignment_table(payload)
                         if sidecar_state == "written counter":
                             self.assertEqual(row.get("progress", {}).get("phase"), "testing")
-                            self.assertIn('<td class="place">testing</td><td class="done">58.3%</td>', table)
+                            # List 1093: a running row colors its Stage and Done cells by the stage and the share done.
+                            self.assertIn('<td class="place" data-stage="testing">testing</td><td class="done" data-stage="testing"'
+                                          + ' style="--done-mix:70.8%">58.3%</td>', table)
                             self.assertIn("Testing  7 of 12 modules", "\n".join(tips["walk"][page["walk"].index(row)]))
                         else:
                             self.assertIn('<td class="place">—</td><td class="done">—</td>', table)
@@ -2295,10 +2297,12 @@ process.stdout.write(JSON.stringify({
                     progress = cast(dict[str, object], row.get("progress", {}))
                     place = (str(row.get("stage") or progress.get("phase", "—")) if kind == "row" else
                              "cloud" if row.get("kind") == "cloud" else str(local_position))
-                    self.assertIn(f'<td class="place">{place}</td>', cell)
-                    self.assertRegex(cell, r'<td class="row-action"><button type="button" class="row-add"[^>]*>.*</button></td>$')
+                    stage = f' data-stage="{place}"' if kind == "row" and place in ("building", "testing") else ""
+                    self.assertIn(f'<td class="place"{stage}>{place}</td>', cell)
+                    # List 1076: the Kill cell is at the row end and holds the pid.
                     pid_title = ' title="Kill is not available for this run yet"' if kind == "row" else ""
-                    self.assertIn(f'<td class="pid"{pid_title}>{row["pid"]}</td>', cell)
+                    self.assertRegex(cell, r'<td class="row-action"><button type="button" class="row-add"[^>]*>.*</button></td>'
+                                     + re.escape(f'<td class="kill"{pid_title} data-pid="{row["pid"]}"></td>') + "$")
                     machine = str(row.get("machine") or "")
                     if kind == "wait":
                         # A queued row shows a dim icon for each machine that can take it.

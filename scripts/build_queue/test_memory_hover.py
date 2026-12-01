@@ -450,7 +450,9 @@ class MemoryHoverTests(unittest.TestCase):
                     .map(field => [field.label, field.value]), queue: queueRowLabels(row)};
                 })()""", page)
                 self.assertEqual(actual, {"title": "handler", "owner": [["Showrunner", showrunner], ["Worker", "mirror"]],
-                    "queue": {"name": "infra", "unit": "infra", "owner": "builds", "step": "handler", "verify": ""}})
+                    "queue": {"name": "infra", "unit": "infra", "owner": "builds", "step": "handler",
+                              "command": {"program": "cargo", "verb": "nextest", "options": [["", "run"], ["--jobs", "6"]],
+                                          "lists": [], "packages": []}}})
 
     def test_handler_tooltip_shows_the_complete_structured_showrunner_name(self) -> None:
         fixture = test_memory_feed.MemoryFeedTests()
@@ -1757,8 +1759,9 @@ document.querySelector('#result').textContent = JSON.stringify({
                 hover = cast(list[str], self.page_expression("tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [{
                     "name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
                     "reserved": 0, "counted": 1, "queued": queued, "keep_text": keep_text, "started_at": 100}]}))
-                self.assertEqual(hover[1], "Showrunner  fixture-production\nRuns on  natedev\n" +
-                    ("" if queued else "Started by  not the queue\n") + "Uses  1.0 GiB")
+                # nate, 12-01 (List 1086): Uses is on the row memory bar, not in the tooltip.
+                self.assertEqual(hover[1], "Showrunner  fixture-production\nRuns on  natedev" +
+                    ("" if queued else "\nStarted by  not the queue"))
 
     def test_a_running_row_on_aws_shows_its_region_below_runs_on(self) -> None:
         # nate, Nov 29 about 00:00 EST: "i want to see the aws region it is running in the tooltip".
@@ -1770,7 +1773,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 row = {**run, "machine": machine, **({"aws_region": region} if region else {})}
                 hover = cast(list[str], self.page_expression(
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
-                self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected + "Uses  1.0 GiB")
+                self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected.removesuffix("\n"))
 
     def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
         # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
@@ -2029,8 +2032,9 @@ document.querySelector('#result').textContent = JSON.stringify(
         self.assertNotIn("wait", table.get("class", "").split())
         self.assertEqual([table.findtext(f"./td[@class='{name}']") for name in ("place", "duration")],
                          ["2", "until 22:37"])
-        # List 834: the kept place shows its Verify and Step in the cells of a run row.
-        self.assertEqual((table.findtext("./td[@class='verify']"), step_text(table, "./th[@class='step']")), ("lint", "mend"))
+        # List 834: the kept place shows its Step in the cell of a run row. List 1093 removed the Verify column.
+        self.assertIsNone(table.find("./td[@class='verify']"))
+        self.assertEqual(step_text(table, "./th[@class='step']"), "mend")
         self.assertEqual(len(table), len(grid.findall(".//tr[@class='queue-head']/th")))
         self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in table), len(grid.findall(".//thead/tr/th")))
         action = table.find("./td[@class='row-action']")
@@ -2541,19 +2545,19 @@ document.querySelector('#result').textContent = JSON.stringify(
                                 "check_room_bytes": 0.245 * GIB}},
              ["0.2 GiB", "One build runs; another needs 0.5 GiB, but free is 0.2 GiB."]),
             ("Queued builds and Uses share the running step",
-             "[amounts('queued'), amounts('row:fixture-run-0'), amounts('cap')]",
+             "[amounts('queued'), bar(0), amounts('cap')]",
              {"cap": 1.321, "ram": {**one_gib_build, "build_tools_bytes": 0, "rust_analyzer_bytes": 0,
                                    "queued_builds_bytes": 1.055 * GIB, "build_covered_bytes": 0,
                                    "build_target_bytes": 0, "room_bytes": 0.266 * GIB},
               "walk": [{"name": "queued", "queued": True, "used": 1.055, "reserved": 0}]},
              [["1.0 GiB"], ["1.0 GiB"], ["1.3 GiB", "1.0 GiB", "0.0 GiB", "0.3 GiB"]]),
             ("The step reserve shares Build reserved",
-             "[amounts('cap'), amounts('row:fixture-run-0')]",
+             "[amounts('cap'), bar(0)]",
              {"cap": 1.282, "ram": {**one_gib_build, "build_tools_bytes": 0, "rust_analyzer_bytes": 0,
                                    "queued_builds_bytes": 1.01 * GIB, "build_covered_bytes": 0.138 * GIB,
                                    "build_target_bytes": 0.138 * GIB, "room_bytes": 0.134 * GIB},
               "walk": [{"name": "run", "queued": True, "used": 1.01, "reserved": 0.138}]},
-             [["1.3 GiB", "1.0 GiB", "0.2 GiB", "0.1 GiB"], ["1.0 GiB", "0.2 GiB", "1.2 GiB"]]),
+             [["1.3 GiB", "1.0 GiB", "0.2 GiB", "0.1 GiB"], ["1.0 GiB", "0.2 GiB"]]),
             ("The wait shortage participates in the cap sum", "[amounts('cap'), " + head_values + "]",
              {"cap": 1.16, "ram": {**one_gib_build, "build_covered_bytes": 0, "build_target_bytes": 0,
                                   "room_bytes": 0.14 * GIB},
@@ -2622,6 +2626,11 @@ document.querySelector('#result').textContent = JSON.stringify(
                 wrapper = """(() => {
                     const amounts = key => tooltipRows(key, data).map(row => row.value)
                       .filter(value => String(value).endsWith(' GiB'));
+                    // nate, 12-01 (List 1086): Uses and Build reserved show on the row memory bar.
+                    const bar = index => {
+                      const row = data.walk[index], step = shownReading(data).stepReadings.get(row);
+                      return [row.used > 0 ? step.used.text : '', row.reserved > 0 ? step.reserve.text : ''].filter(Boolean);
+                    };
                     function capRange() {
                       const [cap, ...parts] = amounts('cap');
                       const small = parts.filter(value => value.startsWith('<')).length;
