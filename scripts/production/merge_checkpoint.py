@@ -40,6 +40,7 @@ from scripts.copies import copies
 from scripts.lib import build_folders, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
+from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
 from scripts.production.showrunners import owner_for
@@ -1558,9 +1559,14 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
             if conflict := gate.promotion_edit_conflict(checkout, tip, waiting_rows.WAITING_PATHS):
                 raise checkpoint_gate.Stop("promote", "failed", conflict,
                            "clear the listed checkout paths and rerun this checkpoint")
-            if refusal := gate.live_state_refusal(source, tip):
-                raise checkpoint_gate.Stop("promote", "failed", refusal,
-                           "run the conversion that the refusal names, then rerun this checkpoint")
+            try:
+                gate.check_promotion(source, tip)
+            except gate.ConsolePromotionRefused as error:
+                raise checkpoint_gate.Stop("promote", "failed", str(error),
+                           "resolve the console check failure and rerun this checkpoint") from error
+            except GateRefused as error:
+                raise checkpoint_gate.Stop("promote", "failed", str(error),
+                           "run the conversion that the refusal names, then rerun this checkpoint") from error
             if git(source, "merge-base", "--is-ancestor", tip, current).returncode:
                 if git(source, "merge-base", "--is-ancestor", current, tip).returncode:
                     raise checkpoint_gate.Stop("promote", "failed", f"{checkout}: main does not fast-forward to {tip}",

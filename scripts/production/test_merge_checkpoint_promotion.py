@@ -30,7 +30,7 @@ from scripts.lib import land_main, main_publish
 from scripts.message import sessions
 
 from scripts.production.merge_checkpoint import promote, request_from
-from scripts.production import behavior_check, merge_checkpoint, production_doc, promotion, showrunners, staff
+from scripts.production import behavior_check, console_check, merge_checkpoint, production_doc, promotion, showrunners, staff
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.agents import remote
 from scripts.production import change_review
@@ -122,6 +122,39 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                     approval=promotion.CollectedCi(self.doc), label="fixture", local_only=True)
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), main)
+
+    def advance_production(self) -> str:
+        self.write(self.checkout, "README.md", "advanced\n")
+        _ = self.git("commit", "-am", "advance production", cwd=self.checkout)
+        _ = self.git("push", "origin", "production", cwd=self.checkout)
+        tip = self.git("rev-parse", "HEAD", cwd=self.checkout)
+        _ = save_promotion_verdict(Path(self.env["SHOWRUNNER_STATE_DIR"]), self.doc, tip)
+        return tip
+
+    def publish_checkpoint(self, tip: str) -> None:
+        def install(approved: promotion.ApprovedPromotion) -> None:
+            self.assertIsInstance(merge_checkpoint.promote_local_checkout(self.promote, "production", approved),
+                                  merge_checkpoint.PromotionAdvanced)
+
+        _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
+
+    def test_checkpoint_promotion_passes_when_neither_tree_has_a_console(self) -> None:
+        tip = self.advance_production()
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()) as output:
+            self.publish_checkpoint(tip)
+        self.assertIn("Console check: no console.", output.getvalue())
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+
+    def test_unrelated_change_with_console_fault_refuses_checkpoint_promotion(self) -> None:
+        tip = self.advance_production()
+        failure = "RED: console check. The read-only console needs Landlock ABI 3 or later."
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()), mock.patch.object(
+                console_check, "compare_to_main", return_value=failure), self.assertRaises(checkpoint_gate.Stop) as stop:
+            self.publish_checkpoint(tip)
+        self.assertEqual(self.git("diff", "--name-only", "origin/main", tip, cwd=self.checkout), "README.md")
+        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        self.assertEqual(stop.exception.detail, failure)
+        self.assertEqual(stop.exception.message, "resolve the console check failure and rerun this checkpoint")
 
     def test_hook_failure_warns_without_stopping_either_promotion_path(self) -> None:
         self.write(self.promote, land_main.HOOK_PATH, "#!/bin/sh\nexit 9\n")

@@ -18,7 +18,7 @@ from typing import cast, final, override
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.agents import remote
-from scripts.production import behavior_check, change_review, gate, promotion, showrunners, staff
+from scripts.production import behavior_check, change_review, console_check, gate, promotion, showrunners, staff
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import MergeGateFixture, wait_for_file
@@ -480,6 +480,25 @@ sys.meta_path.insert(0, NoRepositoryModules())
             result = publish_after_contender(self, self.main, self.origin, command, self.environment, cwd=self.root)
             self.assertEqual(cast(list[str], result.args)[:2], [sys.executable, str(Path(gate.__file__))])
             self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
+
+    def test_direct_promotion_passes_when_neither_tree_has_a_console(self) -> None:
+        args = self.publish_for_promotion()
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            gate.promote(args)
+        self.assertIn("Console check: no console.", output.getvalue())
+        self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
+
+    def test_unrelated_change_with_console_fault_refuses_direct_promotion(self) -> None:
+        args = self.publish_for_promotion()
+        self.assertEqual(self.git(self.checkout, "diff", "--name-only", self.base, self.checkpoint), "unit.txt")
+        failure = "RED: console check. First: Fixture console failed."
+        with mock.patch.dict(os.environ, self.environment), mock.patch.object(
+                console_check, "compare_to_main", return_value=failure), self.assertRaises(
+                    gate.ConsolePromotionRefused) as refused:
+            gate.promote(args)
+        self.assertEqual(str(refused.exception), failure)
+        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
 
     def test_promote_only_promotes_the_pushed_merge_branch_without_a_gate(self) -> None:
         self.assertEqual(self.run_gate("--promote").returncode, 0)
