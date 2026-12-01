@@ -21,7 +21,6 @@ from scripts.review_links import list_page
 PATH = "/console/version-notice"
 FILE = ".review-link-version.json"
 LIST_ITEM = re.compile(r"\bList\s+([1-9][0-9]*)\b", re.IGNORECASE)
-FINISHED = frozenset({the_list.ItemState.REPAIRED, the_list.ItemState.DELIVERED, the_list.ItemState.DONE})
 
 
 @dataclass(frozen=True)
@@ -121,11 +120,17 @@ def start(root: Path, checkout: Path) -> None:
                     # Keep a shown line whose List record is gone; drop a waiting mention.
                     if number in shown:
                         changes[number] = shown[number]
-                elif row.item.state in FINISHED:
+                elif finished(row.item):
                     changes[number] = Change(number, f"{row.keeper}/{row.item.id}", row.item.title)
                 elif row.item.state is not the_list.ItemState.CLOSED:
                     pending.append(number)
         _write(root, Notice(revision, tuple(changes.values()), tuple(pending)))
+
+
+def finished(item: the_list.ListItem) -> bool:
+    """Delivered work, or a Closed item with its delivery status."""
+    return item.state is the_list.ItemState.DELIVERED or (
+        item.state is the_list.ItemState.CLOSED and bool(the_list.delivered_status_lines(item)))
 
 
 def clear(root: Path, revision: str, scope: ClearOne | ClearAll) -> Notice:

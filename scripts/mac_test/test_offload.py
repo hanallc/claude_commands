@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import fields, replace
 import io
 from pathlib import Path
@@ -47,9 +47,11 @@ else:
     from scripts.buildlog import health as buildlog_health
     from scripts.buildlog import record as buildlog_record
     from scripts.buildlog import store as buildlog_store
-from scripts.lib import conf, conf_reads, session_folder
+from scripts.lib import conf, conf_reads, free_space, session_folder
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
 from scripts.mac_test.offload_test_commands import install_nextest_log_writer
@@ -74,9 +76,9 @@ class GeneratedSourceTests(unittest.TestCase):
                 (other_worker / "proof").mkdir(parents=True)
                 sentinel = other_worker / "proof/source.txt"
                 _ = sentinel.write_text("another worker's source\n")
-                index = sessions / ".id"
-                index.mkdir()
-                (index / "offload-fixture").symlink_to(other_worker.name)
+                session_folder.write_record(other_worker, {"owner": "offload-fixture", "session_id": "offload-fixture"})
+                with session_folder.root_lock(sessions):
+                    session_folder.link(sessions, "offload-fixture", other_worker)
                 before = sorted(path.relative_to(sessions) for path in sessions.rglob("*"))
                 with mock.patch.dict(os.environ, {
                     "SESSION_TEMP_ROOT": str(sessions if live_session else sessions / "absent"),
@@ -348,6 +350,24 @@ class RunnerCompletionTests(unittest.TestCase):
                                     check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stderr, "")
+
+    def test_trim_line_after_the_leftover_time_is_kept_until_the_trim_deadline(self) -> None:
+        script = ("echo mac_exit=0; sleep 0.5; "
+                  "echo 'mac_trim=status=0 elapsed_seconds=1 over_budget=no size_kib=1 budget_gib=1 detail='; "
+                  "echo mac_cleanup=kept")
+        with redirect_stdout(io.StringIO()) as streamed:
+            kept = offload.ProcessController().stream_mac_run(["/bin/sh", "-c", script],
+                                                              offload.CleanupAfterVerdict(30))
+        self.assertIsInstance(kept, offload.ReportedMacStatus)
+        if isinstance(kept, offload.ReportedMacStatus):
+            self.assertEqual(kept.cleanup, offload.CleanupKept())
+        self.assertIn("mac_trim=status=0", streamed.getvalue())
+        with redirect_stdout(io.StringIO()) as streamed:
+            cut = offload.ProcessController().stream_mac_run(["/bin/sh", "-c", script], offload.CleanupAfterVerdict(0.1))
+        self.assertIsInstance(cut, offload.ReportedMacStatus)
+        if isinstance(cut, offload.ReportedMacStatus):
+            self.assertEqual(cut.cleanup, offload.CleanupStreamTimedOut(0.1))
+        self.assertNotIn("mac_trim=", streamed.getvalue())
 
     def test_missing_completion_reports_the_runner_exit_without_claiming_link_loss(self) -> None:
         output = io.StringIO()
@@ -721,6 +741,18 @@ class OffloadSettingsTests(unittest.TestCase):
                 self.assertIn(field, result.splitlines())
                 placement_report.assert_called_once()
                 attempt_record.assert_called_once()
+
+    def test_after_verdict_time_adds_the_trim_time_only_to_runs_that_trim(self) -> None:
+        _ = write_config_fixture(self.settings, "leftover_timeout_s=10\nfloor_sweep_timeout_s=180\n", template="mac_test")
+        config = eligibility.read_config(self.settings)
+        request = offload.OffloadRequest(self.root, "hana", "fixture-call", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        self.assertEqual(offload.after_verdict_seconds(config, request), 190)
+        self.assertEqual(offload.after_verdict_seconds(config, replace(request, fetch=offload.FetchFolder("target/shots"))),
+                         10)
+        for words in (("--target-dir", "out"), ("--target-dir=out",)):
+            with self.subTest(words=words):
+                self.assertEqual(offload.after_verdict_seconds(config, replace(request, nextest_words=words)), 10)
 
     def test_mac_command_sends_repository_identity_only_when_nonempty(self) -> None:
         config = eligibility.read_config(self.settings)
@@ -1817,6 +1849,89 @@ select.select([], [], [], 2)
                 saved.assignment.episode, saved.assignment.attempt)].state, placement.ClosedAssignment)
                 for saved in assigned), assigned)
 
+        with self.subTest(owner="retired owner"):
+            staff_file = self.root / "private-staff.json"
+            _ = staff_file.write_text('{"schema": 2, "rows": []}\n')
+            before = self.events_for("rsync")
+            with mock.patch.dict(self.environment, {"STAFF_FILE": str(staff_file)}), \
+                    mock.patch.object(copies, "source_owner", return_value="00000000-0000-4000-8000-000000000001"):
+                refused = self.command(direct_placement=True, separate_stderr=True)
+            self.assertEqual(self.events_for("rsync"), before, refused.stderr)
+            self.assertEqual(refused.returncode, 75, refused.stdout)
+            self.assertIn("copy owner is absent from staff", refused.stdout)
+            self.assertFalse(self.claim_file.exists())
+
+        for change in ("session changes", "worktree moves", "owner retires after reuse", "owner retires after creation"):
+            with self.subTest(change=change), mock.patch.dict(self.environment), ExitStack() as fixture_scope:
+                from scripts.agents import remote
+
+                self.fixture.update(run_status_reported=True, run_lines=[])
+                self.sync_fixture()
+                path.unlink(missing_ok=True)
+                fixture = self.root / change
+                fixture.mkdir()
+                staff_file = fixture / "staff.json"
+                mirror_path = fixture / "mirror"
+                contents = mirror_path / "contents.txt"
+                reused = change == "owner retires after reuse"
+                fresh = change == "owner retires after creation"
+                if reused:
+                    mirror_path.mkdir()
+                    _ = contents.write_text("existing mirror contents")
+                _ = fixture_scope.enter_context(isolated_staff_file(staff_file, self.environment))
+                parent = fixture_member("showrunner", name="offload-owner-parent")
+                staff_before_owner = staff_file.read_bytes()
+                owner = fixture_member("unit", name="offload-owner", parent=parent.id,
+                                       runtime_id=fixture_runtime_id(f"offload-owner:{change}"),
+                                       worktree=staff.PresentWorktree("natedev", self.repository))
+                copy_tree = offload.copy_tree_with_key
+                replacement = staff.native_id(fixture_runtime_id("offload-new-session"))
+
+                def transfer(controller: offload.ProcessController, config: eligibility.OffloadConfig,
+                             request: offload.OffloadRequest, repository: eligibility.KnownRepository
+                             ) -> offload.CopiedTree | offload.TreeCopyFailed:
+                    if fresh:
+                        self.assertFalse(mirror_path.exists())
+                    if change == "session changes":
+                        with staff.slot_operation(owner.id, owner.name, join=False):
+                            _ = staff.update_current_session(owner.current_session, replacement)
+                    result = copy_tree(controller, config, request, repository)
+                    self.assertIsInstance(result, offload.CopiedTree)
+                    mirror_path.mkdir(exist_ok=True)
+                    if fresh:
+                        _ = contents.write_text("new mirror contents")
+                    copies.mark_mirror(mirror_path, owner.id, repository.name, request.holder_session)
+                    if change == "worktree moves":
+                        _ = staff.set_worktree(owner.id, staff.PresentWorktree("mac", self.repository),
+                                               expected=owner.worktree)
+                    if reused or fresh:
+                        _ = staff_file.write_bytes(staff_before_owner)
+                    return result
+
+                with (mock.patch.object(remote, "local_machine", return_value="natedev"),
+                      mock.patch.object(copies, "source_owner", return_value=owner.id),
+                      mock.patch.object(offload, "remote_mirror", return_value=str(mirror_path)),
+                      mock.patch.object(offload, "copy_tree_with_key", side_effect=transfer),
+                      mock.patch.object(copies, "remove_remote_mirror") as remove_peer):
+                    result = self.command(direct_placement=True)
+                with mock.patch.dict(os.environ, self.environment):
+                    if reused or fresh:
+                        self.assertEqual(result.returncode, 75, result.stdout)
+                        self.assertIn("copy owner is absent from staff", result.stdout)
+                        self.assertIn(f":{mirror_path}", result.stdout)
+                        self.assertEqual(contents.read_text(), "new mirror contents" if fresh else "existing mirror contents")
+                        self.assertEqual(copies.owned_remote_mirrors(owner.id), [])
+                        remove_peer.assert_not_called()
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stdout)
+                        if change == "session changes":
+                            self.assertEqual(staff.authority_snapshot().by_id(owner.id),
+                                             replace(owner, current_session=replacement))
+                        else:
+                            self.assertEqual([mirror.path for mirror in copies.owned_remote_mirrors(owner.id)],
+                                             [str(mirror_path)])
+                self.assertFalse(self.claim_file.exists())
+
     def test_copy_refusal_records_cleanup_without_receiver_proof_as_unconfirmed(self) -> None:
         self.fixture["rsync_status"] = 23
         self.sync_fixture()
@@ -2196,7 +2311,7 @@ select.select([], [], [], 2)
             config = eligibility.read_config(self.config_path)
             cleanup = offload.remote_cleanup_command(config, request, repository)
             mirror = self.root / offload.remote_mirror(repository, request.target, request.slot)
-        self.assertNotIn("df -g", cleanup)
+        self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, cleanup)
         self.assertNotIn("rm -rf", cleanup)
         self.assertIn("MacRunTrim.LEASED_MIRROR", cleanup)
         # The cleanup hides the error if the mirror is missing.
@@ -2247,7 +2362,7 @@ select.select([], [], [], 2)
         self.assertEqual(probe[: len(ssh_arguments)], ssh_arguments)
         probe_script = probe[len(ssh_arguments)]
         for fragment in (
-            'df -g "$HOME"',
+            free_space.IMPORTANT_USAGE_KEY,
             "hostname -s",
         ):
             self.assertIn(fragment, probe_script)

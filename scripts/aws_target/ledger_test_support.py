@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from scripts.lint.memory_test_support import config_environment
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.aws_target import ledger
@@ -49,7 +49,7 @@ def numeric_settings(path: Path, values: dict[str, str]) -> None:
         else:
             lines.append(line)
     for key, value in values.items():
-        whole = key == "cost_explorer_unchanged_reads" or key.endswith(("_seconds", "_timeout_s", "_days"))
+        whole = key == "cost_explorer_unchanged_reads" or key.endswith(("_seconds", "_timeout_s", "_days", ".daily_limit"))
         form = "whole" if whole else "range"
         if key in ("connect_timeout_s", "leftover_timeout_s"):
             form = "range"
@@ -266,6 +266,10 @@ class AwsSettingsFixture(unittest.TestCase):
         # Remove inherited AWS paths and credentials. The patch restores them when the test ends.
         for name in [name for name in os.environ if name.startswith("AWS_")]:
             del os.environ[name]
+        # A test in a detached run must not add gate controllers to the live run slice index.
+        _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
+        # A test tick must not start a real price read process.
+        _ = self.enterContext(mock.patch('scripts.aws_target.aws_target.start_price_read'))
 
     def fixture_environment(self) -> dict[str, str]:
         return {"CONF_DIR": str(self.root)}

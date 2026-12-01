@@ -1106,6 +1106,20 @@ def pane_holds_other_work(client: herdr.Herdr, pane_id: str, identity: str) -> b
     return False
 
 
+def _place_conversation(row: staff.StaffRow, folder: Path) -> None:
+    """Move a stopped Claude conversation into its launch folder's project before the resume."""
+    from scripts.worktree import worktree_links
+
+    try:
+        move = worktree_links.conversation_move(str(row.current_session), folder)
+        move.apply()
+    except (OSError, ValueError) as error:
+        _anomaly(row, f"conversation file kept in place: {_error_reason(error)}")
+        return
+    if move.steps:
+        print(f"{row.name}: conversation moved to the project folder of {folder}")
+
+
 def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
               present: bool = False, target_account: str | accounts.AccountSelection = "", deadline: float = math.inf,
               resolver: session_staff.RowResolver | None = None,
@@ -1135,7 +1149,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             herdr.conversation_note(live)
         if row.kind == "worker":
             return restore_workers(row, record, observed=observed, target_account=target_account)
-        machine, folder = shutdown_record.row_folder(row, record, resolver=resolver)
+        machine, folder = shutdown_record.launch_folder(row, record, resolver=resolver)
         from scripts.agents import remote
         if machine != remote.local_machine():
             raise ValueError(f"{row.name}: session is on {machine}")
@@ -1157,6 +1171,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if row.kind != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
                         row.kind, session_id=row.current_session, configuration=configuration)]
+        if kind == "claude":
+            _place_conversation(row, Path(folder))
         selected = member_account.resume_account(kind, row, to=target_account)
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
                     if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)
@@ -1427,6 +1443,8 @@ def _read_live_members(rows: Iterable[staff.StaffRow], record: staff.StaffSnapsh
               for session in read.sessions} if not isinstance(account, AllRestartAccounts) else {}
     resolver = session_staff.RowResolver(record) if resolver is None else resolver
     for row in rows:
+        if row.awaits_legacy_removal:
+            continue
         try:
             machine, _folder = shutdown_record.row_folder(row, record, resolver=resolver)
             if machine != remote.local_machine():
@@ -1875,7 +1893,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 if reference not in saved_ids:
                     row = record.by_current_session(reference)
                     if row is None:
-                        matches = [item for item in record.rows if item.name == reference]
+                        matches = [item for item in record.find() if item.name == reference]
                         row = matches[0] if len(matches) == 1 else None
                     if row is None:
                         if report is not None:

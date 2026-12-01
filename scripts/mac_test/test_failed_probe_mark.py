@@ -582,9 +582,9 @@ fi
         _ = (self.repository / "flake.lock").write_text("{}\n")
         home = Path(self.environment["HOME"])
         _ = copy_helpers(home, *COPY_HELPERS)
-        df = self.bin_directory / "df"
-        _ = df.write_text('#!/bin/sh\nprintf "Filesystem GiB Used Avail\nfixture 128 8 120\n"\n')
-        df.chmod(0o755)
+        free_space = self.bin_directory / "osascript"
+        _ = free_space.write_text('#!/bin/sh\nprintf "128849018880\n"\n')
+        free_space.chmod(0o755)
         ssh = self.bin_directory / "ssh"
         ssh.unlink()
         self.write_executable(ssh, r'''
@@ -599,7 +599,7 @@ if command.startswith("printf"):
     raise SystemExit(subprocess.run(["bash", "-c", command], check=False).returncode)
 if "dispatch_start_settled=" in command and "leftovers=0" in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)
-if 'df -g "$HOME"' in command:
+if 'NSURLVolumeAvailableCapacityForImportantUsageKey' in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)
 raise SystemExit("Unexpected remote command: " + command)
 ''')
@@ -708,7 +708,7 @@ if command.startswith("printf") and ".build-target-script-commit" in command:
     raise SystemExit(0)
 if "dispatch_start_settled=" in command and "leftovers=0" in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)
-if 'df -g "$HOME"' in command and "probe_status=" in command:
+if 'NSURLVolumeAvailableCapacityForImportantUsageKey' in command and "probe_status=" in command:
     with (root / "recovery-probes").open("a") as output:
         output.write(json.dumps(sys.argv[1:]) + "\n")
     with (root / "probe-release").open() as release:
@@ -717,7 +717,7 @@ if 'df -g "$HOME"' in command and "probe_status=" in command:
     print("scripts_commit=" + (root / "remote-stamp").read_text())
     (root / "recovery-finished").touch()
     raise SystemExit(0)
-if 'df -g "$HOME"' in command and (root / "recovery-finished").exists():
+if 'NSURLVolumeAvailableCapacityForImportantUsageKey' in command and (root / "recovery-finished").exists():
     print("free_gib=1000\nhost=fake-mac\nrc=0")
     raise SystemExit(0)
 print("Unexpected Mac command", file=sys.stderr)

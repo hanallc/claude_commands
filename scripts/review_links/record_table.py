@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import fuzzy_search, page_frame
 
 
 DELIVERY_WINDOW_SECONDS = 30
@@ -94,11 +94,16 @@ OWNER_QUERY_KEYS = ("owner", "showrunner")
 LIST_QUERY_FIELDS = ("show", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
 
 
-def identity_attribute(value: str) -> str:
-    """Preserve identity characters that the HTML parser changes."""
+def identity_value(value: str) -> str:
+    """Encode the identity characters that the HTML parser changes."""
     if "%" in value or "\r" in value or "\0" in value:
         value = value.replace("%", "%25").replace("\r", "%0D").replace("\0", "%00")
-    return html.escape(value, quote=True)
+    return value
+
+
+def identity_attribute(value: str) -> str:
+    """Preserve identity characters that the HTML parser changes."""
+    return html.escape(identity_value(value), quote=True)
 
 
 def chip_row(name: str, chips: Iterable[Chip], selected: str, *, encode_values: bool = False,
@@ -433,7 +438,7 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 }
 '''
 
-SCRIPT = (DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
           + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
           + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
@@ -1022,7 +1027,7 @@ function keepOpenRow(){
  const children=[...recordDetails(next).childNodes],wasMissing=!detailMissing.hidden;
  next.replaceWith(item);
  detailMissing.hidden=true;
- presentNewDetail(item,children,wasMissing);
+ if(children.length || !options.retainEmptyDetail) presentNewDetail(item,children,wasMissing);
 }
 function mount(data){
  const key=data.key;
@@ -1050,8 +1055,11 @@ if(options.mount){
 
 const sortValues=data=>options.sortValues?.(data) ?? JSON.parse(data.sortValues);
 const words=()=>content.querySelector('[data-filter-words]') ?? content.querySelector('#list-search');
+const wordsOf=control=>control.hasAttribute?.('data-filter-words') ? filterControl.getWords(control) : control.value;
 const sharedWords=()=>words().hasAttribute?.('data-filter-words');
-const currentWords=()=>sharedWords() ? filterControl.getWords(words()) : words().value;
+const currentWords=()=>wordsOf(words());
+// A page can move its words box out of the old root before replace, so replace reads the box that bind used.
+let boundWords=null;
 if(sharedWords()) addEventListener('pageshow',()=>setTimeout(()=>filterControl.setWords(words(),currentWords()),0));
 const chipRow=name=>filterControl.row(content,name);
 const isStaffChipFilter=name=>options.staffChipFilters?.includes(name);
@@ -1454,6 +1462,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
  const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ // A page can count rows that it has not read yet; they show when they arrive.
+ if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
@@ -1630,14 +1640,22 @@ function bind(){
  if(chipRow('type')) filterSelection('type').bind(value=>{if(value===type) return;type=value;changeFilter();});
  for(const name of filterNames)
   filterSelection(name).bind(value=>{if(value===filters[name]) return;filters[name]=value;changeFilter();});
+ boundWords=words();
  if(sharedWords()) filterControl.bind(words(),value=>{if(value!==query){query=value;changePlace();}});
  else words().addEventListener('input',event=>{query=event.target.value;changePlace();});
  content.querySelectorAll('[data-sort]').forEach(button=>button.addEventListener('click',()=>{
   const selected=columns[Number(button.dataset.sort)];direction=sort===selected && direction==='asc' ? 'desc' : 'asc';
   sort=selected;changePlace();
  }));
+ // A drag that starts in a text field and ends on the row selects text; the release does not toggle the row.
+ let pressedInField=false;
+ content.addEventListener('pointerdown',event=>{
+  pressedInField=event.target instanceof Element && Boolean(event.target.closest('input,textarea,[contenteditable]'));
+ },true);
  content.addEventListener('click',event=>{
-  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item) return;
+  // A keyboard click (detail 0) has no press of its own.
+  const fromField=pressedInField && event.detail>0;pressedInField=false;
+  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item || fromField) return;
   if(event.target.closest('a') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
   if(expanded) openCard(key);else closeCard(key,{write:false});
@@ -1689,7 +1707,7 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
  get hasActiveRowAnimations(){return rowMotion.size>0;},
  settled(){return Promise.all([...rowMotion.values()].map(motion=>motion.finished));},
  replace(draw=true){
-  const previous=currentWords(),previousQuery=query;
+  const previous=boundWords ? wordsOf(boundWords) : currentWords(),previousQuery=query;
   holdLog();
   openNeedsRecord=Boolean(openItem && options.mount);
   for(const gap of windowGaps.splice(0)) gap.remove();

@@ -44,11 +44,18 @@ class ImageHeading(TypedDict):
     look_for: list[str]
 
 
+class SequenceImage(TypedDict):
+    file: str
+    name: str
+
+
 class ImageRecord(ImageReference, ImageHeading):
     file: str
     subject: str
     # A pair keeps its second image in file and its first image here.
     before: NotRequired[str]
+    # A sequence keeps each image and its name in order; file names the first image for older services.
+    sequence: NotRequired[list[SequenceImage]]
     # Set after all recipients accept the answer.
     feedback_at: NotRequired[str]
     questions: NotRequired[list[question_record.StoredQuestion]]
@@ -65,6 +72,8 @@ class ImageAnswer(TypedDict):
 class ImageAnswers(ImageReference):
     heading: NotRequired[ImageHeading]
     attempts: dict[str, ImageAnswer]
+    # A newer registration of the same picture removed this copy.
+    replaced_by: NotRequired[str]
 
 
 def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
@@ -144,6 +153,11 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             raise ValueError(f"{identity}: invalid image heading")
         heading = cast(dict[str, object], value)
         answers["heading"] = _image_heading(heading.get("title"), heading.get("look_for"), identity)
+    if "replaced_by" in fields:
+        newer = fields["replaced_by"]
+        if not isinstance(newer, str) or not IDENTITY.fullmatch(newer):
+            raise ValueError(f"{identity}: invalid newer image id")
+        answers["replaced_by"] = newer
     for key, attempt in cast(dict[str, object], attempts).items():
         if not isinstance(attempt, dict):
             raise ValueError(f"{identity}: invalid image answer attempt")
@@ -166,6 +180,23 @@ def write_answers(directory: Path, answers: ImageAnswers) -> None:
     atomic_file.write_bytes_atomic(_answers_path(directory, answers["id"]), json.dumps(answers).encode(), mode=0o600)
 
 
+def _sequence(value: object, record: ImageRecord) -> list[SequenceImage]:
+    """Read a sequence: two or more named images in its folder, the first one in file, and no pair."""
+    steps = cast(list[object], value) if isinstance(value, list) else []
+    images: list[SequenceImage] = []
+    for step in steps:
+        fields = cast(dict[str, object], step) if isinstance(step, dict) else {}
+        file, name = fields.get("file"), fields.get("name")
+        if (not isinstance(file, str) or not isinstance(name, str) or not name.strip()
+                or Path(file).name != file or file.startswith(".")):
+            break
+        images.append({"file": file, "name": name})
+    if (len(images) != len(steps) or len(images) < 2 or images[0]["file"] != record["file"]
+            or "before" in record or len({image["file"] for image in images}) != len(images)):
+        raise ValueError(f"{record['id']}: invalid image sequence")
+    return images
+
+
 def read_record(folder: Path) -> ImageRecord:
     if folder.is_symlink() or (folder / RECORD).is_symlink():
         raise ValueError(f"{folder.name}: not a regular image record")
@@ -181,6 +212,8 @@ def read_record(folder: Path) -> ImageRecord:
             raise ValueError(f"{folder.name}: invalid image record")
     if isinstance(before := fields.get("before"), str):
         record["before"] = before
+    if "sequence" in fields:
+        record["sequence"] = _sequence(fields["sequence"], record)
     if isinstance(feedback_at := fields.get("feedback_at"), str):
         record["feedback_at"] = feedback_at
     if "questions" in fields:
@@ -250,11 +283,22 @@ class ImageQuestionStore:
 
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
-                  private: bool = False, list_item: str | None = None, list_keeper: str | None = None) -> ImageRecord:
-    """Publish one image or a pair with one record and one atomic folder rename."""
+                  private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
+                  sequence: tuple[tuple[Path, str], ...] = ()) -> ImageRecord:
+    """Publish one image, a pair or a sequence with one record and one atomic folder rename.
+
+    A sequence names every image and its name in order, and image is its first image.
+    """
     if list_item is not None and not _LIST_ITEM_ID.fullmatch(list_item):
         raise ValueError("Use a List item id such as L324.")
-    sources = (("before", before), ("after", image)) if before is not None else (("image", image),)
+    if sequence and (len(sequence) < 2 or before is not None or sequence[0][0] != image):
+        raise ValueError("A sequence has two or more images, starts with the image, and has no before image.")
+    if before is not None:
+        sources: tuple[tuple[str, Path], ...] = (("before", before), ("after", image))
+    elif sequence:
+        sources = tuple((f"image-{index}", source) for index, (source, _) in enumerate(sequence, 1))
+    else:
+        sources = (("image", image),)
     for _, source in sources:
         if source.suffix.casefold() not in SUFFIXES:
             raise ValueError(f"{source}: use one of {', '.join(sorted(SUFFIXES))}")
@@ -268,12 +312,15 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
     draft.mkdir(mode=0o700 if private else 0o755)
     try:
         files = {stem: stem + source.suffix.casefold() for stem, source in sources}
-        # The last source is the after image of a pair, or the single image.
-        record: ImageRecord = {"id": identity, "file": files[sources[-1][0]],
+        # The last source is the after image of a pair, or the single image; a sequence shows its first image.
+        record: ImageRecord = {"id": identity, "file": files[sources[0 if sequence else -1][0]],
                                "title": title.strip(), "look_for": list(look_for), "owner": owner, "subject": subject,
                                "registered_at": datetime.now(UTC).isoformat(timespec="seconds")}
         if "before" in files:
             record["before"] = files["before"]
+        if sequence:
+            record["sequence"] = [{"file": files[stem], "name": name.strip()}
+                                  for (stem, _), (_, name) in zip(sources, sequence, strict=True)]
         if list_item is not None:
             record["list_item"] = list_item
         if list_keeper is not None:
@@ -354,7 +401,7 @@ def register_output(output: Path) -> str:
             + '</style><pre>' + html.escape(text) + '</pre><script>'
             + 'document.title="output-size:"+Math.ceil(document.body.getBoundingClientRect().height)'
             + '</script>', encoding="utf-8")
-        chrome = ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+        chrome = ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
             "--force-device-scale-factor=1",
             "--no-default-browser-check", "--no-first-run", f"--user-data-dir={folder / 'profile'}",
         ]

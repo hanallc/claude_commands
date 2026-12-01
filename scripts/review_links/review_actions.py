@@ -7,12 +7,11 @@ import re
 import secrets
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
 from importlib import import_module
-from enum import Enum
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlencode
@@ -23,84 +22,11 @@ from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
 from scripts.production import change_review, change_routing, investigation, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Production
-from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, list_draft, new_item_dialog, review_items, review_later, review_submissions
+from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import question_path, question_record, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
-
-
-class ReviewSaveBugListState(Enum):
-    AWAITING_PUBLICATION = "awaiting publication"
-    CLOSED = "closed"
-
-
-def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    destination = the_list.review_reservation(reservation)
-    if destination is the_list.NextNumber.AVAILABLE:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    keeper, number = destination.keeper, destination.number
-    path = the_list.folder(keeper) / f"L{number}.md"
-    try:
-        _ = path.stat()
-    except FileNotFoundError:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    item = the_list.load(keeper, f"L{number}")
-    if item.state is the_list.ItemState.CLOSED:
-        return ReviewSaveBugListState.CLOSED
-    return item
-
-
-def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
-                      reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    key = review_items.investigation_record_key(bug)
-    evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
-    _ = the_list.add_review_item(keeper, bug.title, owner=keeper, producer=keeper, unit="", words=bug.question,
-                                 evidence=evidence, review_key=key, source="nate via Review", reservation=reservation)
-    return _save_bug_list_item(keeper, reservation)
-
-
-def file_review_save_bug(failure: review_submissions.ReviewSaveFailure, keeper: staff.StaffId,
-                         members: staff.StaffSnapshot) -> the_list.ListItem | ReviewSaveBugListState:
-    """Use an open Bug with an open List item or file a new Bug."""
-    request_id = f"r1-{failure.attempt}-bug-{keeper}"
-    attempt_log = f"Save {failure.attempt}: "
-    title = review_submissions.REVIEW_SAVE_BUG_TITLE
-    cause = failure.cause
-    matching: list[tuple[investigation.Investigation, Path]] = []
-    with investigation.recipient_locks(keeper):
-        for path in investigation.review_record_paths(keeper, strict=True):
-            header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [title]:
-                continue
-            bug = investigation.read_review_record(path)
-            origin = bug.submission
-            if not isinstance(origin, new_item_dialog.ReviewSubmission) or not bug.question.startswith(f"{title}\n\nPage: "):
-                continue
-            reservation = review_submissions.list_filing_reservation(origin)
-            if origin.request_id == request_id or any(event.words.startswith(attempt_log) for event in bug.log):
-                item = _save_bug_list_item(keeper, reservation)
-                if item is ReviewSaveBugListState.CLOSED:
-                    return item
-                return _publish_save_bug(keeper, bug, reservation)
-            if bug.state is investigation.InvestigationState.OPEN and bug.question.startswith(cause):
-                matching.append((bug, reservation))
-        if matching:
-            with list_draft.list_records(keeper).locked():
-                for bug, reservation in matching:
-                    item = _save_bug_list_item(keeper, reservation)
-                    if isinstance(item, the_list.ListItem):
-                        atomic_file.sync_folder(the_list.folder(keeper))
-                        investigation.record_review_log(keeper, bug.id, failure.repeat_line())
-                        return item
-        # Keep the full draft even when it exceeds the New item length limit.
-        request = review_submissions._AutomaticSaveBugRequest(  # pyright: ignore[reportPrivateUsage]
-            request_id, new_item_dialog.SubmissionKind.BUG, keeper, failure.record_words(), new_item_dialog.NoEvidence(),
-            page="review", page_recipient=new_item_dialog.PageRecipient.SELECTED,
-        )
-        saved = review_submissions.submit(request, members=members)
-        assert isinstance(saved.record, investigation.Investigation)
-        return _publish_save_bug(keeper, saved.record, review_submissions.list_filing_reservation(saved))
 
 
 @dataclass(frozen=True)
@@ -249,29 +175,113 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
                      assignment: change_routing.ChangeAssignment, outcome: str, words: str
                      ) -> investigation.ListDestination:
     """File the List report before the change saves its action."""
-    members = staff.snapshot()
+    key = page.review_list.stem.removeprefix(change_review.PREFIX) + '/' + row['#']
+    identity = row.get(change_review.ITEM, '')
     kind = the_list.ReportKind.VALIDATION if outcome == 'validate' else the_list.ReportKind.CHANGE
-    routed = assignment.owner
-    if kind is the_list.ReportKind.VALIDATION:
-        owner, = routed.showrunner_recipients
-    elif isinstance(routed, change_routing.StaffRoutedChange):
-        owner = routed.unit_id
-    else:
-        member = next((member for member in members.rows if member.name == routed.tab), None)
-        owner = member.id if member is not None else the_list.UnassignedOwner.NOT_RECORDED
-    key = page.review_list.stem.removeprefix(change_review.PREFIX)+'/'+row['#']
     title = ' '.join(row['Change'].split())
-    validation_log = (review_items.validation_log_start(row, review_items.validation_request_words(words))
-                      if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
-    report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
     try:
-        route = the_list.report_route(staff.StaffId(owner), members)
-        retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
-                 else the_list.ReportRetry.KEEP)
-        return the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer, unit=route.unit,
-                                    source='nate via Review', retry=retry)
+        with change_review.item_link_write(page.review_list) if outcome == 'not works' else nullcontext():
+            if outcome == 'not works':
+                linked = the_list.file_change_verdict_report(identity, key, words, title=title)
+                if isinstance(linked, investigation.ListDestination):
+                    item_id = f'L{linked.number}'
+                    if item_id != identity and isinstance(assignment.production, Path):
+                        change_review.save_item_link(page.review_list, row['#'], item_id, assignment.production)
+                    return linked
+            validation_log = (review_items.validation_log_start(row, review_items.validation_request_words(words))
+                              if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
+            report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
+            members = staff.snapshot()
+            routed = assignment.owner
+            if kind is the_list.ReportKind.VALIDATION:
+                owner, = routed.showrunner_recipients
+            elif isinstance(routed, change_routing.StaffRoutedChange):
+                owner = routed.unit_id
+            else:
+                member = next((member for member in members.rows if member.name == routed.tab), None)
+                owner = member.id if member is not None else the_list.UnassignedOwner.NOT_RECORDED
+            route = the_list.report_route(staff.StaffId(owner), members)
+            retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
+                     else the_list.ReportRetry.KEEP)
+            destination = the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer,
+                                               unit=route.unit, source='nate via Review', retry=retry,
+                                               requires_closed_link=outcome == 'not works')
+            item_id = f'L{destination.number}'
+            if (identity and item_id != identity and isinstance(assignment.production, Path)
+                    and key in the_list.load(destination.keeper, item_id).reviews):
+                change_review.save_item_link(page.review_list, row['#'], item_id, assignment.production)
+            return destination
     except (the_list.ListError, staff.StaffRefused) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
+
+
+def linked_change_target(keeper: staff.StaffId, item: the_list.ListItem,
+                         change: review_items.ReviewItem) -> change_page.LinkedChange | None:
+    source = change.source
+    if (not isinstance(source, review_items.ChangeSource) or change.key not in item.reviews
+            or source.row.get(change_review.ITEM) != item.id):
+        return None
+    owner = staff.StaffId('') if isinstance(item.owner, the_list.UnassignedOwner) else item.owner
+    return change_page.LinkedChange(keeper, item.id, owner, item.producer)
+
+
+def read_linked_change_target(address: str, change: review_items.ReviewItem) -> change_page.LinkedChange:
+    keeper_name, _, identity = address.partition('/')
+    if not keeper_name or not re.fullmatch(r'L[1-9][0-9]*', identity):
+        raise review_items.ReviewRecordChanged('Open the change on its List item.')
+    keeper = staff.StaffId(keeper_name)
+    try:
+        item = the_list.load(keeper, identity)
+    except (FileNotFoundError, the_list.ListError) as error:
+        raise review_items.ReviewRecordChanged('The List item is unavailable.') from error
+    target = linked_change_target(keeper, item, change)
+    if target is None or item.state is the_list.ItemState.CLOSED:
+        raise review_items.ReviewRecordChanged('The change is no longer on this open List item.')
+    return target
+
+
+def file_linked_change_reply(root: Path, item: review_items.ReviewItem, members: staff.StaffSnapshot) -> None:
+    """Use the shared reply filer with the linked item's destination."""
+    from scripts.review_links import answer_sources
+
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    zone = user_zone()
+
+    def reload() -> Iterable[answer_sources.Exchange]:
+        accepted = answer_sources._reload_review(  # pyright: ignore[reportPrivateUsage]
+            root, item, members, zone, filing=the_list.QuestionFiling.LIVE)
+        if not isinstance(accepted, answer_sources.AcceptedExchanges) or not accepted.exchanges:
+            return accepted
+        links = accepted.exchanges[0].list_links
+        if not links:
+            return ()
+        if len(links) == 1:
+            return accepted
+        # A separate report can name this change without carrying its List link.
+        linked: list[investigation.ListDestination] = []
+        for link in links:
+            if not isinstance(link, investigation.ListDestination):
+                return accepted
+            row = the_list.load(link.keeper, f'L{link.number}')
+            if item.key in row.reviews:
+                if row.id != source.row.get(change_review.ITEM):
+                    return accepted
+                linked.append(link)
+        if len(linked) != 1:
+            return accepted
+        destination, = linked
+        return replace(accepted, exchanges=tuple(replace(exchange, list_links=(destination,))
+                                                 for exchange in accepted.exchanges))
+
+    answer_sources._file_live(reload, members, item.key)  # pyright: ignore[reportPrivateUsage]
+
+
+def require_linked_fault_target(target: change_page.LinkedChange) -> None:
+    if not target.fault_recipients:
+        raise question_record.AnswerRefused('Assign an owner before saving Does not work.')
+    if the_list.load(target.keeper, target.item).state is the_list.ItemState.SCHEDULED:
+        raise question_record.AnswerRefused('Save Does not work after the item starts.')
 
 
 def record_superseded(item: review_items.ReviewItem, action: str, *,
@@ -592,7 +602,7 @@ def action_feedback_page(status: change_page.DeliveryStatus, key: str, action: s
 
 def retry_action_feedback(status: change_page.DeliveryStatus, key: str, action: str, words: str,
                           revision: str, until: str) -> ActionFeedbackResult | NoActionFeedbackReceipt:
-    if action not in ('later', 'read', 'decline') or not words.strip():
+    if action not in ('later', 'read', 'decline', 'feedback') or not words.strip():
         return NoActionFeedbackReceipt()
     page = action_feedback_page(status, key, action, words.strip(), revision, until)
     row = page.rows[0]
@@ -661,6 +671,27 @@ def later_action(item: review_items.ReviewItem, value: str, words: str, status: 
     return save_action_feedback(item, 'later', 'Later', words,
         lambda _delivery: later(item, value, words, verify_revision=verify_revision, root=root), status,
         revision=feedback_revision, until=value)
+
+
+def linked_change_feedback(item: review_items.ReviewItem, words: str, status: change_page.DeliveryStatus, *,
+                           revision: str, check: Callable[[], object]) -> ActionFeedbackResult:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    production = source.assignment.production
+    assert isinstance(production, Path)
+    recipients = source.assignment.owner.showrunner_recipients
+    if not recipients or not words.strip():
+        raise question_record.AnswerRefused('Enter feedback for the showrunner.')
+
+    def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
+        assert isinstance(delivery, ReviewActionWordsDelivery)
+        with change_review.checked_review_write(source.path, status.root, check):
+            change_review.record_review_log(source.path, source.row['#'], 'feedback: ' + words, production,
+                                            feedback_request_id=delivery.key)
+        return 'feedback sent'
+
+    return save_action_feedback(replace(item, owner=recipients[0]), 'feedback', 'Feedback', words,
+                                save, status, revision=revision)
 
 
 def send(item: review_items.ReviewItem, path: Path, row: str, message: str, save: Callable[[], object],

@@ -268,7 +268,7 @@ def local_hold_states() -> tuple[TargetState, ...]:
     from scripts.build_hold import build_hold
 
     try:
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
         if not holds.in_force:
             return (Free(),)
         now = utc_now()

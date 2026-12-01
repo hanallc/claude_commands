@@ -7,7 +7,9 @@ import io
 import json
 import os
 import platform
+import shlex
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -27,8 +29,12 @@ from scripts.notify import pushover
 from scripts.notify import review
 from scripts.notify import push_texts
 from scripts.notify import push_reference
+from scripts.notify import question_pushes
+from scripts.message import escalate, send
+from scripts.production import staff, the_list
 from scripts.notify import silence
 from scripts.notify.test_review import FakeReviewer, verdict, with_footer
+from scripts.production import record_store
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllowed, ActionRefused, ActionRequired, ActionUnstated,
                          NoActionRequired, SessionLine, NO_SESSION_LINE, split_session, notification_header, parse_user_action, refused_at)
 from scripts.whoami import agent_accounts
@@ -162,6 +168,23 @@ class MacDeliveryTests(unittest.TestCase):
                 forwarded = cast(dict[str, str], json.loads(asked[0][1]))
                 self.assertEqual(forwarded["silence_policy"], "send_through_silence")
                 self.assertEqual(forwarded["priority"], priority)
+        argv = ["--text-id", "session.needs_go", "--source", "Mac unit", "--value", "sender=Mac unit",
+                "--value", "session=trunk", "--value", "item=412", "--value", "ask=A2", "--through-silence"]
+        response = subprocess.CompletedProcess(argv, 0, stdout="pushover: sent\n", stderr="")
+        with (self.subTest(template="session.needs_go"),
+              mock.patch.object(the_list, "load", side_effect=AssertionError("Mac read the List")),
+              mock.patch.object(pushover, "ask_natedev", return_value=response) as ask,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(pushover.send(argv), 0)
+            self.assertEqual(output.getvalue(), "pushover: sent\n")
+            ask.assert_called_once_with([*silence.SSH, pushover.REMOTE + " " + shlex.join(argv)], "")
+        payload = {"source": "Mac unit", "priority": "0", "title": "trunk waits for your go",
+                   "message": "Action: Press Go on List item 412: archive the logs",
+                   "detail": "", "key": "", "text_id": "session.needs_go"}
+        with (self.subTest(template="session.needs_go", legacy=True),
+              mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(pushover.main(["deliver"]), 2)
+            self.assertIn("Send session.needs_go with the List item number.", errors.getvalue())
 
     def test_cancel_asks_natedev_and_preserves_its_reply(self) -> None:
         for status, out, error in ((0, "pushover: cancelled 1\n", ""), (2, "", "pushover: fixture refusal\n")):
@@ -176,7 +199,7 @@ class MacDeliveryTests(unittest.TestCase):
                     code = pushover.cancel(["--source", "Mac unit", "power supply"], asker=asker)
                 self.assertEqual((code, output.getvalue(), errors.getvalue()), (status, out, error))
                 self.assertEqual(asked, [([*silence.SSH,
-                    pushover.REMOTE + " cancel --source 'Mac unit' 'power supply'"], "")])
+                    pushover.REMOTE + " cancel --exact-tag-key --source 'Mac unit' 'power supply'"], "")])
 
     def test_unreachable_natedev_logs_the_cause_without_a_local_post(self) -> None:
         failures = ((255, "ssh: connection refused\n", "connection refused"),
@@ -217,6 +240,7 @@ class PushoverTests(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(folder / "notify.conf", "pushover.max_source_chars=80\n")
         _ = write_config_fixture(folder / "user_zone.conf")
+        _ = write_config_fixture(folder / "send.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
         binary = folder / "bin"
         binary.mkdir()
@@ -229,6 +253,7 @@ class PushoverTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(pushover, "LOG_FILE", folder / "log"))
         _ = self.enterContext(mock.patch.object(pushover, "parent_source", return_value="python test_pushover.py"))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(folder / "state")})))
+        _ = self.enterContext(mock.patch.object(send, "STATE", folder / "message"))
         _ = self.enterContext(mock.patch.object(review, "review", side_effect=approve))
         _ = self.enterContext(mock.patch.object(review, "schedule"))
         _ = self.enterContext(mock.patch.object(pushover, "request_template_fix"))
@@ -244,6 +269,21 @@ class PushoverTests(unittest.TestCase):
 
         code = registered_send(argv, self.keys, post)
         return code, urllib.parse.parse_qs(sent[0].decode()) if sent else {}
+
+    def go_item(self) -> the_list.ListItem:
+        keeper = staff.StaffId("morty-fixture")
+        member = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
+        members = staff.StaffSnapshot((member,))
+        for reader in ("snapshot", "authority_snapshot"):
+            _ = self.enterContext(mock.patch.object(staff, reader, return_value=members))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.keys.parent / "list-state")})))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
+        return the_list.add(keeper, "Check the phase files", owner=the_list.UnassignedOwner.NATE, source="morty",
+                            changes={}, number=412)
+
+    def add_go_ask(self, item: the_list.ListItem, what: str) -> the_list.Ask:
+        return the_list.add_ask(item.producer, item.id, kind=the_list.AskKind.GO, target=item.producer,
+                                what=what, why="The phases share a folder.", config=False, requester=item.producer, source="morty")
 
     def test_direct_free_text_is_refused_before_review_credentials_or_posting(self) -> None:
         for priority in ("0", "1", "2"):
@@ -329,6 +369,605 @@ class PushoverTests(unittest.TestCase):
                         self.assertIn("anomaly: question record " + str(path), str(anomaly["outcome"]))
                         self.assertEqual(anomaly["reference"], reference)
 
+    def test_answer_during_release_drops_only_the_bound_opening(self) -> None:
+        path = self.keys.parent / "question.md"
+        def write_question(status: str, since: str) -> None:
+            _ = path.write_text(f'---\nrecord_type: question\nstatus: {status}\n' +
+                                f'registration: {{"since":"{since}"}}\n---\n')
+
+        def push(source: str, reference: push_reference.PushReference) -> silence.KeptPush:
+            return {"source": source, "priority": "0", "title": source, "message": "Details", "detail": "",
+                    "key": "same-key", "text_id": "decision.choices", "reference": reference}
+
+        posted: list[str] = []
+        def post(_url: str, body: bytes) -> tuple[int, bytes]:
+            posted.append(urllib.parse.parse_qs(body.decode())["title"][0])
+            return 200, b'{"status":1}'
+
+        self.silence_on()
+        with (mock.patch.object(send, "STATE", self.keys.parent / "message"),
+              mock.patch.object(send, "cancel_user_push", side_effect=AssertionError("normal push cancellation")),
+              mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")})):
+            write_question("open", "first")
+            first = push("override", push_reference.admission_reference("decision.choices", str(path)))
+            self.assertEqual(pushover.deliver_here(first, self.keys, post), 0)
+            unrelated = push("unrelated", push_reference.NO_REFERENCE)
+            self.assertEqual(pushover.deliver_here(unrelated, self.keys, post), 0)
+            write_question("open", "second")
+            newer = push("override", push_reference.admission_reference("decision.choices", str(path)))
+            self.assertEqual(pushover.deliver_here(newer, self.keys, post), 0)
+            self.assertEqual(pushover.deliver_here(first, self.keys, post), 5)
+            question_pushes.answer_saved(path)
+            self.assertCountEqual(silence.read_kept(), [unrelated, newer])
+
+            def release(held: silence.KeptPush) -> int:
+                if held == newer:
+                    write_question("closed", "second")
+                    question_pushes.answer_saved(path)
+                return pushover.post_kept(held, self.keys, post)
+
+            self.assertEqual(silence.off(lambda _argv: 0, release), 0)
+            self.assertEqual(question_pushes.drain(), 0)
+            self.assertEqual(silence.read_kept(), [])
+            self.assertEqual(posted, ["unrelated"])
+
+    def test_remote_answer_retires_only_the_bound_emergency_and_its_queue(self) -> None:
+        path = self.keys.parent / "question on mac.md"
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening", machine="mac")
+        push: silence.KeptPush = {"source": "drawer", "key": "same key", "priority": "2", "title": "Decision",
+                                  "message": "Details", "detail": "", "text_id": "decision.choices", "reference": reference}
+        binding_path = question_pushes.binding_path(push["source"], push["key"])
+        expected = question_pushes.Binding(push_reference.PushIdentity(push["source"], push["key"], reference), True)
+        posts: list[str] = []
+
+        def post(url: str, body: bytes) -> tuple[int, bytes]:
+            self.assertEqual(question_pushes.read_binding(binding_path), expected)
+            posts.append(url)
+            if url == pushover.API_URL:
+                self.assertEqual(urllib.parse.parse_qs(body.decode())["tags"], [pushover.push_tag(expected.identity.tag_key)])
+            return 200, b'{"status":1}'
+
+        def cancel(identity: push_reference.PushIdentity) -> tuple[int, str]:
+            return pushover.cancel(["--exact-tag-key", "--source", identity.sender, identity.tag_key],
+                                   self.keys, post), "cancelled"
+
+        status = "open"
+
+        def ssh(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
+            self.assertIn("question-opening", argv[-1])
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"status": status, "since": "opening"}), "")
+
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(subprocess, "run", side_effect=ssh) as remote,
+              mock.patch.object(send, "cancel_user_push", side_effect=cancel),
+              mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")})):
+            self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+            queued = send.queue_path(send.USER)
+            queued.parent.mkdir(parents=True)
+            row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+                   "summary": "", "text": "Details", "reason": "fixture copy", "reference": reference}
+            unrelated = {**row, "from": "different sender"}
+            _ = queued.write_text(json.dumps(row) + "\n" + json.dumps(unrelated) + "\n")
+            question_pushes.answer_saved(path)
+            remote.assert_called_once()
+            status = "closed"
+            self.assertEqual(question_pushes.drain(), 0)
+            self.assertEqual(question_pushes.drain(), 0)
+        self.assertFalse(binding_path.exists())
+        self.assertEqual(send.read_queue(queued), [unrelated])
+        self.assertEqual(posts, [pushover.API_URL, pushover.CANCEL_URL.format(tag=pushover.push_tag(expected.identity.tag_key))])
+
+    def test_old_question_retire_paths_preserve_the_new_opening(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"old"}\n---\n')
+        old = push_reference.QuestionReference(kind="question", path=str(path), since="old")
+        new = push_reference.QuestionReference(kind="question", path=str(path), since="new")
+        key = escalate.user_key("choice")
+        source = escalate.JOB
+        queue = send.queue_path(send.USER)
+        queue.parent.mkdir(parents=True)
+        old_row = {"time": "now", "from": source, "to": send.USER, "key": key, "summary": "", "text": "Details",
+                   "reason": "fixture", "reference": old}
+        new_row = {**old_row, "reference": new}
+        unbound_row = {field: value for field, value in old_row.items() if field != "reference"}
+        old_kept: silence.KeptPush = {"source": source, "key": key, "priority": "0", "title": "Choose",
+            "message": "Details", "detail": "", "text_id": "decision.choices", "reference": old}
+        new_kept: silence.KeptPush = {**old_kept, "reference": new}
+
+        def keep_copies() -> None:
+            _ = queue.write_text("".join(json.dumps(row) + "\n" for row in [old_row, new_row, unbound_row]))
+            _ = silence.kept_file().write_text("".join(json.dumps(row) + "\n" for row in [old_kept, new_kept]))
+
+        def run_send(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                code = send.main(argv[2:])
+            return subprocess.CompletedProcess(argv, code, output.getvalue(), errors.getvalue())
+
+        with (mock.patch.object(escalate, "STATE", self.keys.parent / "escalate"),
+              mock.patch.object(escalate, "schedule"),
+              mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel,
+              mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")})):
+            push = push_texts.render("alert.blocked", sender=source, title="Choose the layout",
+                                     body="Choose a layout.", action="Select a layout")
+            self.assertTrue(escalate.hold("choice", push, question=str(path)))
+            held = escalate.read(escalate.held_path("choice"))
+            assert isinstance(held, escalate.RegisteredHold)
+            escalate.write(escalate.held_path("choice"), replace(held, outcome="sent"))
+            with silence.locked():
+                binding = question_pushes.bind_locked(push_reference.PushIdentity(source, key, old), emergency=True)
+            _ = path.write_text(path.read_text().replace('"old"', '"new"'))
+            keep_copies()
+            self.assertEqual(question_pushes.drain(), 0)
+            self.assertEqual(send.read_queue(queue), [new_row, unbound_row])
+            self.assertEqual(silence.read_kept(), [new_kept])
+            cancel.assert_called_once_with(binding.identity)
+            with silence.locked():
+                newer = question_pushes.bind_locked(push_reference.PushIdentity(source, key, new), emergency=True)
+
+            keep_copies()
+            self.assertEqual(send.retire_recorded_question(push_reference.PushIdentity(source, key, old))[0], 0)
+            self.assertEqual(send.read_queue(queue), [new_row, unbound_row])
+            self.assertEqual(silence.read_kept(), [new_kept])
+            keep_copies()
+            with mock.patch.object(subprocess, "run", side_effect=run_send):
+                self.assertTrue(escalate.close("choice"))
+            self.assertEqual(send.read_queue(queue), [new_row, unbound_row])
+            self.assertEqual(silence.read_kept(), [new_kept])
+            self.assertEqual(question_pushes.read_binding(question_pushes.binding_path(source, key)), newer)
+            self.assertEqual(cancel.call_args_list, [mock.call(binding.identity), mock.call(binding.identity)])
+
+    def test_unbound_push_does_not_wait_for_question_cancellation(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        with silence.locked():
+            binding = question_pushes.bind_locked(push_reference.PushIdentity("drawer", "same key", reference), emergency=True)
+        push: silence.KeptPush = {"source": binding.identity.sender, "key": binding.identity.key, "priority": "2", "title": "Alert",
+            "message": "Details", "detail": "", "text_id": "alert.blocked"}
+        with mock.patch.object(send, "cancel_user_push", return_value=(3, "cancel failed")) as cancel:
+            post = mock.Mock(return_value=(200, b'{"status":1}'))
+            self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+            post.assert_called_once()
+            cancel.assert_not_called()
+        self.assertEqual(question_pushes.read_binding(question_pushes.binding_path(binding.identity.sender, binding.identity.key)), binding)
+
+    def test_unbound_clear_check_cancels_the_tag_it_posted(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        push: silence.KeptPush = {"source": "drawer", "key": "same key", "priority": "2", "title": "Alert",
+            "message": "Details", "detail": "", "text_id": "alert.blocked"}
+        calls: list[tuple[str, dict[str, list[str]]]] = []
+
+        def post(url: str, body: bytes) -> tuple[int, bytes]:
+            calls.append((url, urllib.parse.parse_qs(body.decode())))
+            return 200, b'{"status":1}'
+
+        def channel(argv: list[str], _stdin: str, _timeout: float) -> tuple[int, str, str]:
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                if argv[0] == "ssh":
+                    code = send.main(shlex.split(argv[-1].removeprefix(send.REMOTE + " ")))
+                else:
+                    self.assertEqual(argv[1:3], [str(send.USER_CHANNEL), "cancel"])
+                    code = pushover.cancel(argv[3:], self.keys, post)
+            return code, output.getvalue(), errors.getvalue()
+
+        self.assertEqual(pushover.deliver_here({**push, "reference": reference}, self.keys, post), 0)
+        self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+        binding = question_pushes.Binding(push_reference.PushIdentity(push["source"], push["key"], reference), True)
+        self.assertEqual([fields["tags"] for _url, fields in calls],
+                         [[pushover.push_tag(binding.identity.tag_key)], [pushover.push_tag(push["key"])]])
+        tag = calls[-1][1]["tags"][0]
+        for host in (send.machine(), "other-host"):
+            with self.subTest(host=host), mock.patch.object(send, "run", side_effect=channel):
+                at = send.now()
+                send.record_emergency(send.Emergency(key=push["key"], sender=push["source"], check="true",
+                    machine=host, sent=at.isoformat(), expires=(at + send.emergency_lifetime()).isoformat()))
+                self.assertEqual(send.clear_check()[0], 0)
+                self.assertEqual(calls[-1][0], pushover.CANCEL_URL.format(tag=tag))
+                self.assertEqual(send.read_emergencies(), [])
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(question_pushes.read_binding(question_pushes.binding_path(binding.identity.sender, binding.identity.key)), binding)
+
+    def test_manual_retire_cancels_the_unbound_tag_beside_a_question(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        push: silence.KeptPush = {"source": "drawer", "key": "same key", "priority": "2", "title": "Alert",
+            "message": "Details", "detail": "", "text_id": "alert.blocked"}
+        active: set[str] = set()
+
+        def post(url: str, body: bytes) -> tuple[int, bytes]:
+            if url == pushover.API_URL:
+                active.update(urllib.parse.parse_qs(body.decode())["tags"])
+            else:
+                active.discard(url.split("/")[-1].removesuffix(".json"))
+            return 200, b'{"status":1}'
+
+        def channel(argv: list[str], _stdin: str, _timeout: float) -> tuple[int, str, str]:
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                code = pushover.cancel(argv[3:], self.keys, post)
+            return code, output.getvalue(), errors.getvalue()
+
+        self.assertEqual(pushover.deliver_here({**push, "reference": reference}, self.keys, post), 0)
+        self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+        legacy_question_tag = pushover.push_tag(json.dumps([push["source"], push["key"], reference], sort_keys=True))
+        self.assertEqual(active, {legacy_question_tag, pushover.push_tag(push["key"])})
+        with mock.patch.object(send, "run", side_effect=channel), redirect_stdout(io.StringIO()):
+            self.assertEqual(send.main(["retire", "--to", "user", "--from", push["source"], "--key", push["key"]]), 0)
+        self.assertEqual(active, {legacy_question_tag})
+
+    def kept_question(self) -> tuple[Path, silence.KeptPush]:
+        path = self.keys.parent / "question.md"
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        push: silence.KeptPush = {"source": "drawer", "key": "question key", "priority": "1", "title": "Choose",
+            "message": "Details", "detail": "", "text_id": "decision.choices", "reference": reference}
+        self.silence_on()
+        return path, push
+
+    def test_release_posts_when_a_bound_question_becomes_unreadable(self) -> None:
+        path, push = self.kept_question()
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        post = mock.Mock(return_value=(200, b'{"status":1}'))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+            path.unlink()
+            release = silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post))
+        self.assertEqual((release, post.call_count), (0, 1))
+        self.assertEqual(silence.read_kept(), [])
+
+    def test_release_posts_after_a_later_send_reads_the_same_question(self) -> None:
+        path, push = self.kept_question()
+        identity = silence.push_identity(push)
+        binding_path = question_pushes.binding_path(identity.sender, identity.key)
+        post = mock.Mock(return_value=(200, b'{"status":1}'))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+            self.assertIsNone(question_pushes.read_binding(binding_path))
+            _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+            replacement: silence.KeptPush = {**push, "title": "New title"}
+            self.assertEqual(pushover.deliver_here(replacement, self.keys, post), 0)
+            self.assertEqual(question_pushes.read_binding(binding_path), question_pushes.Binding(identity, emergency=False))
+            self.assertEqual(silence.read_kept(), [replacement])
+            path.unlink()
+            release = silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post))
+        self.assertEqual((release, post.call_count), (0, 1))
+        self.assertEqual(errors.getvalue(), "")
+        body = cast(bytes, post.call_args.args[1])
+        self.assertEqual(urllib.parse.parse_qs(body.decode())["title"], ["New title"])
+        self.assertEqual(silence.read_kept(), [])
+
+    def test_release_posts_while_the_question_publication_lock_is_held(self) -> None:
+        path, push = self.kept_question()
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        push["need"] = "blocked"
+        post = mock.Mock(return_value=(200, b'{"status":1}'))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+            with record_store.record_number_lock(record_store.RecordKind.QUESTION):
+                release = silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post))
+        self.assertEqual((release, post.call_count), (0, 1))
+        self.assertEqual(silence.read_kept(), [])
+        identity = silence.push_identity(push)
+        self.assertEqual(question_pushes.read_binding(question_pushes.binding_path(identity.sender, identity.key)),
+                         question_pushes.Binding(identity, emergency=True))
+        _ = path.write_text(path.read_text().replace("status: open", "status: closed"))
+        with (mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel,
+              mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")})):
+            self.assertEqual(question_pushes.drain(path), 0)
+        cancel.assert_called_once_with(identity)
+
+    def test_release_posts_an_emergency_when_binding_read_is_denied(self) -> None:
+        path, push = self.kept_question()
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        push["need"] = "blocked"
+        binding_path = question_pushes.binding_path(push["source"], push["key"])
+        post = mock.Mock(return_value=(200, b'{"status":1}'))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+            saved = binding_path.read_bytes()
+            path.unlink()
+            with mock.patch.object(question_pushes, "read_binding", side_effect=PermissionError("fixture")) as read:
+                release = silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post))
+        read.assert_called_once_with(binding_path)
+        self.assertEqual((release, post.call_count), (0, 1))
+        body = cast(bytes, post.call_args.args[1])
+        self.assertEqual(urllib.parse.parse_qs(body.decode())["priority"], ["2"])
+        self.assertEqual(binding_path.read_bytes(), saved)
+        self.assertEqual(silence.read_kept(), [])
+
+    def test_release_posts_both_pushes_when_binding_json_is_malformed(self) -> None:
+        path, push = self.kept_question()
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        push["need"] = "blocked"
+        binding_path = question_pushes.binding_path(push["source"], push["key"])
+        notice: silence.KeptPush = {
+            "source": "drawer", "key": "build done", "priority": "0", "title": "Build done",
+            "message": "The build passed.", "detail": "", "text_id": "",
+        }
+        posted: list[tuple[list[str], list[str]]] = []
+
+        def post(_url: str, body: bytes) -> tuple[int, bytes]:
+            fields = urllib.parse.parse_qs(body.decode())
+            posted.append((fields["title"], fields["priority"]))
+            return 200, b'{"status":1}'
+
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+            self.assertIsInstance(silence.keep_here(notice), silence.Kept)
+            _ = binding_path.write_bytes(b"{")
+            path.unlink()
+            self.assertEqual(silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post)), 0)
+        self.assertEqual(posted, [(["Choose"], ["2"]), (["Build done"], ["0"])])
+        self.assertEqual(binding_path.read_bytes(), b"{")
+        self.assertEqual(silence.read_kept(), [])
+
+    def test_releasing_an_older_question_emergency_preserves_the_newer_one(self) -> None:
+        old_path, older = self.kept_question()
+        older["need"] = "blocked"
+        new_path = old_path.with_name("new-question.md")
+        open_question = '---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n'
+        _ = old_path.write_text(open_question)
+        _ = new_path.write_text(open_question)
+        reference = push_reference.QuestionReference(kind="question", path=str(new_path), since="opening")
+        newer: silence.KeptPush = {**older, "priority": "2", "title": "New question", "reference": reference}
+        old_identity, new_identity = silence.push_identity(older), silence.push_identity(newer)
+        binding_path = question_pushes.binding_path(new_identity.sender, new_identity.key)
+        expected_binding = question_pushes.Binding(new_identity, emergency=True)
+        calls: list[tuple[str, dict[str, list[str]]]] = []
+
+        def post(url: str, body: bytes) -> tuple[int, bytes]:
+            calls.append((url, urllib.parse.parse_qs(body.decode())))
+            return 200, b'{"status":1}'
+
+        def cancel(identity: push_reference.PushIdentity) -> tuple[int, str]:
+            code = pushover.cancel(["--exact-tag-key", "--source", identity.sender, identity.tag_key],
+                                   self.keys, post)
+            return code, "cancelled"
+
+        with (mock.patch.object(send, "cancel_user_push", side_effect=cancel),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            self.assertEqual(pushover.deliver_here(older, self.keys, post), 0)
+            self.assertEqual(silence.read_kept(), [older])
+            self.assertEqual(pushover.deliver_here(newer, self.keys, post), 0)
+            # Restore a kept copy from before replacement.
+            self.assertIsInstance(silence.keep_here(older), silence.Kept)
+            saved_at = send.now().isoformat()
+            with send.key_states() as states:
+                states[new_identity.key] = {"last": {new_identity.state_slot: saved_at}}
+            release = silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post))
+        self.assertEqual(release, 0)
+        self.assertEqual([(url, fields.get("tags")) for url, fields in calls], [
+            (pushover.API_URL, [pushover.push_tag(new_identity.tag_key)]),
+            (pushover.API_URL, [pushover.push_tag(old_identity.tag_key)]),
+        ])
+        self.assertEqual(question_pushes.read_binding(binding_path), expected_binding)
+        with send.key_states() as states:
+            self.assertEqual(states[new_identity.key]["last"], {new_identity.state_slot: saved_at})
+        self.assertEqual(silence.read_kept(), [])
+
+        with (mock.patch.object(send, "cancel_user_push", side_effect=cancel),
+              mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")}),
+              redirect_stdout(io.StringIO())):
+            _ = old_path.write_text(open_question.replace("status: open", "status: closed"))
+            self.assertEqual(question_pushes.drain(old_path), 0)
+            self.assertEqual(question_pushes.read_binding(binding_path), expected_binding)
+            self.assertEqual(calls[-1][0], pushover.CANCEL_URL.format(tag=pushover.push_tag(old_identity.tag_key)))
+            with send.key_states() as states:
+                self.assertEqual(states[new_identity.key]["last"], {new_identity.state_slot: saved_at})
+            _ = new_path.write_text(open_question.replace("status: open", "status: closed"))
+            self.assertEqual(question_pushes.drain(new_path), 0)
+        self.assertEqual(calls[-1][0], pushover.CANCEL_URL.format(tag=pushover.push_tag(new_identity.tag_key)))
+        self.assertIsNone(question_pushes.read_binding(binding_path))
+
+    def test_silence_retries_release_after_the_question_lock_is_free(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        push: silence.KeptPush = {"source": "drawer", "key": "question key", "priority": "1", "title": "Choose",
+            "message": "Details", "detail": "", "text_id": "decision.choices", "reference": reference}
+        self.silence_on()
+        post = mock.Mock(return_value=(200, b'{"status":1}'))
+        self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+        record = silence.read_state()
+        assert record is not None
+        with silence.locked():
+            silence.write_state({**record, "timer": "fixture"})
+        with (record_store.record_number_lock(record_store.RecordKind.QUESTION),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post),
+                                        timer="fixture"), 0)
+        post.assert_called_once()
+        self.assertIsNone(silence.read_state())
+        self.assertEqual(silence.read_kept(), [])
+
+        def deliver(kept: silence.KeptPush) -> int:
+            return pushover.post_kept(kept, self.keys, post)
+
+        with mock.patch.object(silence, "post_kept", side_effect=deliver):
+            self.assertEqual(send.main(["question-push-release"]), 0)
+            self.assertEqual(send.main(["question-push-release"]), 0)
+        post.assert_called_once()
+        self.assertEqual(silence.read_kept(), [])
+
+    def test_unbound_clear_check_preserves_question_copies_with_the_same_key(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        push: silence.KeptPush = {"source": "drawer", "key": "same key", "priority": "1", "title": "Choose",
+            "message": "Details", "detail": "", "text_id": "decision.choices", "reference": reference}
+        unbound: silence.KeptPush = {**push, "reference": push_reference.NO_REFERENCE}
+        other_opening: silence.KeptPush = {**push, "reference": {**reference, "since": "earlier"}}
+        queue = send.queue_path(send.USER)
+        queue.parent.mkdir(parents=True)
+        row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+               "summary": "", "text": "Details", "reason": "fixture"}
+        bound_row = {**row, "reference": reference}
+        self.silence_on()
+
+        def channel(argv: list[str], _stdin: str, _timeout: float) -> tuple[int, str, str]:
+            if argv[0] == "ssh":
+                with redirect_stdout(io.StringIO()) as output:
+                    code = send.main(shlex.split(argv[-1].removeprefix(send.REMOTE + " ")))
+                return code, output.getvalue(), ""
+            self.assertEqual(argv[1:], [str(send.USER_CHANNEL), "cancel", "--exact-tag-key", "--source",
+                                        push["source"], push["key"]])
+            return 0, "pushover: cancelled\n", ""
+
+        for host in (send.machine(), "other-host"):
+            with self.subTest(host=host), mock.patch.object(send, "run", side_effect=channel):
+                _ = silence.kept_file().write_text("".join(json.dumps(item) + "\n"
+                    for item in (push, other_opening, unbound)))
+                _ = queue.write_text("".join(json.dumps(item) + "\n" for item in (bound_row, row)))
+                at = send.now()
+                send.record_emergency(send.Emergency(key=push["key"], sender=push["source"], check="true",
+                    machine=host, sent=at.isoformat(), expires=(at + send.emergency_lifetime()).isoformat()))
+                self.assertEqual(send.clear_check()[0], 0)
+                self.assertEqual(send.read_emergencies(), [])
+                self.assertEqual(silence.read_kept(), [push, other_opening])
+                self.assertEqual(send.read_queue(queue), [bound_row])
+        self.assertIsInstance(silence.keep_here(unbound), silence.Kept)
+        self.assertEqual(silence.read_kept(), [push, other_opening, unbound])
+
+    def test_kept_question_post_stays_saved_without_a_retry_after_timeout(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        push: silence.KeptPush = {"source": "drawer", "key": "question key", "priority": "1", "title": "Choose",
+            "message": "Details", "detail": "", "text_id": "decision.choices", "reference": reference}
+        self.silence_on()
+        accepted: list[bytes] = []
+
+        def post(url: str, data: bytes) -> tuple[int, bytes]:
+            self.assertEqual(url, pushover.API_URL)
+            accepted.append(data)
+            if len(accepted) == 1:
+                raise TimeoutError("reply lost after acceptance")
+            return 200, b'{"status":1}'
+
+        def deliver(kept: silence.KeptPush) -> int:
+            return pushover.post_kept(kept, self.keys, post)
+
+        self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+        with redirect_stdout(io.StringIO()), mock.patch.object(silence, "post_kept", side_effect=deliver):
+            self.assertEqual(silence.off(lambda _argv: 0), 1)
+            self.assertEqual(send.main(["question-push-release"]), 0)
+            self.assertEqual(silence.off(lambda _argv: 0), 0)
+        self.assertEqual(len(accepted), 1)
+        saved, = silence.read_kept()
+        attempt = saved.get("post_started", False)
+        self.assertTrue(attempt)
+        self.assertEqual(saved, {**push, "post_started": attempt})
+        self.assertEqual(self.log_lines()[-1]["outcome"], "kept push post unconfirmed")
+        self.assertEqual(send.retire_recorded_question(silence.push_identity(push))[0], 0)
+        self.assertEqual(silence.read_kept(), [])
+
+    def test_malformed_post_reply_keeps_the_question_unconfirmed(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        for status, body in ((200, b'{"status":true}'), (200, b'broken'), (500, b'{"status":0}')):
+            with self.subTest(status=status, body=body), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                silence.kept_file().unlink(missing_ok=True)
+                push: silence.KeptPush = {"source": "drawer", "key": "question key", "priority": "1",
+                    "title": "Choose", "message": "Details", "detail": "", "text_id": "decision.choices",
+                    "reference": reference}
+                self.silence_on()
+                post = mock.Mock(return_value=(status, body))
+                self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
+
+                def deliver(kept: silence.KeptPush) -> int:
+                    return pushover.post_kept(kept, self.keys, post)
+
+                self.assertEqual(silence.off(lambda _argv: 0, deliver), 1)
+                self.assertEqual(silence.end_if_past(deliver=deliver), 0)
+                post.assert_called_once()
+                saved, = silence.read_kept()
+                attempt = saved.get("post_started", False)
+                self.assertTrue(attempt)
+                self.assertEqual(saved, {**push, "post_started": attempt})
+                self.assertEqual(self.log_lines()[-2]["outcome"], f"unconfirmed: HTTP {status}, kept during silence")
+
+    def test_question_drain_counts_inventory_time_against_the_budget(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        with silence.locked():
+            for index in range(13):
+                _ = question_pushes.bind_locked(push_reference.PushIdentity("drawer", f"key {index}", reference), emergency=False)
+        budget = conf.read("send").number("user_cancel_timeout")
+        clock = 0.0
+        read_binding = question_pushes.read_binding
+
+        def read(path: Path) -> question_pushes.Binding | None:
+            nonlocal clock
+            clock += budget / 6
+            return read_binding(path)
+
+        def kept(*, strict: bool) -> list[silence.KeptPush]:
+            nonlocal clock
+            self.assertTrue(strict)
+            clock += budget / 3
+            return []
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: clock),
+              mock.patch.object(question_pushes, "read_binding", side_effect=read) as bindings,
+              mock.patch.object(silence, "read_kept", side_effect=kept),
+              mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")})):
+            self.assertEqual(question_pushes.drain(), 1)
+        self.assertLessEqual(clock, budget)
+        self.assertEqual(bindings.call_count, 4)
+
+    def test_question_retry_gives_the_next_binding_a_turn_after_timeout(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: open\nregistration: {"since":"opening"}\n---\n')
+        local = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        remote: push_reference.QuestionReference = {**local, "machine": "mac"}
+        with silence.locked():
+            with mock.patch.object(question_pushes, "opening", return_value=push_reference.QuestionOpening("open", "opening")):
+                _ = question_pushes.bind_locked(push_reference.PushIdentity("a", "key", remote), emergency=False)
+            _ = question_pushes.bind_locked(push_reference.PushIdentity("z", "key", local), emergency=False)
+        _ = path.write_text(path.read_text().replace("status: open", "status: closed"))
+        clock = 0.0
+
+        def time_out(argv: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal clock
+            self.assertEqual(argv[0], "ssh")
+            clock += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: clock),
+              mock.patch.object(subprocess, "run", side_effect=time_out) as ssh,
+              mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")})):
+            self.assertEqual(question_pushes.drain(), 1)
+            self.assertTrue(question_pushes.binding_path("z", "key").exists())
+            self.assertEqual(question_pushes.drain(), 1)
+            self.assertFalse(question_pushes.binding_path("z", "key").exists())
+            self.assertTrue(question_pushes.binding_path("a", "key").exists())
+            self.assertEqual(ssh.call_count, 2)
+
+    def test_closed_legacy_question_drops_its_kept_copy_without_a_binding(self) -> None:
+        path = self.keys.parent / "question.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: closed\nregistration: {"since":"opening"}\n---\n')
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        push: silence.KeptPush = {"source": "drawer", "key": "same key", "priority": "0", "title": "Choose",
+            "message": "Details", "detail": "", "text_id": "decision.choices", "reference": reference}
+        unrelated: silence.KeptPush = {**push, "reference": push_reference.NO_REFERENCE}
+        self.silence_on()
+        with (mock.patch.dict(os.environ, {"NOTIFIER_STATE_DIR": str(self.keys.parent / "notifier")}),
+              mock.patch.object(send, "cancel_user_push", side_effect=AssertionError("legacy kept copy cancelled")),
+              mock.patch.object(subprocess, "run", side_effect=AssertionError("remote call"))):
+            for answer in (True, False):
+                with self.subTest(answer=answer):
+                    _ = silence.kept_file().write_text(json.dumps(push) + "\n" + json.dumps(unrelated) + "\n")
+                    if answer:
+                        question_pushes.answer_saved(path)
+                    else:
+                        self.assertEqual(question_pushes.drain(), 0)
+                    self.assertEqual(silence.read_kept(), [unrelated])
+        self.assertFalse(question_pushes.binding_path(push["source"], push["key"]).exists())
+
     def test_failed_drop_log_preserves_the_full_drop_on_stderr_and_removes_the_push(self) -> None:
         path = self.keys.parent / "question-closed.md"
         _ = path.write_text('---\nrecord_type: question\nstatus: closed\nregistration: {"since":"opening"}\n---\n')
@@ -352,24 +991,35 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual((record["key"], record["template"], record["reference"], record["outcome"]),
                          ("question-key", "decision.choices", reference, "dropped: question closed"))
 
-    def test_direct_forwarded_reference_requires_a_local_open_question(self) -> None:
+    def test_unreadable_forwarded_question_posts_without_a_binding(self) -> None:
+        entry = next(entry for entry in push_texts.catalog() if entry.id == "decision.choices")
+        path = self.keys.parent / "question-unreadable.md"
+        _ = path.write_bytes(b"\xff")
+        reference = push_reference.QuestionReference(kind="question", path=str(path), since="opening")
+        argv = ["--source", PARENT, "--text-id", entry.id, "--push-reference", json.dumps(reference),
+                *(item for key, value in entry.examples[0].values.items() for item in ("--value", f"{key}={value}"))]
+        with redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()):
+            code, form = self.run_send(argv)
+        self.assertEqual(code, 0)
+        self.assertIn("message", form)
+        self.assertEqual(errors.getvalue(), "")
+        binding_path = question_pushes.binding_path(PARENT, "question:" + str(path))
+        self.assertIsNone(question_pushes.read_binding(binding_path))
+
+    def test_direct_forwarded_reference_refuses_a_closed_question(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "decision.choices")
         path = self.keys.parent / "question-local.md"
+        _ = path.write_text('---\nrecord_type: question\nstatus: closed\nregistration: {"since":"opening"}\n---\n')
         values = [item for key, value in entry.examples[0].values.items() for item in ("--value", f"{key}={value}")]
-        reference = {"kind": "question", "path": str(path), "since": "forged"}
-        for status in ("closed", "absent"):
-            with self.subTest(status=status):
-                if status == "closed":
-                    _ = path.write_text('---\nrecord_type: question\nstatus: closed\nregistration: {"since":"opening"}\n---\n')
-                elif path.exists():
-                    path.unlink()
-                with (mock.patch.object(review, "review") as read, mock.patch.object(pushover, "read_keys") as keys,
-                      redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
-                    code = pushover.send(["--text-id", entry.id, "--push-reference", json.dumps(reference), *values],
-                        self.keys, mock.Mock(side_effect=AssertionError("unvalidated push posted")))
-                self.assertEqual(code, 2)
-                read.assert_not_called()
-                keys.assert_not_called()
+        reference = {"kind": "question", "path": str(path), "since": "opening"}
+        with (mock.patch.object(review, "review") as read, mock.patch.object(pushover, "read_keys") as keys,
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO())):
+            code = pushover.send(["--text-id", entry.id, "--push-reference", json.dumps(reference), *values],
+                self.keys, mock.Mock(side_effect=AssertionError("closed Question posted")))
+        self.assertEqual(code, 2)
+        self.assertIn(f"question closed: {path}", errors.getvalue())
+        read.assert_not_called()
+        keys.assert_not_called()
 
     def test_reference_survives_admission_review_and_silence_without_an_immediate_release_check(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "decision.choices")
@@ -388,14 +1038,23 @@ class PushoverTests(unittest.TestCase):
         record_line = next(line for line in output.getvalue().splitlines() if line.startswith("pushover: reviewed JSON: "))
         record = cast(dict[str, object], json.loads(record_line.removeprefix("pushover: reviewed JSON: ")))
         self.assertEqual(record["reference"], expected)
-        # Forwarded references permit records that exist only on the originating machine.
+
+        _ = question_pushes.retire_matching(silence.push_identity(kept))
         path.unlink()
-        forwarded = ["--ssh-forwarded-reference", "--text-id", entry.id, "--push-reference", json.dumps(expected), *argv[4:]]
+        remote = {**expected, "machine": "mac"}
+        forwarded = ["--ssh-forwarded-reference", "--text-id", entry.id, "--push-reference", json.dumps(remote), *argv[4:]]
         with (mock.patch.dict(os.environ, {"SSH_CONNECTION": "origin 1 receiver 2"}),
-              mock.patch.object(push_reference, "read_question", side_effect=AssertionError("remote record read during admission")),
-              redirect_stdout(io.StringIO())):
+              mock.patch.object(push_reference, "read_question", side_effect=AssertionError("read on the wrong machine")),
+              mock.patch.object(question_pushes, "opening", side_effect=OSError("Question owner unavailable")) as opening,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
             code, form = self.run_send(forwarded)
         self.assertEqual((code, form), (0, {}))
+        self.assertEqual(errors.getvalue(), "")
+        opening.assert_called_once_with(remote)
+        saved, = silence.read_kept()
+        self.assertEqual(saved.get("reference"), remote)
+        identity = silence.push_identity(saved)
+        self.assertIsNone(question_pushes.read_binding(question_pushes.binding_path(identity.sender, identity.key)))
 
     def test_legacy_kept_free_text_still_releases_without_new_admission(self) -> None:
         posted: list[str] = []
@@ -422,7 +1081,7 @@ class PushoverTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post)), 0)
         form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
-        self.assertEqual(form["message"], [footed(message, "nightly", "nightly.not_run")])
+        self.assertEqual(form["message"], [footed(header + "\n\n" + message.removeprefix(header + "\n"), "nightly", "nightly.not_run")])
         self.assertEqual(self.log_lines()[-1]["priority"], "0")
         self.assertEqual(self.log_lines()[-1]["header"], header)
 
@@ -481,18 +1140,39 @@ class PushoverTests(unittest.TestCase):
         entry = push_texts.PushText("test", "shutdown", "decision", "Owner is blocked",
             push_texts.ActionTemplate("stop Owner"), "Reason: waiting.",
             (push_texts.PushExample("typical", {}),), purpose="Test.", session=push_texts.SessionTemplate("Owner"))
-        with mock.patch.object(push_texts, "catalog", return_value=(entry,)), redirect_stdout(io.StringIO()) as output:
-            code, form = self.run_send(["--text-id", "test"])
-        self.assertEqual(code, 0)
-        self.assertEqual(form["message"], [footed("Session: Owner\nAction: stop Owner\nReason: waiting.", "shutdown", "test")])
-        self.assertIn('"session": "Owner"', output.getvalue())
+        needs_go = next(text for text in push_texts.catalog() if text.id == "session.needs_go")
+        item = self.go_item()
+        _ = self.add_go_ask(item, "remove arrange_jacks/  from\tphases/130/files; 140 owns it  ")
+        for template, extra, session, sender, title, message in (
+            (entry, [], "Owner", "shutdown", "Owner is blocked", "Session: Owner\nAction: stop Owner\n\nReason: waiting."),
+            (needs_go, [], "trunk", "natedev", "trunk waits for your go", "Session: trunk\n"
+             + "Action: Press Go on List item 412: remove arrange_jacks/ from phases/130/files; 140 owns it"),
+            (needs_go, ["--value", "ask=A2"], "trunk", "natedev", "trunk waits for your go", "Session: trunk\n"
+             + "Action: Press Go on List item 412: archive the logs"),
+        ):
+            argv = ["--text-id", template.id,
+                    *(arg for key, value in template.examples[0].values.items() if key != "what"
+                      for arg in ("--value", f"{key}={value}"))]
+            if extra:
+                _ = self.add_go_ask(item, "archive the logs")
+                with (redirect_stderr(io.StringIO()) as errors,
+                      mock.patch.object(pushover, "read_keys", side_effect=AssertionError("read keys"))):
+                    self.assertEqual(self.run_send(argv), (2, {}))
+                    self.assertIn("--value ask=<ask id>. Available IDs: A1, A2", errors.getvalue())
+            with (self.subTest(template=template.id, extra=extra), mock.patch.object(push_texts, "catalog", return_value=(template,)),
+                  redirect_stdout(io.StringIO()) as output):
+                code, form = self.run_send([*argv, *extra])
+                self.assertEqual(code, 0)
+                self.assertEqual(form["title"], [title])
+                self.assertEqual(form["message"], [footed(message, sender, template.id)])
+                self.assertIn(f'"session": "{session}"', output.getvalue())
 
     def test_unit_suffix_leaves_per_unit_and_other_free_text_as_written(self) -> None:
         body = "Session: style\nCounts are per-unit now. Read the trunk plan first."
         code, form = self.run_send(["--action", "open the herdr pane", "messaging stopped", body])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], ["messaging stopped"])
-        self.assertEqual(form["message"], [footed("Session: style\nAction: open the herdr pane\n"
+        self.assertEqual(form["message"], [footed("Session: style\nAction: open the herdr pane\n\n"
                                                   + "Counts are per-unit now. Read the trunk plan first.")])
         entry = push_texts.PushText("test", "{sender}", "decision", "{sender}: {session} is blocked",
             push_texts.ActionTemplate("stop {session}"), "Reason: {why}. Next: {next}.",
@@ -504,7 +1184,7 @@ class PushoverTests(unittest.TestCase):
                                         "--value", "why=counts are per-unit and the trunk plan waits", "--value", "next=style"])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], ["cargo-liner: types is blocked"])
-        self.assertEqual(form["message"], [footed("Session: types\nAction: stop types\n"
+        self.assertEqual(form["message"], [footed("Session: types\nAction: stop types\n\n"
                                                   + "Reason: counts are per-unit and the trunk plan waits. Next: style.",
                                                   "cargo-liner", "test")])
 
@@ -553,7 +1233,7 @@ class PushoverTests(unittest.TestCase):
     def test_no_action_send_with_session_posts_session_and_body(self) -> None:
         code, form = self.run_send(["--no-action", "Owner is ready", "Session: Owner\nThe check passed."])
         self.assertEqual(code, 0)
-        self.assertEqual(form["message"], [footed("Session: Owner\nThe check passed.")])
+        self.assertEqual(form["message"], [footed("Session: Owner\n\nThe check passed.")])
 
     def test_note_posts_without_leading_blank_lines(self) -> None:
         code, form = self.run_send(["--no-action", "Build done", " \n\t\r\n  The build passed.\n\nThe logs are ready."])
@@ -572,7 +1252,7 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(form["retry"], [str(pushover.RETRY_S)])
         self.assertEqual(form["expire"], [str(pushover.EXPIRE_S)])
-        posted = footed("Action: run github-warmup\nGitHub credentials are cold.")
+        posted = footed("Action: run github-warmup\n\nGitHub credentials are cold.")
         self.assertEqual(form["message"], [posted])
         self.assert_log("2", "Hana: blocked", posted, "sent, receipt r1", header="Action: run github-warmup")
 
@@ -666,12 +1346,12 @@ class PushoverTests(unittest.TestCase):
     def test_array_reply_logs_http_refusal(self) -> None:
         code, _ = self.run_send(["--no-action", "t", "m"], body=b"[]")
         self.assertEqual(code, 1)
-        self.assert_log("0", "t", footed("m"), "refused: HTTP 200", header="")
+        self.assert_log("0", "t", footed("m"), "unconfirmed: HTTP 200", header="")
 
     def test_null_reply_logs_http_refusal(self) -> None:
         code, _ = self.run_send(["--no-action", "t", "m"], body=b"null")
         self.assertEqual(code, 1)
-        self.assert_log("0", "t", footed("m"), "refused: HTTP 200", header="")
+        self.assert_log("0", "t", footed("m"), "unconfirmed: HTTP 200", header="")
 
     def test_sent_log_keeps_multiline_text_after_limits(self) -> None:
         message = "first line\nsecond line"
@@ -778,7 +1458,7 @@ class PushoverTests(unittest.TestCase):
                 ("nightly.not_run", "fetch_failed", "nightly", "0", "Nightly check did not run",
                  "Why: git fetch of main failed: ssh connection timed out.\nNext run: Tue 11-24 00:53 PST."),
                 ("nightly.not_run", "cold_credentials", "nightly", "0", "Nightly check did not run",
-                 "Action: In a terminal on natedev, run github-warmup\n"
+                 "Action: In a terminal on natedev, run github-warmup\n\n"
                  + "Why: GitHub credentials are cold.\nNext run: Tue 11-24 00:53 PST.")):
             with self.subTest(text_id=text_id, example=example_name):
                 entry = next(item for item in push_texts.catalog() if item.id == text_id)
@@ -894,7 +1574,7 @@ class PushoverTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(silence.off(lambda _argv: 0, lambda push: pushover.post_kept(push, self.keys, post)), 0)
         form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
-        self.assertEqual(form["message"], [footed("Session: Owner\n" + body, "writer", "none (free text)")])
+        self.assertEqual(form["message"], [footed("Session: Owner\n\n" + body, "writer", "none (free text)")])
         self.assertEqual(self.log_lines()[-1]["header"], "Session: Owner")
 
     def test_an_empty_sender_is_refused_and_nothing_is_posted(self) -> None:
@@ -985,7 +1665,7 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(code, 0)
         read.assert_called_once_with(draft, revision=False)
         self.assertEqual(form["title"], [version.title])
-        self.assertEqual(form["message"], [footed(notification_header(version.action) + "\n" + version.body, draft.source)])
+        self.assertEqual(form["message"], [footed(notification_header(version.action) + "\n\n" + version.body, draft.source)])
         self.assertEqual(form["priority"], ["0"])
         self.assertIn("pushover: sent as rewritten:\n" + version.title + "\n" +
                       notification_header(version.action) + "\n" + version.body + "\n", output.getvalue())
@@ -1100,7 +1780,7 @@ class PushoverTests(unittest.TestCase):
             code, form = self.run_send(["--text-id", "test"])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], [rendered.title])
-        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n" + rendered.body, "script", "test")])
+        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n\n" + rendered.body, "script", "test")])
         self.assertEqual(self.reviews()[0]["text_id"], "test")
         self.assertIn("sent despite failed review", str(self.reviews()[0]["detail"]))
         fix.assert_called_once()
@@ -1117,7 +1797,7 @@ class PushoverTests(unittest.TestCase):
             code, form = self.run_send(["--text-id", "test"])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], [rendered.title])
-        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n" + rendered.body, "script", "test")])
+        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n\n" + rendered.body, "script", "test")])
         self.assertNotIn("sent as rewritten", output.getvalue())
         self.assertEqual(self.reviews()[0]["verdict"], "rewrite")
         self.assertEqual(cast(dict[str, object], self.reviews()[0]["sent"])["body"], rendered.body)
@@ -1177,7 +1857,7 @@ class PushoverTests(unittest.TestCase):
             code, form = self.run_send(["--text-id", "test"])
         self.assertEqual(code, 0)
         self.assertEqual(read.call_args.kwargs["text_id"], "test")
-        self.assertEqual(form["message"], [footed("Action: Choose retry.\nThe build stopped.", "script", "test")])
+        self.assertEqual(form["message"], [footed("Action: Choose retry.\n\nThe build stopped.", "script", "test")])
         self.assertIn("sent despite failed review", cast(str, self.log_lines()[-1]["outcome"]))
 
     def adhoc(self) -> tuple[review.Draft, list[str]]:
@@ -1317,7 +1997,7 @@ class PushoverTests(unittest.TestCase):
         with mock.patch.object(review, "review", side_effect=AssertionError("review while off")):
             code, form = self.run_send(self.arguments())
         self.assertEqual(code, 0)
-        self.assertEqual(form["message"], [footed(notification_header(self.draft().action) + "\n" + self.draft().body, "writer")])
+        self.assertEqual(form["message"], [footed(notification_header(self.draft().action) + "\n\n" + self.draft().body, "writer")])
         self.assertIn("review: off", str(self.log_lines()[0]["outcome"]))
 
     def test_review_off_preserves_multiline_and_single_line_actions(self) -> None:
@@ -1331,7 +2011,7 @@ class PushoverTests(unittest.TestCase):
                 expected_body = body[:1024 - len("Action: " + action + "\n")]
                 footer = footed("")
                 self.assertEqual(code, 0)
-                self.assertEqual(form["message"], [("Action: " + action + "\n" + expected_body)[:1024 - len(footer)] + footer])
+                self.assertEqual(form["message"], [("Action: " + action + "\n\n" + expected_body)[:1024 - len(footer)] + footer])
                 self.assertEqual(cast(dict[str, object], self.reviews()[-1]["draft"])["body"], expected_body)
 
     def test_unreviewed_preserves_multiline_and_single_line_actions(self) -> None:
@@ -1343,7 +2023,7 @@ class PushoverTests(unittest.TestCase):
                 expected_body = body[:1024 - len("Action: " + action + "\n")]
                 footer = footed("")
                 self.assertEqual(code, 0)
-                self.assertEqual(form["message"], [("Action: " + action + "\n" + expected_body)[:1024 - len(footer)] + footer])
+                self.assertEqual(form["message"], [("Action: " + action + "\n\n" + expected_body)[:1024 - len(footer)] + footer])
                 self.assertEqual(cast(dict[str, object], self.reviews()[-1]["draft"])["body"], expected_body)
 
     def test_action_refusal_happens_before_review(self) -> None:
@@ -1356,7 +2036,7 @@ class PushoverTests(unittest.TestCase):
             with self.subTest(why=why), mock.patch.object(review, "review", return_value=review.Unreviewed(why)):
                 code, form = self.run_send(self.arguments())
             self.assertEqual(code, 0)
-            self.assertEqual(form["message"], [footed(notification_header(draft.action) + "\n" + draft.body, "writer")])
+            self.assertEqual(form["message"], [footed(notification_header(draft.action) + "\n\n" + draft.body, "writer")])
             self.assertIn("unreviewed: " + why, str(self.log_lines()[-1]["outcome"]))
             self.assertEqual(self.reviews()[-1]["verdict"], "unreviewed: " + why)
 
@@ -1392,7 +2072,7 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(len(posted), 1)
         self.assertEqual(elapsed[0], 105)
         self.assertEqual(urllib.parse.parse_qs(posted[0].decode())["message"],
-                         [footed(notification_header(draft.action) + "\n" + draft.body, "writer")])
+                         [footed(notification_header(draft.action) + "\n\n" + draft.body, "writer")])
         self.assertIn("unreviewed: timeout", str(self.log_lines()[0]["outcome"]))
 
     def silence_on(self) -> None:
@@ -1459,7 +2139,7 @@ class PushoverTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(), "pushover: sent\n")
                     self.assertEqual(len(posted), 1)
                     self.assertEqual(posted[0]["priority"], [priority])
-                    self.assertEqual(posted[0]["message"], [footed(push["message"], "Mac unit")])
+                    self.assertEqual(posted[0]["message"], [footed("Action: Check the build\n\nThe build passed.", "Mac unit")])
                     self.assertEqual(silence.read_kept(), [])
 
     def test_key_reaches_the_kept_push_and_a_newer_push_with_it_replaces_the_older(self) -> None:
@@ -1504,29 +2184,48 @@ class PushoverTests(unittest.TestCase):
 
 
     def test_silence_release_discards_saved_repeat_flood_pushes_and_posts_other_pushes(self) -> None:
-        self.silence_on()
-        with redirect_stdout(io.StringIO()):
-            kept = silence.keep_here({"source": "send-repeat-guard", "priority": "0",
-                "title": "Repeated messages held", "message": "No action needed.",
-                "detail": "", "key": "old-flood", "text_id": "message.repeat_flood"})
-            self.assertIsInstance(kept, silence.Kept)
-            code, form = self.run_send(["--no-action", "Build done", "The build passed."])
-        self.assertEqual((code, form), (0, {}))
-        posted: list[str] = []
+        for template, reason in (("message.repeat_flood", "retired template message.repeat_flood"),
+                                 ("session.needs_go", "Go ask L412/A1 closed or unavailable")):
+            with self.subTest(template=template):
+                self.silence_on()
+                with redirect_stdout(io.StringIO()):
+                    if template == "message.repeat_flood":
+                        kept = silence.keep_here({"source": "send-repeat-guard", "priority": "0",
+                            "title": "Repeated messages held", "message": "No action needed.",
+                            "detail": "", "key": "old-flood", "text_id": template})
+                        self.assertIsInstance(kept, silence.Kept)
+                    else:
+                        item = self.go_item()
+                        ask = self.add_go_ask(item, "Check the phase files")
+                        open_ask = self.add_go_ask(item, ask.what)
+                        self.assertEqual(self.run_send(["--text-id", template, "--value", "sender=trunk",
+                            "--value", "session=trunk", "--value", "item=412", "--value", f"ask={ask.ask_id}"]), (0, {}))
+                        _ = the_list.give_go(item.producer, item.id, ask.ask_id, "go-fixture", source="test")
+                        self.assertEqual(self.run_send(["--text-id", template, "--value", "sender=herdr",
+                            "--value", "session=herdr", "--value", "item=412", "--value", f"ask={open_ask.ask_id}"]), (0, {}))
+                    code, form = self.run_send(["--no-action", "Build done", "The build passed."])
+                self.assertEqual((code, form), (0, {}))
+                posted: list[str] = []
 
-        def post(_url: str, data: bytes) -> tuple[int, bytes]:
-            posted.append(urllib.parse.parse_qs(data.decode())["title"][0])
-            return 200, b'{"status":1}'
+                def post(_url: str, data: bytes) -> tuple[int, bytes]:
+                    posted.append(urllib.parse.parse_qs(data.decode())["title"][0])
+                    return 200, b'{"status":1}'
 
-        with (mock.patch.object(push_texts, "catalog", return_value=(*push_texts.catalog(), KEPT_NOTE)),
-              redirect_stdout(io.StringIO())):
-            self.assertEqual(silence.off(lambda _argv: 0,
-                lambda push: pushover.post_kept(push, self.keys, post)), 0)
-        self.assertEqual(posted, ["Build done"])
-        self.assertEqual(silence.read_kept(), [])
-        self.assertEqual([line["outcome"] for line in self.log_lines()
-                          if line["source"] == "send-repeat-guard"],
-                         ["dropped: retired template message.repeat_flood"])
+                with (mock.patch.object(push_texts, "catalog", return_value=(*push_texts.catalog(), KEPT_NOTE)),
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(silence.off(lambda _argv: 0, lambda push: pushover.post_kept(push, self.keys, post)), 0)
+                self.assertEqual(posted, ["Build done"] if template == "message.repeat_flood"
+                                 else ["herdr waits for your go", "Build done"])
+                self.assertEqual(silence.read_kept(), [])
+                self.assertIn("1 kept push delivered; 1 dropped" if template == "message.repeat_flood"
+                              else "2 kept pushes delivered; 1 dropped", output.getvalue())
+                drops = [line for line in self.log_lines() if line["outcome"] == "dropped: " + reason]
+                self.assertEqual(len(drops), 1)
+                self.assertEqual(drops[0]["template"], template)
+                if template == "message.repeat_flood":
+                    self.assertEqual([line["outcome"] for line in self.log_lines()
+                                      if line["source"] == "send-repeat-guard"],
+                                     ["dropped: retired template message.repeat_flood"])
 
     def test_silence_release_drops_a_kept_codex_reset_push(self) -> None:
         self.silence_on()

@@ -64,21 +64,19 @@ class ItemType(StrEnum):
     INVESTIGATION = "investigation"
     PROPOSAL = "proposal"
     EFFICIENCY = "efficiency"
-    FEEDBACK = "feedback"
     ENHANCEMENT = "enhancement"
 
 
 type _NewItemRequestKind = new_item_dialog.SubmissionKind | Literal["enhancement"]
 
 
-# The server files Feedback, Efficiency and Enhancement as investigations.
+# The server files Efficiency as an investigation.
 FILED_KINDS: dict[ItemType, _NewItemRequestKind] = {
     ItemType.BUG: new_item_dialog.SubmissionKind.BUG,
     ItemType.QUESTION: new_item_dialog.SubmissionKind.QUESTION,
     ItemType.INVESTIGATION: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.PROPOSAL: new_item_dialog.SubmissionKind.PROPOSAL,
     ItemType.EFFICIENCY: new_item_dialog.SubmissionKind.INVESTIGATION,
-    ItemType.FEEDBACK: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.ENHANCEMENT: "enhancement",
 }
 
@@ -465,7 +463,16 @@ def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId
         "recipient_id": recipient, "words": words, "evidence": {"kind": "none"}, "images": [],
         "page": "list", "page_recipient": routing,
         ("assignee_id" if routing == new_item_dialog.PageRecipient.PRODUCER else "list_assignee"): assignee,
+        **({"mockup_first": mockup_first(words)} if item_type in (ItemType.BUG, ItemType.ENHANCEMENT) else {}),
     }).encode()
+
+
+_NO_MOCKUP = re.compile(r"\bno mockup\b", re.IGNORECASE)
+
+
+def mockup_first(words: str) -> bool:
+    """A Bug or Enhancement asks for a mockup first unless nate's words say "no mockup"."""
+    return _NO_MOCKUP.search(words) is None
 
 
 @dataclass(frozen=True)

@@ -25,16 +25,18 @@ import sys
 import tempfile
 import traceback
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from typing import ClassVar, TextIO, cast, final, override
+from typing import BinaryIO, ClassVar, TextIO, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.git_exclude import ensure_excluded
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lint.memory_test_support import write_config_fixture
@@ -42,6 +44,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.production import add_unit
 from scripts.production import merge_checkpoint
 from scripts.production import production_doc, staff
+from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, unit_membership
 from scripts.production.fake_showrunner import write_timer
@@ -146,6 +149,7 @@ def in_process_fake_herdr(argv: list[str], timeout: float = herdr.PROGRAM_TIMEOU
 class WaitingTests(unittest.TestCase):
     fixture_root: ClassVar[Path]
     fixture_seed: ClassVar[Path]
+    fixture_environment: ClassVar[dict[str, str]]
     root: Path = Path()
     checkout: Path = Path()
     alpha: Path = Path()
@@ -172,8 +176,16 @@ class WaitingTests(unittest.TestCase):
         builder.env = {**os.environ, "HOME": str(builder.root / "home"),
                        "XDG_CONFIG_HOME": str(builder.root / "config")}
         builder.build_git_trees()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_seed, symlinks=True)
-        shutil.rmtree(cls.fixture_root)
+        cls.fixture_environment = builder.prepare_fixture_environment()
+        with builder.installed_fixture():
+            fake_unit_host.write(os.environ, [
+                labeled_host(unit, f"w{index}:p1", unit, production_name="showrunner-example")
+                for index, unit in enumerate((ALPHA, BETA), start=1)])
+            builder.board_ready()
+            builder.production_doc()
+            ensure_excluded(builder.checkout, "/.unit.toml")
+            builder.write(builder.log, "# Production log — example\n\n### STATE\n")
+        _ = cls.fixture_root.rename(cls.fixture_seed)
 
     def bind_fixture(self, root: Path) -> None:
         self.root = root
@@ -204,14 +216,8 @@ class WaitingTests(unittest.TestCase):
         _ = self.git("worktree", "add", "-b", "alpha-branch", str(self.alpha), "production")
         _ = self.git("worktree", "add", "-b", "beta-branch", str(self.beta), "production")
 
-    @override
-    def setUp(self) -> None:
-        self.addCleanup(shutil.rmtree, self.fixture_root)
-        # Git's linked worktree paths must match the seed's original paths.
-        _ = shutil.copytree(self.fixture_seed, self.fixture_root, symlinks=True)
-        self.bind_fixture(self.fixture_root)
-        staff_environment: dict[str, str] = {}
-        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", staff_environment))
+    def prepare_fixture_environment(self) -> dict[str, str]:
+        """Prepare the files that each case receives before it opens sockets."""
         self.state.mkdir()
         self.bin_path.mkdir()
         berth = self.bin_path / "cargo-berth"
@@ -226,8 +232,6 @@ class WaitingTests(unittest.TestCase):
         send.chmod(0o755)
         home = self.root / "home"
         home.mkdir()
-        # Each unit has a herdr session marked as that unit, with a Claude running under the unit's id
-        # as its name. Tests that call the tool in this process read the same stand-ins.
         (self.root / "sessions").mkdir()
         configuration = copies_environment(self.root)
         _ = write_config_fixture(Path(configuration["CONF_DIR"]) / "showrunners.conf",
@@ -235,31 +239,42 @@ class WaitingTests(unittest.TestCase):
         self.write(self.root / "herdr-responses.json", json.dumps({
             "default": CommandResponse(stdout="", code=1),
         }))
-        self.enterContext(mock.patch.dict(os.environ, {
+        return {
             **configuration, "HOME": str(home),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "CODEX_HOME": str(home / "codex-fixture"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
+            "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
             "HERDR_BIN": str(SCRIPT.parents[1] / "herdr/fake_herdr.py"),
             "HERDR_PROC": str(self.root / "proc"),
             "HERDR_PLATFORM": "linux",
             "FAKE_HERDR_LOG": str(self.root / "herdr.jsonl"),
-            "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json")}))
+            "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json"),
+        }
+
+    @contextmanager
+    def installed_fixture(self) -> Generator[None]:
+        environment = self.fixture_environment.copy()
+        with (isolated_staff_file(self.root / "staff.json", environment),
+              mock.patch.dict(os.environ, environment), production_paths(environment),
+              mock.patch.object(pane_record, "PROC", Path(environment["HERDR_PROC"]))):
+            self.env = {**os.environ, "WAITING_TEST_BOARD": str(self.board),
+                        "WAITING_TEST_BOARD_EXIT": "0", "WAITING_TEST_SENDS": str(self.sends),
+                        "PATH": str(self.bin_path) + os.pathsep + os.environ.get("PATH", "")}
+            yield
+
+    @override
+    def setUp(self) -> None:
+        # Linked worktrees and staff locations name the original fixture paths.
+        self.addCleanup(shutil.rmtree, self.fixture_root)
+        _ = subprocess.run(["cp", "-Rp", str(self.fixture_seed), str(self.fixture_root)],
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        self.bind_fixture(self.fixture_root)
+        _ = self.enterContext(self.installed_fixture())
         _ = self.enterContext(mock.patch.object(herdr, "run_program", in_process_fake_herdr))
         self.host_pids = {}
-        fake_unit_host.write(os.environ, [
-            labeled_host(unit, f"w{index}:p1", unit, production_name="showrunner-example")
-            for index, unit in enumerate((ALPHA, BETA), start=1)])
         for index, unit in enumerate((ALPHA, BETA), start=1):
             self.claude(unit, f"w{index}:p1")
-        self.env = {**os.environ, "HOME": str(home), "WAITING_TEST_BOARD": str(self.board),
-                    "WAITING_TEST_SENDS": str(self.sends),
-                    "PATH": str(self.bin_path) + os.pathsep + os.environ.get("PATH", "")}
-        _ = self.enterContext(production_paths(self.env))
-        self.board_ready()
-        self.production_doc()
-        ensure_excluded(self.checkout, "/.unit.toml")
-        self.write(self.log, "# Production log — example\n\n### STATE\n")
         # Copied indexes must record the new file metadata.
         for checkout in (self.checkout, self.alpha, self.beta):
             _ = self.git("update-index", "--refresh", cwd=checkout)
@@ -339,7 +354,7 @@ class WaitingTests(unittest.TestCase):
             "# Production — example", "", "> **Status: PRODUCTION — running.** Example.",
             "", "## Production Context", "", "- **Merge branch:** `production`",
             "- **Showrunner session:** showrunner-example",
-            "- **Log:** `production.log`", "- **User zone:** America/Los_Angeles",
+            "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes", "",
             "", "## Production rules", "", "- Merge each phase and push the merge branch.", "",
         )))
@@ -776,76 +791,61 @@ os.execv(os.environ["WAITING_TEST_REAL_GIT"], [os.environ["WAITING_TEST_REAL_GIT
 
     def test_eta_request_waits_for_its_state_lock(self) -> None:
         for unrelated in (False, True):
-            with self.subTest(unrelated=unrelated):
+            with self.subTest(unrelated=unrelated), ForkChildren() as children:
                 (self.state / "eta_seen.json").unlink(missing_ok=True)
-                # The child reports the selected lock before it waits for its release.
-                program = """import fcntl, os, runpy, sys
-ready = int(sys.argv.pop(1))
-target = os.stat(sys.argv.pop(1))
-unrelated_path = sys.argv.pop(1)
-reported_unrelated = False
-sys.argv.pop(0)
-original = fcntl.flock
-def observed_lock(fd, operation):
-    global reported_unrelated
-    identity = os.fstat(fd if isinstance(fd, int) else fd.fileno())
-    if operation == fcntl.LOCK_EX and os.path.samestat(identity, target):
-        try:
-            original(fd, operation | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.write(ready, b'blocked')
-        else:
-            raise RuntimeError('expected the parent to hold the state lock')
-    result = original(fd, operation)
-    if (operation == fcntl.LOCK_EX and not reported_unrelated and os.path.exists(unrelated_path)
-            and os.path.samestat(identity, os.stat(unrelated_path))):
-        os.write(ready, b'other!!')
-        reported_unrelated = True
-    return result
-fcntl.flock = observed_lock
-runpy.run_path(sys.argv[0], run_name='__main__')
-"""
                 records = self.state / "pane-records"
                 if unrelated:
                     records.mkdir(exist_ok=True)
                     _ = (records / "agents.json").write_text("{}")
                 self.env["HERDR_PANE_RECORD_DIR"] = str(records)
                 lock_path = self.state / "eta_seen.json.lock"
-                read_ready, write_ready = os.pipe()
-                try:
-                    with lock_path.open("a+") as lock:
-                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                        process = subprocess.Popen(
-                            [sys.executable, "-c", program, str(write_ready), str(lock_path),
-                             str(records / ".publication.lock") if unrelated else str(self.state / "unused.lock"), str(SCRIPT),
-                             "eta-request", ALPHA, "--phase", PHASE,
-                             "--production", "showrunner-example", "--state-dir", str(self.state)],
-                            cwd=self.checkout, env=self.env, pass_fds=(write_ready,),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                        )
-                        os.close(write_ready)
-                        write_ready = -1
-                        try:
-                            readable, _, _ = select.select([read_ready], [], [], 300)
-                            self.assertEqual(readable, [read_ready], "child never reached the held lock")
-                            if unrelated:
-                                self.assertEqual(os.read(read_ready, 7), b"other!!")
-                            if os.read(read_ready, 7) != b"blocked":
-                                stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                                self.fail("child exited before observing the state lock: " + stdout + stderr)
-                            self.assertIsNone(process.poll())
-                            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-                            stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                        finally:
-                            if process.poll() is None:
-                                process.kill()
-                            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                finally:
-                    os.close(read_ready)
-                    if write_ready != -1:
-                        os.close(write_ready)
-                self.assertEqual(process.returncode, 0, stdout + stderr)
-                self.assertIn(f"request /unit:eta: {ALPHA}", stdout)
+                unrelated_path = records / ".publication.lock" if unrelated else self.state / "unused.lock"
+                read_ready, write_ready = children.pipe()
+                with lock_path.open("a+") as lock:
+                    original = fcntl.flock
+                    original(lock.fileno(), fcntl.LOCK_EX)
+                    target = os.fstat(lock.fileno())
+                    reported_unrelated = False
+
+                    def observed_lock(fd: int | BinaryIO | TextIO, operation: int) -> None:
+                        nonlocal reported_unrelated
+                        identity = os.fstat(fd if isinstance(fd, int) else fd.fileno())
+                        if operation == fcntl.LOCK_EX and os.path.samestat(identity, target):
+                            try:
+                                original(fd, operation | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                _ = os.write(write_ready, b"blocked")
+                            else:
+                                raise RuntimeError("expected the parent to hold the state lock")
+                        original(fd, operation)
+                        if (operation == fcntl.LOCK_EX and not reported_unrelated and unrelated_path.exists()
+                                and os.path.samestat(identity, unrelated_path.stat())):
+                            _ = os.write(write_ready, b"other!!")
+                            reported_unrelated = True
+
+                    def request() -> int:
+                        with (mock.patch.object(fcntl, "flock", new=observed_lock),
+                              mock.patch.object(pane_record, "RECORD_DIR", records),
+                              mock.patch.object(herdr, "run_program", new=REAL_HERDR_RUN_PROGRAM)):
+                            result = self.run_waiting("eta-request", ALPHA, "--phase", PHASE,
+                                                      "--state-dir", str(self.state))
+                        print(result.stdout, end="")
+                        print(result.stderr, end="", file=sys.stderr)
+                        return result.returncode
+
+                    child = children.start(request, close_fds=(lock.fileno(),), pass_fds=(write_ready,))
+                    readable, _, _ = select.select([read_ready], [], [], 300)
+                    self.assertEqual(readable, [read_ready], "child never reached the held lock")
+                    if unrelated:
+                        self.assertEqual(os.read(read_ready, 7), b"other!!")
+                    if os.read(read_ready, 7) != b"blocked":
+                        result = child.result()
+                        self.fail("child exited before observing the state lock: " + result.stdout + result.stderr)
+                    self.assertTrue(child.is_alive())
+                    original(lock.fileno(), fcntl.LOCK_UN)
+                    result = child.result()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"request /unit:eta: {ALPHA}", result.stdout)
 
     def test_waits_accepts_unconfigured_berth_and_still_reports_log_waits(self) -> None:
         now = datetime(2026, 10, 14, 12, 0, tzinfo=ZoneInfo("America/Los_Angeles"))

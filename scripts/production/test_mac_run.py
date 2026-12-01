@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import json
 import os
 import signal
@@ -20,9 +22,12 @@ from scripts.lib import build_folders
 from scripts.lib.git_test_support import fixture_git_environment
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lint.memory_test_support import config_environment, memory_gate_shell_environment, write_config_fixture
+from scripts.lint.memory_test_support import (
+    config_environment, memory_gate_shell_environment, write_config_fault, write_config_fixture,
+)
 from scripts.lib.process_group import send_process_group
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state
@@ -157,7 +162,7 @@ if [[ $remote == *' smoke-status '* ]]; then
 fi
 
 if (( placed_run )); then
-    MAC_PLACEMENT=${words[1]#MAC_PLACEMENT=} exec "$MAC_RUN_PYTHON" -c '
+    MAC_PLACEMENT=${words[1]#MAC_PLACEMENT=} exec "$MAC_RUN_PYTHON" -S -c '
 import os, subprocess, sys
 from pathlib import Path
 state = Path(os.environ["MAC_RUN_STUB_STATE"])
@@ -203,8 +208,6 @@ import os
 from pathlib import Path
 import sys
 
-from scripts.mac_test import mac_test
-
 args = sys.argv[1:]
 state = Path(os.environ["MAC_RUN_STUB_STATE"])
 receipt = state / "placement-receipt"
@@ -214,6 +217,8 @@ def option(name):
     return args[args.index(name) + 1]
 
 def run_mac_test(*arguments):
+    from scripts.mac_test import mac_test
+
     sys.argv = [mac_test.__file__, *arguments]
     return mac_test.main()
 
@@ -289,6 +294,7 @@ if sys.argv[0].endswith("/mac_queue_run.py"):
 @final
 class MacRunTests(unittest.TestCase):
     helper_home: ClassVar[Path]
+    config_seed: ClassVar[Path]
 
     @classmethod
     @override
@@ -298,6 +304,10 @@ class MacRunTests(unittest.TestCase):
         cls.helper_home = Path(temporary.name)
         _ = copy_helpers(cls.helper_home, *COPY_HELPERS, "scripts/hana_instances", "scripts/accounts",
                          "scripts/whoami", "scripts/notify", "scripts/maintenance", "config")
+        cls.config_seed = cls.helper_home / "config"
+        _ = config_environment(cls.config_seed)
+        for name in ("mac_test.conf", "production.conf", "mac_gate.conf", "copies.conf"):
+            (cls.config_seed / name).unlink()
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -332,6 +342,7 @@ class MacRunTests(unittest.TestCase):
         self.repository = self.root / "repo"
         self.repository.mkdir()
         self.config_path = self.root / "config/mac_test.conf"
+        _ = shutil.copytree(self.config_seed, self.config_path.parent, copy_function=shutil.copyfile)
         self.temp_directory = self.root / "tmp"
         self.temp_directory.mkdir()
         _ = write_config_fixture(self.config_path, "ci_repo=\nconnect_timeout_s=6\nprobe_timeout_s=15\n"
@@ -361,6 +372,7 @@ class MacRunTests(unittest.TestCase):
             **{name: value for name, value in memory_gate_shell_environment().items() if name not in SESSION_SELECTORS},
             "XDG_CACHE_HOME": str(self.root / "cache"),
             "PYTHONPYCACHEPREFIX": str(self.helper_home / "bytecode"),
+            DATACLASS_CODE_ROOT_ENV: str(self.helper_home / "dataclass-code"),
             **fixture_zsh_environment(),
             "PATH": f"{self.bin_directory}{os.pathsep}{os.environ['PATH']}",
             "PYTHONPATH": str(startup),
@@ -379,7 +391,7 @@ class MacRunTests(unittest.TestCase):
 
     def write_production_config(self, **overrides: str) -> None:
         settings = MAC_RUN_CONFIG | overrides
-        _ = write_config_fixture(self.config_path.parent / "production.conf",
+        _ = write_config_fault(self.config_path.parent / "production.conf",
             "".join(f"{name}={value}\n" for name, value in settings.items())
         )
 
@@ -413,16 +425,15 @@ class MacRunTests(unittest.TestCase):
 
     def start_mac_run(
         self, *, extra: dict[str, str] | None = None
-    ) -> subprocess.Popen[str]:
-        return subprocess.Popen(
+    ) -> ManagedProcess[str]:
+        return self.enterContext(launch_process(
             ["zsh", str(SCRIPT), str(self.repository), SHA, "0"],
             cwd=self.root,
             env={**self.environment, **(extra or {})},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
-        )
+        ))
 
     def events(self) -> list[CommandEvent]:
         path = self.stub_state / "events"
@@ -466,7 +477,7 @@ class MacRunTests(unittest.TestCase):
         self.assertEqual([event[0] for event in queue_events], ["place-step", "cancel-placement"])
         self.assertEqual(list((self.home / ".local/state/mac-queue/receipts").iterdir()), [])
 
-    def wait_for_path(self, path: Path, process: subprocess.Popen[str]) -> None:
+    def wait_for_path(self, path: Path, process: ManagedProcess[str] | subprocess.Popen[str]) -> None:
         wait_until(lambda: path.exists() or process.poll() is not None, path.parent, processes=(process,))
         if process.poll() is not None:
             output, errors = process.communicate()

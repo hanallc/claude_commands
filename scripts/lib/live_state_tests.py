@@ -102,7 +102,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
         ("test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
-         'code = shutdown.retirement_clear_worktree(unit, settings=conf.read("production"),'),
+         'settings = conf.read("production")'),
     )),
     *kept_sites("scripts/agents/test_shutdown_cli.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (
@@ -448,6 +448,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_sender_timeout_kills_a_grandchild_holding_the_output_pipe",
          'status = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],'),
     )),
+    *kept_sites("scripts/review_links/test_browser_test_support.py", Access.PROCESS, Effect.READ,
+                "Read the shared memory files of the process group of a Chrome that the test starts.", (
+        ("test_test_chrome_writes_no_shared_memory_file_to_dev_shm",
+         'for entry in Path("/proc").iterdir():'),
+    )),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
         ("test_command_leftover_limit_names_and_stops_a_live_orphan",
@@ -476,6 +481,21 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Read the caller's parent PID to check the signal refusal.", (
         ("test_refuses_the_callers_parent",
          'parent = os.getppid()'),
+    )),
+    *kept_sites("scripts/lib/test_process_supervisor.py", Access.PROCESS, Effect.READ,
+                "Check that the guardian reaped the PIDs that its fixture workload reports.", (
+        ("test_close_handles_an_unregistered_session",
+         'self.assertFalse(Path(f"/proc/{child}").exists(), "The detached child must be reaped.")'),
+        ("test_close_rescans_when_a_listed_parent_forks_and_exits",
+         'self.assertFalse(Path(f"/proc/{child}").exists(), "The adopted child must be reaped.")'),
+        ("test_cleanup_reaps_adopted_descendants",
+         'self.assertEqual([pid for pid in children if Path(f"/proc/{pid}").exists()], [])'),
+        ("test_cleanup_reaps_children_with_a_low_descriptor_limit",
+         'self.assertEqual([pid for pid in children if Path(f"/proc/{pid}").exists()], [])'),
+        ("test_cleanup_returns_when_the_guardian_has_no_children",
+         'self.assertEqual([pid for pid in children if Path(f"/proc/{pid}").exists()], [])'),
+        ("test_guardian_reaps_an_adopted_child_while_the_owner_pipe_stays_open",
+         'self.assertFalse(Path(f"/proc/{child}").exists())'),
     )),
     *kept_sites("scripts/mac_test/test_failed_probe_mark.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "On macOS, stop the recovery PID from the fixture claim report.", (
@@ -572,7 +592,9 @@ PRIVATE_CASE_PATHS = {
 BINDING_CONTEXTS = frozenset({"enterContext", "enterClassContext", "enterModuleContext", "enter_context", "start"})
 SIGNAL_CALLS = frozenset({"os.kill", "os.killpg", "signal.pidfd_send_signal", "send_process_group"})
 SERVICES = frozenset({"systemctl", "systemd-run", "ssh", "herdr"})
-SPAWNS = frozenset({"subprocess.Popen", "asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell"})
+# process_supervisor.launch starts a workload that its guardian ends with the test.
+SPAWNS = frozenset({"subprocess.Popen", "asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell",
+                    "scripts.lib.process_supervisor.launch"})
 SUBPROCESS_CALLS = SPAWNS | frozenset({"subprocess.run", "subprocess.check_output", "subprocess.check_call", "subprocess.call"})
 FIXTURE_ENV = {
     "HOME": Access.HOME, "CONF_DIR": Access.CONFIG, "XDG_STATE_HOME": Access.STATE,

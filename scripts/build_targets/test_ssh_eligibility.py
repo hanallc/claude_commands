@@ -20,6 +20,7 @@ import time
 from typing import cast, override
 
 from scripts.build_hold.owning_session import NoOwningSession
+from scripts.lib import free_space
 from scripts.lib import process_start as process_identity
 from scripts.lib.process_start_test_support import process_reader
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -117,7 +118,7 @@ class SshEligibilityTests(unittest.TestCase):
         self.assertNotIn("nix print-dev-env", script)
         self.assertNotIn("dev-shell.py", script)
         self.assertNotIn("probe_remote_folder", script)
-        self.assertIn('df -g "$HOME"', script)
+        self.assertIn(free_space.IMPORTANT_USAGE_KEY, script)
         self.assertIn('$(hostname -s)', script)
         self.assertIn(r"free_gib=%s\nhost=%s\nrc=0\n", script)
         return offload.CommandOutput(0, "free_gib=100\nhost=fixture\nrc=0\n", "") if self.reachable else (

@@ -532,7 +532,7 @@ store._write_all = arm_after_append
         def fail_hold_read_after_finish(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
             result = finish(job, status)
             finished.append(result)
-            _ = self.enterContext(mock.patch.object(build_hold, "natedev_holds",
+            _ = self.enterContext(mock.patch.object(build_hold, "home_holds",
                                                     side_effect=OSError("fixture hold state is unreadable")))
             return result
 
