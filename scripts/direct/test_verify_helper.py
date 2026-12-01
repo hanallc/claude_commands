@@ -43,10 +43,6 @@ def main():
     if sys.argv[1:] == ['pid']:
         print(os.getpid())
         return 0
-    if sys.argv[1:2] == ['block']:
-        with open(sys.argv[2], 'w') as ready:
-            print('taken', file=ready)
-        signal.pause()
     if sys.argv[1:] == ['child-term']:
         import subprocess
         command = 'import signal; print(signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)'
@@ -448,39 +444,22 @@ fi
                 else:
                     self.assertEqual((result.returncode, result.stdout), (128 + int(signal.Signals["SIG" + mode]), ""))
 
-    def test_group_signal_keeps_the_helper_until_a_cut_request(self) -> None:
-        script = shell_functions(DIRECT / "verify.sh", "verify_helper", "stop_busy_verify_helper") + '''
+    def test_a_group_signal_leaves_the_helper_running(self) -> None:
+        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + '''
 VERIFY_START_DIR=$1; PY=$2
 verify_helper --start
-helper=$VERIFY_HELPER_PID
 verify_helper "$3" pid
-kill -TERM "$helper"
-verify_helper "$3" pid
-stop_busy_verify_helper
+for signal_name in TERM INT HUP; do kill -s "$signal_name" "$VERIFY_HELPER_PID"; done
 verify_helper "$3" pid
 verify_helper "$3" child-term
-mkfifo "$4"
-set -m
-verify_helper "$3" block "$4" &
-caller=$!
-set +m
-read -r taken < "$4"
-# The signal ends the caller after the helper took its request.
-kill -KILL -- "-$caller"
-wait "$caller" || true
-stop_busy_verify_helper
-verify_helper "$3" pid
-kill -0 "$helper" 2>/dev/null && echo alive || echo stopped
 '''
         result = subprocess.run(["bash", "-c", script, "helper-test", str(DIRECT), sys.executable,
-                                 str(self.program), str(self.root / "taken")], env=verify_test_environment(),
+                                 str(self.program)], env=verify_test_environment(),
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
-        first, after_signal, after_idle_stop, child_term, after_cut, helper = result.stdout.splitlines()
-        self.assertEqual({first, after_signal, after_idle_stop}, {first}, "the helper must survive the signal")
+        before, after, child_term = result.stdout.splitlines()
+        self.assertEqual(after, before, "the helper must keep running after the signals")
         self.assertEqual(child_term, "True", "a child of a helper call must keep the default TERM action")
-        self.assertNotEqual(after_cut, first, "a cut request must not leave its reply for the next call")
-        self.assertEqual(helper, "stopped")
 
     def test_stdin_end_closes_the_helper_and_the_callers_output(self) -> None:
         process = self.start_helper()

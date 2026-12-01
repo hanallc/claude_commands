@@ -83,7 +83,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
                     self.setUp()
                 self.assert_group_stop_clears_memory_wait(signum)
 
-    def test_memory_wait_signal_cleanup_uses_the_running_helper(self) -> None:
+    def test_memory_wait_signal_cleanup_uses_one_new_helper(self) -> None:
         # A new Python start per cleanup step made this exit pass the limit on slow hosts.
         trace = self.fixture.root / "python-starts.tsv"
         self.fixture.environment["VERIFY_PY_TRACE"] = str(trace)
@@ -97,8 +97,8 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         starts = [row.split("\t")[0] for row in trace.read_text().splitlines()[before:]]
         self.assertEqual(survivors, set(), output)
         self.assertEqual(code, 128 + signal.SIGTERM, output)
-        # Only the tree watch and the placement request run at the signal. The helper runs each cleanup step.
-        self.assertEqual(sorted(starts), ["admission_client.py", "tree_watch.py"], output)
+        # The tree watch ends with the signal. One new helper runs each cleanup step.
+        self.assertEqual(sorted(starts), ["tree_watch.py", "verify_helper.py"], output)
         self.assertLessEqual(elapsed, SIGNAL_EXIT_SECONDS, output)
         self.assertEqual(self.fixture.last_call()["outcome"], "interrupted", output)
 
@@ -111,7 +111,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         signal_bindings = after_handler.split("\nif ", 1)[0]
         harness = (
             shell_functions(
-                VERIFY, "placement_once", "stop_busy_verify_helper", "interrupt_hold_wait", "finish_exit_diagnostics",
+                VERIFY, "placement_once", "restart_verify_helper", "interrupt_hold_wait", "finish_exit_diagnostics",
                 "finish_verify_temp_allocation", "close_verify_session_temp", "stop_verify_step",
             )
             + interrupted + signal_bindings + "\n"
@@ -129,8 +129,7 @@ unset BUILDLOG_FIRST_STEP_REQUEST BUILDLOG_FIRST_STEP_ASSIGNMENT
 exec 7<&0 8<>"$HOLD_WAIT_DIR/placement-ready"
 
 verify_helper() {
-    # The waiter stop runs the real process group command.
-    if [[ "$1" == */process_group.py ]]; then "${1%/*}/py" "$@"; return; fi
+    [[ "$1" != --start ]] || return 0
     [[ "$2" == place-step ]]
     exec 9>"$HOLD_WAIT_DIR/placement-lock"
     flock -x 9

@@ -293,7 +293,7 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
 
 
 def ignore_group_signal(_number: int, _frame: FrameType | None) -> None:
-    """Keep the helper for cleanup after a signal to the verify process group."""
+    """Keep serving a placement request; verify.sh stops it after it stops the request."""
 
 
 def keep_for_cleanup() -> None:
