@@ -3778,19 +3778,19 @@ class AdmissionServer:
                                 session_id=request.identity.session_id, folder=request.identity.folder)
             job = records.run_job_name(request.identity.job, request.identity.verify)
             self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines,
-                                                    request.identity.join)
+                                                    request.identity.replaces)
 
     def _take_place(self, new: wire.RunPlace, row: records.Waiter, repository: str, job: str,
-                    machines: tuple[str, ...], join: tuple[wire.RunIdentity, ...]) -> wire.RunPlace:
-        """Rules 13 and 20: a new run takes the oldest place of the runs it joins and the held place of its key.
+                    machines: tuple[str, ...], replaces: tuple[wire.RunIdentity, ...]) -> wire.RunPlace:
+        """Rules 13 and 20: a new run takes the oldest place of the runs it replaces and the held place of its key.
 
-        A new run with no join waits beside the other runs of its unit (List 590).
+        A new run with no --replace waits beside the other runs of its unit (List 590).
         """
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
         if not new.unit or not repository or not job or new.unit == exempt:
             return new
-        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in join]
+        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in replaces]
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
@@ -3847,23 +3847,23 @@ class AdmissionServer:
                 and isinstance(line.replaced_by, status_wire.NotReplaced) and place.run not in assigned
                 and self._live(wire.Owner(place.run.pid, place.run.start_time))]
 
-    def _join_refusal(self, run: wire.RunIdentity | wire.NoRun, identity: wire.Identity,
+    def _replace_option_refusal(self, run: wire.RunIdentity | wire.NoRun, identity: wire.Identity,
                       repository: str) -> wire.Refused | None:
-        """A join names only waiting runs of the caller's unit and repository; else the new run never enters (List 590)."""
-        if not identity.join:
+        """--replace names only waiting runs of the caller's unit and repository; else the new run never enters (List 590)."""
+        if not identity.replaces:
             return None
         if not isinstance(run, wire.RunIdentity):
-            return wire.Refused("--join needs a build run; this step names none, so it did not enter the line")
+            return wire.Refused("--replace needs a build run; this step names none, so it did not enter the line")
         if records.run_owner(run.pid, run.start_time) in self.run_places:
             return None
-        joinable: set[wire.RunIdentity] = ({place.run for place, _ in self._unit_waiting_runs(identity.unit, repository)}
+        replaceable: set[wire.RunIdentity] = ({place.run for place, _ in self._unit_waiting_runs(identity.unit, repository)}
                                            if identity.unit else set())
-        missing = [joined for joined in identity.join if joined not in joinable]
+        missing = [named for named in identity.replaces if named not in replaceable]
         if not missing:
             return None
-        names = ", ".join(f"{joined.pid}:{joined.start_time}" for joined in missing)
+        names = ", ".join(f"{named.pid}:{named.start_time}" for named in missing)
         unit = identity.unit or "(none)"
-        return wire.Refused(f"--join {names} names no waiting run of unit {unit} in {repository}; this run did not enter the line")
+        return wire.Refused(f"--replace {names} names no waiting run of unit {unit} in {repository}; this run did not enter the line")
 
     def _replaced_refusal(self, run: wire.RunIdentity) -> wire.Refused:
         """A withdrawn run names itself as the run that took its place (List 590)."""
@@ -8441,7 +8441,7 @@ done
                 return [published.reply]
             if isinstance(request.run, wire.RunIdentity) and self._replaced(request.run):
                 return [self._replaced_refusal(request.run)]
-            if (refused := self._join_refusal(request.run, request.identity,
+            if (refused := self._replace_option_refusal(request.run, request.identity,
                                               profile_repository_name(request.profile))) is not None:
                 return [refused]
             previous = self.placement_requests.get(request.episode)
@@ -8983,7 +8983,7 @@ done
                 return self._mutation_reply(key, wire.Refused("owner already has an admission episode"))
             if isinstance(request, wire.AdmitRequest) and isinstance(request.run, wire.RunIdentity) and self._replaced(request.run):
                 return self._mutation_reply(key, self._replaced_refusal(request.run))
-            if isinstance(request, wire.AdmitRequest) and (refused := self._join_refusal(
+            if isinstance(request, wire.AdmitRequest) and (refused := self._replace_option_refusal(
                     request.run, request.identity, profile_repository_name(request.profile))) is not None:
                 return self._mutation_reply(key, refused)
             if not isinstance(request, ServiceEstimatedAdmission):

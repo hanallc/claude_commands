@@ -200,8 +200,8 @@ class Identity:
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
-    # The waiting runs of the unit that this new run combines with; it takes the earliest of their places (List 590).
-    join: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
+    # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
+    replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)

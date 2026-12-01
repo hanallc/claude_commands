@@ -154,18 +154,18 @@ class ReplacedClientTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), printed)
 
 
-    def test_a_first_step_carries_its_join_to_the_queue(self) -> None:
+    def test_a_first_step_carries_its_replaced_runs_to_the_queue(self) -> None:
         with AdmissionFixture() as fixture:
             request = queue_request(fixture)
             configuration = replace(records.read_memory_config(), program_first_peaks={"gate": GIB})
-            joined = (wire.RunIdentity(4242, "99"),)
+            replaced = (wire.RunIdentity(4242, "99"),)
             with mock.patch.object(client, "step_request", return_value=request), \
                  mock.patch.object(records, "read_memory_config", return_value=configuration):
                 program = first_step._program_request(  # pyright: ignore[reportPrivateUsage]
                     ["python3", "gate.py", "--tests-only"], fixture.root, request.owner,
                     CopyQueuePosition(request.episode, request.since),
-                    wire.RunIdentity(request.owner.pid, request.owner.start_time), join=joined)
-                self.assertEqual(program.refresh().identity.join, joined)
+                    wire.RunIdentity(request.owner.pid, request.owner.start_time), replaces=replaced)
+                self.assertEqual(program.refresh().identity.replaces, replaced)
 
 class TeamRunsTests(unittest.TestCase):
     """List 590: the first wait names the other waiting runs of the unit, and a unit withdraws its own run."""
@@ -189,7 +189,7 @@ class TeamRunsTests(unittest.TestCase):
             assert isinstance(viewed, wire.ViewReply)
             name = f"{old_run.pid}:{old_run.start_time}"
             expected = ("queue has 1 other waiting run; the line holds 3 waiting steps.\n"
-                        f"  Run {name}: test-affected, place 1. Combine with --join {name} to keep place 1.\n"
+                        f"  Run {name}: test-affected, place 1. Submit with --replace {name} to keep place 1.\n"
                         "Remove a waiting run with: queue_place.py withdraw <run id>.\n")
             output = client.WaitOutput(team_hint=client.TeamRunsHint(new_run))
             with mock.patch.object(client, "CLOCK", fixture.clock), \
@@ -201,7 +201,7 @@ class TeamRunsTests(unittest.TestCase):
             self.assertEqual(errors.getvalue().count(expected), 1)
             self.assertEqual(client.team_runs_lines(viewed.reading.view.waiting, old_run)[1:2],
                              [f"  Run {new_run.pid}:{new_run.start_time}: test-affected, place 3. " +
-                              f"Combine with --join {new_run.pid}:{new_run.start_time} to keep place 1."])
+                              f"Submit with --replace {new_run.pid}:{new_run.start_time} to keep place 1."])
             self.assertEqual(client.team_runs_lines(viewed.reading.view.waiting,
                                                     wire.RunIdentity(old_run.pid + 1000, "1")), [])
 
@@ -212,7 +212,7 @@ class TeamRunsTests(unittest.TestCase):
                  mock.patch.object(client, "view", side_effect=wire.AdmissionUnavailable("fixture")), \
                  redirect_stderr(io.StringIO()) as errors:
                 client.WaitOutput(team_hint=hint)(reply)
-            self.assertNotIn("Combine with --join", errors.getvalue())
+            self.assertNotIn("Submit with --replace", errors.getvalue())
 
     def test_withdraw_sends_the_unit_and_prints_its_answer(self) -> None:
         run = wire.RunIdentity(4242, "99")

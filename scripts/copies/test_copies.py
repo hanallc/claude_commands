@@ -203,22 +203,22 @@ class RunCopyTests(unittest.TestCase):
                     self.assertEqual(targets, [placed])
                     self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
 
-    def test_join_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
+    def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
         command = ["python3", "scripts/production/gate.py", "--affected"]
-        joins: list[tuple[RunIdentity, ...]] = []
+        replaced: list[tuple[RunIdentity, ...]] = []
         run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
         admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
 
         @contextmanager
-        def command_copy(*_: object, join: tuple[RunIdentity, ...], **_options: object
+        def command_copy(*_: object, replaces: tuple[RunIdentity, ...], **_options: object
                          ) -> Generator[copies.AdmittedCommandCopy]:
-            joins.append(join)
+            replaced.append(replaces)
             yield copies.AdmittedCommandCopy(tree, admitted)
 
-        cases = ((("--join", "11:22", "--join", "33:44"), command, ""),
-                 (("--join", "11",), command, "--join 11 is not a run id"),
-                 (("--join", "11:22"), ["verify.sh", "check"], "--join takes a gate or program run"))
+        cases = ((("--replace", "11:22", "--replace", "33:44"), command, ""),
+                 (("--replace", "11",), command, "--replace 11 is not a run id"),
+                 (("--replace", "11:22"), ["verify.sh", "check"], "--replace takes a gate or program run"))
         for options, run_command, refusal in cases:
             with self.subTest(options=options, command=run_command[0]), redirect_stderr(io.StringIO()) as errors, \
                  mock.patch.object(copies, "caller_owner", return_value="fixture"), \
@@ -230,7 +230,7 @@ class RunCopyTests(unittest.TestCase):
                 self.assertIn(refusal, errors.getvalue())
             else:
                 self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
-        self.assertEqual(joins, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
+        self.assertEqual(replaced, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
 
 
 @final

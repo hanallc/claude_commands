@@ -215,7 +215,7 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
 def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
                      position: CopyQueuePosition, run: wire.RunIdentity,
                      targets: placement.GateTargets | None = None,
-                     join: tuple[wire.RunIdentity, ...] = ()) -> queue_place.RefreshedRequest:
+                     replaces: tuple[wire.RunIdentity, ...] = ()) -> queue_place.RefreshedRequest:
     program = parse_command_program(command)
     script_arguments = () if isinstance(program, OtherCommand) else program[1]
     name = 'test-affected' if '--affected' in script_arguments else 'gate'
@@ -242,15 +242,15 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
             break
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
-        return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets, join=join))
+        return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets, replaces=replaces))
     return queue_place.RefreshedRequest(refresh)
 
 
 def _program_grant(command: Sequence[str], source: Path, owner: wire.Owner,
                    position: CopyQueuePosition, run: wire.RunIdentity,
                    targets: placement.GateTargets | None = None,
-                   join: tuple[wire.RunIdentity, ...] = ()) -> wire.Admitted:
-    program = _program_request(command, source, owner, position, run, targets, join)
+                   replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.Admitted:
+    program = _program_request(command, source, owner, position, run, targets, replaces)
     unit = ''
     def refresh() -> wire.AdmitRequest:
         nonlocal unit
@@ -446,7 +446,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
-                  sidecar: Path, join: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
+                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
     from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
 
     arguments = tuple(command)
@@ -456,7 +456,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         if "natedev" not in targets.names:
             raise FirstStepRefused(reason)
         targets = targets.restrict(("natedev",), reason)
-    local = replace(_program_request(command, source, owner, position, run, join=join).refresh(), sidecar=str(sidecar),
+    local = replace(_program_request(command, source, owner, position, run, replaces=replaces).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     tree_key = treekey.tree_key(str(source))
     source_key = (execution_identity.SourceKeyKnown(tree_key) if tree_key
@@ -539,10 +539,10 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
 def admitted_run(command: Sequence[str], source: Path, *,
                  targets: placement.GateTargets | tuple[str, ...] | None = None,
                  place_unnamed_gate: bool = True,
-                 join: tuple[wire.RunIdentity, ...] = ()) -> Generator[FirstStepAdmission]:
+                 replaces: tuple[wire.RunIdentity, ...] = ()) -> Generator[FirstStepAdmission]:
     """Admit the first step before any caller takes or prepares a copy.
 
-    join names waiting runs of the caller's unit; this run takes the earliest of their places (List 590).
+    replaces names waiting runs of the caller's unit; this run takes the earliest of their places (List 590).
     """
     gate = command_program(command) in GATE_SCRIPTS
     from scripts.build_targets.gate_targets import caller_gate_targets, is_claude_gate_source, natedev_only_flag
@@ -595,14 +595,14 @@ def admitted_run(command: Sequence[str], source: Path, *,
             grant: wire.Admitted | wire.LocalPlacementGranted | wire.Assignment | GatePlacement
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
-                request = replace(request, identity=replace(request.identity, join=join))
+                request = replace(request, identity=replace(request.identity, replaces=replaces))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
                 gate_request = _gate_request(command, source, selection, owner, position, run,
-                                             folder / 'placement.cgroup', join)
+                                             folder / 'placement.cgroup', replaces)
                 grant = OwnedGatePlacement(_placement_grant(gate_request), gate_request)
             else:
-                grant = _program_grant(command, source, owner, position, run, selection if gate else None, join)
+                grant = _program_grant(command, source, owner, position, run, selection if gate else None, replaces)
             admitted = FirstStepAdmission(position, grant, assignment_file)
             try:
                 if isinstance(grant, OwnedGatePlacement):

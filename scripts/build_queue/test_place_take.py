@@ -1,4 +1,4 @@
-"""Rules 13 and 20: a new run takes the place of the waiting runs it joins or of its failed run (List 590)."""
+"""Rules 13 and 20: a new run takes the place of the waiting runs it replaces or of its failed run (List 590)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -43,9 +43,9 @@ def unit_request(fixture: AdmissionFixture, run: wire.RunIdentity, *, unit: str 
                    profile=replace(request.profile, repo=repository))
 
 
-def joined(request: wire.AdmitRequest, *runs: wire.RunIdentity) -> wire.AdmitRequest:
-    """The same step with --join of these runs."""
-    return replace(request, identity=replace(request.identity, join=runs))
+def replacing(request: wire.AdmitRequest, *runs: wire.RunIdentity) -> wire.AdmitRequest:
+    """The same step with --replace of these runs."""
+    return replace(request, identity=replace(request.identity, replaces=runs))
 
 
 def unit_place(fixture: AdmissionFixture, run: wire.RunIdentity) -> status_wire.UnitPlace:
@@ -103,9 +103,9 @@ def held(fixture: AdmissionFixture) -> tuple[records.HeldPlace, ...]:
 
 
 class WaitingRunTests(unittest.TestCase):
-    """Rule 13: a new run that joins a waiting run of its unit takes its place."""
+    """Rule 13: a new run that replaces a waiting run of its unit takes its place."""
 
-    def test_a_new_run_that_joins_the_waiting_run_takes_its_arrival_and_the_waiting_run_gets_the_replaced_answer(self) -> None:
+    def test_a_new_run_that_replaces_the_waiting_run_takes_its_arrival_and_the_waiting_run_gets_the_replaced_answer(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)
             fixture.free(0)
@@ -116,7 +116,7 @@ class WaitingRunTests(unittest.TestCase):
             self.assertIsInstance(peer.replies()[0], wire.Wait)
             fixture.clock.advance(10)
             new_run = fixture.run_owner()
-            new = joined(unit_request(fixture, new_run), old_run)
+            new = replacing(unit_request(fixture, new_run), old_run)
             self.assertIsInstance(fixture.server.handle_request(new)[0], wire.Wait)
             self.assertEqual(peer.replies(), [REPLACED])
             self.assertEqual(run_since(fixture, new_run), old.since)
@@ -134,7 +134,7 @@ class WaitingRunTests(unittest.TestCase):
             old_run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, old_run))
             fixture.clock.advance(5)
-            wait_in_line(fixture, joined(unit_request(fixture, fixture.run_owner()), old_run))
+            wait_in_line(fixture, replacing(unit_request(fixture, fixture.run_owner()), old_run))
             self.assertEqual(fixture.server.handle_request(unit_request(fixture, old_run)), [REPLACED])
 
     def test_the_replaced_mark_stays_after_a_reload(self) -> None:
@@ -143,7 +143,7 @@ class WaitingRunTests(unittest.TestCase):
             old_run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, old_run))
             new_run = fixture.run_owner()
-            wait_in_line(fixture, joined(unit_request(fixture, new_run), old_run))
+            wait_in_line(fixture, replacing(unit_request(fixture, new_run), old_run))
             fixture.restart()
             self.assertEqual(unit_place(fixture, old_run).replaced_by, new_run)
             self.assertEqual(fixture.server.handle_request(unit_request(fixture, old_run)), [REPLACED])
@@ -184,7 +184,7 @@ class WaitingRunTests(unittest.TestCase):
             place_rules(fixture)
             old_run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, old_run))
-            wait_in_line(fixture, joined(unit_request(fixture, fixture.run_owner()), old_run))
+            wait_in_line(fixture, replacing(unit_request(fixture, fixture.run_owner()), old_run))
             fixture.end_run(old_run)
             self.assertFalse(held(fixture))
 
@@ -622,7 +622,7 @@ class BothSourcesTests(unittest.TestCase):
                 held_since + 1800, "1-2", ("natedev",), 1, "failed"),)
             fixture.clock.advance(10)
             new_run = fixture.run_owner()
-            wait_in_line(fixture, joined(unit_request(fixture, new_run), waiting_run))
+            wait_in_line(fixture, replacing(unit_request(fixture, new_run), waiting_run))
             self.assertEqual(run_since(fixture, new_run), min(held_since, waiting.since))
             self.assertFalse(held(fixture))
             self.assertEqual(unit_place(fixture, waiting_run).replaced_by, new_run)
@@ -699,7 +699,7 @@ def queue_ids(line: records.QueueMoveLine) -> list[str]:
 class JobKeyTests(unittest.TestCase):
     """The key has the job kind: the test jobs are one kind, and every other job is its own kind."""
 
-    def replaces(self, old_job: str, new_job: str, *, join: bool) -> bool:
+    def replaces(self, old_job: str, new_job: str, *, named: bool) -> bool:
         """Start a waiting run with one job and a new run with the other; tell if the new run took the place."""
         with AdmissionFixture() as fixture:
             place_rules(fixture)
@@ -709,29 +709,29 @@ class JobKeyTests(unittest.TestCase):
             fixture.clock.advance(5)
             new_run = fixture.run_owner()
             new = unit_request(fixture, new_run, job=new_job)
-            wait_in_line(fixture, joined(new, old_run) if join else new)
+            wait_in_line(fixture, replacing(new, old_run) if named else new)
             replaced = old.episode not in fixture.server.waiters
             self.assertEqual(run_since(fixture, new_run) == old.since, replaced)
             return replaced
 
-    def test_each_test_job_that_joins_takes_the_place_of_a_waiting_test_affected(self) -> None:
+    def test_each_test_job_that_replaces_takes_the_place_of_a_waiting_test_affected(self) -> None:
         for job in sorted(records.TEST_JOB_FAMILY):
             with self.subTest(job):
-                self.assertTrue(self.replaces("test-affected", job, join=True))
+                self.assertTrue(self.replaces("test-affected", job, named=True))
 
-    def test_a_join_takes_the_place_of_any_job_and_no_job_takes_a_place_without_a_join(self) -> None:
+    def test_a_replace_takes_the_place_of_any_job_and_no_job_takes_a_place_without_a_replace(self) -> None:
         jobs = (("verify-check", "verify-check"), ("verify-lint", "verify-lint"), ("verify-check", "verify-lint"),
                 ("verify-doc", "verify-test"), ("test-all", "test-nightly"), ("integrate", "test-all"),
                 ("test-affected", "test-affected"))
         for old_job, new_job in jobs:
             with self.subTest(old=old_job, new=new_job):
-                self.assertTrue(self.replaces(old_job, new_job, join=True))
-                self.assertFalse(self.replaces(old_job, new_job, join=False))
+                self.assertTrue(self.replaces(old_job, new_job, named=True))
+                self.assertFalse(self.replaces(old_job, new_job, named=False))
 
     def test_a_run_with_no_job_neither_takes_nor_gives_a_place(self) -> None:
         for old_job, new_job in (("", JOB), (JOB, "")):
             with self.subTest(old=old_job, new=new_job):
-                self.assertFalse(self.replaces(old_job, new_job, join=False))
+                self.assertFalse(self.replaces(old_job, new_job, named=False))
         with AdmissionFixture() as fixture:
             place_rules(fixture)
             run = fixture.run_owner()
@@ -768,10 +768,10 @@ class JobKeyTests(unittest.TestCase):
         self.assertEqual(records.place_kind("verify-lint"), "verify-lint")
 
 
-class JoinTests(unittest.TestCase):
-    """List 590: a unit can have more than one waiting run, and a join combines them."""
+class ReplaceTests(unittest.TestCase):
+    """List 590: a unit can have more than one waiting run, and --replace combines them."""
 
-    def test_a_new_run_with_no_join_waits_beside_the_waiting_run_of_its_unit(self) -> None:
+    def test_a_new_run_with_no_replace_waits_beside_the_waiting_run_of_its_unit(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)
             old_run = fixture.run_owner()
@@ -786,7 +786,7 @@ class JoinTests(unittest.TestCase):
             self.assertIsInstance(unit_place(fixture, old_run).replaced_by, status_wire.NotReplaced)
             self.assertEqual(unit_place(fixture, new_run).took_place, "")
 
-    def test_a_join_takes_the_earliest_place_of_the_runs_it_names_and_leaves_the_others(self) -> None:
+    def test_a_replace_takes_the_earliest_place_of_the_runs_it_names_and_leaves_the_others(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)
             first_run, second_run, third_run = fixture.run_owner(), fixture.run_owner(), fixture.run_owner()
@@ -800,14 +800,14 @@ class JoinTests(unittest.TestCase):
             wait_in_line(fixture, third)
             fixture.clock.advance(10)
             new_run = fixture.run_owner()
-            wait_in_line(fixture, joined(unit_request(fixture, new_run), second_run, third_run))
+            wait_in_line(fixture, replacing(unit_request(fixture, new_run), second_run, third_run))
             self.assertEqual(run_since(fixture, new_run), second.since)
             self.assertEqual(unit_place(fixture, second_run).replaced_by, new_run)
             self.assertEqual(unit_place(fixture, third_run).replaced_by, new_run)
             self.assertIsInstance(unit_place(fixture, first_run).replaced_by, status_wire.NotReplaced)
             self.assertEqual(run_since(fixture, first_run), first.since)
 
-    def test_a_join_of_a_missing_running_or_foreign_run_is_refused_and_the_run_does_not_enter(self) -> None:
+    def test_a_replace_of_a_missing_running_or_foreign_run_is_refused_and_the_run_does_not_enter(self) -> None:
         cases = ("missing", "running", "another unit", "another repository")
         for case in cases:
             with self.subTest(case), AdmissionFixture() as fixture:
@@ -821,32 +821,32 @@ class JoinTests(unittest.TestCase):
                     wait_in_line(fixture, other)
                 pids = fixture.queue_pids()
                 named = wire.RunIdentity(other_run.pid + 1000, "1") if case == "missing" else other_run
-                new = joined(unit_request(fixture, fixture.run_owner()), named)
+                new = replacing(unit_request(fixture, fixture.run_owner()), named)
                 reply, = fixture.server.handle_request(new)
                 assert isinstance(reply, wire.Refused), reply
-                self.assertEqual(reply.reason, f"--join {named.pid}:{named.start_time} names no waiting run of unit " +
+                self.assertEqual(reply.reason, f"--replace {named.pid}:{named.start_time} names no waiting run of unit " +
                                  f"{UNIT} in fixture; this run did not enter the line")
                 self.assertEqual(fixture.queue_pids(), pids)
 
-    def test_a_join_from_a_step_with_no_run_is_refused(self) -> None:
+    def test_a_replace_from_a_step_with_no_run_is_refused(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)
             old_run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, old_run))
-            request = joined(replace(unit_request(fixture, old_run), run=wire.NO_RUN), old_run)
+            request = replacing(replace(unit_request(fixture, old_run), run=wire.NO_RUN), old_run)
             request = replace(request, owner=fixture.proc.spawn(), episode="no-run")
             self.assertEqual(fixture.server.handle_request(request), [wire.Refused(
-                "--join needs a build run; this step names none, so it did not enter the line")])
+                "--replace needs a build run; this step names none, so it did not enter the line")])
 
 
-    def test_a_machine_step_that_joins_a_missing_run_is_refused(self) -> None:
+    def test_a_machine_step_that_replaces_a_missing_run_is_refused(self) -> None:
         with PlacementFixture() as fixture:
             request = mac_step(fixture, fixture.run_owner())
             assert isinstance(request.run, wire.RunIdentity)
             missing = wire.RunIdentity(request.run.pid + 1000, "1")
-            reply, = fixture.server.handle_request(replace(request, identity=replace(request.identity, join=(missing,))))
+            reply, = fixture.server.handle_request(replace(request, identity=replace(request.identity, replaces=(missing,))))
             assert isinstance(reply, wire.Refused), reply
-            self.assertIn(f"--join {missing.pid}:1 names no waiting run of unit {UNIT} in ", reply.reason)
+            self.assertIn(f"--replace {missing.pid}:1 names no waiting run of unit {UNIT} in ", reply.reason)
             self.assertNotIn(request.episode, fixture.server.placement_requests)
 
 class WithdrawTests(unittest.TestCase):

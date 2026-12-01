@@ -1792,7 +1792,7 @@ def team_runs_lines(waiting: tuple[records.WaitingStep, ...], run: wire.RunIdent
     lines = [f"{mine.unit} has {len(others)} other waiting {runs}; the line holds {len(waiting)} waiting steps."]
     for place, step, name in others:
         job = records.run_job_name(step.job, step.verify) or step.step
-        lines.append(f"  Run {name}: {job}, place {place}. Combine with --join {name} to keep place {min(place, own_place)}.")
+        lines.append(f"  Run {name}: {job}, place {place}. Submit with --replace {name} to keep place {min(place, own_place)}.")
     lines.append("Remove a waiting run with: queue_place.py withdraw <run id>.")
     return lines
 

@@ -510,16 +510,17 @@ Older run records use empty defaults for the queue row ID and repository name.
 ### Waiting runs of one unit
 
 A unit can have more than one waiting run in each repository (List 590).
-A new run enters the line as its own run. It replaces no other run.
+A new run enters the line as its own run. Without `--replace`, it replaces no other run.
 A run id is `pid:start`, the value of `BUILDLOG_RUN`.
-`copies.py run --join <run id>` combines the new run with a waiting run of the same unit and repository. The option can repeat.
-The new run takes the earliest place of the runs it joins, of any job.
-Each joined run ends with `Replaced: a newer run of <unit> took the place of this run.`
-The service refuses a join that names a run that does not wait, or a run of another unit or repository. The new run then does not enter the line.
-A verify run takes no `--join`, because `verify.sh` makes its own first request.
+`copies.py run --replace <run id>` replaces a waiting run of the same unit and repository. The option can repeat.
+The new run takes the earliest place of the runs it replaces, of any job.
+Each replaced run ends with `Replaced: a newer run of <unit> took the place of this run.`
+The service refuses a `--replace` that names a run that does not wait, or a run of another unit or repository. The new run then does not enter the line.
+A verify run takes no `--replace`, because `verify.sh` makes its own first request.
 At the first wait of a copies run, the client reads the view once.
 It names the other waiting runs of the unit and repository, with run id, job and place, and the number of waiting steps in the line.
-For each run it prints `Combine with --join <run id> to keep place <N>.`, and then the withdraw command.
+For each run it prints `Submit with --replace <run id> to keep place <N>.`, and then the withdraw command.
+nate chose the name `--replace` (12-01, via bob).
 `queue_place.py withdraw <run id>` removes one waiting run of the caller's unit. It sends a `RunWithdrawRequest`, which needs the service account.
 The withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
 The service refuses a withdraw of a run with a grant, an ended run, or a run of another unit.

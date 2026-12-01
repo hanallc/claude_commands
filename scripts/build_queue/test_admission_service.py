@@ -116,7 +116,7 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 class PlacementStatusTests(unittest.TestCase):
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:
-        from scripts.build_queue.test_place_take import joined, mac_step, unit_request, wait_in_line
+        from scripts.build_queue.test_place_take import mac_step, replacing, unit_request, wait_in_line
         from scripts.build_queue.placement_test_support import local_candidate
 
         fixture.free(0)
@@ -126,7 +126,7 @@ class PlacementStatusTests(unittest.TestCase):
         self.assertIsInstance(fixture.server.handle_request(old)[0], wire.PlacementWait)
         fixture.clock.advance(1)
         assert isinstance(old.run, wire.RunIdentity)
-        wait_in_line(fixture, joined(unit_request(fixture, fixture.run_owner()), old.run))
+        wait_in_line(fixture, replacing(unit_request(fixture, fixture.run_owner()), old.run))
         self.assertNotIn(old.episode, fixture.server.placement_requests)
         return old
 
@@ -13558,15 +13558,15 @@ class RunPlaceTests(unittest.TestCase):
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
 
         def unit_step(fixture: PlacementFixture, routed: bool,
-                      join: tuple[wire.RunIdentity, ...] = ()) -> wire.AdmitRequest | wire.PlacementRequest:
+                      replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.AdmitRequest | wire.PlacementRequest:
             if routed:
                 request = placement_request(fixture)
                 return replace(request, identity=replace(request.identity, unit="unit-board", job=StepJob("test-affected"),
-                                                         join=join),
+                                                         replaces=replaces),
                                constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
             direct = fixture.request(run=fixture.run_owner())
             return replace(direct, identity=replace(direct.identity, unit="unit-board", job=StepJob("test-affected"),
-                                                    join=join))
+                                                    replaces=replaces))
 
         for routed in (False, True):
             with self.subTest(routed=routed), PlacementFixture() as fixture:
@@ -13616,7 +13616,7 @@ class RunPlaceTests(unittest.TestCase):
             run = fixture.run_owner()
             new = fixture.request(run=run, step="gate")
             assert isinstance(old.run, wire.RunIdentity)
-            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job, join=(old.run,)))
+            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job, replaces=(old.run,)))
             peer = fixture.connect(new)
             self.assertIsInstance(peer.replies()[0], wire.Wait)
             row = fixture.server.waiters[new.episode].row
