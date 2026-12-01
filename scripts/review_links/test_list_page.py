@@ -2906,6 +2906,43 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_row_expansion(probe.replace("OWNER", json.dumps(OWNER.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_type_row_combines_with_show_and_counts(self) -> None:
+        _ = self.add("Working task", number=1)
+        _ = self.add("Blocked task", the_list.ItemState.BLOCKED, number=2)
+        for kind, key, words in ((the_list.ReportKind.BUG, "L998", "The gate failed."),
+                                 (the_list.ReportKind.ENHANCEMENT, "L999", "Show the region.")):
+            _ = the_list.file_report(MORTY.id, the_list.ListReport(kind, key, words), words, owner=OWNER.id,
+                                     producer=DWIGHT.id, unit="", source="nate", state=the_list.ItemState.WORKING)
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=bug").decode()
+        hidden = {match[1]: match[2].endswith(" hidden")
+                  for match in re.finditer(r'<tbody data-list-item data-key="[^"]+/L(\d+)"([^>]*)>', page)}
+        self.assertEqual(hidden, {"1": True, "2": True, "3": False, "4": True})
+        self.assertRegex(page, r'id="filter-type-bug" data-filter-value="bug" aria-pressed="true" data-filter-count="1"')
+        self.assertRegex(page, r'id="filter-type-all" data-filter-value="all" aria-pressed="false" data-filter-count="4"')
+        self.assertLess(page.index('data-filter-row="owner"'), page.index('data-filter-row="type"'))
+        self.assertLess(page.index('data-filter-row="type"'), page.index('data-filter-row="show"'))
+        self.browser_row_expansion(r"""
+ const counts=group=>Object.fromEntries([...document.querySelectorAll('[data-filter-row="'+group+'"] [data-filter-value]')]
+  .map(button=>[button.dataset.filterValue,button.querySelector('b').textContent]));
+ const shown=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join();
+ const types=counts('type');
+ check(types.all==='4' && types.task==='2' && types.bug==='1' && types.enhancement==='1' && types.question==='0',
+       'The Type row counts each type: '+JSON.stringify(types));
+ check(document.querySelector('#filter-type-bug .list-type-chip svg'),'Each type chip shows its icon.');
+ chip('type','bug').click();
+ check(shown()==='3','Bug shows only the Bug report: '+shown());
+ check(new URLSearchParams(location.hash.slice(1)).get('type')==='bug','The place keeps the type.');
+ chip('type','task').click();
+ chip('show','blocked').click();
+ check(shown()==='2','Type and state combine: '+shown());
+ const both=counts('type');
+ check(both.task==='1' && both.bug==='0' && counts('show').blocked==='1',
+       'Each row counts with the other filter: '+JSON.stringify(both));
+ chip('type','all').click();
+ check(shown()==='2' && !new URLSearchParams(location.hash.slice(1)).has('type'),'All clears the type.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_tag_menu_stays_inside_the_card_at_390_pixels(self) -> None:
         item = self.add("Mobile tag editor", number=1)
         other = self.add("Long tag", number=2)
@@ -9053,7 +9090,8 @@ check(JSON.stringify(loaded.rows)===JSON.stringify(loadedRows),'Script start sho
 if(firstTags)
  check(JSON.stringify(firstPaint.tags)===JSON.stringify(firstTags),'The server shows the expected tag counts and selection.');
 if(JSON.stringify(firstRows)===JSON.stringify(loadedRows))
- check(JSON.stringify(firstPaint)===JSON.stringify(loaded),'Script start keeps the rows and chip counts.');
+ check(JSON.stringify(firstPaint)===JSON.stringify(loaded),'Script start keeps the rows and chip counts: '+
+  JSON.stringify(loaded.chips.filter((chip,index)=>JSON.stringify(chip)!==JSON.stringify(firstPaint.chips[index]))));
 check(document.querySelector('#filter-show-all').dataset.filterCount===String(allCount),'The All chip has the expected count.');
 const row=document.querySelector('[data-number="1"]');
 check(JSON.parse(row.dataset.sortValues)[3].includes('\0'),'The Item sort key keeps the null character.');

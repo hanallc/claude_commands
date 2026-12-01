@@ -1789,7 +1789,12 @@ The page uses the order from the latest server response.
 A column button sorts all matching items by its values.
 A second click reverses that order.
 
-By default, the List starts with All selected in the Owner, Producer, Tag, and Show rows.
+By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
+The rows go in this order: Tag, Owner, Type, Show.
+The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+A type and a Show chip together show only the items that match both.
+Each Type chip counts the items that match the other filters.
+The address stores the type as `type`, and the server applies it before the first paint.
 Owner and Producer list staff in name order after All and omit every trailing `-unit` from names.
 If the resulting name is empty, the chip shows the original staff ID.
 The address keeps the original staff IDs, including `all` when it identifies a staff member.

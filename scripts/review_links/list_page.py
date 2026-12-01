@@ -165,9 +165,11 @@ CHIP_BY_QUEUE = {
 }
 
 
-FILTER_FIELDS = {"show": "chip", "owner": "owner", "producer": "producer"}
+FILTER_FIELDS = {"type": "itemType", "show": "chip", "owner": "owner", "producer": "producer"}
 FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
 STAFF_FILTERS = ("owner", "producer")
+# The shared place script keeps its own fields, so the review page reads its type as before.
+LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
 SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
                  "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
@@ -667,6 +669,25 @@ def type_icon(kind: the_list.ItemType) -> str:
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
     return (f'<span class="list-type" role="img" aria-label="{kind.value}" title="{kind.value}" '
             + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>')
+
+
+def type_value(kind: the_list.ItemType) -> str:
+    """Name a type in the row data and the type query."""
+    return kind.value.lower()
+
+
+TYPE_VALUES = frozenset(type_value(kind) for kind in the_list.ItemType)
+
+
+def type_chips(counts: Counter[str]) -> list[record_table.Chip]:
+    """Show All, then each type with its icon and count."""
+    chips = [record_table.Chip("all", "All", counts["all"])]
+    for kind in the_list.ItemType:
+        value = type_value(kind)
+        icon, color = page_frame.ITEM_TYPE_STYLES[value]
+        label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>' + kind.value
+        chips.append(record_table.Chip(value, label, counts[value]))
+    return chips
 
 
 def state_badge(state: the_list.ItemState) -> str:
@@ -2034,6 +2055,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     open_followup = the_list.has_open_followup(item)
     attributes = {
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
+        "item-type": type_value(the_list.item_type(item)),
         "keeper-produces": str(item.producer == entry.keeper).lower(), "state": item.state.value,
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "unread-delivery": str(the_list.unread_delivery(item)).lower(),
@@ -3350,7 +3372,7 @@ class ListQuery:
     def read(cls, query: str, items: list[ListRecord], producers: set[the_list.ItemOwner],
              aliases: Mapping[str, str]) -> ListQuery:
         fields = {name: values for name, values in parse_qs(query, keep_blank_values=True).items()
-                  if name in record_table.LIST_QUERY_FIELDS}
+                  if name in LIST_QUERY_FIELDS}
 
         def first(name: str) -> str:
             return fields.get(name, [""])[0]
@@ -3368,7 +3390,9 @@ class ListQuery:
                 keys |= {item}
             else:
                 keys -= {item}
+        kind = first("type")
         return cls({
+            "type": kind if kind in TYPE_VALUES else "",
             "show": show if show in ListChip and show != ListChip.ALL else "",
             "owner": owner if owner and any(entry.item.owner == owner for entry in items) else "",
             "producer": producer if producer in producers else "",
@@ -3554,7 +3578,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selection.tags <= tags
         matches_other_filters = selection.eligible(entry, search_text, search, parked=parked) and record_table.count_filter_row(
-            FILTER_FACETS, {"chip": chip, "owner": entry.item.owner, "producer": entry.item.producer},
+            FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": chip,
+                            "owner": entry.item.owner, "producer": entry.item.producer},
             selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
         tag_all_count += matches_other_filters
         for tag in tags:
@@ -3655,6 +3680,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
+               + record_table.chip_row('Type', type_chips(chip_totals["type"]), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
@@ -3961,6 +3987,8 @@ font-weight:600;cursor:pointer}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
 .list-state.scheduled{color:light-dark(#12666d,#62d7dd);background:light-dark(#e7f7f8,#103238)}
 .list-type{display:inline-flex;vertical-align:-3px;margin-inline-end:6px}.list-type svg{width:16px;height:16px}
+.list-type-chip{display:inline-flex;vertical-align:-3px;margin-inline-end:5px}.list-type-chip svg{width:15px;height:15px}
+[data-filter-row] button[aria-pressed=true] .list-type-chip{color:currentColor!important}
 .list-state.state-new{color:light-dark(#4f4f4f,#d2d2d2);background:light-dark(#f0f0f0,rgb(255 255 255/.06))}
 .list-state.state-working{color:light-dark(#1f5fae,#5aa8ff);background:light-dark(#e8f1fd,rgb(90 168 255/.13))}
 .list-state.state-needs-me{color:light-dark(#835600,#edc46d);background:light-dark(#fdf3dc,rgb(237 196 109/.15))}
