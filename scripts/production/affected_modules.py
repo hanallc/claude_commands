@@ -1080,36 +1080,36 @@ NEWEST_FULL_RUN_SQL = (
 )
 
 
-def newest_full_run_at() -> datetime | None:
-    """Give the start of the newest full gate whose file reads the selection uses."""
-    from scripts.buildlog import index
+def record_age(connection: sqlite3.Connection, limit_hours: int, now: datetime
+               ) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
+    """Judge the newest full gate with file reads against affected.record_max_age_hours."""
+    from scripts.buildlog.index import epoch_microseconds
 
-    _ = index.update()
-    with closing(index.read_only()) as connection:
-        connection.create_function("epoch_microseconds", 1, index.epoch_microseconds, deterministic=True)
-        row = cast(tuple[int | None], connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
+    connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
+    row = cast(tuple[int | None], connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
     if row[0] is None:
-        return None
-    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[0])
-
-
-def record_age(limit_hours: int, now: datetime) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
-    """Judge the newest full-run record against affected.record_max_age_hours."""
-    newest = newest_full_run_at()
-    if newest is None:
         return NoFullRunRecord(limit_hours)
+    newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[0])
     if now - newest > timedelta(hours=limit_hours):
         return RecordsTooOld(newest, limit_hours)
     return RecordsFresh(newest, limit_hours)
 
 
-def latest_module_reads() -> dict[str, ModuleReadRecord]:
-    """Read each field from its newest eligible full gate."""
+@dataclass(frozen=True)
+class LatestReads:
+    """The newest full-run read records and the age of the newest file-read record."""
+
+    reads: dict[str, ModuleReadRecord]
+    records: RecordsFresh | RecordsTooOld | NoFullRunRecord
+
+
+def latest_module_reads(limit_hours: int, now: datetime) -> LatestReads:
+    """Read each field from its newest eligible full gate, with one index read."""
     from scripts.buildlog import index
 
     _ = index.update()
     with closing(index.read_only()) as connection:
-        return full_run_reads(connection)
+        return LatestReads(full_run_reads(connection), record_age(connection, limit_hours, now))
 
 
 @dataclass(frozen=True)
@@ -1530,11 +1530,14 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             with run.graph_build():
                 graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
-            recorded = (input_mode.reads if isinstance(input_mode, SelectionReplay) else latest_module_reads()
-                        ) if changed else {}
-            records: RecordAge = (record_age(settings.value("affected.record_max_age_hours", conf.positive_whole),
+            recorded: Mapping[str, ModuleReadRecord] = {}
+            records: RecordAge = RECORD_AGE_NOT_READ
+            if changed and isinstance(input_mode, SelectionReplay):
+                recorded = input_mode.reads
+            elif changed:
+                latest = latest_module_reads(settings.value("affected.record_max_age_hours", conf.positive_whole),
                                              datetime.now(UTC))
-                                  if changed and isinstance(input_mode, LiveSelection) else RECORD_AGE_NOT_READ)
+                recorded, records = latest.reads, latest.records
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())
             has_content_records = any(isinstance(reads.content_reads, RecordedContentReads) for reads in recorded.values())
             content_changes = {path for path in changed if not path.startswith("config/")}

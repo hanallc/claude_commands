@@ -636,14 +636,14 @@ FILES = collect(Path(__file__).parent)
                "modules": [{**module, "config_reads": ["limits"], "folder_scans": ["assets"],
                             "content_reads": ["docs/index.md"]}]}
         self.write(".git/buildlog/mac/fixture.jsonl", json.dumps(run) + "\n")
-        expected = affected.latest_module_reads()
+        expected = affected.latest_module_reads(48, datetime.now(UTC)).reads
         self.assertEqual(set(expected), {"scripts/checks/test_reader.py"})
 
         guest_module: dict[str, object] = {**module, "config_reads": [], "folder_scans": [], "content_reads": []}
         guest: dict[str, object] = {**run, "id": "guest-full", "host": "mac-linux", "source": "mac-linux",
                                     "started_at": "2026-01-02T00:00:00Z", "modules": [guest_module]}
         self.write(".git/buildlog/mac-linux/2026-01.jsonl", json.dumps(guest) + "\n")
-        self.assertEqual(affected.latest_module_reads(), expected)
+        self.assertEqual(affected.latest_module_reads(48, datetime.now(UTC)).reads, expected)
 
     def test_landing_bases_exclude_changes_that_already_passed_the_gate(self) -> None:
         self.write("scripts/landed/subject.py", "VALUE = 1\n")
@@ -1942,8 +1942,7 @@ def shadow(root):
             "scripts/checks/test_unknown.py": module_read_record([], [], None),
         })
         fresh = affected.RecordsFresh(datetime.now(UTC), 48)
-        with (mock.patch.object(affected, "latest_module_reads", return_value=reads),
-              mock.patch.object(affected, "record_age", return_value=fresh)):
+        with mock.patch.object(affected, "latest_module_reads", return_value=affected.LatestReads(reads, fresh)):
             with mock.patch.object(affected, "SelectionMatch", side_effect=AssertionError("Live reason")):
                 plain = self.selection()
             result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
@@ -1972,7 +1971,8 @@ def shadow(root):
             with self.subTest(module=module):
                 self.assertIn(affected.SelectionMatch(expected, changed, source, detail), by_module[module])
 
-    def walker_result(self, records: affected.RecordAge, content_reads: list[str] | None,
+    def walker_result(self, records: affected.RecordsFresh | affected.RecordsTooOld | affected.NoFullRunRecord,
+                      content_reads: list[str] | None,
                       ) -> affected.AffectedSelection | affected.FullSuite:
         walker = "scripts/checks/test_walker.py"
         self.add_test("checks/test_walker.py", "import os\nROOT = get_root()\nFILES = list(os.walk(ROOT))\n")
@@ -1981,11 +1981,11 @@ def shadow(root):
         _ = self.commit()
         reads = {path.relative_to(self.repo).as_posix(): module_read_record([], [], []) for path in self.modules}
         reads[walker] = module_read_record([], [], content_reads)
-        with (mock.patch.object(affected, "latest_module_reads", return_value=reads),
-              mock.patch.object(affected, "record_age", return_value=records)):
+        with mock.patch.object(affected, "latest_module_reads", return_value=affected.LatestReads(reads, records)):
             return affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
 
-    def walker_selection(self, records: affected.RecordAge, content_reads: list[str] | None,
+    def walker_selection(self, records: affected.RecordsFresh | affected.RecordsTooOld | affected.NoFullRunRecord,
+                         content_reads: list[str] | None,
                          ) -> affected.AffectedSelection:
         result = self.walker_result(records, content_reads)
         assert isinstance(result, affected.AffectedSelection)
@@ -2027,7 +2027,7 @@ def shadow(root):
 
     def test_record_age_reads_the_newest_full_run_with_file_reads(self) -> None:
         now = datetime(2026, 12, 1, 12, tzinfo=UTC)
-        self.assertEqual(affected.record_age(48, now), affected.NoFullRunRecord(48))
+        self.assertEqual(affected.latest_module_reads(48, now).records, affected.NoFullRunRecord(48))
         module = {"suite": "checks", "module": "test_reader.py", "attempt": 1, "config_reads": [],
                   "folder_scans": [], "content_reads": ["docs/index.md"]}
         runs = [{**gate_run(), "kind": "gate_run", "v": 1, "id": run_id, "host": host, "selection": "full",
@@ -2036,8 +2036,8 @@ def shadow(root):
                                               ("guest", MAC_LINUX_TARGET, "2026-11-30T12:00:00Z"))]
         self.write(".git/buildlog/mac/2026-11.jsonl", "".join(json.dumps(run) + "\n" for run in runs))
         newest = datetime(2026, 11, 28, 12, tzinfo=UTC)
-        self.assertEqual(affected.record_age(48, now), affected.RecordsTooOld(newest, 48))
-        self.assertEqual(affected.record_age(80, now), affected.RecordsFresh(newest, 80))
+        self.assertEqual(affected.latest_module_reads(48, now).records, affected.RecordsTooOld(newest, 48))
+        self.assertEqual(affected.latest_module_reads(80, now).records, affected.RecordsFresh(newest, 80))
 
     def test_explanation_keeps_sibling_evidence_after_a_named_path_match(self) -> None:
         path = "scripts/checks/test_reader.py"
