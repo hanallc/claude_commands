@@ -2732,6 +2732,28 @@ def _remove_mirror_tree(tree: Path, pending: dict[str, object]) -> None:
         raise CopyError(f"{tree}: guarded removal refused")
 
 
+def mirror_blocks(tree: Path) -> int:
+    """Return the allocated bytes of a mirror before its removal, or 0 when du cannot read it."""
+    # du counts each hard link once and does not follow symbolic links, on the Mac and on Linux.
+    try:
+        answer = subprocess.run(["du", "-sk", str(tree)], capture_output=True, text=True, check=False,
+                                timeout=load_config().git_timeout_seconds)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    size = answer.stdout.split(maxsplit=1)[:1]
+    return int(size[0]) * 1024 if answer.returncode == 0 and size and size[0].isdigit() else 0
+
+
+def record_mirror_removal(tree: Path, freed: int) -> None:
+    """Write one build log row for a whole mirror removal, as the sweep takes do."""
+    from scripts.buildlog import record
+
+    try:
+        record.sweep_trim(os.path.abspath(tree), freed, "whole", "mirror removal", time.time())
+    except OSError as error:
+        print(f"copies: could not record removal of {tree}: {error}", file=sys.stderr)
+
+
 def recover_mirror_stage(tree: Path, pending: dict[str, object]) -> None:
     """Remove the saved stage before using or clearing the authority."""
     try:
@@ -2834,6 +2856,7 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                             or copy_owner(str(task.fields.get("clone_owner", ""))) != copy_owner(args.owner)):
                         raise CopyError(f"{tree}: clone registration changed")
                     task_record = tree / copy_record.RECORD
+                freed = 0 if tree.is_symlink() else mirror_blocks(tree)
                 write_text_atomic(authority, json.dumps(raw) + "\n")
                 # A task clone or a temporary gate goes as one task folder; an editable copy keeps its folder rules.
                 if task_record is not None and copy_record.copy_folder(tree) != tree.resolve():
@@ -2849,6 +2872,8 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                             lock.unlink(missing_ok=True)
                 else:
                     _remove_mirror_tree(tree, raw)
+                if freed and not tree.exists():
+                    record_mirror_removal(tree, freed)
             if scratch.removal_mark(tree).exists() or scratch.cargo_removal_mark(tree).exists():
                 scratch.remove_marked(tree)
             authority.unlink(missing_ok=True)

@@ -559,6 +559,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It holds the exclusive mirror lease and uses the shared removal guard.
   It removes Cargo groups and loose files in `deps`, `build`, `.fingerprint`, and `incremental` by access time.
   It checks for open files before each removal. It removes the oldest output first and keeps the target directory.
+  Each output that frees space gets one `sweep_trim` row with the `budget take` cause and the `partial` extent.
   The `mac_trim` marker gives the status, elapsed seconds, budget result, remaining size in KiB, and budget in GiB.
   The reader treats the marker as diagnostic text.
   Its final `detail` field contains up to 240 printable ASCII bytes from the last nonblank trim output line.
@@ -805,6 +806,7 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores its mirrors under `mirror_root`. The floor sweep can also remove Cargo output under `~/build`. It keeps the source checkouts and their target links. The Mac writes step records. Natedev writes call records.
+- Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
   The watcher releases a kept claim when its saved mirror is empty and its exact fence settles, or when the Mac idle rule permits release.
 - One live claim can hold a repository. A whole-Mac claim in `run.json` excludes all other claims.
