@@ -557,13 +557,18 @@ def _on_main(target: SharedRegistry) -> bool:
     return _git(target.repository, "symbolic-ref", "--short", "HEAD") == "main"
 
 
-def publish_pending(registry: Path) -> bool:
-    """Publish rows that main does not have yet; return False at once when main is busy."""
+def publish_pending(registry: Path, *, leave_to_merge: bool = False) -> bool:
+    """Publish rows that main does not have yet; return False at once when main is busy.
+
+    With `leave_to_merge`, also return False while a merge runs: its push adds the rows to main.
+    """
     from scripts.lib import main_push_lock, waiting_rows
     path = registry.resolve()
     target = _publish_repository(path)
     if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
             or os.environ.get("MODELS_CONFIG_PUBLISH") == "0"):
+        return False
+    if leave_to_merge and main_push_lock.merge_running(target.repository):
         return False
     head = _git(target.repository, "show", f"HEAD:{REGISTRY_PATH}") + "\n"
     if not waiting_rows.move_marker(target.repository).exists() and not registry_rows.changes(head, registry_text(path)):
@@ -652,6 +657,9 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         return SavedRegistry(result, changed, RegistryPublication.DEFERRED)
     from scripts.lib import main_push_lock
     try:
+        if main_push_lock.merge_running(target.repository):
+            # Main must not move under a merge; its push publishes the rows.
+            return SavedRegistry(result, changed, RegistryPublication.DEFERRED, "the running merge adds the rows to main")
         with ExitStack() as locks:
             if _on_main(target):
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
