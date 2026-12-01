@@ -10,6 +10,7 @@ import json
 import os
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
 from typing import TypedDict, cast
@@ -38,6 +39,11 @@ WRITE_CODE = re.compile("|".join((
     r"shutil\.\w+", r"open\((?:[^)]*,)?\s*(?:mode\s*=\s*)?['\"][rbtU]*[wax][rbt+]*['\"]", r"\bprint\b[^;\n]*>\s*\"", r"\bunlink\b")))
 
 
+# The switch: config/transcript_guard.conf enabled=on|off. The record: one line for each refusal.
+CONFIG = "transcript_guard"
+RECORD = Path(".local/state/transcript-guard/refusals.log")
+
+
 class ToolInput(TypedDict, total=False):
     command: str
     file_path: str
@@ -48,6 +54,11 @@ class HookInput(TypedDict, total=False):
     tool_name: str
     tool_input: ToolInput
     cwd: str
+    session_id: str
+
+
+class SessionRecord(TypedDict, total=False):
+    name: str
 
 
 class Target(Enum):
@@ -268,4 +279,49 @@ def refusal(raw: str) -> str:
     if tool == "Bash":
         command = cast(object, tool_input.get("command", ""))
         return bash_refusal(command, cwd, roots) if isinstance(command, str) else ""
+    return ""
+
+
+def guard_on() -> bool:
+    """Whether the guard refuses. Only `enabled=off` turns it off; an unusable value keeps it on."""
+    from scripts.lib import conf
+    try:
+        return conf.read(CONFIG).text("enabled") != "off"
+    except (OSError, ValueError):
+        return True
+
+
+def record_path() -> Path:
+    return Path.home() / RECORD
+
+
+def session_name(payload: HookInput) -> str:
+    """The Claude session name from its session record, else the session id."""
+    try:
+        path = Path.home() / ".claude/sessions" / f"{os.environ['CLAUDE_PID']}.json"
+        record = cast(SessionRecord, json.loads(path.read_text(encoding="utf-8")))
+        name = cast(object, record.get("name"))
+        if isinstance(name, str) and name:
+            return name
+    except (KeyError, OSError, ValueError, AttributeError):
+        pass
+    return payload.get("session_id") or "unknown session"
+
+
+def record_refusal(raw: str, reason: str) -> str:
+    """Append one line: time, session name, tool and the refused form, with no file content. Return a fault or ""."""
+    try:
+        payload = cast(HookInput, json.loads(raw))
+        fields = (datetime.now().astimezone().isoformat(timespec="seconds"), session_name(payload),
+                  payload.get("tool_name", ""), reason)
+        line = "\t".join(" ".join(str(field).split()) for field in fields) + "\n"
+        path = record_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            _ = os.write(descriptor, line.encode())
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, AttributeError) as error:
+        return " ".join(str(error).split())
     return ""

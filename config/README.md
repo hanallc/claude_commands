@@ -878,6 +878,12 @@ MCP server definitions for reference when setting up Claude Code on a new machin
 `corpus.max_file_bytes` sets the largest file that `/orphans` reads for references.
 The command reads this setting at the start of each scan.
 
+## transcript_guard.conf
+
+`enabled` turns the conversation file guard hook (List 922, `scripts/hooks/transcript_guard.py`) on or off. The default is `on`.
+The hook reads it only when it refuses a call. A value other than `off` keeps the guard on.
+The two `settings.json` deny rules for Write and Edit on conversation files are outside this switch.
+
 ## orphans_expected.json
 
 Files that the `/orphans` command should ignore when checking for unreferenced scripts and configs. Lists scripts and config files that are intentionally not referenced by any command.

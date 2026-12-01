@@ -6,6 +6,8 @@ there, such as memory files, stay writable. Reads stay allowed.
 List 922: no agent can write or edit a conversation file. The check reads the command
 text only, so a script that builds the path at run time, or a link made first, still
 gets past it; the permission deny rules and the typed-prompt record cover more.
+Each refusal adds one line to ~/.local/state/transcript-guard/refusals.log.
+config/transcript_guard.conf enabled=off turns the guard off; the settings.json deny rules stay.
 """
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -15,17 +17,23 @@ except FileNotFoundError:
 import json
 import sys
 
-from scripts.hooks.transcript_guard import refusal
+from scripts.hooks.transcript_guard import guard_on, record_path, record_refusal, refusal
 
 
 def main() -> None:
-    reason = refusal(sys.stdin.read())
-    if reason:
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": (f"Refused: {reason}. No agent writes, edits, moves or removes a conversation file. "
-                                         "To save a result read from one, print it and redirect the output to another file."),
-        }}))
+    raw = sys.stdin.read()
+    reason = refusal(raw)
+    # The switch is read only for a refusal, so an allowed call pays nothing for it.
+    if not reason or not guard_on():
+        return
+    fault = record_refusal(raw, reason)
+    note = f" The refusal record {record_path()} was not written: {fault}." if fault else ""
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": (f"Refused: {reason}. No agent writes, edits, moves or removes a conversation file. "
+                                     + "To save a result read from one, print it and redirect the output to another file."
+                                     + note),
+    }}))
 
 
 if __name__ == "__main__":
