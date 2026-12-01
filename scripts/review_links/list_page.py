@@ -3507,8 +3507,11 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 [data-list-item][data-parked]:not([data-parked="false"])
  [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
  :is(.list-actions:not(.list-repair-actions)>button,.list-parking-actions>button,.list-park [data-later-toggle]){
- padding-inline:8px
+ padding-inline:6px
 }
+[data-list-item][data-parked]:not([data-parked="false"])
+ [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
+ .list-actions:not(.list-repair-actions){column-gap:6px}
 .list-tell>[data-send-status]:empty{display:none}
 [data-feedback-form] button[value="read"][aria-description]{position:relative}
 [data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after{
