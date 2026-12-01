@@ -333,7 +333,7 @@ class MeasureTests(unittest.TestCase):
             return next(answers)
 
         def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP * 2)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP * 2)), "")
 
         with_mac = replace(settings(folder, str(folder)), mac=mac)
         self.assertEqual(measure.measure(with_mac, runner, no_floors, mac_runner=mac_runner), 0)
@@ -351,7 +351,7 @@ class MeasureTests(unittest.TestCase):
         folder = self.temporary()
 
         def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP * 2)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP * 2)), "")
 
         self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
         self.assertNotIn("mac", self.data(folder))
