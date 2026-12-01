@@ -135,7 +135,7 @@ class ListPageFirefoxTests(ListPageFixture):
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
   const search=find('#list-search'),count=find('[data-list-count]');
-  const scrolling=['#filter-owner-all','#filter-show-all'].map(find);
+  const scrolling=['[data-picker="owner"] [data-picker-open]','#filter-show-all'].map(find);
   check(tabs.length>0 && filters.nextElementSibling===band && top.contains(search) && top.contains(count) &&
    scrolling.every(control=>!top.contains(control)),
    'The frozen top holds the picture tabs, the filter box and the count. The other filters scroll.');
@@ -208,11 +208,11 @@ class ListPageFirefoxTests(ListPageFixture):
   search.focus();await paint();
   check(document.activeElement===search && hit(search) && scrollY===pageScroll,
    'Search takes focus in the frozen top and the rows keep their place.');
-  for(const selector of ['#filter-owner-all','#filter-show-all']){
+  for(const selector of ['[data-picker="owner"] [data-picker-open]','#filter-show-all']){
    const control=document.querySelector(selector);
    control.scrollIntoView({block:'start',behavior:'instant'});
    control.focus();await paint();
-   check(document.activeElement===control && hit(control),'The filter takes focus and stays visible: '+control.id);
+   check(document.activeElement===control && hit(control),'The filter takes focus and stays visible: '+selector);
   }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1920,9 +1920,9 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 address = ("?" + server_query if server_query else "") + ("#" + browser_fragment if browser_fragment else "")
                 first_tags = {
                     owner_query: [("All", 3, True), ("alpha", 2, False), ("a\ufffdb", 1, False),
-                                  ("beta", 0, False), ("shared", 1, False), (smile, 1, False)],
-                    tag_query: [("All", 4, False), ("alpha", 2, True), ("a\ufffdb", 1, False),
-                                ("beta", 1, False), ("shared", 2, True), (smile, 1, True)],
+                                  ("shared", 1, False), (smile, 1, False), ("beta", 0, False)],
+                    tag_query: [("All", 4, False), ("alpha", 2, True), ("shared", 2, True),
+                                ("a\ufffdb", 1, False), ("beta", 1, False), (smile, 1, True)],
                 }.get(server_query)
                 case = json.dumps((address, first_rows, loaded_rows, all_count, first_tags))
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False, query=server_query).decode()
