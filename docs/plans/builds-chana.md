@@ -10,7 +10,7 @@ your goal is to start testing hana verify steps on aws - using the lowest cost p
 
 builds said yes to the approach at 13:54 EST, with changes (below). builds sent the plan to bob, urgent, for nate.
 No AWS call, run, spend or config change happens before nate approves.
-AWS is off until nate's word through bob (builds, 23:21 EST Nov 30). builds says when it is on.
+AWS launches work again for claude_commands test runs since 23:30 EST Nov 30 (builds). This plan still needs nate's yes.
 
 ## Goal
 
