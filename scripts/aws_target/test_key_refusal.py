@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr
 from io import StringIO
+from pathlib import Path
 import subprocess
 from typing import override
 from unittest import mock
@@ -12,15 +13,18 @@ from scripts.aws_target import aws_target, cloud_gate, key_refusal
 from scripts.aws_target.hana_provider import ProviderKeyRefused, ProviderPending, ProviderStartRefused
 from scripts.aws_target.ledger_test_support import CostFixture, git_only, override_fixture_settings
 from scripts.build_targets import target_config
+from scripts.lib import conf
 from scripts.production import gate
 
 REFUSED_DESCRIBE = ProviderKeyRefused('AuthFailure', 'Hana provider call failed: ec2:DescribeInstances (AuthFailure)')
+SEND_NOTICE = key_refusal.send_notice
 
 
 class KeyRefusalTests(CostFixture):
     events: list[str] = []
     lifecycle_error: Exception | None = None
     refresh_error: Exception | None = None
+    notices: list[key_refusal.KeyRefused] = []
 
     @override
     def setUp(self) -> None:
@@ -28,7 +32,14 @@ class KeyRefusalTests(CostFixture):
         self.events = []
         self.lifecycle_error = None
         self.refresh_error = None
+        self.notices = []
+        _ = self.enterContext(mock.patch.object(key_refusal, 'send_notice', self.notice))
         self.switch(hana='on', gate='on')
+
+    def notice(self, settings_path: Path, refusal: key_refusal.KeyRefused) -> bool:
+        self.assertEqual(settings_path, self.settings)
+        self.notices.append(refusal)
+        return True
 
     def switch(self, *, hana: str, gate: str) -> None:
         override_fixture_settings(self.root / 'hana_aws.conf', f'enabled={hana}')
@@ -58,6 +69,26 @@ class KeyRefusalTests(CostFixture):
         for _tick in range(3):
             self.assertEqual(self.tick(), 0)
         self.assertEqual(self.events, ['lifecycle'])
+
+    def test_one_refusal_sends_one_message(self) -> None:
+        self.lifecycle_error = REFUSED_DESCRIBE
+        for _tick in range(4):
+            _ = self.tick()
+        self.assertEqual(self.notices, [key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False)])
+
+    def test_the_refusal_message_goes_to_the_configured_recipient(self) -> None:
+        commands: list[list[str]] = []
+
+        def run(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            commands.append(list(arguments))
+            return subprocess.CompletedProcess[str]([], 0, 'SENT: test', '')
+        with mock.patch('scripts.aws_target.key_refusal.subprocess.run', run):
+            self.assertTrue(SEND_NOTICE(self.settings, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False)))
+        [arguments] = commands
+        self.assertEqual(arguments[arguments.index('--to') + 1], conf.read(self.settings).text('cost_explorer_change_recipient'))
+        self.assertEqual(arguments[arguments.index('--key') + 1], 'aws-key-refused:1000')
+        text = arguments[arguments.index('--text') + 1]
+        self.assertTrue(text.startswith(key_refusal.REFUSED_REASON + ' (AuthFailure, '), text)
 
     def test_a_refused_key_in_the_account_refresh_stops_every_later_call(self) -> None:
         calls: list[str] = []

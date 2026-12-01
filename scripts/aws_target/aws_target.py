@@ -772,8 +772,11 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
             print(f'aws_target: {name} unavailable: {detail}', file=sys.stderr)
             code = refused_key_code(error)
             if code:
-                key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+                refusal = key_refusal.KeyRefused(code, int(clock()), off_seen=False)
+                key_refusal.write(directory, refusal)
                 print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
+                if not key_refusal.send_notice(settings_path, refusal):
+                    print('aws_target: the key refusal message was not sent', file=sys.stderr)
                 return 1
             status = 1
     return status

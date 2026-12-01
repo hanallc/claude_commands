@@ -399,6 +399,7 @@ Each child attempts Hana lifecycle recovery before account charge refresh.
 Either operation can fail without suppressing the other operation.
 A refused key is the one exception.
 When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `AuthFailure`), the child writes `key_refused.json` in the account directory and stops.
+The child that writes the record sends one message to `cost_explorer_change_recipient` (key `aws-key-refused:<at>`), with the reason, the code and the time.
 While that record exists, each child makes no AWS call: no lifecycle step, no charge refresh, and no stop for a running box.
 The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
