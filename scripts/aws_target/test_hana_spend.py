@@ -31,7 +31,7 @@ class HanaSpendTests(CostFixture):
         private = self.root / 'hana_aws.conf'
         install_hana_spending_settings(private)
         self.workload = hana_spend.read_settings(conf.read(private))
-        self.costs({'daily_limit_usd': '35', 'limit_reserve_usd': '0'})
+        self.costs({'daily_limit_usd': '35'})
         self.book = ledger.CostLedger(self.state)
         self.book.record_inventory(ledger.ResourceInventory(self.start, (), 'private inventory', builder_removed=True))
         self.book.observe(ledger.InstanceObservation(self.start, 'terminated', 'private account inventory'))
@@ -91,7 +91,7 @@ class HanaSpendTests(CostFixture):
         self.assertEqual(config.read_settings(self.settings).daily_limit_usd, account.daily_limit_usd)
 
     def test_check_start_refuses_after_a_gate_launch_appears_during_pricing(self) -> None:
-        self.costs({'daily_limit_usd': '5', 'limit_reserve_usd': '0'})
+        self.costs({'daily_limit_usd': '5'})
         day = self.start - 86400
         bill = ledger.ChargeRead(datetime.fromtimestamp(day, UTC).date().isoformat(), self.start,
             day, self.start, Decimal(10), Decimal(0), Decimal(0),

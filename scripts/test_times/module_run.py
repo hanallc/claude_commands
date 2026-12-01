@@ -228,8 +228,12 @@ class RepositoryReadAudit:
 #
 # A record that can be incomplete (a full event queue or a watch that cannot be added) is not written,
 # so the module has no record and a selection keeps it.
+#
+# The record costs about 14% of the test CPU, so only a module run with RECORD_USED_READS=1 records.
+# The AWS merge gate sets it until the first green merge gate of the day (bob, List 643, Dec 1).
 
 USED_READS_LOG: Final = "USED_READS_LOG"
+RECORD_USED_READS: Final = "RECORD_USED_READS"
 TIMES_KEY: Final = "used_reads"
 
 IN_MOVED_TO: Final = 0x00000080
@@ -530,7 +534,8 @@ def record_roots(repository: Path, temporary: Path) -> tuple[str, ...]:
 
 def start_watch(module_folder: Path, log: Path) -> ChildReadWatch | NoChildReadWatch:
     """Watch the module folder and name the log for the test process and its Python children."""
-    if "TEST_TIMES_OUT" not in os.environ or not sys.platform.startswith("linux"):
+    if ("TEST_TIMES_OUT" not in os.environ or os.environ.get(RECORD_USED_READS) != "1"
+            or not sys.platform.startswith("linux")):
         return NoChildReadWatch()
     try:
         watch = ChildReadWatch(module_folder)

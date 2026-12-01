@@ -47,7 +47,7 @@ from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, staff_names, studio_page
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import version_notice
 from scripts.whoami import agent_accounts, usage_store
@@ -1955,7 +1955,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         return headers
 
     def html_response(self, status: int, content: bytes, *, delivery_pending: bool | None = None,
-                      builds_version: str = "", content_security_policy: str = "", cache_gzip: bool = False) -> None:
+                      builds_version: str = "", content_security_policy: str = "", cache_gzip: bool = False,
+                      prepared: bytes = b"") -> None:
         headers: dict[str, str] = {}
         if delivery_pending is not None:
             headers["X-Item-Delivery-Pending"] = str(delivery_pending).lower()
@@ -1963,7 +1964,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             headers["X-Builds-Page-Version"] = builds_version
         if content_security_policy:
             headers["Content-Security-Policy"] = content_security_policy
-        self.encoded_response(status, content, "text/html; charset=utf-8", headers, cache_gzip=cache_gzip)
+        self.encoded_response(status, content, "text/html; charset=utf-8", headers, prepared, cache_gzip=cache_gzip)
 
     def review_response(self, content: bytes, content_type: str, prepared: bytes = b'', *,
                         version: str = '', status: int = 200) -> None:
@@ -3065,19 +3066,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.version_list_document(query, fields.get("item", [""])[0], delivery,
                                                    detail_only=detail_only)
                         return
-                live = server.mode is ServerMode.LIVE
-                reviews = server.list_review_records()
-                content = list_page.render(server.root, include_counts=live, defer_counts=True,
-                                           status=server.delivery_status, query=query,
-                                           review_records=(list_page.LinkedReviewRead.AFTER_RENDER
-                                                           if live and reviews is list_page.LinkedReviewRead.FROM_DISK
-                                                           else reviews))
-                content = owned_document(content, "studio")
+                if server.mode is ServerMode.LIVE:
+                    page = server.studio_cache.read(query)
+                    content, prepared = page.body, page.gzip_body
+                else:
+                    content, prepared = server.studio_document(query), b""
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
-        self.html_response(200, content, delivery_pending=delivery)
+        self.html_response(200, content, delivery_pending=delivery, prepared=prepared, cache_gzip=bool(prepared))
 
     def version_list_document(self, query: str, key: str, delivery: bool, *, detail_only: bool) -> None:
         """Serve one List item or its detail."""
@@ -4661,6 +4659,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope)
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
+        self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
+            self.studio_build, self.studio_inputs)
         self.new_item_token: str = secrets.token_urlsafe()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
@@ -4714,6 +4714,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root))
         threading.Thread(target=recover_pending, daemon=True).start()
         self.review_cache.start()
+        self.studio_cache.start()
         try:
             threading.Thread(target=self.recover_page_captures, daemon=True).start()
         except (OSError, RuntimeError) as error:
@@ -4912,6 +4913,25 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if done is not None:
             _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
 
+    def studio_document(self, query: str) -> bytes:
+        """Render the Studio page with its owner control."""
+        live = self.mode is ServerMode.LIVE
+        reviews = self.list_review_records()
+        content = list_page.render(self.root, include_counts=live, defer_counts=True,
+                                   status=self.delivery_status, query=query,
+                                   review_records=(list_page.LinkedReviewRead.AFTER_RENDER
+                                                   if live and reviews is list_page.LinkedReviewRead.FROM_DISK
+                                                   else reviews))
+        return owned_document(content, "studio")
+
+    def studio_build(self, query: str) -> bytes:
+        with self.list_store_access(), self.staff_read_scope():
+            return self.studio_document(query)
+
+    def studio_inputs(self) -> studio_cache.StudioInputs:
+        with self.staff_read_scope():
+            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_records())
+
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
         if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
@@ -5095,6 +5115,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
     @override
     def server_close(self) -> None:
         self.review_cache.close()
+        self.studio_cache.close()
         super().server_close()
 
     @contextmanager
