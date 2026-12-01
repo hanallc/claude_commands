@@ -80,6 +80,9 @@ OUTSIDE_PROMPT = (" Bash command\n\n   Write the 212 enrolled state; confirm the
                   + "   rm -f deletes a path that resolves to\n"
                   + f"   {SAVED.replace('.claude1', '.claude')}/b1e4yc8b9.txt, which is outside the\n"
                   + "   allowed working directories.\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+# A full-screen view scrolled up: old transcript and the new messages bar, with the dialog out of view.
+SCROLLED_VIEW = ("● The gate run is green on the tip.\n\n● — holding: waiting on the affected gate\n\n"
+                 + "                               120 new messages\n")
 DELETE_CALL = {"command": f"rm -f {SAVED}/b1e4yc8b9.txt",
                "description": "Write the 212 enrolled state; confirm the prompt names the worktree"}
 
@@ -1753,6 +1756,30 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertFalse(any(item["key"].endswith(":bump") for item in self.sent()))
+
+    def test_a_prompt_in_a_scrolled_view_is_blocked_by_its_waiting_call(self) -> None:
+        """admin-console, Nov 25: its view was scrolled up, so the screen hid the dialog for 5 h."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Bash", DELETE_CALL, START - 3 * 3600))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        self.tell_prompt_owner(START)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
+        self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
+
+    def test_a_helper_call_in_an_idle_session_is_not_a_prompt(self) -> None:
+        """A helper in the background runs its tools while the session is idle."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Agent", {"prompt": "read"}, START - 600) + tool_result())
+        helpers = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee" / "subagents"
+        helpers.mkdir(parents=True)
+        _ = (helpers / "agent-one.jsonl").write_text(tool_call("Bash", DELETE_CALL, START - 300, "toolu_2"))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
 
     def prompt_state(self) -> Path:
         return self.watches["unit-one"].prompt_path
