@@ -6376,7 +6376,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1),toggle=item.querySelector('.list-toggle');
- toggle.click();await paint();
+ toggle.click();await until(()=>recordDetails(item)?.querySelector('[data-question-read]'));
  const form=recordDetails(item).querySelector('[data-question-read]');
  const words=form.elements.words,status=form.querySelector('[data-send-status]');
  const realFetch=window.fetch.bind(window);
