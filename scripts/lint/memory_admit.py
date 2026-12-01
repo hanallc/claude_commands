@@ -2084,7 +2084,8 @@ def run_memories(inputs: QueueInputs) -> tuple[RunMemory, ...]:
     return tuple(groups.values())
 
 
-PROGRESS_STEPS = ("build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "test-affected", "cargo")
+PROGRESS_STEPS = frozenset({"build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "cargo"}
+                           | records.TEST_JOB_FAMILY)
 
 
 def reservation_profile_key(row: Reservation, host: str) -> str:
