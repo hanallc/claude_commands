@@ -29,15 +29,15 @@ from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.aws_target import cloud_gate
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_queue import admission_client, admission_records as records, admission_wire, kill_action
-from scripts.build_queue.admission_jobs import VerifyCall
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
 from scripts.build_queue.queue_fixture import write_process
-from scripts.build_queue.scope_activity import LiveBuildRun
+from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
 from scripts.build_queue.test_memory_feed import reservation_reading
 from scripts.buildlog import store
 from scripts.direct import progress_history
 from scripts.herdr import turn_end, worker_panes
 from scripts.lib import atomic_file, boot_identity, process_group, process_start, process_stop, scratch
-from scripts.lib.build_steps import CommandUnreadable, live_process_arguments
+from scripts.lib.build_steps import CommandUnreadable, live_process_arguments, read_step_names
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -68,6 +68,8 @@ class KillActionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
         _ = self.enterContext(patch.object(send, "send", return_value=send.Result("sent", "fixture delivery")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
+        # The test run source reads the machine's live queue; a test that needs it patches it again.
+        _ = self.enterContext(patch.object(kill_action, "live_gate_targets", return_value={}))
 
     def launch_record(self, caller: detached_runs.Caller, command: list[str],
                       launch_supervisor: Callable[[list[str], IO[bytes]], object]) -> Path:
@@ -869,6 +871,241 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             with self.subTest(current=current, machine=machine, ci=ci):
                 self.assertIsInstance(kill_action.candidate(current, reservation, machine, ci=ci),
                                       kill_action.NoKillCandidate)
+
+    @staticmethod
+    def gate_step(run: LiveBuildRun) -> records.RunningStep:
+        """An AWS test run row: no local process, and the service names its copies.py run (List 1010)."""
+        (step,) = reservation_reading().view.running
+        return replace(step, step="gate", session_id="session", pid=records.PidNotRecorded(), run=NoLiveBuildRun(),
+                       measured=records.RemoteMemoryUnavailable("remote memory is unavailable"),
+                       job=StepJob("test-all"), owner_run=run)
+
+    def test_a_test_run_row_is_a_gate_run_candidate_through_its_copies_run(self) -> None:
+        names = read_step_names()
+        run = LiveBuildRun(40, "123", 0.0)
+        step = self.gate_step(run)
+        candidate = kill_action.gate_candidate(step, "natedev", names)
+        # The row names its job and never the gate program (List 834).
+        self.assertEqual(candidate, kill_action.GateRunCandidate(40, "123", "session", "test all"))
+        local = replace(step, owner_run=NoLiveBuildRun(), run=run)
+        self.assertEqual(kill_action.gate_candidate(local, "natedev", names), candidate)
+        affected = replace(step, step="test-affected", job=GATE_JOB_NOT_RECORDED)
+        self.assertEqual(kill_action.gate_candidate(affected, "natedev", names),
+                         kill_action.GateRunCandidate(40, "123", "session", "test affected"))
+        cases = ((step, "mac"), (replace(step, step="nextest"), "natedev"),
+                 (replace(step, ci_runner="runner"), "natedev"), (replace(step, session_id=""), "natedev"),
+                 (replace(step, owner_run=NoLiveBuildRun(), run=NoLiveBuildRun()), "natedev"),
+                 (replace(step, owner_run=LiveBuildRun(1, "123", 0.0)), "natedev"),
+                 (replace(step, owner_run=LiveBuildRun(40, "", 0.0)), "natedev"))
+        for current, machine in cases:
+            with self.subTest(step=current.step, machine=machine, run=current.owner_run):
+                self.assertIsInstance(kill_action.gate_candidate(current, machine, names), kill_action.NoKillCandidate)
+
+    def test_gate_run_route_needs_one_gate_child_of_a_live_copies_run(self) -> None:
+        run = kill_action.GateRunCandidate(40, "100", "session", "test all")
+        programs = {40: "copies.py", 41: "gate.py", 42: "gate.py", 43: "cargo"}
+        table = {40: memory_admit.ProcessIdentity(1, "100"), 41: memory_admit.ProcessIdentity(40, "101")}
+        cases: tuple[tuple[str, dict[int, memory_admit.ProcessIdentity], dict[int, str], bool], ...] = (
+            ("gate child", table, programs, True),
+            ("two children", {**table, 42: memory_admit.ProcessIdentity(40, "102")}, programs, False),
+            ("child is not gate.py", {40: table[40], 43: memory_admit.ProcessIdentity(40, "103")}, programs, False),
+            ("no child", {40: table[40]}, programs, False),
+            ("parent is not copies.py", table, {**programs, 40: "verify.sh"}, False),
+            ("child older than a reused parent pid", {40: table[40], 41: memory_admit.ProcessIdentity(40, "99")},
+             programs, False),
+            # A detached run's copies.py keeps its gate shell's PID, so the supervisor watcher is a second child.
+            ("detached watcher beside the gate child", {**table, 44: memory_admit.ProcessIdentity(40, "104")},
+             programs, True),
+            ("detached watcher alone", {40: table[40], 44: memory_admit.ProcessIdentity(40, "104")}, programs, False))
+        def watcher(pid: int, _table: object) -> bool:
+            return pid == 44
+
+        for name, processes, shown, offered in cases:
+            def program(pid: int, _table: object, shown: dict[int, str] = shown) -> str:
+                return shown.get(pid, "")
+
+            with (self.subTest(name),
+                  patch.object(kill_action, "live", return_value=True),
+                  patch.object(kill_action, "detached_watcher", side_effect=watcher),
+                  patch.object(kill_action, "program", side_effect=program)):
+                route = kill_action.gate_child_route(run, processes)
+                if offered:
+                    self.assertEqual(route, kill_action.GateChild(41, "101"))
+                else:
+                    self.assertIsInstance(route, kill_action.NoStopRoute)
+        with patch.object(kill_action, "live", return_value=False):
+            self.assertIsInstance(kill_action.gate_child_route(run, table), kill_action.NoStopRoute)
+
+    def test_gate_targets_resolve_each_test_run_once_and_read_nothing_without_one(self) -> None:
+        step = self.gate_step(LiveBuildRun(40, "100", 0.0))
+        run = kill_action.GateRunCandidate(40, "100", "session", "test all")
+        route = kill_action.GateChild(41, "101")
+        members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("unit"), "unit", "report", staff.StaffRoot(),
+                                                      current_session=staff.StaffId("session")),))
+        reads: list[str] = []
+
+        def read_members() -> staff.StaffSnapshot:
+            reads.append("staff")
+            return members
+
+        def read_processes() -> dict[int, memory_admit.ProcessIdentity]:
+            reads.append("processes")
+            return {}
+
+        with patch.object(kill_action, "gate_child_route", return_value=route) as routes:
+            targets = kill_action.gate_targets((step, step, replace(step, step="nextest")), "natedev",
+                                               read_members, read_processes)
+            self.assertEqual(targets, {run.reference: kill_action.GateKillTarget(
+                run, route, staff.StaffId("unit"), "report, a unit director", "report", "unit director")})
+            routes.assert_called_once()
+            self.assertEqual(reads, ["staff", "processes"])
+            reads.clear()
+            self.assertEqual(kill_action.gate_targets((replace(step, step="nextest"),), "natedev",
+                                                      read_members, read_processes), {})
+            self.assertEqual(kill_action.gate_targets((step,), "mac", read_members, read_processes), {})
+            self.assertEqual(reads, [])
+
+    def test_a_failed_target_read_leaves_the_other_rows_their_kill(self) -> None:
+        run = kill_action.GateRunCandidate(40, "100", "session", "test all")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(41, "101"), staff.StaffId("unit"),
+                                            "report, a unit director", "report", "unit director")
+        actions = kill_action.KillActions(self.root)
+        for failure in (OSError("proc"), ValueError("staff"), admission_wire.AdmissionUnavailable("queue")):
+            with (self.subTest(failure=type(failure).__name__),
+                  patch.object(kill_action, "live_targets", side_effect=failure),
+                  patch.object(kill_action, "live_gate_targets", return_value={run.reference: target})):
+                offers, _ = actions.options(15)
+                self.assertEqual(list(offers), [run.reference])
+                self.assertEqual(offers[run.reference]["step"], "test all")
+
+    def test_the_detached_watcher_is_the_gate_shell_and_nothing_else(self) -> None:
+        # Each shell waits on its own pipe; the cleanup closes the pipe, and the shell ends.
+        def waiting_shell(script: str) -> ManagedProcess[bytes]:
+            read_end, write_end = os.pipe()
+            try:
+                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command"], stdin=read_end))
+            finally:
+                os.close(read_end)
+            self.addCleanup(process.wait, TEST_HANG_GUARD_SECS)
+            self.addCleanup(os.close, write_end)
+            return process
+
+        shell = waiting_shell(detached_runs.COMMAND_GATE)
+        other = waiting_shell("read -r line")
+        processes = memory_admit.process_table(kill_action.PROC)
+        self.assertTrue(kill_action.detached_watcher(shell.pid, processes))
+        self.assertFalse(kill_action.detached_watcher(other.pid, processes))
+        self.assertFalse(kill_action.detached_watcher(shell.pid, {}))
+
+    def gate_run(self) -> ManagedProcess[bytes]:
+        """Start a copies.py fixture whose gate.py child waits for TERM; copies.py then ends with 143."""
+        folder = self.root / "gate-run"
+        folder.mkdir()
+        gate_script = folder / "gate.py"
+        _ = gate_script.write_text("import signal\nsignal.pause()\n")
+        copies_script = folder / "copies.py"
+        _ = copies_script.write_text("\n".join((
+            "import subprocess, sys",
+            "child = subprocess.Popen([sys.executable, sys.argv[1]])",
+            "sys.exit(143 if child.wait() else 0)", "")))
+        # The guardian owns the fixture's session, so its close also ends a gate.py child that outlives copies.py.
+        copies = self.enterContext(launch([sys.executable, str(copies_script), str(gate_script)]))
+
+        def end_fixture() -> None:
+            copies.send_group_signal(signal.SIGKILL)
+            _ = copies.wait(TEST_HANG_GUARD_SECS)
+
+        self.addCleanup(end_fixture)
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while True:
+            processes = memory_admit.process_table(kill_action.PROC)
+            if any(process.parent == copies.pid and kill_action.program(pid, processes) == "gate.py"
+                   for pid, process in processes.items()):
+                return copies
+            if time.monotonic() > deadline:
+                raise AssertionError("the gate.py fixture did not start")
+            time.sleep(0.01)
+
+    def gate_target(self, copies: ManagedProcess[bytes]) -> kill_action.GateKillTarget:
+        processes = memory_admit.process_table(kill_action.PROC)
+        run = kill_action.gate_candidate(self.gate_step(LiveBuildRun(copies.pid, processes[copies.pid].start, 0.0)),
+                                         "natedev", read_step_names())
+        assert isinstance(run, kill_action.GateRunCandidate)
+        caller = staff.StaffRow(staff.StaffId("stable-id"), "unit", "report", staff.StaffRoot(),
+                                current_session=staff.StaffId("session"))
+        target = kill_action.gate_target(run, staff.StaffSnapshot((caller,)), processes)
+        assert isinstance(target, kill_action.GateKillTarget)
+        return target
+
+    def test_gate_run_kill_terms_the_gate_child_and_is_stopped_when_the_copies_run_ends(self) -> None:
+        copies = self.gate_run()
+        target = self.gate_target(copies)
+        reference = target.candidate.reference
+        actions = kill_action.KillActions(self.root)
+        with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_gate_targets", return_value={reference: target}),
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+            offers, _ = actions.options(15)
+            offer = offers[reference]
+            self.assertEqual((offer["step"], offer["pid"], offer["recipient_name"]), ("test all", copies.pid, "report"))
+            result = actions.stop(reference, offer["handle"], "")
+            assert not isinstance(result, kill_action.NoStopRoute)
+            self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
+            self.assertIsInstance(actions._read(reference).stage, kill_action.GateStopSent)  # pyright: ignore[reportPrivateUsage]
+            # The gate child ends on TERM; copies.py then ends by itself with 143.
+            self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
+            deliver.assert_not_called()
+            actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+        saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsInstance(saved.stage, kill_action.FinishedStop)
+        self.assertEqual((saved.result["stop"], saved.result["delivery"]),
+                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+        self.assertIn('"test all"', saved.message)
+        deliver.assert_called_once()
+
+    def test_gate_run_kill_waits_while_the_copies_run_lives_and_resends_no_term(self) -> None:
+        copies = self.gate_run()
+        target = self.gate_target(copies)
+        reference = target.candidate.reference
+        actions = kill_action.KillActions(self.root)
+        with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_gate_targets", return_value={reference: target}),
+              patch.object(signal, "pidfd_send_signal") as send_signal,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+            offers, _ = actions.options(15)
+            result = actions.stop(reference, offers[reference]["handle"], "")
+            assert not isinstance(result, kill_action.NoStopRoute)
+            actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+            saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+            # The copies.py run still lives, so the stop stays Stopping and no second TERM goes out.
+            self.assertIsInstance(saved.stage, kill_action.GateStopSent)
+            self.assertEqual(saved.result["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(send_signal.call_args_list, [call(ANY, signal.SIGTERM)])
+            deliver.assert_not_called()
+            # A second offer is absent while the stop runs.
+            self.assertNotIn(reference, actions.options(15)[0])
+
+    def test_gate_run_kill_reports_already_ended_when_the_copies_run_ends_before_term(self) -> None:
+        copies = self.gate_run()
+        target = self.gate_target(copies)
+        reference = target.candidate.reference
+        actions = kill_action.KillActions(self.root)
+        with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_gate_targets", return_value={reference: target}),
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+            offers, _ = actions.options(15)
+            copies.kill()
+            _ = copies.wait()
+            with patch.object(kill_action, "live_gate_targets", return_value={}):
+                self.assertIsInstance(actions.stop(reference, offers[reference]["handle"], ""), kill_action.NoStopRoute)
+            action = kill_action.SavedKillAction("a" * 32, target.candidate,
+                {"reference": reference, "kill_number": 1, "step": "test all", "pid": copies.pid,
+                 "stop": kill_action.StopState.STOPPING, "delivery": kill_action.DeliveryState.PENDING,
+                 "time": "07:40 EST", "recipient_name": "report", "recipient_role": "unit director"},
+                target.recipient, "fixture", kill_action.StopRequested(), target.route)
+            finished = actions._advance(action)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(finished.result["stop"], kill_action.StopState.ALREADY_ENDED)
+        deliver.assert_not_called()
 
     def test_detached_stop_uses_the_public_api_with_the_saved_route_check(self) -> None:
         target = self.detached_target()

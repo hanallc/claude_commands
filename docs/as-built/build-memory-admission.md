@@ -2410,7 +2410,15 @@ For Verify, the running `verify.sh` process must lead the recorded command group
 The server checks that the Verify leader and the step holder belong to the record's run slice.
 Kill uses that record to stop the whole Verify call, including later steps.
 The Verify reference stays the same when a new step starts in the same call.
-All running gate rows show **Kill is not available for this run yet**.
+A test run row (step `gate`, `test-affected`, `merge-gate` or `targeted-test`) gets Kill through its `copies.py` run (List 1010).
+The service saves that run in the row's `owner_run` from the request's run identity; a local row uses its `run`.
+Kill needs a live `copies.py` with exactly one child, and that child is `gate.py`.
+The caller session must match exactly one staff row.
+The server sends one TERM to the checked `gate.py` child through its pidfd.
+`gate.py` settles its AWS claim, and `copies.py` returns its copy and ends.
+The row shows **Stopping** until the `copies.py` run ends, then **Stopped**, and the server sends the notice.
+A `copies.py` run that ends before TERM shows **Run already ended**.
+The Kill notice names the job, such as "test all", and never the gate program.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the reservation's session ID and the current staff record.
 
@@ -2452,7 +2460,10 @@ If the server saved **Stopped**, it resumes only pending delivery.
 The server retains a verified handle for two `page_refresh_seconds` intervals.
 If the live row disappears, the retained handle can report an already ended run.
 The Tests outside the queue table offers **Kill this run** for local commands with a verified starter and stop path.
-Rows with `gate.py` or `copies.py run` in their stop boundary show **Kill is not available for this run yet**.
+A row below a test run with a stop route uses the Kill reference of that test run row (List 1010).
+Both rows then show one Kill action, and Kill takes the test run route above.
+The ancestor must match the `copies.py` run by PID and start time.
+Other rows with `gate.py` or `copies.py run` in their stop boundary show **Kill is not available for this run yet**.
 The server checks for gate ownership again when the operator confirms.
 The confirmation shows the command, PID, age, and starter.
 The server checks the handle against the current reading when the operator confirms.

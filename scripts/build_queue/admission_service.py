@@ -4961,7 +4961,8 @@ class AdmissionServer:
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
                     if (assignment.destination.provider == "mac" or confirmed is not None
                         or guest and consumed and assignment.episode in self.bumps.moves) else "",
-                what=identity.what))
+                what=identity.what,
+                owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun())))
         if not remote:
             return reading
 
