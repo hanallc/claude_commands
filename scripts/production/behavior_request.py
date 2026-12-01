@@ -41,6 +41,12 @@ def complete_quotes(text: str, normalized_quotes: dict[str, str]) -> Iterator[st
             yield original
 
 
+def _current_record() -> prompt_ledger.Index:
+    # During the one import the record has no start; its lines come when the import ends.
+    prompt_record.wait_for_import(prompt_ledger.directory())
+    return prompt_ledger.Index.current()
+
+
 def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
     """Yield each prompt Nate typed with whether it counts: a typed turn counts only with a prompt record line."""
     source = transcripts.transcript_source(path).resolve()
@@ -59,10 +65,10 @@ def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
                 continue
             # One transcript row alone can be written by any agent; a record line shows that nate typed it.
             for words in typed_turn(row):
-                record = record or prompt_ledger.Index.current()
+                record = record or _current_record()
                 yield words, record.has(session_id, words.text, words.time)
             for words in queued_turn(row):
-                record = record or prompt_ledger.Index.current()
+                record = record or _current_record()
                 if not refreshed and not record.has(session_id, words.text, words.time):
                     # The Stop hook adds queued lines at the end of a turn; a quote from this turn needs them now.
                     prompt_record.record_queued(source)
