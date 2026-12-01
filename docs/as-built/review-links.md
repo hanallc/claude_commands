@@ -2998,7 +2998,7 @@ In the Org chart view, the page hides the List filters and rows. A List refresh 
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
 
 - Each active producer has a column with its picture and the count of its own queue.
-- Columns follow `org_chart.producer_order` in `config/review_links.conf`. Other producers come after, by their count of people, then by name.
+- Columns go in the order of the producer tabs of the List view (`list_page.staff_order`): by the shown name.
 - `producer_map.producer_for` gives the producer of each showrunner and unit. The page adds no map row.
 - A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
 - A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.

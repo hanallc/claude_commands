@@ -149,6 +149,8 @@ body:has(.studio-view[data-view=org-chart]) :is([data-list]>:not(.page-top),[dat
 .org-chart{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
 .org-col{flex:1 1 auto;min-width:max-content;padding:14px 4px 16px;box-shadow:-1px 0 0 var(--line)}
 @media(max-width:900px){.org-chart{flex-wrap:wrap}.org-col{min-width:200px;box-shadow:-1px -1px 0 var(--line)}}
+/* The page buttons are 44 px high; the chart and the queue use the small quiet buttons of the approved picture. */
+[data-org-view] button{min-height:0}
 .org-chart button{font:inherit;margin:0;color:inherit}
 .org-producer{display:flex;align-items:center;gap:12px;width:100%;padding:4px;border:0;border-radius:10px;background:none;text-align:left}
 .org-producer img,.org-picture{flex:none;display:grid;place-items:center;width:56px;height:56px;border-radius:50%;object-fit:cover;

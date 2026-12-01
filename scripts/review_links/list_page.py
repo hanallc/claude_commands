@@ -3919,14 +3919,22 @@ def counts_strip() -> str:
             + '</span></aside>')
 
 
+def staff_label(members: staff.StaffSnapshot, identity: the_list.ItemOwner) -> str:
+    return re.sub(r"(?:-unit)+\Z", "", owner_name(members, identity)) or str(identity)
+
+
+def staff_order(members: staff.StaffSnapshot, identity: the_list.ItemOwner) -> tuple[str, str]:
+    """Order the producer tabs and the org chart columns by the shown name (List 1103)."""
+    return staff_label(members, identity).casefold(), str(identity)
+
+
 def staff_chips(members: staff.StaffSnapshot, identities: Iterable[the_list.ItemOwner],
                 counts: Counter[str]) -> list[record_table.Chip]:
     """Build a counted chip for each staff ID, in name order."""
-    choices = [(re.sub(r"(?:-unit)+\Z", "", owner_name(members, identity)) or str(identity), f"staff:{identity}")
-               for identity in identities]
-    choices.sort(key=lambda choice: (choice[0].casefold(), choice[1]))
+    ordered = sorted(identities, key=lambda identity: staff_order(members, identity))
     return [record_table.Chip("all", "All", counts["all"]),
-            *(record_table.Chip(value, html.escape(label), counts[value]) for label, value in choices)]
+            *(record_table.Chip(f"staff:{identity}", html.escape(staff_label(members, identity)), counts[f"staff:{identity}"])
+              for identity in ordered)]
 
 
 def read_tag_query(value: str) -> frozenset[str]:

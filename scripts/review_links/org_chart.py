@@ -16,7 +16,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import producer_map, staff, the_list
 from scripts.review_links import change_page, list_page, review_actions, staff_names, studio_page
@@ -85,8 +84,7 @@ def _team_rank(team: Team) -> tuple[int, str]:
 def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Collection[str]) -> tuple[Column, ...]:
     """Place each showrunner under the producer of its own row and under the producer of each shown unit.
 
-    A unit shows when it owns an open item (morty, Dec 1). Columns follow `org_chart.producer_order`;
-    a producer that it does not name comes after, the largest first.
+    A unit shows when it owns an open item (morty, Dec 1). The columns go in the order of the producer tabs.
     """
     producers = {row.id: row for row in staff.active(members, "producer")
                  if not isinstance(row.retirement, staff.RetiredProducer)}
@@ -116,15 +114,9 @@ def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Colle
         groups = units.get(lead.id, {})
         for key in dict.fromkeys((producer_of(lead.id), *groups)):
             teams.setdefault(key, []).append(Team(person(lead), tuple(sorted(groups.get(key, ()), key=_rank))))
+    # morty, Dec 1 17:45: the columns use the order of the producer tabs of the List view.
     columns = [Column(person(row), tuple(sorted(teams.get(identity, ()), key=_team_rank)))
-               for identity, row in producers.items()]
-    order = {name: place for place, name in enumerate(conf.read_or_repository("review_links").words("org_chart.producer_order"))}
-
-    def column_rank(column: Column) -> tuple[int, int, str]:
-        name = column.head.row.name if isinstance(column.head, Person) else ""
-        return order.get(name, len(order)), -sum(1 + len(team.units) for team in column.teams), name
-
-    columns.sort(key=column_rank)
+               for identity, row in sorted(producers.items(), key=lambda pair: list_page.staff_order(members, pair[0]))]
     if orphans := teams.get(NoProducer.COLUMN):
         columns.append(Column(NoProducer.COLUMN, tuple(sorted(orphans, key=_team_rank))))
     return tuple(columns)

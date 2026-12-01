@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import override
@@ -46,8 +48,7 @@ class OrgChartTests(ListPageFixture):
         super().setUp()
         config = self.root / "config"
         _ = (config / "producer_map.conf").write_text(MAP)
-        _ = write_config_fixture(config / "review_links.conf",
-                                 f"studio_avatar_root={self.root / 'avatars'}\norg_chart.producer_order=morty\n")
+        _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in MEMBERS.rows]}))
 
     def item(self, title: str, owner: staff.StaffRow, state: the_list.ItemState = the_list.ItemState.NEW, *,
@@ -75,8 +76,8 @@ class OrgChartTests(ListPageFixture):
         owners: set[str] = {ALPHA.id, BETA.id, DELTA.id, SOLO.id}
         self.assertEqual(shape(org_chart.chart(MEMBERS, counts, owners)), [
             # sdlc shows under each producer of its units, with only the units of that producer.
-            ("morty", [("sdlc", 4, [("delta", 3), ("alpha", 1)])]),
             ("dwight", [("sdlc", 4, [("beta", 2)])]),
+            ("morty", [("sdlc", 4, [("delta", 3), ("alpha", 1)])]),
             # morty, Dec 1: a member with no producer shows in one last column.
             # A unit with no active showrunner stands at the showrunner level.
             ("No producer", [("solo", 1, []), ("builds", 0, [])]),
@@ -90,18 +91,16 @@ class OrgChartTests(ListPageFixture):
 
     def test_chart_has_no_empty_no_producer_column(self) -> None:
         _ = (self.root / "config" / "producer_map.conf").write_text(MAP + f"{OTHER.id} = {DWIGHT.id}\n")
-        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, ()))], ["morty", "dwight"])
+        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, ()))], ["dwight", "morty"])
 
-    def test_chart_puts_the_producers_in_the_configured_order(self) -> None:
+    def test_chart_columns_follow_the_producer_tabs(self) -> None:
+        # morty, Dec 1 17:45: the same order as the producer tabs of the List view, not the size of a column.
+        renamed = replace(MORTY, name="Alice")
+        members = staff.StaffSnapshot(tuple(renamed if row.id == MORTY.id else row for row in MEMBERS.rows))
         owners: set[str] = {ALPHA.id, BETA.id, DELTA.id}
-        # morty has three people and dwight one, but the order names dwight first.
-        _ = write_config_fixture(self.root / "config" / "review_links.conf", "org_chart.producer_order=dwight morty\n")
-        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, owners))], ["dwight", "morty", "No producer"])
-        # A producer that the order does not name comes after the named ones.
-        _ = write_config_fixture(self.root / "config" / "review_links.conf", "org_chart.producer_order=dwight\n")
-        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, owners))], ["dwight", "morty", "No producer"])
-        _ = write_config_fixture(self.root / "config" / "review_links.conf", "org_chart.producer_order=bob\n")
-        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, owners))], ["morty", "dwight", "No producer"])
+        tabs = [chip.label_html for chip in list_page.staff_chips(members, (DWIGHT.id, MORTY.id), Counter())[1:]]
+        self.assertEqual(tabs, ["Alice", "dwight"])
+        self.assertEqual([name for name, _ in shape(org_chart.chart(members, {}, owners))], [*tabs, "No producer"])
 
     def test_chart_html_marks_the_open_person_and_zero_counts(self) -> None:
         counts: dict[str, int] = {ALPHA.id: 2}
