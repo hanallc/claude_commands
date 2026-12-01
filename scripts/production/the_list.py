@@ -2777,7 +2777,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
         fields["legacy_read_replies"] = _write_legacy_reply_marks(item.legacy_read_replies)
     if item.asks:
         fields["asks"] = json.dumps([_stored_ask(ask) for ask in item.asks], ensure_ascii=False)
-    if item.needs_me_sentence:
+    if item.needs_me_sentence and item.state is ItemState.NEEDS_ME:
+        # An item that leaves Needs me drops its sentence, so a later move needs a new one.
         fields["needs_me_sentence"] = item.needs_me_sentence
     if isinstance(item.report, ListReport):
         fields["report"] = _stored_report(item.report)
@@ -3307,6 +3308,35 @@ _CREATION_DEFAULTS: _CreationDefaults = {
 }
 
 
+class StateRules(Enum):
+    """Say whether a write follows the item model's state rules (item 941)."""
+
+    FREE = "an internal or automatic write"
+    MODEL = "a command write: the state must have what the model asks for"
+
+
+_FROM_WORKING_ONLY = frozenset({ItemState.NEEDS_ME, ItemState.BLOCKED, ItemState.PAUSED})
+ONLY_FROM_WORKING = "Only a Working item can go to Needs me, Blocked or Paused."
+NEEDS_ME_SENTENCE = "A Needs me item needs one sentence that says what nate does. Set --needs-me-sentence."
+BLOCKED_NUMBERS = "A Blocked item needs the numbers of the items it waits for. Set --blocked-by."
+WORKING_FIELDS = "A Working item needs an owner and an ETA. Set --owner and --eta."
+
+
+def _require_model_state(before: ItemState, item: ListItem, fields: Collection[str]) -> None:
+    """Refuse a command write that breaks the item model's state rules."""
+    moved = item.state is not before
+    if moved and item.state in _FROM_WORKING_ONLY and before is not ItemState.WORKING:
+        raise ListError(ONLY_FROM_WORKING)
+    if (item.state is ItemState.NEEDS_ME and (moved or "needs_me_sentence" in fields)
+            and not item.needs_me_sentence):
+        raise ListError(NEEDS_ME_SENTENCE)
+    if item.state is ItemState.BLOCKED and (moved or "blocked_by" in fields) and not item.blocked_by:
+        raise ListError(BLOCKED_NUMBERS)
+    if (item.state is ItemState.WORKING and (moved or "owner" in fields or "eta" in fields)
+            and (item.owner is UnassignedOwner.NOT_RECORDED or isinstance(item.eta, EtaStatus))):
+        raise ListError(WORKING_FIELDS)
+
+
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         changes: ItemChanges,
         number: int | NextNumber = NextNumber.AVAILABLE, requested_by: RequestedBy = _CREATION_DEFAULTS["requested_by"],
@@ -3314,6 +3344,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT,
         assignee_copy: ScheduledAssigneeCopy | NoScheduledAssigneeCopy = NoScheduledAssigneeCopy.ABSENT,
         before_save: Callable[[int], None] | None = None,
+        state_rules: StateRules = StateRules.FREE,
         ) -> ListItem:
     """Create an item. Call before_save with its reserved number under the allocation lock."""
     store = _store(keeper)
@@ -3343,6 +3374,8 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             raise ListError(f"{identity}: the next available number is L{next_number}")
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
+        if state_rules is StateRules.MODEL:
+            _require_model_state(ItemState.NEW, item, changes)
         if isinstance(assignee_copy, ScheduledAssigneeCopy):
             assert isinstance(item.opened, datetime)
             message = new_item_dialog.append_feedback(
@@ -4676,7 +4709,35 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                 changed = _save_page_request(store, keeper, changed, request)
             else:
                 _save_ask_changes(store, item, changed)
-            return SavedEdit(item, changed)
+            saved = SavedEdit(item, changed)
+    if saved.item.state in _FINISHED_STATES and saved.before.state not in _FINISHED_STATES:
+        _release_blocked(keeper, saved.item.number, source)
+    return saved
+
+
+_FINISHED_STATES = frozenset({ItemState.DELIVERED, ItemState.CLOSED})
+
+
+def _release_blocked(keeper: staff.StaffId, number: int, source: str) -> None:
+    """Move each Blocked item back to Working when every item it waits for is Delivered or Closed (item 941)."""
+    def finished(dependency: ItemDependency) -> bool:
+        return load(keeper, f"L{dependency.number}").state in _FINISHED_STATES
+
+    def release(item: ListItem, _: datetime) -> ListItem:
+        if item.state is not ItemState.BLOCKED or not all(map(finished, item.blocked_by)):
+            return item
+        return replace(item, state=ItemState.WORKING)
+
+    # Read only the front matter: about 70 ms CPU on a live-size List (944 items), where a full read takes 400 ms.
+    store = _store(keeper)
+    for path in sorted(store.folder().iterdir()):
+        if path.suffix != ".md" or not store.valid_id(path.stem):
+            continue
+        fields, _ = store.read(path.stem)
+        if (fields.get("state") == ItemState.BLOCKED.value
+                and any(entry.number == number
+                        for entry in _dependencies(cast(object, json.loads(fields.get("blocked_by", "[]")))))):
+            _ = _change(keeper, path.stem, release, FieldChange("Updated", {"state": ItemState.WORKING}), source)
 
 
 def _open(item: ListItem) -> None:
@@ -5705,7 +5766,7 @@ def save_related_item_action(keeper: staff.StaffId, identity: str, request: Page
 
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
-                           "owner", "related_to", "blocked_by", "evidence", "add_evidence")
+                           "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence")
 _PRODUCER_SCHEDULE_FIELDS = ("start", "do", "repeat", "scope")
 _PRODUCER_UPDATE_OPTIONS = tuple("--" + field.replace("_", "-") for field in _PRODUCER_UPDATE_FIELDS)
 PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field for field in _PRODUCER_SCHEDULE_FIELDS))
@@ -5786,7 +5847,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
             say_schedule: bool = False, title_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
-            delivery: DeliveryRule = DeliveryRule.FREE) -> ListEdit:
+            delivery: DeliveryRule = DeliveryRule.FREE, state_rules: StateRules = StateRules.FREE) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
@@ -5850,6 +5911,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
                 changed = replace(changed, parked_until=NoTimestamp.UNSET)
         if add_evidence:
             changed = replace(changed, evidence=_append_evidence(changed.evidence, add_evidence))
+        if state_rules is StateRules.MODEL:
+            _require_model_state(item.state, changed, changes)
         _validate(changed)
         _check_links(changed.number, changes, require_related=require_related, read_dependency=read_reference)
         if _schedule_fields(changed.schedule) != _schedule_fields(item.schedule):
@@ -7590,8 +7653,9 @@ def _cli_state(value: str) -> str:
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
-    text_fields: tuple[Literal["title", "unit", "next_step", "latest_status", "evidence", "done_when"], ...] = (
-        "title", "unit", "next_step", "latest_status", "evidence", "done_when")
+    text_fields: tuple[Literal["title", "unit", "next_step", "latest_status", "evidence", "done_when",
+                               "needs_me_sentence"], ...] = (
+        "title", "unit", "next_step", "latest_status", "evidence", "done_when", "needs_me_sentence")
     for key in text_fields:
         value = options.get(key)
         if isinstance(value, str):
@@ -7631,6 +7695,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
                     if isinstance(value, (EtaDescription, CheckCondition)))
     console_text.require((changes.get("title", ""), changes.get("next_step", ""), changes.get("latest_status", ""),
                           changes.get("evidence", ""), changes.get("done_when", ""), add_evidence or "",
+                          changes.get("needs_me_sentence", ""),
                           *descriptions, *(dependency.condition for dependency in changes.get("blocked_by", ()))),
                          "list field", refusal=ListError)
     return changes
@@ -7898,6 +7963,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = command.add_argument("--producer")
             for key in ("unit", "next-check", "eta", "next-step", "latest-status", "evidence", "add-evidence", "done-when"):
                 _ = command.add_argument("--" + key)
+            _ = command.add_argument("--needs-me-sentence", help="one sentence: what nate does for a Needs me item")
             _ = command.add_argument("--state", type=_cli_state,
                                      choices=[state.value for state in ItemState if state != ItemState.CLOSED])
             _ = command.add_argument("--start", help="ISO time with an offset or [IANA zone]")
@@ -8089,13 +8155,14 @@ def main(argv: list[str] | None = None) -> int:
                 _ = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source or "",
                             add_evidence=add_evidence or "", assigned_to=caller,
                             schedule_edits=_cli_schedule_edits(args), schedule_scope=schedule_scope, say_schedule=True,
-                            delivery=DeliveryRule.FIXED)
+                            delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL)
                 return 0
             if source is None:
                 parser.error("update requires --source for morty")
             changed = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source,
                               add_evidence=add_evidence or "", schedule_edits=_cli_schedule_edits(args),
-                              schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED)
+                              schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
+                              state_rules=StateRules.MODEL)
             if isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
@@ -8198,7 +8265,7 @@ def main(argv: list[str] | None = None) -> int:
                 _say_schedule(schedule)
             item = add(keeper, cast(str, args.title), owner=owner, source=source,
                        number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
-                       assigned_to=assigned_to)
+                       assigned_to=assigned_to, state_rules=StateRules.MODEL)
             print(item.id)
             return notify_producer_assignment(item, keeper, keeper, caller=caller.id)
         elif name == "park":

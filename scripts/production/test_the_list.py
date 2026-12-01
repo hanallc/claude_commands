@@ -646,7 +646,7 @@ class TheListTests(unittest.TestCase):
             self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered",
                                           "--source", "sdlc report")[0], 1)
             self.assertEqual(self.command("update", "--id", item.id, "--state", "Needs me", "--eta",
-                "Delivered", "--next-step", "Review the page.", "--latest-status", "The page is available.",
+                "Delivered", "--needs-me-sentence", "Review the page.", "--next-step", "Review the page.", "--latest-status", "The page is available.",
                 "--source", "sdlc report"), (0, "", ""))
         item = the_list.load(MORTY.id, item.id)
         self.assertEqual((item.state, item.eta, item.latest_status),
@@ -655,7 +655,8 @@ class TheListTests(unittest.TestCase):
         self.assertEqual([entry.source for entry in item.log], ["nate", "nate", "sdlc report"])
         self.assertEqual(item.log[-1].what, the_list.FieldChange("Updated", {
             "state": the_list.ItemState.NEEDS_ME, "eta": the_list.EtaStatus.DELIVERED,
-            "next_step": "Review the page.", "latest_status": "The page is available."}))
+            "needs_me_sentence": "Review the page.", "next_step": "Review the page.",
+            "latest_status": "The page is available."}))
         self.assertEqual(item.log[0], initial_log)
         self.assertEqual(item.next_step, "Review the page.")
         self.assertIn('"action": "Marked read"', path.read_text())
@@ -1922,7 +1923,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("this", second, "close", ("--words", "Skip this check"), the_list.ItemState.SCHEDULED, True),
             ("following", second, "park", ("--until", third.isoformat()), the_list.ItemState.WORKING, False),
             ("all", START, "close", ("--words", "Stop these checks"), the_list.ItemState.CLOSED, False),
-            ("all", START, "update", ("--state", "Working"), the_list.ItemState.WORKING, False),
+            ("all", START, "update", ("--state", "Working", "--eta", "Nov 20"), the_list.ItemState.WORKING, False),
         ):
             with self.subTest(scope=scope, operation=operation, reorder=reorder):
                 code, output, errors = self.add_scheduled(start.isoformat(), "--repeat", "FREQ=DAILY")
@@ -2207,8 +2208,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         for eta in old_values:
             with self.subTest(eta=eta):
                 item = self.add(changes={"eta": eta})
-                self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--state", "Working"),
-                                 (0, "", ""))
+                self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--latest-status",
+                                              "Checked."), (0, "", ""))
                 saved = the_list.load(MORTY.id, item.id)
                 self.assertEqual(saved.eta, eta)
                 self.assertEqual(saved.log[0], item.log[0])
@@ -2511,7 +2512,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 _ = self.command("update", "--id", item.id, "--state", "Closed")
             self.assertEqual(refused.exception.code, 2)
             self.assertEqual(the_list.load(MORTY.id, item.id), item)
-            self.assertEqual(self.command("update", "--id", item.id, "--state", "Working"), (0, "", ""))
+            self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20"), (0, "", ""))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(saved.state, the_list.ItemState.WORKING)
         with self.assertRaisesRegex(the_list.ListError, "use close"):
@@ -2731,7 +2732,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         record = staff.snapshot()
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}),
               patch.object(staff, "snapshot", side_effect=[record, OSError("staff read failed")]) as read_staff):
-            self.assertEqual(self.command("update", "--id", item.id, "--state", "Working"), (0, "", ""))
+            self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20"), (0, "", ""))
         read_staff.assert_called_once_with()
         self.assertEqual(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
 
@@ -2771,8 +2772,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         for source in ("morty: report", "morty: report, 2026-11-18", "morty: report,20261118"):
             with self.subTest(source=source):
                 item = self.add()
-                self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--source", source),
-                                 (0, "", ""))
+                self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20",
+                                              "--source", source), (0, "", ""))
                 self.assertEqual(the_list.load(MORTY.id, item.id).log[-1].source, source)
 
     def test_producer_can_add_an_item_for_themselves(self) -> None:
@@ -4246,6 +4247,54 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with self.assertRaisesRegex(the_list.ListError, "Needs me sentence must have one nonempty line"):
             _ = the_list.update(MORTY.id, item.id, {"needs_me_sentence": "Two\nlines"}, source="morty")
 
+    def test_state_commands_follow_the_item_model(self) -> None:
+        item = self.add()
+        sentence = "Choose the tag names."
+
+        def refused(words: str, *options: str) -> None:
+            self.assertEqual(self.command("update", "--id", item.id, *options, "--source", "nate"),
+                             (1, "", f"the_list: {words}\n"))
+
+        refused(the_list.ONLY_FROM_WORKING, "--state", "Needs me", "--needs-me-sentence", sentence)
+        refused(the_list.WORKING_FIELDS, "--state", "Working")
+        self.assertEqual(self.command("add", "--title", "Wait", "--owner", RUNNER.id, "--state", "Blocked",
+                                      "--blocked-by", f"{item.id}:it ships", "--source", "nate"),
+                         (1, "", f"the_list: {the_list.ONLY_FROM_WORKING}\n"))
+        self.assertEqual(self.command("add", "--title", "Start", "--owner", RUNNER.id, "--state", "Working",
+                                      "--source", "nate"), (1, "", f"the_list: {the_list.WORKING_FIELDS}\n"))
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20",
+                                      "--source", "nate"), (0, "", ""))
+        refused(the_list.WORKING_FIELDS, "--eta", "No time yet")
+        refused(the_list.NEEDS_ME_SENTENCE, "--state", "Needs me")
+        refused(the_list.BLOCKED_NUMBERS, "--state", "Blocked")
+        self.assertEqual(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Needs me", "--needs-me-sentence",
+                                      sentence, "--source", "nate"), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id).needs_me_sentence, sentence)
+        refused(the_list.ONLY_FROM_WORKING, "--state", "Paused")
+        refused(the_list.NEEDS_ME_SENTENCE, "--needs-me-sentence", "")
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--source", "nate"), (0, "", ""))
+        # The sentence leaves with the Needs me state, so the next move needs a new one.
+        self.assertEqual(the_list.load(MORTY.id, item.id).needs_me_sentence, "")
+        refused(the_list.NEEDS_ME_SENTENCE, "--state", "Needs me")
+
+    def test_a_finished_item_moves_the_items_blocked_on_it_back_to_working(self) -> None:
+        first = self.add(changes={"state": the_list.ItemState.WORKING})
+        second = self.add(changes={"state": the_list.ItemState.WORKING})
+        both = self.add(changes={"state": the_list.ItemState.BLOCKED, "blocked_by": (
+            the_list.ItemDependency(first.number, "first ships"), the_list.ItemDependency(second.number, "second ships"))})
+        one = self.add(changes={"state": the_list.ItemState.BLOCKED,
+                                "blocked_by": (the_list.ItemDependency(first.number, "first ships"),)})
+        facts = the_list.DeliveryFacts("Open the page.", "The List page.", "morty opened the page.")
+        _ = the_list.deliver(MORTY.id, first.id, facts, source="sdlc")
+        self.assertEqual([the_list.load(MORTY.id, entry.id).state for entry in (both, one)],
+                         [the_list.ItemState.BLOCKED, the_list.ItemState.WORKING])
+        released = the_list.load(MORTY.id, one.id).log[-1]
+        self.assertEqual((released.what, released.source),
+                         (the_list.FieldChange("Updated", {"state": the_list.ItemState.WORKING}), "sdlc"))
+        _ = the_list.close(MORTY.id, second.id, "Declined.", source="nate")
+        self.assertIs(the_list.load(MORTY.id, both.id).state, the_list.ItemState.WORKING)
+
     def test_load_reads_legacy_repaired_as_delivered_and_done_as_closed_at_its_update(self) -> None:
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -4891,8 +4940,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered", "--source", "nate"),
                          (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id), delivered)
-        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--latest-status", "Reopened.",
-                                      "--source", "nate"), (0, "", ""))
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20",
+                                      "--latest-status", "Reopened.", "--source", "nate"), (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "Reopened.")
 
     def test_deliver_writes_the_fixed_status_once_on_an_item_delivered_before_it(self) -> None:
