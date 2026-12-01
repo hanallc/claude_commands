@@ -3857,6 +3857,19 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
 
+    def between_steps_kill_reference(run: LiveBuildRun, session: str) -> str:
+        """A Verify call between its steps keeps the Kill of its steps (List 1010 row f)."""
+        nonlocal processes
+        if machine != "natedev":
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.between_steps_target(run, session, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
     def gate_kill_reference(step: admission_records.RunningStep) -> str:
         """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
         nonlocal processes
@@ -4001,6 +4014,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if (isinstance(stop_candidate, kill_action.KillCandidate)
                     and (reference := running_kill_reference(stop_candidate, running[0]))):
                 walk[-1]["kill_ref"] = reference
+        elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
+              and isinstance(held.identity, admission_records.EndedStepFacts)
+              and isinstance(held.identity.staff_id, str)
+              and (reference := between_steps_kill_reference(
+                  held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
+            walk[-1]["kill_ref"] = reference
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:

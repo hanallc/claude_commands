@@ -32,7 +32,7 @@ from scripts.build_queue import admission_client, admission_records as records, 
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
-from scripts.build_queue.test_memory_feed import reservation_reading
+from scripts.build_queue.test_memory_feed import captured_reading, reservation_reading
 from scripts.buildlog import store
 from scripts.direct import progress_history
 from scripts.herdr import turn_end, worker_panes
@@ -42,6 +42,7 @@ from scripts.lib.fork_test_support import forked_main
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_admit
+from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send, send_budget
 from scripts.production import staff
@@ -1350,6 +1351,56 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                          (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
         self.assertIn('"verify.sh"', saved.message)
         deliver.assert_called_once()
+
+    def test_a_verify_call_between_steps_keeps_the_route_of_its_steps(self) -> None:
+        # List 1010 row f: between steps the route starts from the run's own verify.sh.
+        table = {41: memory_admit.ProcessIdentity(1, "101"), 42: memory_admit.ProcessIdentity(41, "102")}
+        programs = {41: "zsh", 42: "verify.sh"}
+        members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("unit"), "unit", "report", staff.StaffRoot(),
+                                                      current_session=staff.StaffId("session")),))
+        run = LiveBuildRun(42, "102", 0.0)
+
+        def program(pid: int, _table: object) -> str:
+            return programs.get(pid, "")
+
+        expected = kill_action.GateKillTarget(
+            kill_action.GateRunCandidate(42, "102", "session", "verify.sh"),
+            kill_action.GateChild(42, "102", "verify.sh"), staff.StaffId("unit"), "report, a unit director",
+            "report", "unit director")
+        with (patch.object(kill_action, "live", return_value=True),
+              patch.object(kill_action, "program", side_effect=program),
+              patch.object(kill_action, "gate_ancestor", return_value=False),
+              patch.object(kill_action, "in_detached_scope", return_value=False),
+              patch.object(kill_action, "detached_record", return_value=kill_action.NoDetachedRecord()),
+              patch.object(kill_action, "resolved_target", return_value=kill_action.NoStopRoute())):
+            target = kill_action.between_steps_target(run, "session", members, table)
+            self.assertEqual(target, expected)
+            # The step row below the same verify.sh has the same reference, so the row keeps one Kill.
+            step = kill_action.KillCandidate(43, "103", 43, "103", "session", "nextest", "1")
+            table[43] = memory_admit.ProcessIdentity(42, "103")
+            programs[43] = "cargo"
+            self.assertEqual(kill_action.queued_target(step, members, table), expected)
+            self.assertIsInstance(kill_action.between_steps_target(run, "", members, table), kill_action.NoStopRoute)
+            programs[42] = "copies.py"
+            self.assertIsInstance(kill_action.between_steps_target(run, "session", members, table),
+                                  kill_action.NoStopRoute)
+        self.assertEqual(kill_action.staff_session(members, "unit"), "session")
+        self.assertEqual(kill_action.staff_session(members, "other"), "")
+
+    def test_between_steps_runs_lists_the_held_slots_with_a_staff_row(self) -> None:
+        inputs = captured_reading().explanation.decided_from
+        held = LiveBuildRun(101, "101", inputs.now - 60)
+        absent = records.EndedStepFactNotRecorded()
+        facts = records.EndedStepFacts("check", records.PackageNotRecorded(), absent, "/fixture", staff.StaffId("unit"))
+        no_staff = records.EndedStepFacts("check", records.PackageNotRecorded(), absent, "/fixture",
+                                          records.NoEndedStepStaff())
+        slots = (records.BetweenStepsSlot(held, "held", records.GIB, inputs.now + 10, facts),
+                 records.BetweenStepsSlot(LiveBuildRun(102, "102", 0.0), "old", records.GIB, inputs.now - 1, facts),
+                 records.BetweenStepsSlot(LiveBuildRun(103, "103", 0.0), "nobody", records.GIB, inputs.now + 10,
+                                          no_staff))
+        explanation = memory_admit.queue_read_from(replace(inputs, slots=slots), admission_policy_fixture()).explanation
+        # An expired slot and a slot with no staff row give no run.
+        self.assertEqual(kill_action.between_steps_runs(explanation), [(held, "unit")])
 
     def test_gate_run_kill_waits_while_the_copies_run_lives_and_resends_no_term(self) -> None:
         copies = self.gate_run()

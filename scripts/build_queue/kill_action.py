@@ -840,11 +840,16 @@ def session_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
 
     verify.sh stops its step on TERM and ends; the row shows Stopped when that verify.sh ends.
     """
-    caller = session_caller(members, run.session)
-    if caller is None or not process_stop.supported() or not live(run.holder_pid, run.holder_start):
+    return verify_leader_target(run.holder_pid, run.holder_start, run.session, members, processes)
+
+
+def verify_leader_target(pid: int, started: str, session: str, members: staff.StaffSnapshot,
+                         processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
+    """Find the top verify.sh at or above the process, with no other stop owner above it."""
+    caller = session_caller(members, session)
+    if caller is None or not process_stop.supported() or not live(pid, started):
         return NoStopRoute()
     leader = 0
-    pid = run.holder_pid
     while (process := processes.get(pid)) is not None:
         command = program(pid, processes)
         if command in OWN_STOP_PROGRAMS | {"copies.py"}:
@@ -864,8 +869,27 @@ def session_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
             return NoStopRoute()
     except (OSError, ValueError):
         return NoStopRoute()
-    return GateKillTarget(GateRunCandidate(leader, start, run.session, "verify.sh"),
+    return GateKillTarget(GateRunCandidate(leader, start, session, "verify.sh"),
                           GateChild(leader, start, "verify.sh"), *notice_recipient(members, caller))
+
+
+def staff_session(members: staff.StaffSnapshot, staff_id: str) -> str:
+    """The current session of the staff row, or an empty text when the row is unknown."""
+    row = next((row for row in members.rows if row.id == staff_id), None)
+    return row.current_session if row is not None and row.current_session else ""
+
+
+def between_steps_target(run: LiveBuildRun, session: str, members: staff.StaffSnapshot,
+                         processes: dict[int, memory_admit.ProcessIdentity],
+                         ) -> KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute:
+    """A Verify call between its steps keeps the Kill of its steps (List 1010 row f).
+
+    Its verify.sh holds no queue place now, so the route starts from that verify.sh itself.
+    """
+    if not session or program(run.pid, processes) != "verify.sh":
+        return NoStopRoute()
+    return queued_target(KillCandidate(run.pid, run.start_time, run.pid, run.start_time, session, "verify.sh", ""),
+                         members, processes)
 
 
 def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: dict[int, memory_admit.ProcessIdentity],
@@ -923,7 +947,8 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     steps = (entry.step for entry in explanation.running if memory_admit.running_has_reservation(entry.step))
     candidates = [run for step, reservation in zip(steps, explanation.decided_from.reservations, strict=True)
                   if isinstance(run := candidate(step, reservation, machine), KillCandidate)]
-    if not candidates:
+    between = between_steps_runs(explanation)
+    if not candidates and not between:
         return {}
     members = staff.snapshot()
     counts = Counter(run.reference for run in candidates)
@@ -935,7 +960,26 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
         target = queued_target(run, members, processes)
         if not isinstance(target, NoStopRoute):
             result[target.candidate.reference] = target
+    for build_run, staff_id in between:
+        target = between_steps_target(build_run, staff_session(members, staff_id), members, processes)
+        if not isinstance(target, NoStopRoute):
+            _ = result.setdefault(target.candidate.reference, target)
     return result
+
+
+def between_steps_runs(explanation: admission_records.QueueExplanation) -> list[tuple[LiveBuildRun, str]]:
+    """Each run that holds its memory between steps, with the staff row of its last step (List 1010 row f).
+
+    These are the hold rows of the Running table.
+    """
+    runs: list[tuple[LiveBuildRun, str]] = []
+    for state in explanation.decided_from.slots:
+        if not memory_admit.slot_in_force(state, explanation.now):
+            continue
+        slot = memory_admit.between_steps(state)
+        if isinstance(slot.identity, admission_records.EndedStepFacts) and isinstance(slot.identity.staff_id, str):
+            runs.append((slot.run, slot.identity.staff_id))
+    return runs
 
 
 class StopState(StrEnum):

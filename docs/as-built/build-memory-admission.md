@@ -2432,6 +2432,10 @@ The top `verify.sh` is the highest `verify.sh` above the step holder, with no `c
 It must be outside a detached scope and have no detached record.
 `verify.sh` stops its step on TERM and ends with 143; the row shows **Stopped** when that `verify.sh` ends.
 `kill_action.queued_target` picks the route of a queued row in this order: detached record, `copies.py` run, session Cargo tree, session Verify call.
+A hold row between steps keeps the Kill of its steps (List 1010).
+Its `verify.sh` holds no queue place then, so the route starts from the run's own `verify.sh` with the session of the hold's staff row.
+The row then has the same reference as its step rows, so Kill takes the same route.
+A live run between steps that holds no memory is not in the Running table and gets no Kill.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the reservation's session ID and the current staff record.
 
