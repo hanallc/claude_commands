@@ -1563,6 +1563,35 @@ document.querySelector('#result').textContent = JSON.stringify([
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(cast(list[list[str]], json.loads(output)), [["0.45"], ["0.45"], ["1", "1"], ["1", "1"]])
 
+    def test_memory_bars_of_runs_not_on_natedev_are_see_through(self) -> None:
+        """The user, 11-30 (List 893): these bars must not hide text that they meet."""
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the remote bar style check.")
+        script = """
+document.documentElement.style.setProperty('--remote-memory-light', '#626a78');
+const remote = document.createElement('div'); remote.className = 'b seg-remote';
+const local = document.createElement('div'); local.className = 'b seg-used';
+document.body.append(remote, local);
+document.querySelector('#result').textContent = JSON.stringify(
+  [getComputedStyle(remote).backgroundColor, getComputedStyle(local).backgroundColor]);
+"""
+        with tempfile.TemporaryDirectory(prefix="remote-bar-alpha-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        remote, local = cast(list[str], json.loads(output))
+        match = re.fullmatch(r"color\(srgb ([\d.]+) ([\d.]+) ([\d.]+) / ([\d.]+)\)", remote)
+        assert match is not None, remote
+        self.assertEqual([round(float(channel) * 255) for channel in match.groups()[:3]], [0x62, 0x6a, 0x78])
+        self.assertEqual(float(match.group(4)), 0.35)
+        # A local bar keeps its solid color.
+        self.assertRegex(local, r"^rgb\(")
+
     def test_kept_place_row_has_a_number_and_leaves_the_wait_bars_in_order(self) -> None:
         unit_open = '<span class="staff-name" data-color-text="role.unit-director">'
         setup = ("globalThis.window=globalThis;" + staff_names.script({})[8:-9]

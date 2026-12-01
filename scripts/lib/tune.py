@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make one approved configuration value live at once, then publish it to main and the Mac."""
+"""Make one approved configuration value live at once; the next merge or the notes timer adds it to main."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -34,9 +34,9 @@ def _one_line(name: str, value: str) -> None:
 
 
 def change(args: RequestedValueChange) -> int:
-    """Make the value live on both machines, then publish it."""
+    """Make the value live on both machines and put its row on the waiting list for main."""
     source = conf.path(args.file).resolve()
-    checkout = main_publish.checkout_of(source)
+    _ = main_publish.checkout_of(source)  # The row reaches main later, so the file must be in a checkout now.
 
     def describe(old: str, value: str) -> str:
         return (f"{SUBJECT}{args.file}): {args.key} {old} -> {value}\n\n"
@@ -65,16 +65,8 @@ def change(args: RequestedValueChange) -> int:
         for line in live_settings.start_readers(args.file):
             print(line)
         print(live_settings.write_mac(args.file, args.key, value, order=saved.order))
-    try:
-        lines = live_settings.publish(checkout, wait=True) or []
-    except (main_publish.Refusal, OSError) as error:
-        print(f"tune: {' '.join(str(error).split())}", file=sys.stderr)
-        print(f"tune: {display_key}={value} stays live; main does not have it; the notes timer tries again",
-              file=sys.stderr)
-        return 2
-    for line in lines:
-        if not isinstance(saved, live_settings.UnchangedSave) or line.startswith("mac: queued"):
-            print(line)
+    if not isinstance(saved, live_settings.UnchangedSave):
+        print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 
