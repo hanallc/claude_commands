@@ -180,7 +180,7 @@ On the build page, a cloud row with a module counter draws the local rows' progr
 Small text under the line shows the module count and failed modules.
 The page omits the state `running` and shows any other state first.
 A waiting row shows `cloud` in the # column and its slot wait text.
-Its machine and vCPU cells stay blank.
+Its machine cell stays blank, and the waiting table has no vCPU column.
 When no step waits, the build page's queue summary hover shows `AWS: N of M slots in use`.
 Missing progress and module counts have explicit display states.
 `cloud_gate_stale_pushes=3` sets the update age threshold in `config/build_admission.conf`.
@@ -2816,10 +2816,11 @@ The small text is empty when the showrunner is the same name as the unit.
 `Step` shows the step only when the feed's `title.unit` names a unit. When the step text is the unit, the feed sends an empty `title.unit`, so `Step` stays empty and the unit does not show twice.
 `queueRowLabels` gives the row start, the small text, and the `Step` and `Verify` cells from one place.
 For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Pid`, `Machine`, `vCPU`, `CPU`, and `Tokens`.
-The waiting table uses `#` and `Waiting`, and omits `CPU` and `Tokens`.
+The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (List 1060).
 The headers and values for `Done`, `Dur`, `Pid`, `vCPU`, `CPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
-The waiting `vCPU` cell spans the `CPU` and `Tokens` slots, and the page shifts its value under the running `vCPU` column.
+The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
+A running `Machine` cell is one icon wide, so `vCPU` sits close to `Machine`.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
 A value under 10 shows one decimal; a larger value shows a whole percent.
 - A natedev step shows the change in its CPU seconds since the previous feed read, over all natedev CPUs.

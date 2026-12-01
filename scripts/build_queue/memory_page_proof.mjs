@@ -112,7 +112,7 @@ const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','CPU','Tokens'];
-const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU'];
+const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine'];
 
 function waitForMoveHandle(evaluate, rowId) {
   return evaluate(`new Promise((resolve, reject) => {
@@ -214,7 +214,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         const table = document.querySelector('.walk-table table');
         const groups = [
           ['thead tr', 'tr[data-tip^="row:"]', ['done','duration','pid','vcpus','tokens']],
-          ['tr.queue-head', 'tr.wait', ['place','done','duration','pid','vcpus']],
+          ['tr.queue-head', 'tr.wait', ['place','done','duration','pid']],
         ];
         const leftBefore = [];
         const mismatches = [];
@@ -236,19 +236,19 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           const {left,width} = cell.getBoundingClientRect();
           return [left,width];
         });
-        const vcpuEdges = groups.map(([headingRow]) =>
-          table.querySelector(headingRow + ' > th.vcpus').getBoundingClientRect().right);
+        // List 1060: the waiting table has no vCPU column.
+        const waitingVcpus = table.querySelectorAll('tr.queue-head > .vcpus, tr.wait > .vcpus, tr.held > .vcpus').length;
         const right = positions();
         for (const cell of leftBefore) cell.style.textAlign = 'left';
         fitLabels();
         const left = positions();
         for (const cell of leftBefore) cell.style.removeProperty('text-align');
         fitLabels();
-        return {mismatches,fourIcons:true,vcpuEdges,right,left};
+        return {mismatches,fourIcons:true,waitingVcpus,right,left};
       })()`);
       assert.deepEqual(alignment.mismatches, [], `The numeric cells do not align at ${width} px.`);
       assert.ok(alignment.fourIcons, 'The proof needs a waiting row with four machine icons.');
-      assert.equal(alignment.vcpuEdges[0], alignment.vcpuEdges[1], `The vCPU headers have different right edges at ${width} px.`);
+      assert.equal(alignment.waitingVcpus, 0, `The waiting table shows a vCPU cell at ${width} px.`);
       assert.deepEqual(alignment.right, alignment.left, `Numeric alignment moves a column at ${width} px.`);
     }
     assert.deepEqual(shown.headers.filter(header => ['Unit', 'Slot'].includes(header)), [],
@@ -1115,7 +1115,7 @@ try {
               ownerColor:owner.querySelector('.staff-name')?.dataset.colorText,
               machine:machine.dataset.machine,
               icons:[...machine.querySelectorAll('use')].map(use => use.getAttribute('href')),
-              vcpus:table.querySelector('.vcpus').textContent,
+              vcpus:table.querySelector('.vcpus')?.textContent ?? null,
               text:row.querySelector('.amounts').textContent,
               memory:row.querySelector('.seg-remote, .seg-used')?.classList[1] || null,
               progress:!!row.querySelector('.row-progress')};
@@ -1133,7 +1133,7 @@ try {
           assert.deepEqual(measured.map(({machine,icons}) => [machine,...icons]), [
             ['natedev','#machine-linux'], ['mac-linux','#machine-linux','#machine-apple'], ['mac','#machine-apple'],
           ]);
-          assert.deepEqual([...measured, waiting].map(row => row.vcpus), [String(local.vcpus),'8','12','']);
+          assert.deepEqual([...measured, waiting].map(row => row.vcpus), [String(local.vcpus),'8','12',null]);
           assert.deepEqual(measured.map(row => row.memory), ['seg-used','seg-remote','seg-remote']);
           assert.ok(measured[1].progress, 'The guest module counter has no progress bar.');
           assert.match(measured[1].text, /1\.5 GiB/);
@@ -3954,7 +3954,7 @@ try {
             // The user, 11-15: a queued row shows the machines that can take it in the Machine column.
             assert.ok(cloudProof.localWaiting && cloudProof.localWaiting.targets,'The fixture has no local waiting row with targets.');
             assert.equal(cloudProof.localWaiting.shown,cloudProof.localWaiting.targets);
-            assert.equal(cloudProof.waitingVcpus,'');
+            assert.equal(cloudProof.waitingVcpus,undefined);
             assert.match(cloudProof.waiting,/waits for a cloud slot: 1 of 1 in use/);
             assert.match(cloudProof.slots,/Runs on  AWS.*Because  natedev when AWS cannot start/s);
             assert.ok(!cloudProof.cloudCard,'The page retains a separate Cloud card.');

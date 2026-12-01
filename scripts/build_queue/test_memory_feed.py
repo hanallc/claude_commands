@@ -2312,7 +2312,9 @@ process.stdout.write(JSON.stringify({
                         self.assertTrue(machine)
                         self.assertEqual([name for _, name in machine_icons(cell)], [machine])
                     if kind == "wait":
-                        self.assertIn('<td class="vcpus" colspan="3"></td>', cell)
+                        # List 1060: a waiting row has no vCPU cell; its machine cell spans the running columns after it.
+                        self.assertIn('<td class="machine" colspan="4">', cell)
+                        self.assertNotIn('class="vcpus"', cell)
                         self.assertNotIn('class="cpu"', cell)
                     else:
                         cpus = row.get("vcpus")
@@ -7572,7 +7574,7 @@ def machine_icons(row: str) -> list[tuple[str, str]]:
 
     An icon has the state "run" or "dim" and its name as its accessible name. An unknown machine is text, with no state.
     """
-    cell = re.search(r'<td class="machine">(.*?)</td>', row, flags=re.S)
+    cell = re.search(r'<td class="machine"(?: colspan="\d+")?>(.*?)</td>', row, flags=re.S)
     assert cell is not None
     machines = cast(list[tuple[str, str, str]], re.findall(
         r'<span class="machine(?: machine-icon (run|dim))?" data-machine="([^"]+)"(?:[^>]* role="img" aria-label="([^"]+)")?>',

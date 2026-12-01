@@ -715,7 +715,7 @@ class MemoryHoverTests(unittest.TestCase):
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
             (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "CPU", "Tokens"]),
-            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU"]),
+            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine"]),
         ):
             headers = root.findall(selector)
             self.assertEqual([cell.text for cell in headers[:-1]], labels)
@@ -1836,7 +1836,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 if waiting:
                     columns = [cell for cell in queue_headers[0] if cell.tag == "th" and cell.get("class") != "row-action"]
                     self.assertEqual([cell.text for cell in columns],
-                                     ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU"])
+                                     ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine"])
                     self.assertEqual(queue_headers[0][-1].get("class"), "row-action")
                     self.assertTrue(all(cell.get("scope") == "col" for cell in queue_headers[0]))
                     for index, expected in enumerate(("1", "cloud", "2")):
