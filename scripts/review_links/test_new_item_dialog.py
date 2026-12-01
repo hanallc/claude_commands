@@ -158,7 +158,7 @@ async function sendSaved() {
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
    check(document.activeElement.id === 'new-item-title' &&
          dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug is selected when the dialog opens.');
-   check(dialog.querySelectorAll('[name="kind"]').length === 7, 'Seven keyboard-selectable types are present.');
+   check(dialog.querySelectorAll('[name="kind"]').length === 6, 'Six keyboard-selectable types are present.');
    check(!!recipient() && recipient().tabIndex === 0, 'To uses native keyboard-selectable radios.');
    check(send.disabled, 'Send needs words and a recipient.');
    dialog.querySelector('[name="include_page"]').click();
@@ -358,10 +358,10 @@ async function sendSaved() {
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
     const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'The dialog has all seven types.');
+    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Scheduled', 'The dialog has all six types.');
    }
    async function sendOwner() {
-    selectType('feedback');
+    selectType('investigation');
     if (checkbox.checked) await whenShown(pngAvailable ? shot : dialog.querySelector('[data-fallback]'));
     type('Show the queue state.');
     return sendSaved();
@@ -727,7 +727,7 @@ OWNER_OPTIONS_PROBE = r"""
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
   const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'All seven types appear in order.');
+  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Scheduled', 'All six types appear in order.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -3785,7 +3785,7 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_opens_seven_types_and_selects_the_owner_from_all_recipients(self) -> None:
+    def test_owner_button_opens_six_types_and_selects_the_owner_from_all_recipients(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         owner_probe = OWNER_OPTIONS_PROBE.replace("__SEND_SCHEDULED__", "true")
         probes = {1440: owner_probe, 390: owner_probe}
@@ -3906,13 +3906,14 @@ window.fetch = (path, options = {}) => {
         self.assertIn("18 GiB free for the next step · Queue cap 28 GiB", legacy)
         self.assertIn("Builds 10 GiB · Free RAM 30 GiB", legacy)
 
-    def test_render_mounts_one_dialog_with_seven_types(self) -> None:
+    def test_render_mounts_one_dialog_with_six_types(self) -> None:
         markup = new_item_dialog.render()
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
-        self.assertEqual(markup.count('type="radio" name="kind"'), 7)
+        self.assertEqual(markup.count('type="radio" name="kind"'), 6)
         self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
-        self.assertEqual(markup.count('<span data-button-face>'), 9)
+        self.assertEqual(markup.count('<span data-button-face>'), 8)
+        self.assertNotIn('data-kind="feedback"', markup)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
@@ -4052,7 +4053,7 @@ window.fetch = (path, options) => {
                 for report, title in zip(records[-2:], ("First queue state", "Second queue state"), strict=True):
                     self.assertEqual(report.question, "Show the queue state.")
                     assert isinstance(report.submission, new_item_dialog.ReviewSubmission)
-                    self.assertEqual(report.submission.notice, new_item_dialog.SubmissionNotice("feedback"))
+                    self.assertEqual(report.submission.notice, new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
                     evidence = report.submission.evidence
                     assert isinstance(evidence, new_item_dialog.PageDataEvidence)
                     self.assertEqual(evidence.title, title)

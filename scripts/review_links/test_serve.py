@@ -2917,11 +2917,6 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.check_new_item_command(kind=new_item.ItemType.PROPOSAL, review_type=review_items.ReviewType.PROPOSAL,
                                         words_for_limit=lambda _limit: "frame time graph")
 
-    def test_feedback_command_notifies_the_recipient_and_files_an_investigation(self) -> None:
-        words = "The queue chart is easy to read."
-        _ = self.check_new_item_command(kind=new_item.ItemType.FEEDBACK, review_type=review_items.ReviewType.INVESTIGATION,
-                                        words_for_limit=lambda _limit: words)
-
     def test_new_item_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         for change_mapping in (False, True):
             with self.subTest(change_mapping=change_mapping), self.lose_list_send_response() as responses:
@@ -3093,7 +3088,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
-        label = kind.capitalize() if kind in (new_item.ItemType.FEEDBACK, new_item.ItemType.ENHANCEMENT) else kind.value
+        label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
         expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
