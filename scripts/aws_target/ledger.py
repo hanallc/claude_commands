@@ -1855,7 +1855,7 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
 
 
 # The Cost read limit and Settled cost changed rows on the Alerts page (scripts/alerts/registry.py).
-READ_LIMIT_ALERT = 25
+COST_READS_ALERT = 25
 SETTLED_CHANGE_ALERT = 26
 
 
@@ -1880,7 +1880,7 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                            last_good: ChargeRead | MeasurementUnavailable) -> bool:
     """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
-    if not switch.allowed(READ_LIMIT_ALERT):
+    if not switch.allowed(COST_READS_ALERT):
         return True
     day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
@@ -2599,7 +2599,7 @@ def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate
 
 
 # The Spending limit row on the Alerts page (scripts/alerts/registry.py).
-SPENDING_LIMIT_ALERT = 21
+SPENDING_ALERT = 21
 
 
 def send_limit_event(event: LimitEvent) -> bool:
@@ -2609,7 +2609,7 @@ def send_limit_event(event: LimitEvent) -> bool:
     _, _, period_key = event.event_id.partition(":")
     notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
               + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}.")
-    if not switch.allowed(SPENDING_LIMIT_ALERT):
+    if not switch.allowed(SPENDING_ALERT):
         record_limit_alert(event, notice)
         return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
@@ -2634,7 +2634,7 @@ def record_limit_alert(event: LimitEvent, notice: str) -> None:
     """Show the spending limit as active on the Alerts page until its period ends."""
     try:
         zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
-        active.record(SPENDING_LIMIT_ALERT, active.ActiveAlert(
+        active.record(SPENDING_ALERT, active.ActiveAlert(
             happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd} of ${event.limit_usd}.",
             since=event.at, action="New AWS work drains to natedev. Runs on AWS finish.", notice=notice,
             sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",

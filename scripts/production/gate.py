@@ -531,7 +531,7 @@ def merge_gate_governor_gib() -> float:
 
 # The Gate memory stop, Gate time limit and Nightly build sweep rows on the Alerts page (scripts/alerts/registry.py).
 MEMORY_STOP_ALERT = 61
-TIME_LIMIT_ALERT = 62
+GATE_TIME_ALERT = 62
 NIGHTLY_SWEEP_ALERT = 63
 
 
@@ -4863,7 +4863,7 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     """Use the failed gate owner message path for a stopped run."""
     from scripts.message import send_budget, session_send
 
-    if not switch.allowed(TIME_LIMIT_ALERT):
+    if not switch.allowed(GATE_TIME_ALERT):
         return
     try:
         # The text goes on stdin: an argument has a size limit that a long report passes.
