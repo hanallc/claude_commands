@@ -482,7 +482,7 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         dependencies = cast(tuple[the_list.ItemDependency, ...], value)
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"
     if field == "related_to":
-        return ", ".join(f"L{number}" for number in cast(tuple[int, ...], value)) or "None"
+        return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
     if field in ("state", "requested_by"):
         return html.escape(cast(str, value)) or "Not recorded"
     return item_text_html(cast(str, value)) or "Not recorded"
@@ -506,7 +506,11 @@ def log_row(index: str, moment: datetime, body: str, today: datetime, *,
     return f'<li{color_class} data-log-index="{index}">' + time_html(moment, today) + '<div>' + body + '</div></li>'
 
 
-def log_field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames, evidence_id: str) -> str:
+def log_field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames, evidence_id: str,
+                   keeper: staff.StaffId) -> str:
+    if field == "related_to":
+        return ", ".join(f'<a data-list-linked-card aria-haspopup="dialog" href="{html.escape(item_link(keeper, number))}">'
+                         + f'#{number}</a>' for number in cast(tuple[int, ...], value)) or "None"
     if field == "evidence":
         text = item_text_html(cast(str, value)) or "Not recorded"
         return f'<details class="log-evidence"><summary id="{evidence_id}">Details</summary><div>{text}</div></details>'
@@ -535,7 +539,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
             body += '<dl>' + ''.join(
-                f'<dt>{names.role_label(field, FIELD_LABELS[field])}</dt><dd>{log_field_html(field, value, today, names, evidence_id)}</dd>'
+                f'<dt>{names.role_label(field, FIELD_LABELS[field])}</dt><dd>{log_field_html(field, value, today, names, evidence_id, keeper)}</dd>'
                 for field, value in visible_fields) + '</dl>'
     elif isinstance(content, the_list.PageFeedback):
         if not content.can_deliver():
@@ -616,6 +620,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         content = change.what
         if isinstance(content, the_list.QuestionAnswered) and content.question_id in answers:
             answer_entries[content.question_id] = change
+        elif isinstance(content, the_list.ReviewLinksChanged) and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+            continue
         elif not the_list.is_page_request_receipt(change):
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper)
             rows.append((change.time, markup))
@@ -974,6 +980,9 @@ def review_card_link(key: str, label: str) -> str:
 
 
 def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
+    """Name the Review records an item shows. A question item shows only item numbers, so it shows none."""
+    if item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+        return ()
     origin = item.native_question
     if isinstance(origin, the_list.NativeQuestionItem) and origin.kind is the_list.QuestionItemKind.TO_NATE:
         return tuple(key for key in item.reviews if key != origin.source_key)
