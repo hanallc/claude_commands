@@ -46,7 +46,8 @@ class OrgChartTests(ListPageFixture):
         super().setUp()
         config = self.root / "config"
         _ = (config / "producer_map.conf").write_text(MAP)
-        _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
+        _ = write_config_fixture(config / "review_links.conf",
+                                 f"studio_avatar_root={self.root / 'avatars'}\norg_chart.producer_order=morty\n")
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in MEMBERS.rows]}))
 
     def item(self, title: str, owner: staff.StaffRow, state: the_list.ItemState = the_list.ItemState.NEW, *,
@@ -89,7 +90,18 @@ class OrgChartTests(ListPageFixture):
 
     def test_chart_has_no_empty_no_producer_column(self) -> None:
         _ = (self.root / "config" / "producer_map.conf").write_text(MAP + f"{OTHER.id} = {DWIGHT.id}\n")
-        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, ()))], ["dwight", "morty"])
+        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, ()))], ["morty", "dwight"])
+
+    def test_chart_puts_the_producers_in_the_configured_order(self) -> None:
+        owners: set[str] = {ALPHA.id, BETA.id, DELTA.id}
+        # morty has three people and dwight one, but the order names dwight first.
+        _ = write_config_fixture(self.root / "config" / "review_links.conf", "org_chart.producer_order=dwight morty\n")
+        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, owners))], ["dwight", "morty", "No producer"])
+        # A producer that the order does not name comes after the named ones.
+        _ = write_config_fixture(self.root / "config" / "review_links.conf", "org_chart.producer_order=dwight\n")
+        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, owners))], ["dwight", "morty", "No producer"])
+        _ = write_config_fixture(self.root / "config" / "review_links.conf", "org_chart.producer_order=bob\n")
+        self.assertEqual([name for name, _ in shape(org_chart.chart(MEMBERS, {}, owners))], ["morty", "dwight", "No producer"])
 
     def test_chart_html_marks_the_open_person_and_zero_counts(self) -> None:
         counts: dict[str, int] = {ALPHA.id: 2}

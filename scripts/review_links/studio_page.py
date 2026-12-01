@@ -180,10 +180,11 @@ font-size:12px;font-weight:600;line-height:1;color:var(--ink-2)}
 box-shadow:inset 0 0 0 1px var(--accent)}
 .org-node[aria-expanded=true] .org-count{color:var(--ink);font-weight:600}
 :is(.org-node[aria-expanded=true],.org-queue-head) .org-initial{background:var(--accent);color:#fff}
-.org-queue{margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--card);
-box-shadow:inset 3px 0 0 var(--accent);overflow:hidden}
+.org-queue{position:relative;margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+/* The blue bar runs along the full height of the open queue, above the row backgrounds. */
+.org-queue::before{content:"";position:absolute;inset:0 auto 0 0;z-index:1;width:3px;background:var(--accent);pointer-events:none}
 .org-queue-head{display:flex;align-items:center;gap:9px;min-height:52px;padding:0 20px;border-bottom:1px solid var(--line);
-background:var(--hover);box-shadow:inset 3px 0 0 var(--accent)}
+background:var(--hover)}
 .org-queue-head img{width:26px;height:26px;border-radius:50%;object-fit:cover}
 .org-fold{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:0 0 0 -6px;padding:0;border:0;
 border-radius:5px;background:none;color:var(--ink)}

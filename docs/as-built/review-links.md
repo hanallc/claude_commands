@@ -2998,7 +2998,7 @@ In the Org chart view, the page hides the List filters and rows. A List refresh 
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
 
 - Each active producer has a column with its picture and the count of its own queue.
-- Columns go by their count of people, largest first, then by name.
+- Columns follow `org_chart.producer_order` in `config/review_links.conf`. Other producers come after, by their count of people, then by name.
 - `producer_map.producer_for` gives the producer of each showrunner and unit. The page adds no map row.
 - A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
 - A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.
@@ -3008,7 +3008,8 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
 It has three parts in this order: Working, Queued and New. An empty part does not show.
-- Each row shows the item number, the producer, the type icon, the title and pills for the state mark, New answer and Parked.
+- Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
+- A blue bar runs along the left side of the whole open queue.
 - A Working row shows its ETA. Needs me, Blocked and Paused items show under Working with their state as the mark.
 - A Queued row shows a grip and its place. Drag the grip, or press Arrow Up or Arrow Down on it, to move the row.
 - A New row has three buttons: **Bottom of queue**, **Top of queue** and **Start now**.
