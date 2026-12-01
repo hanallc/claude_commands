@@ -45,11 +45,17 @@ BOB = staff.StaffRow(staff.StaffId("a02a55c8-a2c4-47d9-bf99-fd30ffe75247"), "pro
                      current_session=staff.StaffId("32c954ea-25b3-44e7-9eed-3218ce9df1d6"))
 START = datetime(2026, 11, 16, 18, tzinfo=UTC)
 UPKEEP_INTERVAL = timedelta(minutes=2)
+# The process tests stop a send after this many seconds; the live budget is send.py's.
+SHORT_SEND_SECONDS = 2.0
 LIST_TEXT_LIMITS = {
     "max_chars.latest_status": 80,
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+
+
+def scheduled_send_seconds() -> float:
+    return cast(Callable[[], float], getattr(the_list, "_scheduled_send_seconds"))()
 
 
 @contextmanager
@@ -1003,9 +1009,8 @@ else:
                     if case == "timeout":
                         self.assertIn("No confirmation", str(result_entry.what))
                         self.assertEqual([args[args.index("--to") + 1] for args in rows],
-                                         [f"staff:{RUNNER.id}", f"staff:{BOB.id}", "user", f"staff:{BOB.id}"])
-                        self.assertEqual(rows[2][rows[2].index("--text-id") + 1], "nate.adhoc")
-                        self.assertIn("has no confirmation", rows[3][-1])
+                                         [f"staff:{RUNNER.id}", f"staff:{BOB.id}", f"staff:{BOB.id}"])
+                        self.assertIn("has no confirmation", rows[2][-1])
                     else:
                         self.assertIn("Confirmed", str(result_entry.what))
                         self.assertEqual(rows, starts)
@@ -1055,6 +1060,58 @@ else:
                         case "orphan sender" | "exited sender":
                             self.check_scheduled_sender_stops_after_upkeep_dies(sender, sender_exits=case == "exited sender")
 
+    def test_timeout_tells_only_the_producer_and_older_phone_notices_stay_unsent(self) -> None:
+        schedule = the_list.ScheduledRun(START, "Check the figures.")
+        older_timeouts = cast(tuple[the_list.RunNotice, ...], getattr(the_list, "_OLDER_TIMEOUT_NOTICES"))
+        sends: list[the_list.RunNotice] = []
+        with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
+              accept_scheduled_sends(lambda _identity, notice: sends.append(notice))):
+            # A run saved before the change still holds the phone notice; the List must not send it.
+            for timeouts in (None, older_timeouts):
+                with self.subTest(older=timeouts is not None):
+                    sends.clear()
+                    item = self.add(f"No answer {len(older_timeouts) if timeouts else 1}", changes={
+                        "state": the_list.ItemState.SCHEDULED, "schedule": schedule, "producer": BOB.id})
+                    with patch.object(the_list, "now", return_value=START):
+                        the_list.fire_scheduled(UPKEEP_INTERVAL)
+                    with (patch.object(the_list, "now", return_value=START + timedelta(hours=1)),
+                          patch.object(the_list, "_TIMEOUT_NOTICES", timeouts or ())
+                          if timeouts else nullcontext()):
+                        the_list.fire_scheduled(UPKEEP_INTERVAL)
+                    saved = the_list.load(MORTY.id, item.id)
+                    self.assertEqual(sends, [the_list.RunNotice.OWNER_START, the_list.RunNotice.PRODUCER_START,
+                                             the_list.RunNotice.PRODUCER_TIMEOUT])
+                    self.assertEqual(saved.run_deliveries, ())
+                    self.assertIn("No confirmation", "\n".join(str(entry.what) for entry in saved.log))
+
+    def test_upkeep_starts_one_scheduled_unit_with_the_full_send_budget(self) -> None:
+        def ran(code: int, error: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess([], code, "", error)
+
+        with patch.object(remote, "local_machine", return_value="mac"), patch.object(subprocess, "run") as run:
+            the_list.start_scheduled_job(UPKEEP_INTERVAL)
+        run.assert_not_called()
+        with (patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(subprocess, "run", return_value=ran(0)) as run):
+            the_list.start_scheduled_job(UPKEEP_INTERVAL)
+        command = cast(list[str], run.call_args.args[0])
+        self.assertEqual(command[:5], ["systemd-run", "--user", "--collect", "--quiet",
+                                       f"--unit={the_list.SCHEDULED_JOB_UNIT}"])
+        self.assertEqual(command[-3:], ["fire-scheduled", "--interval-seconds", "120.0"])
+        limit = int(next(part for part in command if part.startswith("--property=RuntimeMaxSec=")).split("=")[-1])
+        self.assertGreater(limit, 4 * scheduled_send_seconds())
+        for active, raised in ((0, False), (3, True)):
+            with (self.subTest(active=active), patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(subprocess, "run", side_effect=[ran(1, "unit exists"), ran(active)])):
+                if raised:
+                    with self.assertRaisesRegex(the_list.ListError, "unit exists"):
+                        the_list.start_scheduled_job(UPKEEP_INTERVAL)
+                else:
+                    the_list.start_scheduled_job(UPKEEP_INTERVAL)
+        with patch.object(the_list, "fire_scheduled") as fire:
+            self.assertEqual(self.command("fire-scheduled", "--interval-seconds", "120"), (0, "", ""))
+        fire.assert_called_once_with(UPKEEP_INTERVAL)
+
     def test_slow_owner_leaves_producer_notice_ready_for_the_next_pass(self) -> None:
         schedule = the_list.ScheduledRun(START, "Check the figures.")
         item = self.add("Slow owner", changes={"state": the_list.ItemState.SCHEDULED,
@@ -1067,7 +1124,7 @@ else:
         def record(_identity: str, notice: the_list.RunNotice) -> None:
             sends.append(notice)
             if notice is owner:
-                clock.return_value = cast(float, getattr(the_list, "_SCHEDULED_SEND_SECONDS"))
+                clock.return_value = scheduled_send_seconds()
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
               patch.object(remote, "local_machine", return_value="natedev"),
@@ -1097,7 +1154,7 @@ else:
         second = self.add("Second", changes=changes)
         owner, producer = the_list.RunNotice.OWNER_START, the_list.RunNotice.PRODUCER_START
         sends: list[tuple[str, the_list.RunNotice]] = []
-        budget = cast(float, getattr(the_list, "_SCHEDULED_SEND_SECONDS")) / 2
+        budget = scheduled_send_seconds() / 2
 
         def record(identity: str, notice: the_list.RunNotice) -> None:
             sends.append((identity, notice))
@@ -1127,7 +1184,7 @@ else:
         def expire(*_args: object) -> list[str]:
             delivery = the_list.load(MORTY.id, item.id).run_deliveries[0]
             self.assertEqual(delivery.notices[0], the_list.ScheduledNotice(owner, the_list.NoticeState.SENDING))
-            clock.return_value = cast(float, getattr(the_list, "_SCHEDULED_ITEM_SECONDS"))
+            clock.return_value = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_ITEM_SENDS"))
             return ["unused"]
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
@@ -1147,8 +1204,8 @@ else:
         item = self.add("Slow preparation", changes={"state": the_list.ItemState.SCHEDULED, "schedule": schedule})
         clock = Mock(return_value=0.0)
         owner, producer = the_list.RunNotice.OWNER_START, the_list.RunNotice.PRODUCER_START
-        send_budget = cast(float, getattr(the_list, "_SCHEDULED_SEND_SECONDS"))
-        item_budget = cast(float, getattr(the_list, "_SCHEDULED_ITEM_SECONDS"))
+        send_budget = scheduled_send_seconds()
+        item_budget = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_ITEM_SENDS"))
         prepared: list[the_list.RunNotice] = []
         sends: list[the_list.RunNotice] = []
 
@@ -1205,14 +1262,16 @@ else:
             the_list.fire_scheduled(UPKEEP_INTERVAL)
         rows = [cast(list[str], json.loads(row)) for row in attempted.read_text().splitlines()]
         self.assertEqual([args[args.index("--key") + 1].split(":")[-1] for args in rows],
-                         ["producer_start", "user_timeout", "producer_timeout"])
+                         ["producer_start", "producer_timeout"])
 
     def check_slow_scheduled_notice(self, sent: Path, attempted: Path, *, accepted: bool) -> None:
         schedule = the_list.ScheduledRun(START, "Check the figures.")
         changes: the_list.ItemChanges = {"state": the_list.ItemState.SCHEDULED, "schedule": schedule}
         slow = self.add("Accepted notice" if accepted else "Slow notice", changes=changes)
         later = self.add("Later item", changes=changes)
-        with fixed_scheduled_clock(), redirect_stderr(io.StringIO()) as errors:
+        # A short send budget makes the slow sender time out.
+        with (fixed_scheduled_clock(), patch.object(the_list, "_scheduled_send_seconds", return_value=SHORT_SEND_SECONDS),
+              redirect_stderr(io.StringIO()) as errors):
             the_list.fire_scheduled(UPKEEP_INTERVAL)
         self.assertIn("timed out", errors.getvalue())
         with sent.with_name("sender-child.lock").open("r+") as lock:
@@ -1251,6 +1310,7 @@ from scripts.production import the_list
 session_send.SEND_SCRIPT = Path(sys.argv[1])
 the_list.now = lambda: datetime.fromisoformat(sys.argv[2])
 remote.local_machine = lambda: "natedev"
+setattr(the_list, "_scheduled_send_seconds", lambda: float(sys.argv[3]))
 the_list.fire_scheduled(timedelta(minutes=2))
 """
         with socket.socket() as listener:
@@ -1260,7 +1320,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             listener.settimeout(30)
             address = cast(tuple[str, int], listener.getsockname())
             env = {**os.environ, "SCHEDFIRE_TEST_READY_PORT": str(address[1])}
-            with subprocess.Popen([sys.executable, "-c", program, str(sender), START.isoformat()],
+            with subprocess.Popen([sys.executable, "-c", program, str(sender), START.isoformat(), str(SHORT_SEND_SECONDS)],
                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as upkeep:
                 try:
                     connection = listener.accept()[0]
@@ -1283,7 +1343,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         clock = Mock(return_value=0.0)
 
         def timeout_sender(*_args: object, **_kwargs: object) -> None:
-            clock.return_value = cast(float, getattr(the_list, "_SCHEDULED_CHECK_SECONDS"))
+            clock.return_value = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_CHECK_SENDS"))
             raise the_list.ListError("message delivery timed out")
 
         with redirect_stderr(io.StringIO()):
@@ -3146,6 +3206,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, third title"}, source="nate")
         self.assertEqual(index.read_text(encoding="utf-8"), scanned, "the next save writes the index")
 
+    def test_one_unreadable_handoff_row_reports_one_read_error(self) -> None:
+        held = self.add("Report item")
+        _ = the_list.file_change_verdict_report(held.id, "runner/C11", "Check the margin.", title=held.title)
+        error = the_list.ListError("damaged row")
+        reported: list[tuple[Path, Exception]] = []
+        with (patch.object(the_list, "load", side_effect=error), redirect_stderr(io.StringIO()) as printed):
+            rows = the_list.handoff_list_records({"runner/C11"},
+                                                 on_read_error=lambda path, failure: reported.append((path, failure)))
+        self.assertEqual(rows, [])
+        self.assertEqual(reported, [(the_list.folder(MORTY.id) / f"{held.id}.md", error)])
+        self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
+
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")
         item = self.add()
@@ -4742,7 +4814,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, f"{item.id} Working\n", ""))
         when = shown_time(live, labeled=True)
         lines = ("How: Open New item at any scroll position.", "Where: Each console page, top right.",
-                 f"When: Live since {when}.")
+                 f"When: Delivered {when}.")
         unproved = the_list.load(MORTY.id, item.id)
         self.assertEqual((unproved.state, unproved.latest_status, unproved.next_step),
                          (the_list.ItemState.WORKING, "\n".join((the_list.NOT_PROVED, *lines)), "Build the button."))
@@ -4754,8 +4826,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, f"{item.id} Delivered\n", ""))
         delivered = the_list.load(MORTY.id, item.id)
         proof = "Proof: morty scrolled the live List page and saw the button."
-        self.assertEqual((delivered.state, delivered.latest_status, delivered.next_step),
-                         (the_list.ItemState.DELIVERED, "\n".join(("Done.", *lines, proof)), "Nothing is open."))
+        self.assertEqual((delivered.state, delivered.latest_status, delivered.next_step, delivered.eta),
+                         (the_list.ItemState.DELIVERED, "\n".join(("Done.", *lines, proof)), "Nothing is open.",
+                          the_list.EtaStatus.DELIVERED))
         self.assertEqual(the_list.delivered_status_lines(delivered), (*lines, proof))
         for change in (("--latest-status", "Shipped."), ("--next-step", "Watch it."),
                        ("--state", "Delivered", "--latest-status", "Shipped.")):
@@ -4770,6 +4843,74 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--latest-status", "Reopened.",
                                       "--source", "nate"), (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "Reopened.")
+
+    def test_deliver_writes_the_fixed_status_once_on_an_item_delivered_before_it(self) -> None:
+        item = self.add(changes={"state": the_list.ItemState.WORKING, "eta": START + timedelta(days=1)})
+        first = START + timedelta(hours=2)
+        with patch.object(the_list, "now", return_value=first):
+            _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
+                                                    "latest_status": "Ready for you"}, source="morty")
+        with patch.object(the_list, "now", return_value=first + timedelta(hours=5)):
+            _ = the_list.update(MORTY.id, item.id, {"title": "Deliver the page again"}, source="morty")
+        for change in (("--latest-status", "Shipped."), ("--next-step", "Watch it.")):
+            with self.subTest(change=change):
+                self.assertEqual(self.command("update", "--id", item.id, *change, "--source", "morty"),
+                                 (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open the page.", "--where", "The console.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.CONVERSION_PROOF}\n"))
+        with patch.object(the_list, "now", return_value=first + timedelta(days=1)):
+            self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open the page.", "--where",
+                                          "The console.", "--proof", "nate opened it.", "--source", "morty"),
+                             (0, f"{item.id} Delivered\n", ""))
+        converted = the_list.load(MORTY.id, item.id)
+        lines = ("How: Open the page.", "Where: The console.", f"When: Delivered {shown_time(first, labeled=True)}.",
+                 "Proof: nate opened it.")
+        self.assertEqual((converted.state, converted.latest_status, converted.next_step, converted.eta),
+                         (the_list.ItemState.DELIVERED, "\n".join(("Done.", *lines)), "Nothing is open.",
+                          the_list.EtaStatus.DELIVERED))
+        self.assertEqual(the_list.delivered_status_lines(converted), lines)
+        self.assertEqual(self.command("deliver", "--id", item.id, "--how", "a", "--where", "b", "--proof", "c",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "Shipped.", "--source", "morty"),
+                         (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(the_list.load(MORTY.id, item.id), converted)
+
+    def test_not_fixed_sets_a_delivered_report_item_to_working_with_nates_words(self) -> None:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C7", "Check the scroll.")
+        destination = the_list.file_report(MORTY.id, report, "Check the scroll", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        identity = f"L{destination.number}"
+        plain = self.add(changes={"state": the_list.ItemState.DELIVERED})
+        self.assertEqual(self.command("not-fixed", "--id", plain.id, "--words", "No.", "--reason", "It fails.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
+        _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="morty")
+        self.assertEqual(self.command("not-fixed", "--id", identity, "--words", "No.", "--reason", "It fails.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
+        repaired = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.REPAIRED,
+                                                        "next_step": "Scroll the List page."}, source="morty")
+        _ = the_list.check_report(MORTY.id, identity, the_list.ReportVerdict.WORKS, "", request="works-1",
+                                  revision=repaired.repair_revision)
+        delivered = the_list.load(MORTY.id, identity)
+        self.assertEqual((delivered.state, delivered.eta), (the_list.ItemState.DELIVERED, the_list.EtaStatus.DELIVERED))
+        words = "doesn't work - i can't even scroll to try the functionality - don't mark it as delivered"
+        for missing in (("--words", " ", "--reason", "It fails."), ("--words", words, "--reason", " ")):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.command("not-fixed", "--id", identity, *missing, "--source", "morty")[0], 1)
+        moment = START + timedelta(days=2)
+        with patch.object(the_list, "now", return_value=moment):
+            self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason",
+                                          "nate said it on the Review page", "--source", "morty"),
+                             (0, f"{identity} Working\n", ""))
+        reopened = the_list.load(MORTY.id, identity)
+        status = f'Not fixed: "{words}" nate said it on the Review page.'
+        self.assertEqual((reopened.state, reopened.latest_status, reopened.next_step, reopened.eta),
+                         (the_list.ItemState.WORKING, status, "", the_list.EtaStatus.NO_TIME_YET))
+        change = reopened.log[-1]
+        self.assertEqual((change.time, change.source, change.what), (moment, "morty", the_list.FieldChange(
+            "Updated", {"state": the_list.ItemState.WORKING, "latest_status": status, "next_step": "",
+                        "eta": the_list.EtaStatus.NO_TIME_YET})))
+        self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason", "Again.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
 
     def test_park_until_delivered_through_the_cli(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})

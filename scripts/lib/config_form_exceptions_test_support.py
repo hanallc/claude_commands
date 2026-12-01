@@ -149,10 +149,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Keep a fixed size ceiling for each cached scan entry.",
     ),
     InternalLiteral(
-        "scripts/accounts/moves.py", "EARLIER_MOVE_LIMIT",
-        "Keep only the three most recent completed move records.",
-    ),
-    InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
         "The detached runner returns this status when it reaches the live run limit.",
     ),
@@ -239,6 +235,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
         "Limit the search for the nearest Claude process to six processes.",
+    ),
+    InternalLiteral(
+        "scripts/lib/prompt_ledger.py", "TAIL_BYTES",
+        "Read the last line of a month file from a fixed tail.",
     ),
     InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",

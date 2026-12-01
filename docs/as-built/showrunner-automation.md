@@ -30,7 +30,7 @@ The showrunner uses those results to decide the next action.
 Staff supplies unit membership, order, names, parents, and locations.
 Git supplies the current branch.
 `.unit.toml` supplies the plan, port, and responsibilities.
-Responsibilities name duties, such as nightly review; they do not restrict changed paths.
+Responsibilities name duties, such as build check; they do not restrict changed paths.
 Production documents contain no Units table.
 A plan has no production-name header; its unit's staff parent selects the production.
 `unit_lookup.doc_owner` resolves a document owner, and `StaffSnapshot.parent_of` resolves a parent.
@@ -150,7 +150,7 @@ The [accounts configuration section](accounts.md#runtime-configuration-and-const
 `conf.sh` supports bash 3.2 and zsh.
 Its `conf_value` uses shell builtins for valid integer and text settings and calls Python when validation needs it.
 
-`/tune` publishes one user-approved setting through `scripts/lib/tune.py`.
+`/tune` saves one user-approved setting through `scripts/lib/tune.py`.
 It validates the requested value and preserves the line's comments and spacing.
 Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
@@ -158,11 +158,17 @@ It refuses a `#` after whitespace and refuses outer whitespace.
 It records the change in `$XDG_STATE_HOME/live-settings/waiting.json` under a lock.
 `/tune` writes the value live on the Mac over ssh in the same step.
 It then starts each notes part that `readers` in `config/live_settings.conf` names for the file.
+`/tune`, `/zone` and CLI row edits do not commit or push. They print `main: waiting; the next merge or the notes timer adds this row`.
+The merge push publishes the waiting rows to main under the main push lock that the merge holds.
+`promotion.publish` and `publish_legacy_main` call `live_settings.publish_in_merge` after the destinations land, inside that hold.
+It publishes only rows of the promoted repository. A failure is one `settings: warning` line, and the promotion stays green.
+When no merge runs, the quota part of the notes timer publishes them through `live_settings.publish_waiting()`.
+The timer skips while `main_push_lock.merge_running` finds a held `showrunner-merge-*.lock`, so main never moves under a merge because of a Save.
 The commit holds only that row and uses `tune(<file>): <key> <old> -> <new>` with a `User-Approved:` trailer.
 Other waiting rows in the same file stay live and uncommitted.
 A recorded change whose live value has changed again gets no commit; the newest value reaches main.
-A refused or busy main keeps the value live and the change recorded; the quota part of the notes timer publishes it when main is free.
-A same-value retry finishes publication without another commit.
+A refused or busy main keeps the value live and the change recorded; the next publication sends it.
+A same-value retry changes nothing.
 `scripts/lib/main_publish.py` supplies the shared publication path for `/tune` and `/zone`.
 Its preparation and push each take a short [main push lock](repair-rounds.md#shared-main-push-lock).
 It accepts unpublished subjects beginning `tune(`, `zone(`, or `user zone: `.
@@ -633,11 +639,18 @@ Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
 
 Only `the_list.py deliver --id L<N> --how --where --proof` and the Studio **Works** button move an item to Delivered.
-`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Live since <time>.` and `Proof:`.
-The script takes the time from the clock. It sets the next step to `Nothing is open.`
+`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Delivered <time>.` and `Proof:`.
+The script takes the time from the clock. It sets the next step to `Nothing is open.` and the ETA to `Delivered`.
+The Studio **Works** status says `When: Live since <time>`, with the time the item became Repaired.
+An item that went Delivered without the fixed status gets it once from `deliver --proof`.
+That When line gives the time of the first log entry that set Delivered.
 Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
 `add` and `update` refuse `--state Delivered`.
 `update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
+`the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
+It accepts only a Delivered or Repaired report item and sets it to Working.
+It writes the Studio button's state change under the producer's name, never as nate's click.
+The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
 To change a Delivered item, move it to another state first.
 A producer runs `deliver` only on items it produces.
 The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
@@ -732,13 +745,17 @@ Runs awaiting the owner instruction keep their delivery state.
 The next run stays scheduled.
 The record keeps its earlier log entries when the schedule changes or ends.
 A producer can change its own schedules. Morty can change all schedules.
-Herdr upkeep checks the List on natedev after it restores the shared server.
-The job uses its existing lock and interval.
+Herdr upkeep starts the List check on natedev after it restores the shared server.
+The check runs as the systemd user unit `the-list-scheduled` (`the_list.py fire-scheduled`), so it does not use the upkeep time limit.
+Only one check runs at a time: upkeep starts no second unit while one is active.
+The unit stops after four notice time limits and one more for cleanup.
 It reads the next check time from each item header.
 It loads the item when a run, notice, or confirmation deadline is due.
 The next scan gives a deferred item an earlier turn.
 If no deferred item has priority, a scan that reaches its time limit resumes after the last item it inspected.
 Delivery has separate time limits for a notice, an item, and the whole check.
+The notice time limit is the full `send.py` budget, because a session send can take 40 s.
+The item limit is 1.5 notice limits, and the check limit is 4 notice limits.
 The first send attempt for each item can use less than the notice time limit.
 The List checks the time left for a later notice before preparation and before launch.
 If the time is shorter than the notice time limit, the notice stays ready for the next pass.
@@ -763,7 +780,9 @@ The start message includes `--run` to select that exact run.
 The owner saved for that run or morty can confirm.
 On the Mac, the command forwards the confirmation to natedev.
 The confirmation time starts when the sender accepts the owner's instruction or the List marks its delivery uncertain.
-If the confirmation time passes, the List sends one phone text to nate and a second message to the producer.
+If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
+It sends no phone text to nate.
+A run saved before this change can still hold a phone notice; the List never sends it.
 The List stores the result on the run's start line.
 Each future run can start while an earlier run awaits confirmation.
 After the active runs finish, an item still in Working returns to Scheduled if runs remain.
@@ -862,6 +881,8 @@ The `.list-handoffs.stamps` file holds the stamp of each List folder at the last
 A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
 A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
+The List for Go pushes is on natedev.
+The Mac forwards the Go push request before natedev reads the item and selects the ask.
 If the counter is missing, the allocator reads the record names and the migration log in all existing List folders.
 This scan includes invalid and Closed records and the migration entries for removed records.
 The first number is one more than the highest recorded number.
@@ -1414,7 +1435,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
   Recording prints and flushes new entries before it publishes the complete ledger atomically. An interrupted print leaves them available on retry. A partial final candidate from an interrupted append is replaced on rerun; proposed, deferred, accepted, declined, done and relayed states count as recorded, including the dated outcomes written by `/next`.
   - **Order.** `rank` reads the tag: `N min` or `N h` is user-visible time, `N%` is a share of tokens, and a line with no tag or other words is unmeasured. Time comes before tokens, each largest first; unmeasured lines come last, in the ledger's order. `/next efficiency` takes its candidates and their order from this table.
   - **Pick.** Row one reads `recommended` only when its gain is measured; with nothing measured no row is marked.
-  - **Settings.** `config/nightly_review.conf` holds the nightly review's tunables: the state folders, the session and unit names, the review modes, the message sample size and history window, the table cell width, the note path and the command path. Each value is read when it is used. `XDG_STATE_HOME` and `NIGHTLY_REVIEW_NOTE` still override the state base and the note path.
+  - **Settings.** `config/nightly_review.conf` holds the candidate list's tunables: the state folders, the table cell width and the note path. The nightly review that wrote proposals was removed (List 917, 2026-11-30); the ledger and this list stay. Each value is read when it is used. `XDG_STATE_HOME` and `NIGHTLY_REVIEW_NOTE` still override the state base and the note path.
   - **Vault note.** `write_note(body)` rewrites `~/rust/hanadocs/nightly improvement list.md` after the table prints and after every `record` that exits 0; `NIGHTLY_REVIEW_NOTE`, read at each write, replaces the path. The note is the line `Read <YYYY-MM-DD HH:MM> <zone label> from the nightly review's ledger on <short host>. The nightly review rewrites this note; edits made here are lost.`, a blank line, then the table as printed or `no open candidates`. The read time is in the user's zone, and the host is `socket.gethostname()` up to its first dot. The write is a dot-named temp file in the note's folder, mode `0o644`, then `os.replace`. The ledger stays the one record and the note is a copy: nothing is written when the note's folder is missing or this machine holds no `ledger.md`, so a machine without the ledger never replaces natedev's note. Every step after the path is chosen sits in one `OSError` handler, the two existence checks included, because `Path.is_dir` and `Path.is_file` can raise: a failure prints `candidates: cannot write <path>: <error>` to stderr and leaves stdout and the exit status as they were. The note sits at the vault root, outside the excluded `showrunners/` folder, so the vault's Git sees every rewrite. A test keeps `NIGHTLY_REVIEW_NOTE` on a temp path, because the default is the live vault.
   - **`record <report>`.** The watcher runs it on `Nightly proposal ready: <path>`; the night is the report's folder name. It appends the proposal (`# <title>`, `**Target:**`, `**Gain per week:**`) and each item under `**Also found:**` or `**Noted:**`: a `- ` or numbered line, whose bold lead is its title and whose closing tag is its gain. A paragraph closes the item list, so a list of what was denied that night is no candidate. A line whose start (`- <night> <area>: <title>`) the ledger already holds is not written again: a second run adds nothing, and a decided line keeps its outcome. A report with no title or target exits 1 and writes nothing.
   - **`outcome E<n> <state>`.** Writes one outcome on ledger line n, the `E<n>` id that the Review page and `/next efficiency` show; an `<owner>/` prefix is allowed. The states are `accepted --applied '<repo> <sha>'` (`accepted <date>, applied (<repo> <sha>)`), `declined`, `deferred`, `done` (`done <date>`) and `relayed` (`relayed <date>`). Only an open line takes an outcome; the same outcome again prints `unchanged`. `--ledger <path>` selects another production's ledger; only the nightly review's own ledger rewrites the vault note. No session edits the ledger by hand.

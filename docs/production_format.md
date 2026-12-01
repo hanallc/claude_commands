@@ -185,10 +185,7 @@ The staff row records the log path in `showrunner_log`.
 Resolve this relative path from the checkout that contains the staff document.
 For a new showrunner, specify `--log` to use a custom path.
 The default is `<showrunner>-log.md` beside the document.
-When the staff row has no path, readers use the document's `Log` field.
-Run `./scripts/lib/py scripts/production/staff.py migrate-showrunner-logs` on natedev after deployment.
-The command copies missing paths into staff and reports each row it checks.
-Keep each legacy `Log` field until the command records its path.
+No reader reads a `Log` field in the document.
 Write one log line per event.
 Keep both files and the production notes untracked and ignored.
 For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
@@ -370,6 +367,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    of one state as one pair, so they show side by side.
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
+
+   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
 
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends

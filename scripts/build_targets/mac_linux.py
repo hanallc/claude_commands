@@ -2843,7 +2843,8 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
         row['suites'] = suites
         gate_record.keep_failure_logs(ledger.text(row, 'id'), TARGET, at,
                                       cast(list[gate_record.ModuleRun], row['modules']), executions)
-        store.append_line(store.host_file(TARGET, at), row)
+        path = store.host_file(TARGET, at)
+        store.append_line(path, gate_record.row_with_kept_read_sets(row, path.parent))
     except Exception as error:
         gate_record.report_not_written(error)
 
