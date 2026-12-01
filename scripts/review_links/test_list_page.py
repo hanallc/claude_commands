@@ -64,7 +64,8 @@ from scripts.statusline import counts_row, rebuild_row
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                         current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"))
 OWNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "sdlc", staff.StaffRoot(),
-                        current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"))
+                        current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"),
+                        showrunner_log=staff.ShowrunnerLog(Path("progress.log")))
 OTHER = staff.StaffRow(staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"), "showrunner", "builds", staff.StaffRoot(),
                         current_session=staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"))
 DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "producer", "dwight", staff.StaffRoot(),
@@ -3859,7 +3860,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         doc = checkout / "sdlc.md"
         _ = doc.write_text('# Production\n> **Status: PRODUCTION — running.**\n'
                            + f'- **Proposals:** `{self.root / "proposals"}`\n'
-                           + '- **Merge branch:** main\n- **Log:** progress.log\n')
+                           + '- **Merge branch:** main\n')
         owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))
         members = staff.StaffSnapshot((MORTY, owner))
         with (patch.object(staff, "snapshot", return_value=members),
@@ -6376,7 +6377,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1),toggle=item.querySelector('.list-toggle');
- toggle.click();await paint();
+ toggle.click();await until(()=>recordDetails(item)?.querySelector('[data-question-read]'));
  const form=recordDetails(item).querySelector('[data-question-read]');
  const words=form.elements.words,status=form.querySelector('[data-send-status]');
  const realFetch=window.fetch.bind(window);
@@ -6716,6 +6717,35 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  answers.click();await paint();
  check(!row(1).hidden && row(1).dataset.parked==='true','Answers includes the parked question.');
  check(row(1).querySelector('[data-new-answer]'),'The parked question shows the new answer.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
+        self.file_answered_studio_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1);
+ item.querySelector('.list-toggle').click();await paint();
+ const menu=recordDetails(item).querySelector('[data-work-item-menu]');
+ const toggle=menu.querySelector('[data-work-item-toggle]'),choices=menu.querySelector('[role=menu]');
+ check(choices.hidden && toggle.textContent==='Make it a work item ▾','The menu starts closed.');
+ toggle.click();await paint();
+ check(!choices.hidden && toggle.getAttribute('aria-expanded')==='true','The button opens the menu.');
+ check([...choices.querySelectorAll('[role=menuitem] b')].map(kind=>kind.textContent).join()===
+  'Bug,Enhancement,Investigation,Proposal,Efficiency','The menu lists the five kinds.');
+ check(choices.querySelector('p').textContent==='Item 1 keeps its number and your words.','The menu names the item.');
+ toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await paint();
+ check(choices.hidden && toggle.getAttribute('aria-expanded')==='false' && !recordDetails(item).hidden,
+  'Escape closes the menu and keeps the card open.');
+ toggle.click();await paint();
+ menu.closest('form').elements.words.click();await paint();
+ check(choices.hidden,'A click outside closes the menu.');
+ toggle.click();await paint();
+ choices.querySelector('[value="work-item-investigation"]').click();
+ await until(()=>item.dataset.state==='Working');
+ check(!recordDetails(item).querySelector('[data-work-item-menu]'),'A work item has no menu.');
 """)
 
     def file_answered_studio_question(self) -> None:
@@ -7736,9 +7766,15 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                         self.assertEqual(evaluate("performance.getEntriesByType('navigation')[0].type"), "reload")
 
                     result_url = json.dumps(f"{send_hold.HOLD_PATH}/{hold['hold']}")
-                    result = evaluate(f"""fetch({result_url}, {{cache:"no-store"}}).then(async response=>({{
- status:response.status,result:await response.json()
-}}))""")
+                    # The server answers 202 while the send waits; the page reads again, so the test does too.
+                    result = evaluate(f"""(async()=>{{
+ const end=Date.now()+60000;
+ for(;;){{
+  const response=await fetch({result_url}, {{cache:"no-store"}});
+  const answer={{status:response.status,result:await response.json()}};
+  if(answer.status!==202 || Date.now()>end) return answer;
+ }}
+}})()""")
                     self.assertIsInstance(result, dict)
                     saved = cast(dict[str, object], result)
                     self.assertEqual(saved["status"], 200, saved)
@@ -8404,7 +8440,9 @@ frame.addEventListener('load',async()=>{
         self.assertIn('<h3>Linked items · 1 of 1 closed</h3>', row)
         link = html.escape(list_page.item_link(MORTY.id, related.number), quote=True)
         self.assertEqual(row.count(f'href="{link}&amp;reveal=1"'), 1)
-        self.assertNotIn(f'href="{link}"', row)
+        # The log names the relation by its item number, as a link to the item.
+        self.assertEqual(row.count(f'href="{link}"'), 1)
+        self.assertIn(f'<dt>Related to</dt><dd><a data-list-linked-card aria-haspopup="dialog" href="{link}">#210</a></dd>', row)
         section = row.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
         parsed = ElementTree.fromstring(f"<section>{section.replace(' data-record-jump ', ' data-record-jump="" ')}</section>")
         anchors = parsed.findall("ul/li/a")
@@ -8653,6 +8691,29 @@ frame.addEventListener('load',async()=>{
         self.assertIn("morty</small>", without_role_colors(log))
         self.assertEqual(log.count("13:20 EST"), 1)
         self.assertNotIn("09:00 CST", log)
+
+    def test_question_item_shows_only_item_numbers(self) -> None:
+        item = self.add("Ask about the review")
+        _ = self.add("First related item", number=750)
+        _ = self.add("Second related item", number=916)
+        _ = the_list.link(MORTY.id, item.id, ("question/morty/Q748",), source="morty")
+        _ = the_list.update(MORTY.id, item.id, {"related_to": (916, 750)}, source="morty")
+        saved = the_list.load(MORTY.id, item.id)
+        question = replace(saved, native_question=the_list.NativeQuestionItem(
+            the_list.QuestionItemKind.FROM_NATE, "submission/question/item-numbers"))
+        self.assertEqual(list_page.linked_review_keys(question), ())
+        self.assertEqual(list_page.review_summary(question, {}, NOW), "")
+        self.assertEqual(list_page.review_links(question, {}, NOW), "<div data-list-review-links></div>")
+        log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
+        self.assertNotIn("Linked reviews", log)
+        self.assertNotIn("morty/Q748", log)
+        links = [html.escape(list_page.item_link(MORTY.id, number), quote=True) for number in (916, 750)]
+        self.assertIn("Related to</dt><dd>" + ", ".join(
+            f'<a data-list-linked-card aria-haspopup="dialog" href="{href}">#{number}</a>'
+            for href, number in zip(links, (916, 750), strict=True)) + "</dd>", log)
+        ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
+        self.assertIn("Linked reviews: question/morty/Q748", ordinary)
+        self.assertEqual(list_page.linked_review_keys(saved), ("question/morty/Q748",))
 
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
@@ -8943,7 +9004,10 @@ document.body.append(result);
 
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
-                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each")
+                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each\n"
+                   "/Users/n/Library/Application Support/CleanShot/media/media_AcLB/CleanShot 2026-11-24 at 10.34.06@2x.png"
+                   " the list page loads slowly\n"
+                   "/Users/n/Desktop/Phone shots/IMG 8812.HEIC is the phone view")
         item = the_list.add(MORTY.id, "Region in the tooltip", owner=OWNER.id, number=7, source="nate",
                             changes={"state": the_list.ItemState.WORKING, "latest_status": request})
         root = self.root / "reviews"
@@ -8954,8 +9018,11 @@ document.body.append(result);
             assert row is not None
             return not row[1].endswith(" hidden")
 
-        self.assertEqual({words: shown(words) for words in ("749", "cleanshot", "scratch", "show the region", "/new_item")},
-                         {"749": False, "cleanshot": False, "scratch": False, "show the region": True, "/new_item": True})
+        searches = ("749", "cleanshot", "scratch", "2026", "10.34", "support", "8812", "show the region", "/new_item",
+                    "loads slowly", "phone view")
+        self.assertEqual({words: shown(words) for words in searches},
+                         {"749": False, "cleanshot": False, "scratch": False, "2026": False, "10.34": False, "support": False,
+                          "8812": False, "show the region": True, "/new_item": True, "loads slowly": True, "phone view": True})
 
     def test_text_search_allows_a_typing_error(self) -> None:
         # List 817: the Studio filter uses fuzzy search, with the same rule as the page script.
@@ -9285,7 +9352,12 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         root = self.root / "reviews"
         with patch.object(list_page, "read_linked_reviews", return_value=reviews) as read, patch.object(list_page, "counts_strip", return_value=""):
             body = self.render_card_fixture(root).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args, (root,))
+        called = cast(dict[str, object], read.call_args.kwargs)
+        self.assertEqual(called["members"], staff.snapshot())
+        # The page passes its source stamps, so one unreadable record shows as a notice.
+        self.assertIsInstance(called["sources"], review_items.ReviewSourceStamps)
         for item, (identities, expected) in zip(items, cases):
             with self.subTest(item=item.id):
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
@@ -9326,7 +9398,11 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with (patch.object(list_page, "read_linked_reviews", return_value=reviews) as read,
               patch.object(list_page, "counts_strip", return_value="")):
             partial = self.render_card_fixture(root, review_records={}).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args, (root,))
+        called = cast(dict[str, object], read.call_args.kwargs)
+        self.assertEqual(called["members"], staff.snapshot())
+        self.assertIsInstance(called["sources"], review_items.ReviewSourceStamps)
         first = partial.split(f'data-key="{MORTY.id}/{items[0].id}"', 1)[1].split('</tbody>', 1)[0]
         self.assertIn("2 changes for you", first)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
@@ -10342,6 +10418,39 @@ window.fetch=(url,options)=>{
         fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
+    def test_make_it_a_work_item_keeps_the_number_and_words_and_sets_the_kind(self) -> None:
+        root = self.root / "reviews"
+        answered = list_exchange.Exchange(
+            list_exchange.Source.SCOPED_REPLY, "submission/question/chart", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Why is the chart empty?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("The chart skips compile jobs.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(answered.source_key) as source:
+            _ = the_list.file_exchanges(source, (answered,), "Question: why is the chart empty",
+                                        linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=staff.snapshot())
+        question = next(entry.item for entry in the_list.display_list_records(include_closed=False)
+                        if entry.item.title == "Question: why is the chart empty")
+        self.assertEqual(question.state, the_list.ItemState.ANSWERED)
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        self.assertIn(f"Item {question.number} keeps its number and your words.", markup)
+        self.assertEqual(re.findall(r'role="menuitem" name="action" value="([a-z-]+)"', markup),
+                         ["work-item-bug", "work-item-enhancement", "work-item-investigation",
+                          "work-item-proposal", "work-item-efficiency"])
+        _, state = list_page.save_action(root, urlencode(self.fields(question, "work-item-investigation")),
+                                         include_detail=True)
+        assert state is not None
+        work = the_list.load(MORTY.id, question.id)
+        self.assertEqual((work.number, work.title, work.state, work.tags, work.question_kind, work.unread_since),
+                         (question.number, "why is the chart empty", the_list.ItemState.WORKING,
+                          (the_list.Tag("investigation"),), the_list.NoQuestionItem.ORDINARY, the_list.NoTimestamp.UNSET))
+        self.assertEqual(work.filed_exchanges, question.filed_exchanges)
+        self.assertEqual(state["item_state"], "Working")
+        self.assertNotIn('<div class="work-item-menu"', self.render_card_fixture(root, include_counts=False).decode())
+        with self.assertRaisesRegex(the_list.ListError, "Only a question item can become a work item."):
+            _ = list_page.save_action(root, urlencode(self.fields(work, "work-item-bug")))
+        self.assertEqual(the_list.work_item_title("Question: a slow page", the_list.WorkItemKind.BUG), "Bug: a slow page")
+        self.assertEqual(the_list.work_item_title("a slow page", the_list.WorkItemKind.ENHANCEMENT),
+                         "Enhancement: a slow page")
+
     def test_report_verdicts_use_a_signed_repair_and_send_to_both_recipients(self) -> None:
         root = self.root / "reviews"
         for kind in the_list.ReportKind:
@@ -10411,14 +10520,15 @@ window.fetch=(url,options)=>{
                 delivered = the_list.load(MORTY.id, item.id)
                 self.assertEqual((delivered.state, delivered.state_entered),
                                  (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
-                self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
+                self.assertEqual((delivered.next_step, delivered.eta),
+                                 (the_list.NOTHING_OPEN, the_list.EtaStatus.DELIVERED))
                 live = shown_time(NOW + timedelta(minutes=3), labeled=True)
                 pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
                 self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
                                  + f"Proof: nate pressed Works on {pressed}.")
                 self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
                     "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
-                    "next_step": the_list.NOTHING_OPEN}))
+                    "next_step": the_list.NOTHING_OPEN, "eta": the_list.EtaStatus.DELIVERED}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")
@@ -12341,14 +12451,14 @@ window.fetch=async(_path,options={})=>{
   check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
-  const padding=item===row ? '8px' : '12px';
+  const padding=item===row ? '6px' : '12px';
   check(['[value=remove]','[data-later-toggle]'].every(selector=>
    getComputedStyle(pick(selector)).paddingInlineStart===padding),'The row uses its expected control padding.');
   if(item===row){
    const top=pick('[value=top]');
    check(top?.textContent==='Make top priority' && near(rectangle(top).top,remove.top),
     'The parked row shows Make top priority on the control row.');
-   check(near(park.left-rectangle(pick('[value=unpark]')).right,8),'parking controls are adjacent');
+   check(near(park.left-rectangle(pick('[value=unpark]')).right,6),'parking controls are adjacent');
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();

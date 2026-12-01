@@ -63,6 +63,11 @@ from scripts.build_queue.placement_test_support import (
 )
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
+from scripts.message.session_send_test_support import forbid_real_sender
+
+
+def setUpModule() -> None:
+    forbid_real_sender()
 
 
 class CargoFolderTests(unittest.TestCase):
@@ -6957,6 +6962,23 @@ class MacOrderTests(unittest.TestCase):
             self.assertEqual(order.worker.probe_next(), order.older_key)
             _ = fixture.run_pass()
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [order.older.episode])
+
+    def test_each_mac_grant_saves_asked_at_given_at_destination_and_run(self) -> None:
+        with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
+            order = self.mac_order(fixture)
+            fixture.clock.advance(1)
+            _ = self.provide(fixture, order.older, ALLOWED_HOST)
+            _ = order.worker.probe_next()
+            _ = fixture.run_pass()
+            destination = order.older.constraints.candidates[0].destination
+            grants = (fixture.server.state_dir / service.MAC_GRANTS_FILE).read_text().splitlines()
+            self.assertEqual([json.loads(line) for line in grants], [{
+                "asked_at": store.utc_iso(order.older.since), "given_at": store.utc_iso(fixture.clock.now()),
+                "destination": {"target": destination.target, "host": destination.host,
+                                "scope": cast(claim_state.RepositoryScope, destination.scope).name},
+                "run": {"episode": order.older.episode, "attempt": assignment_for(fixture, order.older).attempt,
+                        "host": order.older.owner.host, "pid": order.older.owner.pid,
+                        "start_time": order.older.owner.start_time}}])
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_the_older_busy_reading_expires_with_its_own_probe_timeout(self) -> None:

@@ -124,6 +124,7 @@ class SpendingSettings:
     box_minimum_seconds: int
     instance_type: str
     spot_max_usd_per_hour: Decimal
+    cost_explorer_daily_limit: int
 
 
 def money(value: str) -> Decimal:
@@ -200,6 +201,7 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
         raise SpendingConfigurationUnavailable(f"accounting_zone: {error}", tuple(limits)) from error
     try:
         unchanged_reads = _live(settings, 'cost_explorer_unchanged_reads', conf.positive_whole)
+        daily_reads = _live(settings, 'paid_calls.cost_explorer.daily_limit', conf.positive_whole)
     except ValueError as error:
         raise SpendingConfigurationUnavailable(str(error), tuple(limits)) from error
     lookback_days = seconds('cost_explorer_lookback_days')
@@ -217,7 +219,7 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
                             live_text("notification_recipient"), seconds("notification_timeout_s"),
                             seconds("notification_retry_s"), live_text("cost_explorer_tag_key"),
                             live_text("cost_explorer_tag_value"), tuple(limits), seconds('box_minimum_seconds'),
-                            live_text('instance_type'), spot_bid)
+                            live_text('instance_type'), spot_bid, daily_reads)
 
 
 def deployment_record(directory: Path | None = None) -> dict[str, object]:
