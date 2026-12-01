@@ -30,8 +30,8 @@ Env knobs:
                              threshold is crossed.
   CLAUDE_CONTEXT_HOOK_DEBUG  1 to write the debug log (default off). The log is
                              context-hook-debug.jsonl in the session folder
-                             (scripts/lib/session_folder.py). It stops growing
-                             at DEBUG_LOG_LIMIT_BYTES.
+                             (scripts/lib/session_folder.py). A session with
+                             no session folder writes no log.
 """
 
 from __future__ import annotations
@@ -65,8 +65,6 @@ from scripts.hooks.context_usage import (
 )
 
 DEBUG_LOG_NAME = "context-hook-debug.jsonl"
-# The enabled debug log takes no new writes at this size.
-DEBUG_LOG_LIMIT_BYTES = 16 * 1024 * 1024
 
 
 def message_enabled(configuration: conf.ConfigRead) -> bool:
@@ -196,8 +194,6 @@ def log_debug(
         "response_bytes": response,
     }
     try:
-        if log.exists() and log.stat().st_size >= DEBUG_LOG_LIMIT_BYTES:
-            return
         with log.open("a", encoding="utf-8") as handle:
             _ = handle.write(json.dumps(record) + "\n")
     except OSError:

@@ -183,8 +183,6 @@ class ContextNoticeTests(unittest.TestCase):
 
 
 class ContextMessageHook(Protocol):
-    DEBUG_LOG_LIMIT_BYTES: int
-
     def main(self) -> None: ...
     def message_enabled(self, configuration: conf.ConfigRead) -> bool: ...
 
@@ -264,15 +262,6 @@ class ContextMessageSwitchTests(unittest.TestCase):
         with patch("sys.stdin", io.StringIO(json.dumps(payload))), patch("sys.stdout", io.StringIO()):
             self.hook.main()
         self.assertEqual(list(self.log.parent.parent.rglob("*.jsonl")), [])
-
-    def test_the_debug_log_takes_no_write_at_its_size_limit(self) -> None:
-        full = b"x" * self.hook.DEBUG_LOG_LIMIT_BYTES
-        _ = self.log.write_bytes(full)
-        _ = self.call()
-        self.assertEqual(self.log.stat().st_size, len(full))
-        self.log.unlink()
-        _ = self.call()
-        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 1)
 
     def test_on_retains_the_main_thread_and_subagent_messages(self) -> None:
         _ = write_config_fixture(self.root / "context_usage.conf", "message=on\n")

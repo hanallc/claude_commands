@@ -234,7 +234,7 @@ The hook uses `transcript.tail_bytes` for the first scan.
 If this value is unusable, the hook scans once with the 4 MiB retry limit.
 Tests select a temporary config folder with `CONF_DIR`.
 The hook still reads the transcript.
-It writes a debug log only when `CLAUDE_CONTEXT_HOOK_DEBUG=1`, in the session folder, up to 16 MiB.
+It writes a debug log only when `CLAUDE_CONTEXT_HOOK_DEBUG=1`, in the session folder.
 Compaction runs by itself during work.
 
 ## context_deferral.conf
