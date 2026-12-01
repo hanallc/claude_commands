@@ -7182,6 +7182,9 @@ class StopResumeTests(unittest.TestCase):
 REAL_PREPARE_MOVE = stop_resume._prepare_move  # pyright: ignore[reportPrivateUsage]
 REAL_MOVE_NOW = stop_resume._move_now  # pyright: ignore[reportPrivateUsage]
 REAL_HUNG_ROW_HOLDER = stop_resume._hung_row_holder  # pyright: ignore[reportPrivateUsage]
+# A slow step waits for the deadline to end the holders. Under a load of 60 that takes more than 5 s.
+# This bound only stops a test that hangs; the deadline under test stays 0.5 s.
+HOLDER_END_WAIT_SECONDS = 120
 
 
 @final
@@ -7743,13 +7746,13 @@ with operation as activity, ExitStack() as locks:
                     check_presence: bool) -> object:
             if row.session == "free" and slow_step == "prepare":
                 starting.set()
-                self.assertTrue(escalated.wait(5))
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
             return REAL_PREPARE_MOVE(row, target, record, check_presence=check_presence)
 
         def start(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
             if selected == ["free"] and slow_step == "start":
                 starting.set()
-                self.assertTrue(escalated.wait(5))
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
             self.moved.append(selected)
             return [self.up(name, target) for name in selected]
 
