@@ -4782,7 +4782,6 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
     """
     try:
         mac_settings = conf.read("mac_test")
-        deadline = time.monotonic() + mac_settings.number("floor_sweep_timeout_s")
         mirror = MacMirrorRoot.read(mac_settings).local_path()
         checkout = target.parent
         if target.name != "target" or checkout.parent != mirror:
@@ -4800,6 +4799,7 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
                 return 1
+            deadline = time.monotonic() + mac_settings.number("floor_sweep_timeout_s")
             output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
             outputs = {output: observe_mac_output(output)}
             with mac_output_locks(outputs) as locks:
