@@ -290,6 +290,10 @@ function remembered(key) {
   try { return localStorage.getItem(key); } catch (error) { return null; }
 }
 
+function remember(key, value) {
+  try { localStorage.setItem(key, value); } catch (error) { /* The choice is kept only for this view. */ }
+}
+
 // Select the columns and rows for the chosen regions.
 function visible(table) {
   const columns = table.headers.map((_header, index) => index)

@@ -21,7 +21,7 @@ from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledge
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom
 
 
@@ -1300,7 +1300,7 @@ function words(node) {
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
         node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
-        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + script + check
+        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + record_table.EMPTY_RESULT_SCRIPT + script + check
         result = subprocess.run([node, '-'], input=source, capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
