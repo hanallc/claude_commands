@@ -31,7 +31,7 @@ from enum import Enum
 from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Lock, local
+from threading import Barrier, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
@@ -7409,6 +7409,10 @@ class MoveNowTests(unittest.TestCase):
         _ = (process / "stat").write_text(f"{pid} (bash) S 1 " + "0 " * 17 + start + "\n")
         _ = (process / "environ").write_bytes(f"CLAUDE_CODE_SESSION_ID={session}\0".encode())
 
+    def join_before_cleanup(self, worker: Thread) -> None:
+        """The thread ends while HOME is the fixture; a late write never reaches the live move files."""
+        self.addCleanup(lambda: worker.join() if worker.ident is not None else None)
+
     def hold_row(self, session: str = "alpha") -> ExitStack:
         holder = ExitStack()
         self.addCleanup(holder.close)
@@ -8122,7 +8126,7 @@ finally:
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_move_by_hand_takes_the_row_of_an_automatic_move(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         for target in ("claude3", "claude4"):
             with self.subTest(target=target):
@@ -8139,6 +8143,7 @@ finally:
                         worker = Thread(target=lambda: hand.append(
                             stop_resume.move_sessions(["alpha"], target, why="by hand", user_command=True)))
                         workers.append(worker)
+                        self.join_before_cleanup(worker)
                         worker.start()
                         limit = time.monotonic() + 10
                         while moves.read_latest_request("alpha") == automatic and time.monotonic() < limit:
@@ -8386,7 +8391,7 @@ finally:
         return hooks
 
     def test_hand_moves_take_the_row_in_arrival_order(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         _ = self.moves_remove_their_requests()
         holder = self.hold_row()
@@ -8395,6 +8400,7 @@ finally:
         newer: list[list[stop_resume.MoveResult]] = []
         worker = Thread(target=lambda: newer.append(
             stop_resume.move_sessions(["alpha"], "claude4", why="second", user_command=True)), daemon=True)
+        self.join_before_cleanup(worker)
 
         def poll(_seconds: float) -> None:
             if current_thread() is main_thread():

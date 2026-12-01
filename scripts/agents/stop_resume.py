@@ -2966,7 +2966,8 @@ def _write_move_progress(batch: MoveBatch, session: str,
                 reason = "No saved session was found."
                 failure_kind = moves.MoveFailureKind.NO_SAVED_SESSION
             elif isinstance(result, moves.MoveWaitingForRow):
-                reason = "Another operation held this row."
+                reason = moves.ROW_HELD_REASON
+                failure_kind = moves.MoveFailureKind.ROW_HELD
             else:
                 reason = result.reason
                 failure_kind = moves.refusal_failure_kind(reason)

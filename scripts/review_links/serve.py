@@ -47,7 +47,7 @@ from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, staff_names, studio_cache, studio_page
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import version_notice
 from scripts.whoami import agent_accounts, usage_store
@@ -162,6 +162,7 @@ def capture_matches_page(root: Path, place: str, page: str) -> bool:
 
 def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> bytes:
     """Read the current owner when serving a console document."""
+    content = page_frame.with_zoom(pasted_image.with_assets(content))
     try:
         members = staff.local_snapshot()
         owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
@@ -1708,6 +1709,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == kill_action.PATH:
             self.build_kill_options(route.query)
             return None
+        if route.path == pasted_image.PATH:
+            self.pasted_image_read(route.query)
+            return None
         if route.path == go_ledger.GO_CHECK_PATH:
             self.go_check(route.query)
             return None
@@ -2066,6 +2070,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.html_response(403, change_page.document(f"<p>{html.escape(refusal)}</p>"))
             return
+        if route.path == pasted_image.PATH:
+            self.pasted_image_save(route.query)
+            return
         if route.path.startswith(send_hold.HOLD_PATH + "/"):
             self.undo_post(route)
             return
@@ -2420,6 +2427,57 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return False
         server = cast(ReviewLinksServer, self.server)
         return server.mode is ServerMode.LIVE and builds_operator(self.client_address)
+
+    def pasted_image_save(self, query: str) -> None:
+        """Save one image pasted into a words box and return its path."""
+        if not self.same_origin(required=True):
+            self.json_response(403, {"error": "Paste the image on a console page."})
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if (query or self.headers.get_content_type() != "application/json"
+                    or self.headers.get_all("Transfer-Encoding") or len(lengths) != 1):
+                raise ValueError
+            limit = new_item_dialog.read_new_item_limits().base64_image_chars + 1024
+            length = int(lengths[0])
+            if not 0 < length <= limit:
+                raise ValueError
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError
+            fields = cast(object, json.loads(body))
+            if not isinstance(fields, dict) or set(cast(dict[str, object], fields)) != {"media_type", "base64_data"}:
+                raise ValueError
+            media_type, data = cast(dict[str, object], fields)["media_type"], cast(dict[str, object], fields)["base64_data"]
+            if not isinstance(media_type, str) or not isinstance(data, str):
+                raise ValueError
+        except (OSError, ValueError, UnicodeDecodeError):
+            self.json_response(400, {"error": "The pasted image is invalid or too large."})
+            return
+        try:
+            saved = review_submissions.save_pasted_image(media_type, data)
+        except review_submissions.SubmissionError as error:
+            self.json_response(400, {"error": str(error)})
+            return
+        except OSError as error:
+            print(f"review-links pasted image: {error}", file=sys.stderr)
+            self.json_response(503, {"error": "The image was not saved. Try again."})
+            return
+        self.json_response(200, {"path": str(saved)})
+
+    def pasted_image_read(self, query: str) -> None:
+        """Serve one saved pasted image for its preview."""
+        refusal = self.tailscale_refusal()
+        if refusal:
+            self.send_error(403)
+            return
+        names = parse_qs(query, keep_blank_values=True).get("name", [])
+        path = review_submissions.pasted_image_file(names[0]) if len(names) == 1 else None
+        if self.command not in ("GET", "HEAD") or path is None:
+            self.send_error(404)
+            return
+        media = {extension: media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
+        self.encoded_response(200, path.read_bytes(), media[path.suffix.removeprefix(".")], {})
 
     def build_kill_hold(self, route: SplitResult) -> None:
         """Hold a confirmed Kill for Undo. With undo_seconds 0 the Kill goes at once."""
@@ -3754,7 +3812,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(200, {"amounts": saved})
 
     def settings_post(self, query: str) -> None:
-        """Save the selected Undo time or theme from the console form."""
+        """Save the selected Undo time, theme or Studio closed-items switch from the console form."""
         started = time.monotonic()
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Settings on this console."})
@@ -3778,6 +3836,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.browser_failure(503, "The theme could not be saved.", error)
                 else:
                     self.json_response(200, {"theme": chosen.value})
+                return
+            if set(fields) == {"studio-closed"} and len(fields["studio-closed"]) == 1:
+                try:
+                    shown = settings_page.save_studio_closed(server.store_folder, fields["studio-closed"][0])
+                except OSError as error:
+                    self.browser_failure(503, "The switch could not be saved.", error)
+                else:
+                    self.json_response(200, {"show_closed": shown})
                 return
             if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
                 raise ValueError("Choose one Undo time.")

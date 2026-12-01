@@ -3844,6 +3844,42 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         for query in self.fake.commands:
             self.assertEqual(query[query.index('--filters') + 1], 'Name=tag:GateAttempt,Values=orphan')
 
+    def service_cleanup_worker(self) -> cloud_gate.GateWorker:
+        worker = self.worker_with_pending_gate()
+        worker.launch_cleanup = cloud_gate.SERVICE_CLEANUP
+        self.fake.has_instance = False
+        return worker
+
+    def test_service_cleanup_starts_the_reconcile_service_and_does_not_wait(self) -> None:
+        worker = self.service_cleanup_worker()
+        self.advance(8 * 3600)
+        with (mock.patch.object(cloud_gate, 'process_start', return_value=Gone()),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as start):
+            worker.start_reconcile()
+        command = cast(list[str], start.call_args.args[0])
+        self.assertIn('--no-block', command)
+        self.assertEqual(command[command.index('--reconcile'):command.index('--reconcile') + 5],
+                         ['--reconcile', '--directory', str(self.book.directory), '--settings', str(self.settings)])
+        self.assertEqual(start.call_args.kwargs, {'existing_unit': 'cloud-gate-reconcile'})
+        self.assertEqual(self.fake.commands, [])
+        self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+
+    def test_service_cleanup_cleans_in_process_when_the_service_does_not_start(self) -> None:
+        worker = self.service_cleanup_worker()
+        self.advance(8 * 3600)
+        with (mock.patch.object(cloud_gate, 'process_start', return_value=Gone()),
+              mock.patch.object(cloud_gate, 'start_reconcile_service', side_effect=OSError('No user session')),
+              redirect_stderr(StringIO()) as stderr):
+            worker.start_reconcile()
+        self.assertEqual(stderr.getvalue(), 'The cloud gate reconcile did not start: No user session\n')
+        self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(int(self.now)))
+
+    def test_service_cleanup_starts_nothing_without_a_due_cleanup(self) -> None:
+        worker = self.service_cleanup_worker()
+        with mock.patch.object(cloud_gate, 'start_reconcile_service', side_effect=AssertionError('started')):
+            worker.start_reconcile()
+        self.assertEqual(self.fake.commands, [])
+
     def test_expired_pending_gate_with_terminated_instance_stops_charging(self) -> None:
         worker = self.worker_with_pending_gate()
         self.fake.state = 'terminated'

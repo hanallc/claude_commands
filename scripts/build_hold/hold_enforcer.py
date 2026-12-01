@@ -753,45 +753,43 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def overdue_notice_path(directory: Path, key: str, since: datetime, release: datetime) -> Path:
-    """Identify one notice by its holder, hold start, and release instant."""
-    hold_id = hashlib.sha256(json.dumps([key, since.isoformat(), release.isoformat()]).encode()).hexdigest()
-    return directory / "overdue-notices" / f"{hold_id}.json"
+def end_release(holder_directory: Path, key: str, now: datetime) -> str:
+    """Release one hold only when its end time is at or before `now`."""
+    return build_hold.release_cycle(holder_directory, key, ended_by=now)
 
 
-def send_overdue_notices(
-    holders: Sequence[build_hold.Holder], directory: Path, retry_after: dict[Path, datetime], *,
-    sent: set[Path],
+def end_holds_at_end_time(
+    holders: Sequence[build_hold.Holder], holder_directory: Path, retry_after: dict[str, datetime], *,
+    release: Callable[[Path, str, datetime], str],
     send: Callable[[str, str], build_hold.HolderMessageSent | build_hold.HolderMessageFailed],
     clock: Callable[[], datetime],
 ) -> None:
-    """Attempt at most one overdue notice per pass and retry failures after 60 seconds."""
+    """End each hold at its stated end time and tell its holder. Retry a failed release after 60 seconds."""
     now = clock()
     for holder in holders:
-        release = holder.release
-        if not build_hold.release_overdue(release, now) or not isinstance(release, build_hold.KnownReleaseEta):
-            continue
-        path = overdue_notice_path(directory, holder.key, holder.since, release.at)
-        if path in sent or path.exists() or (path in retry_after and now < retry_after[path]):
+        end = holder.release
+        if (not isinstance(end, build_hold.KnownReleaseEta) or not build_hold.release_overdue(end, now)
+                or (holder.key in retry_after and now < retry_after[holder.key])):
             continue
         try:
-            text = (f"Your natedev hold for {holder.purpose} is overdue. "
-                    f"Its release time is {build_hold.release_eta_text(release)}. The hold stays in force. "
-                    "Use /build:hold release, or a new clear or drain with a later --release-eta.")
-            result = send(holder.key, text)
-        except Exception as error:
-            result = build_hold.HolderMessageFailed(str(error))
-        if isinstance(result, build_hold.HolderMessageFailed):
-            retry_after[path] = clock() + timedelta(seconds=60)
-            line = " ".join(f"build_hold: could not tell {holder.name}: {result.reason}".splitlines())
+            result = release(holder_directory, holder.key, now)
+        except (OSError, ValueError) as error:
+            retry_after[holder.key] = now + timedelta(seconds=60)
+            line = " ".join(f"build_hold: could not end the hold of {holder.name}: {error}".splitlines())
             print(line, file=sys.stderr, flush=True)
-            return
-        sent.add(path)
+            continue
+        _ = retry_after.pop(holder.key, None)
+        if not result.startswith("released"):
+            continue
         try:
-            write_text_atomic(path, json.dumps({"sent_at": now.isoformat()}) + "\n")
-        except OSError as error:
-            print(f"build_hold: could not save overdue notice: {error}", file=sys.stderr, flush=True)
-        return
+            text = (f"Your natedev hold for {holder.purpose} ended at its end time "
+                    + f"{build_hold.release_eta_text(end)}. New natedev work may start.")
+            sent = send(holder.key, text)
+        except Exception as error:
+            sent = build_hold.HolderMessageFailed(str(error))
+        if isinstance(sent, build_hold.HolderMessageFailed):
+            line = " ".join(f"build_hold: could not tell {holder.name}: {sent.reason}".splitlines())
+            print(line, file=sys.stderr, flush=True)
 
 
 def record_clear_cutoff(identity: build_hold.HolderIdentity, since: datetime) -> None:
@@ -1292,6 +1290,7 @@ def run(
     stopper: StopBuildsAndTests, sleep: Callable[[float], None] = time.sleep,
     cgroup_root: Path = build_hold.SYSTEM_CGROUP_ROOT,
     send: Callable[[str, str], build_hold.HolderMessageSent | build_hold.HolderMessageFailed] = build_hold.send_holder_message,
+    release: Callable[[Path, str, datetime], str] = end_release,
     clock: Callable[[], datetime] = utc_now,
 ) -> int:
     override_guard.require_shared_state_write(
@@ -1305,14 +1304,17 @@ def run(
             return 0
         claims_unreadable = False
         cleared: set[build_hold.ProcessIdentity] = set()
-        retry_after: dict[Path, datetime] = {}
-        sent: set[Path] = set()
+        # The former overdue notice kept its records here.
+        shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
+        retry_after: dict[str, datetime] = {}
         while True:
             holders = build_hold.home_holds(holder_directory).in_force
             if not holders:
-                shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
                 return 0
-            send_overdue_notices(holders, directory, retry_after, sent=sent, send=send, clock=clock)
+            end_holds_at_end_time(holders, holder_directory, retry_after, release=release, send=send, clock=clock)
+            holders = build_hold.home_holds(holder_directory).in_force
+            if not holders:
+                return 0
             processes = read_processes(proc_root, uid, cgroup_root)
             claims = claimed_processes(proc_root)
             if isinstance(claims, build_hold.ClaimsUnreadable):
@@ -1334,7 +1336,6 @@ def run(
                     # Recheck the holder set in case a release or another hold followed the table read.
                     current_holders = build_hold.home_holds(holder_directory).in_force
                     if not current_holders:
-                        shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
                         return 0
                     current = decision if current_holders == holders else next(
                         item for item in decide_builds(processes, current_holders, uid, enforcer_pid, claimed)
