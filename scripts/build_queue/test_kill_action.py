@@ -1141,6 +1141,107 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         with patch.object(kill_action, "live", return_value=False):
             self.assertIsInstance(kill_action.copies_verify_target(run, members, table), kill_action.NoStopRoute)
 
+    def test_a_session_cargo_step_stops_by_its_queue_place_tree_and_nothing_else(self) -> None:
+        run = kill_action.KillCandidate(43, "103", 43, "103", "session", "build", "1")
+        table = {40: memory_admit.ProcessIdentity(1, "100"), 41: memory_admit.ProcessIdentity(40, "101"),
+                 43: memory_admit.ProcessIdentity(41, "103"), 44: memory_admit.ProcessIdentity(43, "104")}
+        programs = {40: "claude", 41: "zsh", 43: "queue_place.py", 44: "cargo"}
+        scope = {"detached": False}
+        record: list[kill_action.DetachedRecordPath | kill_action.NoDetachedRecord] = [kill_action.NoDetachedRecord()]
+
+        def program(pid: int, _table: object) -> str:
+            return programs.get(pid, "")
+
+        def detached(_pid: int) -> bool:
+            return scope["detached"]
+
+        def recorded(_pid: int) -> kill_action.DetachedRecordPath | kill_action.NoDetachedRecord:
+            return record[0]
+
+        def route() -> kill_action.OutsideCommandTree | kill_action.NoStopRoute:
+            return kill_action.session_cargo_route(run, table)
+
+        with (patch.object(kill_action, "live", return_value=True),
+              patch.object(kill_action, "program", side_effect=program),
+              patch.object(kill_action, "process_allows_kill", return_value=True),
+              patch.object(kill_action, "gate_ancestor", return_value=False),
+              patch.object(kill_action, "in_detached_scope", side_effect=detached),
+              patch.object(kill_action, "detached_record", side_effect=recorded)):
+            self.assertEqual(route(), kill_action.OutsideCommandTree())
+            # Each of these owns the stop of the commands below it.
+            for owner in ("verify.sh", "copies.py", "gate.py", "validate_ci.sh", "ci_cargo_front.py"):
+                programs[41] = owner
+                self.assertIsInstance(route(), kill_action.NoStopRoute, owner)
+            programs[41] = "zsh"
+            # Only the queue place process roots the tree; a bare Cargo process is not a queue place.
+            programs[43] = "cargo"
+            self.assertIsInstance(route(), kill_action.NoStopRoute)
+            programs[43] = "queue_place.py"
+            scope["detached"] = True
+            self.assertIsInstance(route(), kill_action.NoStopRoute)
+            scope["detached"] = False
+            record[0] = kill_action.DetachedRecordPath(self.root / "run.json")
+            self.assertIsInstance(route(), kill_action.NoStopRoute)
+            record[0] = kill_action.NoDetachedRecord()
+            with patch.object(kill_action, "process_allows_kill", return_value=False):
+                self.assertIsInstance(route(), kill_action.NoStopRoute)
+        with patch.object(kill_action, "live", return_value=False):
+            self.assertIsInstance(route(), kill_action.NoStopRoute)
+
+    def test_a_session_cargo_step_kill_stops_its_queue_place_tree(self) -> None:
+        folder = self.root / "session-cargo"
+        folder.mkdir()
+        holder_script = folder / "queue_place.py"
+        _ = holder_script.write_text("import subprocess, sys\nsys.exit(subprocess.Popen(['sleep', '300']).wait())\n")
+        holder = self.enterContext(launch([sys.executable, str(holder_script)]))
+
+        def end_fixture() -> None:
+            holder.send_group_signal(signal.SIGKILL)
+            _ = holder.wait(TEST_HANG_GUARD_SECS)
+
+        self.addCleanup(end_fixture)
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while not any(process.parent == holder.pid
+                      for process in memory_admit.process_table(kill_action.PROC).values()):
+            if time.monotonic() > deadline:
+                raise AssertionError("the queue place fixture did not start")
+            time.sleep(0.01)
+        processes = memory_admit.process_table(kill_action.PROC)
+        # Only the fixture tree: the test's own ancestors can be a gate run.
+        table = {pid: processes[pid] for pid in memory_admit.process_tree({holder.pid: processes[holder.pid].start},
+                                                                            processes)}
+        start = processes[holder.pid].start
+        run = kill_action.KillCandidate(holder.pid, start, holder.pid, start, "session", "build", "1")
+        members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("unit"), "unit", "report", staff.StaffRoot(),
+                                                      current_session=staff.StaffId("session")),))
+        with (patch.object(kill_action, "in_detached_scope", return_value=False),
+              patch.object(kill_action, "detached_record", return_value=kill_action.NoDetachedRecord())):
+            target = kill_action.session_cargo_target(run, members, table)
+            # No staff row for the session means no recipient and no Kill.
+            self.assertIsInstance(kill_action.session_cargo_target(run, staff.StaffSnapshot(()), table),
+                                  kill_action.NoStopRoute)
+        assert isinstance(target, kill_action.TreeKillTarget)
+        self.assertEqual((target.candidate, target.route), (run, kill_action.OutsideCommandTree()))
+        reference = run.reference
+        actions = kill_action.KillActions(self.root)
+        with (patch.object(kill_action, "live_targets", return_value={reference: target}) as queued,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+            offers, _ = actions.options(15)
+            self.assertEqual((offers[reference]["step"], offers[reference]["pid"]), ("build", holder.pid))
+            result = actions.stop(reference, offers[reference]["handle"], "")
+            assert not isinstance(result, kill_action.NoStopRoute)
+            # stop() checks the tree route again from the queued rows.
+            self.assertEqual(queued.call_count, 2)
+            self.assertNotEqual(holder.wait(TEST_HANG_GUARD_SECS), 0)
+        saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((saved.result["stop"], saved.result["delivery"]),
+                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+        self.assertIsInstance(saved.route, kill_action.OutsideCommandTree)
+        self.assertIn('"build"', saved.message)
+        deliver.assert_called_once()
+        self.assertFalse(any(process.parent == holder.pid
+                             for process in memory_admit.process_table(kill_action.PROC).values()))
+
     def test_gate_run_kill_waits_while_the_copies_run_lives_and_resends_no_term(self) -> None:
         copies = self.gate_run()
         target = self.gate_target(copies)
