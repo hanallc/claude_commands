@@ -348,6 +348,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
+| `scripts/production/new_item_answer.py` | read | StaffId type for the List keeper that the new item check passes on |
 | `scripts/production/next_item.py` | read | snapshot |
 | `scripts/production/production_admission.py` | write | record_path, snapshot, authority_snapshot, set_doc; checks and records a change to the document binding |
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
