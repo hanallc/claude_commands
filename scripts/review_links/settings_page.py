@@ -5,12 +5,16 @@ import html
 import json
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
+from math import ceil
 from typing import TypedDict, cast
 
-from scripts.lib import atomic_file, conf, file_lock
-from scripts.review_links import console_theme, page_frame, record_table, send_hold
+from scripts.lib import atomic_file, conf, file_lock, user_zone
+from scripts.review_links import console_theme, console_tune, page_frame, record_table, send_hold, setting_controls
+from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/settings.html"
 SETTINGS_FILE = ".review-link-settings.json"
@@ -284,6 +288,45 @@ def _theme_form(choice: ThemeChoice, token: str) -> str:
             + control + page_frame.action_failure("theme-error") + '</form>')
 
 
+def _unlock_state(state: github_unlock.Warm | github_unlock.Locked | github_unlock.Unknown, machine: str,
+                  now: datetime) -> str:
+    if isinstance(state, github_unlock.Warm):
+        at = state.ends_at.astimezone(user_zone.user_zone())
+        days = ceil((state.ends_at - now) / timedelta(days=1))
+        return (f'unlocked until <time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time> '
+                + f'({days} {"day" if days == 1 else "days"} left)')
+    if isinstance(state, github_unlock.Locked):
+        return f'locked: run <code>github-warmup</code> in a terminal on {html.escape(machine)}'
+    return "unknown"
+
+
+def unlock_card() -> str:
+    """Render the GitHub unlock time with the shared Slider and Go button."""
+    setting = console_tune.SETTINGS[(console_tune.SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY)]
+    try:
+        live = Decimal(conf.read(setting.document).whole(github_unlock.UNLOCK_DAYS_KEY))
+    except (OSError, ValueError) as error:
+        return ('<section class="card" id="github-unlock"><strong class="card-title">GitHub unlock</strong>'
+                + f'<p class="action-failure" role="alert">{html.escape(str(error))}</p></section>')
+    now = datetime.now(timezone.utc)
+    machines = "".join(f'<li><b>{html.escape(reading.machine)}</b>'
+                       + f'<span>{_unlock_state(reading.state, reading.machine, now)}</span></li>'
+                       for reading in github_unlock.read_all(now))
+    return ('<section class="card" id="github-unlock"><strong class="card-title">GitHub unlock</strong>'
+            + '<span class="card-help">How long one github-warmup keeps GitHub unlocked on each machine.</span>'
+            + '<div class="unlock-control">'
+            + setting_controls.slider("github-unlock-days", "Days", minimum=setting.minimum, maximum=setting.maximum,
+                                      step=setting.step, value=live, live=live, decimals=0)
+            + setting_controls.go_button("github-unlock-go", "Go", page=console_tune.SETTINGS_PAGE,
+                                         key=github_unlock.UNLOCK_DAYS_KEY)
+            + '</div>' + (f'<ul class="unlock-machines">{machines}</ul>' if machines else '')
+            + '<p class="unlock-note">The new time applies now on both machines. '
+            + 'You do not need to run github-warmup now.</p>'
+            + '<p class="unlock-note">One day before a machine locks, the Accounts page shows a warning on its '
+            + 'GitHub unlock row. When a machine locks, your phone gets “GitHub keys locked on natedev: '
+            + 'Run github-warmup in a terminal on natedev”.</p></section>')
+
+
 def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     """Render the Settings page in the shared frame."""
     try:
@@ -302,15 +345,16 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     form = (f'<form method="post" action="{PAGE_PATH}" class="card" id="undo-time">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("settings-error") + '</form>')
-    return _document(_theme_form(theme(root), token) + form,
-                     page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT + SCRIPT)
+    return _document(_theme_form(theme(root), token) + form + unlock_card(),
+                     page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT + SCRIPT
+                     + UNLOCK_SCRIPT)
 
 
 def _document(content: str, script: str = "") -> bytes:
     return ('''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Settings</title><style>'''
             + console_theme.CSS + page_frame.STYLE + '</style>' + record_table.STYLE + '<style>' + STYLE
-            + '</style></head><body><main><h1 class="page-title">Settings</h1>'
+            + '</style>' + setting_controls.ASSETS + '</head><body><main><h1 class="page-title">Settings</h1>'
             + content + '</main><script>' + script
             + page_frame.CONSOLE_READY_SCRIPT + '</script></body></html>').encode("utf-8")
 
@@ -330,6 +374,16 @@ background:none}
 :is([data-filter-row=undo-time],[data-filter-row=theme]) button[aria-pressed=true]{background:var(--filter-selected-bg)}
 @media(max-width:650px){.card .record-filter-row{grid-template-columns:minmax(0,1fr)}
 .card .record-filter-row>div{width:fit-content}}
+#github-unlock{display:flex;flex-direction:column;gap:4px}
+#github-unlock .card-title{color:var(--ink);font-size:16px}
+#github-unlock .card-help{color:var(--ink-2);font-size:15px}
+.unlock-control{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:16px;margin-top:14px}
+.unlock-machines{list-style:none;margin:14px 0 0;padding:0;border-top:1px solid var(--line)}
+.unlock-machines li{display:grid;grid-template-columns:96px minmax(0,1fr);gap:12px;padding:8px 0;
+border-bottom:1px solid var(--line);font-size:15px}
+.unlock-machines span{color:var(--ink-2)}
+.unlock-note{margin:10px 0 0;color:var(--ink-2);font-size:15px}
+@media(max-width:650px){.unlock-control{grid-template-columns:minmax(0,1fr)}}
 '''
 
 THEME_SCRIPT = r'''
@@ -409,5 +463,16 @@ SCRIPT = r'''
    showActionFailure(error,'The Undo time could not be saved. '+(failure.message || ''));
   }finally{delete form.dataset.saving;}
  });
+})();
+'''
+
+UNLOCK_SCRIPT = r'''
+(() => {
+ const root=document.getElementById('github-unlock-days'), go=document.getElementById('github-unlock-go');
+ if(!root || !go) return;
+ const slider=pageSettingControls.connectSlider(root);
+ pageSettingControls.connectGo(go,slider,null,()=>({
+  summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
+ }));
 })();
 '''

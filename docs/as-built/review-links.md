@@ -115,6 +115,9 @@ Settings uses the shared owner corner and New item dialog.
 `page.settings.owner` names morty in the shipped config.
 The New item dialog captures Settings as `/console/settings.html`.
 Settings shows **Theme** above **Undo time**, with the chips **Dark**, **Light** and **High contrast**.
+The **GitHub unlock** card follows **Undo time**. Its Days slider and Go button set `github_unlock_days`.
+The card lists each machine as unlocked until a time with the days left, locked, or unknown.
+A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
 The server saves the choice in `.review-link-theme.json` in the store folder. A choice has no Undo; select another chip to change it.
 The server adds `data-theme` to the `<html>` tag of each HTML page that it serves, so every console page uses the saved theme.
 Without a saved theme, each page follows the light or dark mode of the system, and Settings selects the matching chip.
@@ -596,6 +599,7 @@ The page renders these controls with the following functions.
 3. `go_button` takes the button label and the page and key for the setting.
    Call `pageSettingControls.connectGo(root, slider, amount, describe)` with the slider and the amount input.
    Return `newValue`, `monthlyChange` in USD, and an optional `liveNote` from `describe`.
+   A control without an amount input passes `null` for `amount` and returns `summary`, the confirmation sentence.
    Go uses the slider live value as the old value in each confirmation.
    The Go button shows the confirmation line before Confirm can send the choice.
    Cancel closes the confirmation. Confirm disables the controls while the server saves.
@@ -611,7 +615,7 @@ The POST requires a same-origin Origin header and the current request token.
 The server validates exact decimal steps from the minimum.
 It refuses pairs absent from the table.
 The AWS Machines page uses `aws_machines` in this table and in the POST.
-The frame leaves the table empty for a page to register its settings.
+The table holds `settings` with `github_unlock_days` in `config/accounts.conf`, whole days from 1 to 90.
 The route calls `tune.py` with the page and Go button in the reason and user words.
 It returns Saved with HTTP 200, Refused with HTTP 400, or SaveFailed with HTTP 503.
 Each result includes `live_value` from a fresh configuration read.

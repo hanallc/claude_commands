@@ -1187,7 +1187,15 @@ The page reads the local workstation first and the peer second.
 The page ignores files for other names.
 The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
-It adds the cache lifetime to the unlock time to calculate the end.
+It adds the shorter of the cache lifetime and `github_unlock_days` to the unlock time to calculate the end.
+
+The `github_unlock_days` key in `config/accounts.conf` sets how many days one `github-warmup` unlock lasts, from 1 to 90.
+The default is 30 days. The Settings page changes it with a slider and Go.
+`python3 -m scripts.whoami.github_unlock relock` clears the gpg-agent cache with `RELOADAGENT` once the unlock is older than that.
+It runs no command before then, leaves a cold cache alone, and prints one line: `not due`, `already locked`, or `relocked`.
+It exits 1 when the key is unusable or the reload fails.
+The nixos repo must run the command every five minutes and set the gpg-agent cache ceiling to 90 days.
+Until it does, the shorter gpg-agent cache lifetime ends the unlock, and the page shows that end.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.
