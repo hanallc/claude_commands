@@ -3443,6 +3443,33 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(first - started_at, 2)
         self.assertTrue(all(ledger.GATE_ATTEMPT_STARTED_FIELD not in row for row in self.book.launches()))
 
+    def test_launch_rows_name_each_local_step_before_the_box_starts(self) -> None:
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.advance(.5)
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        reconcile = worker.reconcile
+
+        def local_work() -> None:
+            # The cleanup scan takes 3 s.
+            self.advance(3)
+            reconcile()
+
+        with (mock.patch.object(cloud_gate, 'time', SimpleNamespace(monotonic=lambda: self.now)),
+              mock.patch.object(worker, 'reconcile', side_effect=local_work)):
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        steps = [step for batch in reversed(tuple(ledger.offline_gate_aws_cli_calls(self.state))) for step in batch.local_steps]
+        names = [step.name for step in steps]
+        self.assertEqual(names[:2], ['reconcile', 'read_snapshot'])
+        self.assertIn('reserve_gate', names)
+        self.assertIn('launch_access', names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(steps[0].ended_at - steps[0].started_at, 3)
+        self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for row in self.book.launches()))
+        self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for _, row in ledger.gate_launches_newest_first(self.state)))
+
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now
         monotonic = 10.0

@@ -947,6 +947,10 @@ The `ended_at` field adds the monotonic duration to that start time.
 Each existing launch reply or `finished` row can save those times in `aws_cli_calls`.
 Each of those rows also saves `attempt_started_at`, the wall-clock time at which the worker started the attempt (List 781).
 The time from `attempt_started_at` to the first call is the local work before the first AWS call.
+Those rows also save `local_steps`: the name, start and end of each local step before the box starts (List 781).
+The steps are `launch_switch`, `reconcile`, `read_snapshot`, `charges`, `reserve_gate`, `gate_owner`, `check_launch_booking`, `launch_access` and `module_seconds`.
+A step that makes AWS calls includes their time; `aws_cli_calls` names those calls.
+Only the offline reader returns `local_steps`.
 The worker discards times with no later row to save them.
 Examples include an upload failure before launch and a price read that ends after the final row.
 Only the offline reader returns those times.

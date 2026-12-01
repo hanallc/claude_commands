@@ -579,12 +579,21 @@ def write_spot_prices(directory: Path, prices: Sequence[RegionalSpotPrice]) -> N
 GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
 # The wall time at which the worker started the attempt (List 781).
 GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
+# The named local steps of the attempt before its box starts (List 781).
+GATE_LOCAL_STEPS_FIELD = 'local_steps'
 
 
 @dataclass(frozen=True)
 class GateAwsCliCall:
     service: str
     operation: str
+    started_at: float
+    ended_at: float
+
+
+@dataclass(frozen=True)
+class GateLocalStep:
+    name: str
     started_at: float
     ended_at: float
 
@@ -599,6 +608,7 @@ class GateAwsCliCallBatch:
     attempt: str
     calls: tuple[GateAwsCliCall, ...]
     attempt_started_at: float | AttemptStartNotRecorded = AttemptStartNotRecorded()
+    local_steps: tuple[GateLocalStep, ...] = ()
 
 
 def _gate_launch_journal_newest_first(directory: Path) -> Iterator[tuple[float, dict[str, object]]]:
@@ -629,6 +639,7 @@ def _gate_launch_journal_newest_first(directory: Path) -> Iterator[tuple[float, 
 def _strip_gate_timings(row: dict[str, object]) -> dict[str, object]:
     _ = row.pop(GATE_CLI_CALLS_FIELD, None)
     _ = row.pop(GATE_ATTEMPT_STARTED_FIELD, None)
+    _ = row.pop(GATE_LOCAL_STEPS_FIELD, None)
     return row
 
 
@@ -653,8 +664,10 @@ def offline_gate_aws_cli_calls(directory: Path) -> Iterator[GateAwsCliCallBatch]
                           for call in rows(row, GATE_CLI_CALLS_FIELD))
             started = (float(str(row[GATE_ATTEMPT_STARTED_FIELD])) if GATE_ATTEMPT_STARTED_FIELD in row
                        else AttemptStartNotRecorded())
+            steps = tuple(GateLocalStep(text(step, 'name'), float(str(step['started_at'])), float(str(step['ended_at'])))
+                          for step in rows(row, GATE_LOCAL_STEPS_FIELD)) if GATE_LOCAL_STEPS_FIELD in row else ()
             if calls and all(isfinite(call.started_at) and isfinite(call.ended_at) for call in calls):
-                yield GateAwsCliCallBatch(text(row, 'attempt'), calls, started)
+                yield GateAwsCliCallBatch(text(row, 'attempt'), calls, started, steps)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             continue
 
