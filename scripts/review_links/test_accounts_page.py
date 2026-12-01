@@ -351,6 +351,10 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(states[1:], [held, held])
         board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
         self.assertIn("1 of 3 moved", board)
+        # While another member still waits, the card names the past start; the label is not a forecast.
+        waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
+        self.assertIn('<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>',
+                      accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75))
 
     def test_an_ended_move_shows_each_unfinished_row_by_where_it_started_after(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))

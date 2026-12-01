@@ -1550,7 +1550,7 @@ The failure line and retry response use the same rule for these messages.
 - `The retry did not start. Try again.`
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
-A held or move-ended staff member shows `moved` with `at its next start` when its row later starts on the target.
+A held or move-ended staff member shows `moved` with `at a later start` when its row later starts on the target.
 
 The progress record keeps the diagnostic for the move.
 The server logs one diagnostic line to stderr when it refuses a retry or fails to start it.
