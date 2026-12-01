@@ -1654,8 +1654,8 @@ try {
               toolsRow:!!document.querySelector('#walk [data-tip="tools"]'),
               title:document.querySelector('#walk-title').textContent,
               rows:[...document.querySelectorAll('#walk .wrow[data-run]')].map(row => row.dataset.run),
-              taken:document.querySelector('#walk-sum').textContent,
-              totals:Object.fromEntries(tooltipRows('walksum', latest).map(({label,value}) => [label,value])),
+              taken:document.querySelector('#tv-taken').textContent,
+              totals:Object.fromEntries(tooltipRows('taken', latest).map(({label,value}) => [label,value])),
               serviceRow:!!document.querySelector('#walk td.pid') && Array.from(
                 document.querySelectorAll('#walk td.pid')).some(cell => cell.textContent === ${JSON.stringify(String(service?.pid))}),
               cargo:document.querySelector('tr[data-tip="row:ci-cargo-proof"] td.pid')?.textContent,
@@ -1670,7 +1670,8 @@ try {
           const taken = memoryTenths(proof.totals.Builds)
             + memoryTenths(proof.totals['+ Build reserved'] ?? proof.totals['+ Full reserve']);
           assert.equal(memoryTenths(proof.totals.Taken), taken);
-          assert.ok(proof.taken.startsWith(`${(taken/10).toFixed(1)} of `));
+          // The user, 11-30 (List 891): the taken amount shows on the taken bar under the Memory bar.
+          assert.equal(proof.taken, (taken/10).toFixed(1));
           assert.equal(proof.cargo, '701002');
           assert.equal(proof.serviceRow, false);
           assert.equal(proof.legend, false);
@@ -3283,7 +3284,7 @@ try {
                   return room.getClientRects().length?room.textContent:null;
                 })(),
                 machine:table.querySelector('td.machine')?.textContent,
-                capText:text('#cap-value'), legendCap:text('#v-cap'), room:text('#v-room'),
+                capValue:!!document.querySelector('#cap-value'), capBrace:text('#bv-cap'), legendCap:text('#v-cap'), room:text('#v-room'),
                 roomBar:rect(document.querySelector('#s-room')), roomColor:color('--room'),
                 rowLeft:rect(row.querySelector('.row-label')).left,
                 headingLeft:rect(card.querySelector('.section-head')).left,
@@ -3348,7 +3349,9 @@ try {
             assert.match(proof.swapText.at(-1), /All swap used7\.8 GiB/);
             assert.equal(proof.swapBytes.slice(0,-1).reduce((sum,bytes)=>sum+bytes,0),proof.swapBytes.at(-1));
             assert.equal(proof.swapBytes.at(-1),base.swap.used_bytes);
-            assert.equal(proof.capText,'Queue cap '+proof.legendCap);
+            // The user, 11-30 (List 891): the Memory table shows the cap once, on the cap brace under the bar.
+            assert.equal(proof.capValue,false,'The Memory head still shows the cap.');
+            assert.equal(proof.capBrace+' GiB',proof.legendCap);
             assert.ok(!proof.legacySwapBar, 'The page repeats the swap bar.');
             assert.equal(proof.swapBars, 3);
             for (const ratio of proof.reservedRatios) assert.ok(ratio >= 3, 'The reservation contrast is below 3:1.');
@@ -3884,27 +3887,41 @@ try {
             assert.equal(overBar.tip['Not covered'],'4.0 GiB');
             assert.equal(await evaluate(`document.getElementById('s-ci') === null`),true);
             proof.overBar=overBar;
-            const overHeader=await evaluate(`(() => ({sum:document.querySelector('#walk-sum').textContent,
-              sumColor:getComputedStyle(document.querySelector('#walk-sum')).color,hover:tipText('walksum',latest)[1],rows:tooltipRows('walksum',latest),
-              cap:getComputedStyle(document.querySelector('#walk .walk-bud .cap-part')||document.querySelector('#walk .walk-bud')).borderLeftColor}))()`);
+            // The user, 11-30 (List 891): taken past the cap runs over the dashed cap line, with a callout for the part over the cap.
+            const overHeader=await evaluate(`(() => {
+              const box=id=>document.getElementById(id).getBoundingClientRect();
+              return {taken:document.querySelector('#tv-taken').textContent,over:document.querySelector('#tv-over').textContent,
+                overShown:!document.querySelector('#taken-over').hidden,cap:document.querySelector('#bv-cap').textContent,
+                overColor:getComputedStyle(document.querySelector('#taken-over')).borderTopColor,
+                capColor:getComputedStyle(document.querySelector('#b-cap')).borderLeftColor,
+                takenRight:box('taken').right,overLeft:box('taken-over').left,capLine:box('cap-line').left+1,capRight:box('b-cap').right,
+                hover:tipText('taken',latest)[1],rows:tooltipRows('taken',latest)};
+            })()`);
             // Taken counts the full reserve, so it reads 4 GiB more than the cap.
-            assert.match(overHeader.sum,/ · 4\.0 GiB over cap$/);
-            assert.equal(overHeader.sumColor,overHeader.cap,'The over-cap total is not in the cap color.');
+            assert.equal(overHeader.overShown,true,'The over-cap callout is hidden.');
+            assert.equal(overHeader.over,'4.0');
+            assert.equal(overHeader.overColor,overHeader.capColor,'The over-cap part is not in the cap color.');
+            assert.ok(Math.abs(overHeader.overLeft-overHeader.capLine)<=2,'The over-cap part does not start at the cap line. '+JSON.stringify(overHeader));
+            assert.ok(Math.abs(overHeader.capRight-overHeader.capLine)<=2,'The cap line is not at the cap brace end. '+JSON.stringify(overHeader));
+            assert.ok(overHeader.takenRight>overHeader.capLine+10,'The taken bar does not pass the cap line. '+JSON.stringify(overHeader));
             const fields=Object.fromEntries(overHeader.rows.map(row=>[row.label,row.value]));
-            assert.equal(overHeader.sum,`${fields.Taken.split(' ')[0]} of ${fields['Queue cap']} taken · 4.0 GiB over cap`);
+            assert.equal(overHeader.taken,fields.Taken.split(' ')[0]);
+            assert.equal(overHeader.cap,fields['Queue cap'].split(' ')[0]);
             assert.equal(fields['Over cap'],'4.0 GiB');
             assert.equal(fields['+ Full reserve'],overBar.tip['Target']);
             assert.ok(!('+ Build reserved' in fields),overHeader.hover);
             // Taken includes the full reserve. The difference from the cap is the uncovered reserve.
-            const number=(text,pattern)=>Number.parseFloat(text.match(pattern)[1]);
-            const header={taken:number(overHeader.sum,/^([0-9.]+) of/),cap:number(overHeader.sum,/of ([0-9.]+) GiB/),over:number(overHeader.sum,/· ([0-9.]+) GiB over cap/)};
+            const header={taken:Number.parseFloat(overHeader.taken),cap:Number.parseFloat(overHeader.cap),over:Number.parseFloat(overHeader.over)};
             const tip={builds:parseFloat(fields.Builds),reserved:parseFloat(fields['+ Full reserve']),
               taken:parseFloat(fields.Taken),over:parseFloat(fields['Over cap']),cap:parseFloat(fields['Queue cap'])};
             assert.ok(Math.abs(tip.builds+tip.reserved-tip.taken)<=0.15,'Builds + Build reserved is not Taken. '+JSON.stringify(tip));
             assert.ok(Math.abs(tip.taken-tip.cap-tip.over)<=0.15,'Taken - Queue cap is not the amount over the cap. '+JSON.stringify(tip));
-            assert.deepEqual([header.taken,header.cap,header.over],[tip.taken,tip.cap,tip.over],'The header and its tooltip differ.');
-            const plainHeader=await (async()=>{await show(base);return evaluate(`document.querySelector('#walk-sum').textContent`);})();
-            assert.ok(!plainHeader.includes('over cap'),'The header names an over-cap amount when nothing is over the cap.');
+            assert.deepEqual([header.taken,header.cap,header.over],[tip.taken,tip.cap,tip.over],'The taken bar and its tooltip differ.');
+            const plainHeader=await (async()=>{await show(base);return evaluate(`(() => ({overShown:!document.querySelector('#taken-over').hidden,
+              takenRight:document.getElementById('taken').getBoundingClientRect().right,
+              capLine:document.getElementById('cap-line').getBoundingClientRect().left+1}))()`);})();
+            assert.equal(plainHeader.overShown,false,'The taken bar shows an over-cap part when nothing is over the cap.');
+            assert.ok(plainHeader.takenRight<=plainHeader.capLine+2,'The taken bar passes the cap line under the cap. '+JSON.stringify(plainHeader));
             assert.equal(await evaluate(`document.querySelectorAll('.short-reserve').length`),0,'A reserve has a red outline when nothing is short.');
             proof.overHeader=overHeader;
             // The cap line shows with cloud rows on the page.
@@ -3937,7 +3954,8 @@ try {
                 card:card ? {x:Math.floor(card.left),y:Math.floor(card.top+scrollY),width:Math.ceil(card.width)+1,height:Math.ceil(card.height)+1} : undefined};
             })()`);
             assert.ok(barMark.present,'The memory bar has no queue cap brace.');
-            assert.match(barMark.label,new RegExp(capReading.cap.toFixed(1).replace('.','\\.')+'$'));
+            // The user, 11-30 (List 891): the cap brace label carries its unit, since the Memory head no longer shows the cap.
+            assert.match(barMark.label,new RegExp(capReading.cap.toFixed(1).replace('.','\\.')+' GiB$'));
             assert.ok(barMark.below,'The queue cap brace is not under the bar.');
             assert.ok(Math.abs(barMark.left-barMark.barLeft)<=1.5,'The queue cap does not start at 0. '+JSON.stringify(barMark));
             assert.ok(Math.abs(barMark.right-barMark.expected)<=1.5,'The queue cap brace is off the cap value. '+JSON.stringify(barMark));
@@ -4011,7 +4029,7 @@ try {
                 const table=document.querySelector('.walk-table tr[data-tip="'+key+'"]');
                 const chart=document.querySelector('.wrow[data-tip="'+key+'"]');
                 return {table:!!table,chart:!!chart,stage:table?.querySelector('.place').textContent,
-                  taken:document.querySelector('#walk-sum').textContent,ci:latest.ci_ram,
+                  taken:document.querySelector('#tv-taken').textContent,ci:latest.ci_ram,
                   builds:document.querySelector('#v-g-builds').textContent,
                   reserved:document.querySelector('#v-reserved').textContent,cap:document.querySelector('#v-cap').textContent};
               })()`);
@@ -4019,7 +4037,7 @@ try {
               assert.equal(ciProof.chart,false);
               assert.equal(ciProof.ci,0.125);
               const takenTenths=memoryTenths(ciProof.builds)+memoryTenths(ciProof.reserved);
-              assert.equal(ciProof.taken,(takenTenths/10).toFixed(1)+' of '+ciProof.cap.replace(' GiB','')+' GiB taken');
+              assert.equal(ciProof.taken,(takenTenths/10).toFixed(1));
             }
             await show(base);
 
@@ -4307,9 +4325,9 @@ try {
             for (const name of ['old_cap','missing_cap','missing_use']) {
               await show(readings[name]);
               const state=await evaluate(`({rows:document.querySelectorAll('.wrow[data-run]').length,
-                cap:document.querySelector('#cap-value').textContent, note:document.querySelector('#cap-reason').textContent,
+                cap:!document.querySelector('#b-cap').hidden || !document.querySelector('#cap-line').hidden, note:document.querySelector('#cap-reason').textContent,
                 room:document.querySelector('#v-room').textContent})`);
-              assert.equal(state.cap, 'Queue cap unavailable', 'The missing cap has a value.');
+              assert.equal(state.cap, false, 'The missing cap has a cap brace or cap line.');
               assert.ok(state.rows > 0);
               assert.equal(state.room, proof.room);
               const [reason, ...amounts] = state.note.split('; ');
@@ -5017,7 +5035,12 @@ try {
                 assert.notEqual(comparison.remoteColor,comparison.localColor);
                 assert.equal(comparison.remoteColor,comparison.awsColor);
                 const rgb = hex => 'rgb('+hex.slice(1).match(/../g).map(part=>parseInt(part,16)).join(', ')+')';
-                assert.equal(comparison.remoteColor,rgb(review.colors[theme].remote_memory));
+                // The user, 11-30 (List 893): the remote bar is the configured color at 35% opacity.
+                const dim = comparison.remoteColor.match(/^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+) \/ ([\d.]+)\)$/);
+                assert.ok(dim, comparison.remoteColor);
+                const configured = review.colors[theme].remote_memory.slice(1).match(/../g).map(part => parseInt(part, 16));
+                dim.slice(1, 4).forEach((channel, index) => assert.ok(Math.abs(Number(channel) * 255 - configured[index]) < 0.5, comparison.remoteColor));
+                assert.equal(Number(dim[4]), 0.35);
                 assert.deepEqual(comparison.machineColors,['natedev','mac','aws'].map(machine=>rgb(review.colors[theme].machines[machine])));
                 assert.equal(new Set(comparison.machineColors).size,3);
                 assert.equal(comparison.ciVisible,false);
@@ -5227,7 +5250,7 @@ try {
               ram.available_bytes=ram.build_covered_bytes+ram.room_bytes+ram.safety_covered_bytes+ram.swap_covered_bytes;
               ram.total_bytes=ram.build_tools_bytes+ram.available_bytes+ram.desktop_bytes+ram.unattributed_bytes;
               window.renderReading(reading);
-              const keys=['tools','g-builds','cap','walksum','g-free','g-else','budget'];
+              const keys=['tools','g-builds','cap','taken','g-free','g-else','budget'];
               return {tips:Object.fromEntries(keys.map(key=>[key,tooltipRows(key,reading)])),
                 legend:Object.fromEntries(['tools','g-builds','g-free','g-else','unattributed','cap']
                   .map(key=>[key,document.querySelector('#v-'+key).textContent]))};
@@ -5239,7 +5262,7 @@ try {
               if(key in leafProof.legend) assert.equal(rows[0].value,leafProof.legend[key]);
             }
             assert.equal(leafProof.tips.cap[0].value,'3.1 GiB');
-            assert.equal(leafProof.tips.walksum[0].value,'2.0 GiB');
+            assert.equal(leafProof.tips.taken[0].value,'2.0 GiB');
             assert.equal(leafProof.tips['g-else'][0].value,'9.0 GiB');
             assert.equal(leafProof.legend.unattributed,'-1.0 GiB');
             assert.equal(leafProof.tips.tools[0].value,amounts(leafProof.tips['g-builds'])['Build tools']);
