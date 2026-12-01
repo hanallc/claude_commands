@@ -135,7 +135,6 @@ about.test-affected=Runs the test modules that the change affects
 about.test-nightly=Tests the {branch} branch each night and records a red result with its owner.
 changes.integrate={branch} branch
 changes.promote=main branch
-changes.default=no branch
 """,
 }
 

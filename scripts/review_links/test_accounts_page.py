@@ -2455,7 +2455,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
                 self.assertIn(f'<span class="{tone}">{left}%</span>', line)
-                self.assertIn(f'<td class="left"><time datetime="{at.isoformat()}" class="{tone}" '
+                self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
 

@@ -419,7 +419,9 @@ class ListPageFixture(unittest.TestCase):
             @override
             def html_response(self, status: int, content: bytes, *, delivery_pending: bool | None = None,
                               builds_version: str = "", content_security_policy: str = "",
-                              cache_gzip: bool = False) -> None:
+                              cache_gzip: bool = False, prepared: bytes = b"") -> None:
+                # The probe changes the content, so the prepared gzip copy does not apply.
+                del prepared
                 if self.path == studio_page.PAGE_PATH:
                     content = content.replace(b"</body>", probe.encode() + b"</body>", 1)
                 super().html_response(status, content, delivery_pending=delivery_pending, builds_version=builds_version,

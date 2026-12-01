@@ -26,7 +26,7 @@ from scripts.notify.review import CaptionLayout
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production.delivery_state import QuestionSendState
-from scripts.production import staff, the_list
+from scripts.production import new_item_answer, staff, the_list
 from scripts.review_links import staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
@@ -1521,6 +1521,7 @@ def main(arguments: list[str]) -> int:
     _ = reply.add_argument('--id', required=True, help='the image id')
     _ = reply.add_argument('--question', required=True, help='the question id, such as Q1')
     _ = reply.add_argument('--text', required=True, help='the answer for the user')
+    _ = reply.add_argument(new_item_answer.NEW_ITEM_OPTION, default='', help=new_item_answer.NEW_ITEM_HELP)
     args = parser.parse_args(arguments)
     try:
         if cast(str, args.action) == "register":
@@ -1550,8 +1551,8 @@ def main(arguments: list[str]) -> int:
             for older in replaced:
                 print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
-            answer_question(review_link.review_root().resolve(), cast(str, args.id),
-                            cast(str, args.question), cast(str, args.text))
+            answer_question(review_link.review_root().resolve(), cast(str, args.id), cast(str, args.question),
+                            new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item)))
             print(f"answered {cast(str, args.id)} {cast(str, args.question)}")
         else:
             delete(review_link.review_root().resolve(), cast(str, args.id))
