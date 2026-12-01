@@ -319,3 +319,31 @@ class SpotPlacementTests(CostFixture):
         placement.assert_called_once_with(self.settings, self.state)
         self.assertIn('price snapshot failed: OSError', errors.getvalue())
         self.assertIn('placement snapshot failed: OSError', errors.getvalue())
+
+
+class AccountChargeReadTests(unittest.TestCase):
+    def test_a_usage_group_with_an_empty_quantity_unit_is_read(self) -> None:
+        """The 2026-11-30 outage: one Cost Explorer group had an empty UsageQuantity Unit, and no gate launched."""
+        groups = [{'Keys': ['USE2-SpotUsage:m7a.8xlarge'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '1.5', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '3', 'Unit': 'Hrs'}}},
+                  {'Keys': ['USE2-DataTransfer-Out-Bytes'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '0', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '0', 'Unit': ''}}},
+                  {'Keys': ['USE2-Requests-Tier1'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '0', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '0'}}}]
+        reply = {'ResultsByTime': [{'TimePeriod': {'Start': '2026-11-30', 'End': '2026-12-01'},
+                                    'Estimated': True, 'Groups': groups}]}
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            del capture_output, text, timeout, check, env
+            self.assertIn('get-cost-and-usage', arguments)
+            return subprocess.CompletedProcess(list(arguments), 0, json.dumps(reply), '')
+
+        api = aws_target.AwsCli('fixture', 'us-east-1', 5.0, execute)
+        readings = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
+                                                    instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
+
+        self.assertEqual([(row.usage_type, row.usd, row.quantity, row.unit) for row in readings[0].usage_types],
+                         [('USE2-DataTransfer-Out-Bytes', Decimal(0), Decimal(0), ''),
+                          ('USE2-Requests-Tier1', Decimal(0), Decimal(0), ''),
+                          ('USE2-SpotUsage:m7a.8xlarge', Decimal('1.5'), Decimal(3), 'Hrs')])
