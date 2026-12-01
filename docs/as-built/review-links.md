@@ -1786,7 +1786,20 @@ An unconfirmed action keeps the row expanded.
 If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
-`/console/studio.html` reads the numbered List records on each request.
+`/console/studio.html` reads the numbered List records when it renders.
+The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+A read gets the kept page while each of these stays the same:
+- every file and folder that the render opened or listed, by its file stamp before the read;
+- the staff snapshot, the user zone and the Review records object;
+- the page age, which is at most `page_refresh_seconds` from the render start.
+A Python audit hook records the file stamps on the render thread.
+A path that the render only tests for existence gets no stamp, so the age limit bounds that case.
+Otherwise the read renders again, so a read after a write shows the write.
+Two reads of one query share one render.
+A background worker renders a query again before its page expires or after a write.
+It does this for `studio_cache_warm_seconds` after the last read of that query.
+A failed render keeps no page, and the next read tries again.
+The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
 For a new draft, select a producer in **To**.
