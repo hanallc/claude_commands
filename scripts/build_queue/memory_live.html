@@ -424,11 +424,13 @@ body:has(.queue-lift) #tip { visibility: hidden; }
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
-.walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
-.walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+.walk-table :is(.duration, .done, .pid, .vcpus, .cpu, .tokens) { font-variant-numeric: tabular-nums; }
+.walk-table :is(.duration, .done, .pid, .vcpus, .cpu, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+/* List 1024: the run's mean CPU share shows small under its current share. */
+.walk-table .cpu-average { display: block; font-size: 0.75em; line-height: 1; color: var(--ink-3); }
 /* Keep the shared cell in the table grid. Show only its vCPU part. */
-.walk-table .vcpus[colspan="2"] { position: relative; right: var(--tokens-width, 0px);
-  clip-path: inset(0 0 0 var(--tokens-width, 0px)); }
+.walk-table .vcpus[colspan="3"] { position: relative; right: var(--after-vcpus-width, 0px);
+  clip-path: inset(0 0 0 var(--after-vcpus-width, 0px)); }
 .kill-run { position: relative; display: inline-flex; vertical-align: middle; align-items: center; justify-content: center;
   width: 26px; height: 26px; margin-left: 4px; padding: 0; border: 0; border-radius: 6px;
   color: var(--ink-3); background: transparent; cursor: pointer; }
@@ -3310,6 +3312,13 @@ function buildStepEvidence(key, data, row, cells, tooltip, limits) {
   };
   return {evidence, clippedTip};
 }
+// List 1024: a running row's share of its whole machine's CPU now, with the run's mean under it when known.
+function cpuSharePercent(value) { return value < 10 ? `${value.toFixed(1)}%` : `${Math.round(value)}%`; }
+function cpuShareText(share) {
+  if (!share) return "—";
+  const average = share.average == null ? "" : `<span class="cpu-average">avg ${cpuSharePercent(share.average)}</span>`;
+  return cpuSharePercent(share.now) + average;
+}
 const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
 let queueAccess = null;
@@ -3864,8 +3873,8 @@ function renderWalk(d) {
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>`;
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
-    `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="pid">Pid</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="2"'}>vCPU</th>` +
-    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th>';
+    `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="pid">Pid</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="3"'}>vCPU</th>` +
+    (running ? '<th scope="col" class="cpu">CPU</th><th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
   const targetCell = (machine, named, state) => {
@@ -3875,15 +3884,16 @@ function renderWalk(d) {
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
-  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", actionName = "", killRef = "") => {
+  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", actionName = "", killRef = "",
+                 cpu = "—") => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
     tableRows.push(`<tr class="${className}"${hint}><td class="place">${esc(place)}</td><td class="done">${esc(done)}</td>` +
       `<td class="duration">${esc(duration || "—")}</td><td class="verify">${esc(labels.verify)}</td><th scope="row" class="step"><span class="cell-text">${stepText(labels.step, waiting)}</span></th><td class="pid"${kill}>${kept ? "" : typeof pid === "number" ? pid : "—"}</td>` +
-      target + `<td class="vcpus"${waiting ? ' colspan="2"' : ""}>${typeof vcpus === "number" ? vcpus : waiting ? "" : "—"}</td>` +
-      (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
+      target + `<td class="vcpus"${waiting ? ' colspan="3"' : ""}>${typeof vcpus === "number" ? vcpus : waiting ? "" : "—"}</td>` +
+      (waiting ? "" : `<td class="cpu">${cpu}</td><td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
   };
   const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
@@ -3893,12 +3903,13 @@ function renderWalk(d) {
     const labels = queueRowLabels(r);
     const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
+      cpuShareText(r.cpu_share));
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
-  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "row-action"];
+  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "cpu", "tokens", "row-action"];
   tableRows.push(`<tr class="room" data-tip="room">${columnClasses.map(column => `<td class="${column}"></td>`).join("")}</tr>`);
   rows.push(`<div class="wrow room">${rowLabel({name: "Free"})}` + rowMemory("room") + `</div>`);
   const notices = $("bump-notices");
@@ -4265,8 +4276,9 @@ function fitWalkDetails() {
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
-    const tokensWidth = table.querySelector("thead .tokens").getBoundingClientRect().width;
-    table.style.setProperty("--tokens-width", `${tokensWidth}px`);
+    const afterVcpusWidth = ["cpu", "tokens"].reduce((sum, column) =>
+      sum + table.querySelector(`thead .${column}`).getBoundingClientRect().width, 0);
+    table.style.setProperty("--after-vcpus-width", `${afterVcpusWidth}px`);
     queueRow.style.height = queueSpacer.style.height = "";
     const height = Math.ceil(Math.max(queueRow.getBoundingClientRect().height, queueSpacer.getBoundingClientRect().height));
     queueRow.style.height = queueSpacer.style.height = `${height}px`;

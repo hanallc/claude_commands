@@ -501,12 +501,19 @@ def log_cloud_progress(text: str, size_vcpus: int, updated_at: float) -> cloud_p
     return cloud_progress.CloudProgress(state, size_vcpus, len(failed), updated_at, stage=stage)
 
 
-def log_box_use(text: str) -> tuple[int | remote_use.UnknownUse, int | remote_use.PidNotReported]:
-    """Read the newest box memory use in bytes and the gate pid on the box from the pushed log."""
+def log_box_use(text: str) -> tuple[int | remote_use.UnknownUse, int | remote_use.PidNotReported,
+                                     remote_use.BoxCpu | remote_use.CpuNotReported]:
+    """Read the newest box memory use in bytes, the gate pid and the box CPU busy percent from the pushed log.
+
+    The CPU gives the newest sample and the mean of all samples on this box.
+    """
     used: list[str] = re.findall(r' cpu_busy_percent=\S+ memory_used_bytes=(\d+)$', text, re.MULTILINE)
     pid: list[str] = re.findall(r'^gate_pid=(\d+)$', text, re.MULTILINE)
+    samples: list[str] = re.findall(r' cpu_busy_percent=(\d+(?:\.\d+)?) memory_used_bytes=\d+$', text, re.MULTILINE)
+    busy = [float(value) for value in samples]
+    cpu = remote_use.BoxCpu(busy[-1], sum(busy) / len(busy)) if busy else remote_use.CpuNotReported()
     return (int(used[-1]) if used else remote_use.UnknownUse(),
-            int(pid[-1]) if pid else remote_use.PidNotReported())
+            int(pid[-1]) if pid else remote_use.PidNotReported(), cpu)
 
 
 @dataclass(frozen=True)
@@ -794,14 +801,14 @@ class GateWorker:
         self.publish_use(text)
 
     def publish_use(self, log: str = '') -> None:
-        """Give the Builds page row the box vCPU count, memory use, gate pid and AWS region, as a natedev row has its own.
+        """Give the Builds page row the box vCPU count, memory use, gate pid, AWS region and CPU, as a natedev row has its own.
 
-        The memory use and the pid come from the pushed box log; before the first push they are unknown.
+        The memory use, the pid and the CPU come from the pushed box log; before the first push they are unknown.
         """
         vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
-        used, pid = log_box_use(log)
+        used, pid, cpu = log_box_use(log)
         remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region,
-                                                               spot=self.spot))
+                                                               spot=self.spot, cpu=cpu))
 
     def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
         now = int(self.clock())
