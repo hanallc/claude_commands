@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 import fcntl
 from functools import cache, partial
@@ -158,12 +158,45 @@ class UnresolvedRepositoryScan(RepositoryScan):
 
 
 @dataclass(frozen=True)
+class RecordsFresh:
+    """The newest full run is within the age limit; its reads replace unresolved folder scans."""
+
+    newest: datetime
+    limit_hours: int
+
+
+@dataclass(frozen=True)
+class RecordsTooOld:
+    """The newest full run is past the age limit; unresolved folder scans match every change."""
+
+    newest: datetime
+    limit_hours: int
+
+
+@dataclass(frozen=True)
+class NoFullRunRecord:
+    """No full run has read records; unresolved folder scans match every change."""
+
+    limit_hours: int
+
+
+@dataclass(frozen=True)
+class RecordAgeNotRead:
+    """The selection read no record age: no change, or a replay that supplies its own reads."""
+
+
+RECORD_AGE_NOT_READ: Final = RecordAgeNotRead()
+type RecordAge = RecordsFresh | RecordsTooOld | NoFullRunRecord | RecordAgeNotRead
+
+
+@dataclass(frozen=True)
 class AffectedSelection:
     base: CertifiedBase
     changed_files: tuple[str, ...]
     modules: tuple[Path, ...]
     run: SelectionRun | SelectionNotRun = field(default_factory=SelectionNotRun, compare=False)
     evidence: tuple[ModuleSelectionEvidence, ...] = field(default=(), compare=False)
+    records: RecordAge = field(default=RECORD_AGE_NOT_READ, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1023,6 +1056,36 @@ MODULE_HISTORY_SQL = (
 )
 
 
+NEWEST_FULL_RUN_SQL = (
+    "SELECT MAX(epoch_microseconds(started_at)) FROM gate_runs AS eligible "
+    + "WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND EXISTS (SELECT 1 FROM gate_modules AS recorded "
+    + "WHERE recorded.run_id = eligible.id AND recorded.content_reads_set IS NOT NULL)"
+)
+
+
+def newest_full_run_at() -> datetime | None:
+    """Give the start of the newest full gate whose file reads the selection uses."""
+    from scripts.buildlog import index
+
+    _ = index.update()
+    with closing(index.read_only()) as connection:
+        connection.create_function("epoch_microseconds", 1, index.epoch_microseconds, deterministic=True)
+        row = cast(tuple[int | None], connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
+    if row[0] is None:
+        return None
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[0])
+
+
+def record_age(limit_hours: int, now: datetime) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
+    """Judge the newest full-run record against affected.record_max_age_hours."""
+    newest = newest_full_run_at()
+    if newest is None:
+        return NoFullRunRecord(limit_hours)
+    if now - newest > timedelta(hours=limit_hours):
+        return RecordsTooOld(newest, limit_hours)
+    return RecordsFresh(newest, limit_hours)
+
+
 def latest_module_reads() -> dict[str, ModuleReadRecord]:
     """Read each field from its newest eligible full gate."""
     from scripts.buildlog import index
@@ -1276,6 +1339,7 @@ class AffectedEvidence:
     listed_parents: dict[str, set[str]]
     has_folder_records: bool
     has_content_records: bool
+    records: RecordAge
 
     def matches(self, path: str, reads: ModuleReadRecord, evidence: SelectionEvidence) -> bool:
         if path in self.changed:
@@ -1304,7 +1368,7 @@ class AffectedEvidence:
             named: set[str] = set()
             if names_path(tokens, source, self.named, self.folder_names, named):
                 self.include_named(evidence, EvidenceKind.NAMED_PATH, source, named)
-        if self.scan_matches(path, sources, evidence):
+        if self.scan_matches(path, sources, reads, evidence):
             return True
         return self.read_matches(path, sources, reads, evidence)
 
@@ -1314,7 +1378,8 @@ class AffectedEvidence:
             for changed in self.script_origins.get(target, {target}):
                 evidence.append(SelectionMatch(kind, changed, source, target if changed != target else ""))
 
-    def scan_matches(self, path: str, sources: set[str], evidence: SelectionEvidence) -> bool:
+    def scan_matches(self, path: str, sources: set[str], reads: ModuleReadRecord,
+                     evidence: SelectionEvidence) -> bool:
         if path in self.declarations:
             for root in self.declarations[path]:
                 for target in self.changed:
@@ -1323,8 +1388,11 @@ class AffectedEvidence:
                             return True
                         evidence.append(SelectionMatch(EvidenceKind.SCAN_ROOT, target, path, root))
             return False
+        recorded = self.reads_replace_unresolved_scans(reads)
         for source in sources:
             for scan in self.graph.repository_scans.get(source, frozenset()):
+                if recorded and isinstance(scan, UnresolvedRepositoryScan):
+                    continue
                 for target in repository_scan_matches(scan, self.changed):
                     if evidence is SKIP_EVIDENCE:
                         return True
@@ -1333,6 +1401,12 @@ class AffectedEvidence:
                     detail = posixpath.join(scan.directory, "**" if scan.recursive else "", scan.pattern)
                     evidence.append(SelectionMatch(kind, target, source, detail))
         return False
+
+    def reads_replace_unresolved_scans(self, reads: ModuleReadRecord) -> bool:
+        """A fresh record of the file and folder reads of a module replaces its unresolved folder scans."""
+        return (not isinstance(self.records, (RecordsTooOld, NoFullRunRecord))
+                and isinstance(reads.content_reads, RecordedContentReads)
+                and isinstance(reads.folder_scans, RecordedFolderScans))
 
     def read_matches(self, path: str, sources: set[str], reads: ModuleReadRecord,
                      evidence: SelectionEvidence) -> bool:
@@ -1443,6 +1517,9 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
             recorded = (input_mode.reads if isinstance(input_mode, SelectionReplay) else latest_module_reads()
                         ) if changed else {}
+            records: RecordAge = (record_age(settings.value("affected.record_max_age_hours", conf.positive_whole),
+                                             datetime.now(UTC))
+                                  if changed and isinstance(input_mode, LiveSelection) else RECORD_AGE_NOT_READ)
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())
             has_content_records = any(isinstance(reads.content_reads, RecordedContentReads) for reads in recorded.values())
             content_changes = {path for path in changed if not path.startswith("config/")}
@@ -1477,7 +1554,8 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             config_paths_by_stem[Path(path).name.removesuffix(".conf")].add(path)
         evidence = AffectedEvidence(graph, changed, removed, old_graph, named, folder_names_of(named),
                                     script_origins, declarations, config_paths_by_stem, config_paths | content_changes,
-                                    content_changes, scanned_parents, has_folder_records, has_content_records)
+                                    content_changes, scanned_parents, has_folder_records, has_content_records,
+                                    records)
         selected: list[Path] = []
         explanations: list[ModuleSelectionEvidence] = []
         empty = ModuleReadRecord(NoConfigReadRecord(), NoFolderScanRecord(), NoContentReadRecord())
@@ -1503,7 +1581,7 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                 selected.append(module)
                 if matches is not SKIP_EVIDENCE:
                     explanations.append(ModuleSelectionEvidence(module, tuple(sorted(set(matches)))))
-        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations))
+        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations), records)
     except (GraphError, OSError, ValueError, SyntaxError, sqlite3.Error) as error:
         return FullSuite(f"graph error: {error}", run)
     finally:
