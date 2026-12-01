@@ -1429,7 +1429,7 @@ That file is keyed by the `E<n>` id and holds only the log and the mark, never a
 `scripts/nightly_review/efficiency_items.py move` counts the ledger lines that have no List item and writes nothing.
 `move --write` files each such line as a List item with the tag `efficiency`.
 The item holds an Efficiency report with the line's Review key, so the Review page shows no card for it.
-An open line becomes a Working item; a closed line becomes a Closed item that names the ledger outcome.
+An open line becomes a New item with no ETA; a closed line becomes a Closed item that names the ledger outcome.
 A rerun files only the lines that still have no item.
 The item has the standard item buttons and no Approve or Decline.
 While the line is open, a close of the item records the line as `declined` in the ledger.

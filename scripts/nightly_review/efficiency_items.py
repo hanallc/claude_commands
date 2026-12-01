@@ -51,7 +51,7 @@ def file_item(item: review_items.ReviewItem, members: staff.StaffSnapshot) -> in
         destination = the_list.file_report(
             route.keeper, report, " ".join(item.title.split()),
             owner=item.owner or the_list.UnassignedOwner.NOT_RECORDED, producer=route.producer,
-            unit=route.unit, source=SOURCE, state=the_list.ItemState.WORKING)
+            unit=route.unit, source=SOURCE)
         the_list.verify_report_destination(destination, report)
         filed.append(destination)
 

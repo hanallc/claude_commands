@@ -2522,7 +2522,7 @@ function installCardTransport(view){
                           'page-owner/E3: List item 3'])
         opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         efficiency = the_list.Tag('efficiency')
-        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.WORKING, (efficiency,)))
+        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.NEW, (efficiency,)))
         self.assertEqual((closed.state, closed.tags, closed.closing_words),
                          (the_list.ItemState.CLOSED, (efficiency,), 'The efficiency ledger records: declined.'))
         self.assertEqual([row.report for row in (opened, closed)],
