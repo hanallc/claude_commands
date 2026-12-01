@@ -4453,6 +4453,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = self.add("Wait", changes={"state": the_list.ItemState.BLOCKED})
         tagged = self.add("Tagged")
         _ = the_list.add_tag(MORTY.id, tagged.id, the_list.Tag("speed"), source="nate")
+        # Waiting for nate is the ETA of a Working item, so the move does not list it.
+        _ = self.add("Show the mockup", changes={"state": the_list.ItemState.WORKING,
+                                                 "eta": the_list.EtaStatus.WAITING_FOR_NATE})
         before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
         self.assertEqual(self.command("model-move"), (0, "\n".join((
             "Item model move: dry run. No record changes.",
@@ -4460,7 +4463,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             "  Waiting for nate -> Needs me: 1",
             "Needs me without a sentence (item 912 gives them): 1",
             "  L1 (morty) Choose tags",
-            "Working without an owner or a dated ETA (its producer moves it to New, Blocked or Paused): 1",
+            "Working without an owner or an ETA (its producer moves it to New, Blocked or Paused): 1",
             "  L2 (morty) Build it",
             "Blocked without item numbers: 1",
             "  L4 (morty) Wait",
@@ -5011,7 +5014,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             updated = the_list.load(MORTY.id, item.id)
             self.assertEqual(updated.next_step, "Check it.")
             self.assertEqual(updated.unit, "example")
-            # Item 941: a Working item needs a dated ETA with its owner.
+            # Item 941: a Working item needs an ETA with its owner.
             self.assertEqual(self.command("update", "--id", item.id, "--owner", "nate", "--eta", "Nov 20"), (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).owner, the_list.UnassignedOwner.NATE)
         self.assertEqual(the_list.load(BOB.id, item.id), item)
