@@ -5474,7 +5474,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
         ):
             for offset in (-1, 0, 1):
                 with self.subTest(state=state, offset=offset), redirect_stderr(io.StringIO()):
-                    _ = write_config_fixture(conf.path("lint"), f"sweep_push_text_limit={len(rendered.message) + offset}\n")
+                    _ = write_config_fixture(conf.path("lint"), f"sweep_push_text_limit={len(rendered.phone_message) + offset}\n")
                     push = sweep.fit_disk_floor_push(140 * GIB, 150 * GIB, selected, lint_settings=conf.read("lint"))
                     self.assertEqual(push, rendered if offset == 1 else fallback)
 
