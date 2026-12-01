@@ -7191,7 +7191,8 @@ class PageTextTests(unittest.TestCase):
                 self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 
 
-KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
+KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
+              "U1", "U2")
 
 
 def debugger_answers(port: int) -> bool:
@@ -7399,6 +7400,12 @@ class BuildsPageProofTests(unittest.TestCase):
 
     def test_new_saved_kill_hides_the_refused_post_error(self) -> None:
         self.check_kill_cell("D3")
+
+    def test_undo_of_a_held_kill_keeps_the_run(self) -> None:
+        self.check_kill_cell("U1")
+
+    def test_a_held_kill_leaves_after_the_undo_time(self) -> None:
+        self.check_kill_cell("U2")
 
     def test_gate_flag_keeps_the_queue_rows_proof_mode(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--queue-rows")

@@ -552,6 +552,9 @@ try {
   let killReadCount = 0;
   let killRowListed = true;
   let killOfferAvailable = true;
+  // List 281: with a hold time, the fixture holds the Kill as the console server does.
+  let killHoldSeconds = 0;
+  let killUndone = false;
   let submittedItem;
   let queueFixture = null;
   let queuePost;
@@ -639,6 +642,18 @@ try {
       confirmedQueueLine = line();
       return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
     }
+    if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
+      res.setHeader('Content-Type','application/json');
+      if (req.method === 'POST' && req.url.endsWith('/undo')) {
+        killUndone = true;
+        res.end(JSON.stringify({outcome:'undone'}));
+        return;
+      }
+      // The held Kill leaves after the Undo time; the page reads its answer here.
+      killPostReply = outcome => res.end(JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
+      server.emit('kill-post');
+      return;
+    }
     if (req.url === killPath || req.url.startsWith(killPath + '?')) {
       res.setHeader('Content-Type','application/json');
       if (!killProof) {
@@ -653,6 +668,11 @@ try {
         req.on('data', part => fields.push(part));
         req.on('end', () => {
           killPost = Object.fromEntries(new URLSearchParams(fields.join('')));
+          if (killHoldSeconds && req.headers['x-undo-hold'] === '1') {
+            res.writeHead(202, {'X-Send-Hold':'held'})
+              .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:killHoldSeconds}));
+            return;
+          }
           killPostReply = outcome => {
             if (outcome instanceof Error) {
               res.end('{');
@@ -1254,6 +1274,37 @@ try {
               };
               if (row === 'C') killResults = [oldRecord];
               await read();
+              if (row === 'U') {
+                // List 281: U1 undoes the held Kill; U2 lets it leave after the Undo time.
+                killHoldSeconds = column === '1' ? 30 : 1;
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                await evaluate(`document.querySelector('#kill-submit').click()`);
+                await evaluate(`new Promise(resolve => {
+                  const shown = () => document.querySelector('[data-send-undo] button') ? resolve(true) : setTimeout(shown, 20);
+                  shown();
+                })`);
+                const toast = await evaluate(`document.querySelector('[data-send-undo] span').textContent`);
+                assert.equal(toast, `Kill ${killStep}.`, name);
+                assert.deepEqual(await display(), ['Kill waits for Undo', false, ''], name);
+                assert.equal(killPost.kill_number, '0');
+                if (column === '1') {
+                  await evaluate(`document.querySelector('[data-send-undo] button').click()`);
+                  await evaluate('window.killSubmit');
+                  await read();
+                  assert.equal(killUndone, true, name);
+                  assert.equal(killPostReply, undefined, 'An undone Kill reads no result.');
+                  assert.deepEqual(await display(), ['', true, ''], name);
+                  return;
+                }
+                await new Promise(resolve => server.once('kill-post', resolve));
+                assert.deepEqual(await display(), pending, name);
+                killPostReply(stoppingResult);
+                await evaluate('window.killSubmit');
+                killResults = [newRecord];
+                await read();
+                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+                return;
+              }
               if (retry) {
                 const firstReply = await submit();
                 killResults = [oldRecord];
@@ -1369,6 +1420,8 @@ try {
                 killOfferAvailable = true;
                 killPost = undefined;
                 killPostReply = undefined;
+                killHoldSeconds = 0;
+                killUndone = false;
                 await navigate('memory_live.html');
                 try {
                   await checkCell(name);
