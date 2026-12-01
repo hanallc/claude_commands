@@ -564,3 +564,21 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 - Kept with the Mac part removed: 5 renamed tests in `test_gate_suites_mac.py`, `test_sigterm_waits_for_linux_to_record_its_cpu_slot` without the Mac child, 3 tests in `test_mac_queue_run.py` on `mac_run.sh` or a custom callback, and the legacy roots test in `test_gate.py`.
 
 **Research so far:** 21 files on main name `mac_gate` (list in the session scratch `l943/files.txt`).
+
+### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: todo
+
+#### Work Order
+
+**Goal:** basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `reportImportCycles` on and no check made weaker.
+
+**Spec:**
+1. Fix the single-change errors and warnings (done in `testcut-types` 7edd0acec): the Herdr fake, `vault.project_rule_roots`, the `Pressure` assert, the `merge_lock` imports and the unused keyword parameter.
+2. basedpyright counts every import edge: an import inside a function and an import under `TYPE_CHECKING` each count. On main, 180 modules form one cyclic set. After the first move below, only three more edges keep a cycle.
+3. Remove each edge by a move of the used code to a module below the cycle, one move per commit. Each test and assert stays.
+   - The producer clone admission moves from `staff.py` to `producer_creation.admit_clone`. `staff.admit_producer_clone` keeps the staff write. The staff CLI verb runs through `producer_creation.cli_admit_clone`, as the move and live verbs do, so the remote protocol is the same (d455a37198).
+   - The Claude flag parser moves from `herdr/pane_launch.py` to `lib/claude_flags.py` (06990bee98).
+   - `codex_thread_host` moves from `staff_sources.py` to `lib/agent_program.py` (dd8016c503).
+   - The hold reads move from `holds.py` to `hold_registry.py`; the `holds.py` command stays (dd2e365111).
+4. Prove 0 errors with the whole check on the Mac (natedev runs out of node heap under the 2 GB probe cap), then run `--affected`.
+
+**Constraints:** builds 01:17 EST Dec 1: one tip, after the L899 green log and the List 943 rejoin; keep `reportImportCycles` on; weaken no check. nate's rule of 11-19: no type check on merges.
