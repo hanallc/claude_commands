@@ -138,6 +138,8 @@ class ListChip(StrEnum):
     NEW = "new"
     WORKING = "working"
     NEEDS_ME = "needs-me"
+    # nate reads the answers to his questions under their own chip.
+    ANSWERED = "answered"
     BLOCKED = "blocked"
     PAUSED = "paused"
     DELIVERED = "delivered"
@@ -149,11 +151,11 @@ class ListChip(StrEnum):
         return self.value.replace("-", " ").capitalize()
 
 
-# Answered waits for nate to read the answer. A Scheduled task waits for its start.
+# A Scheduled task waits for its start.
 CHIP_BY_STATE = {
     the_list.ItemState.NEW: ListChip.NEW,
     the_list.ItemState.WORKING: ListChip.WORKING,
-    the_list.ItemState.ANSWERED: ListChip.NEEDS_ME,
+    the_list.ItemState.ANSWERED: ListChip.ANSWERED,
     # The scheduler sets Working at the start time; until then no one works on the item.
     the_list.ItemState.SCHEDULED: ListChip.NEW,
     the_list.ItemState.BLOCKED: ListChip.BLOCKED,
@@ -163,7 +165,7 @@ CHIP_BY_STATE = {
     the_list.ItemState.CLOSED: ListChip.CLOSED,
 }
 # Old links can name a Show chip that the model removed.
-RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.NEEDS_ME,
+RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.ANSWERED,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
                  "morty-answering": ListChip.WORKING, "scheduled": ListChip.NEW,
                  "done": ListChip.CLOSED}
@@ -219,13 +221,15 @@ SHOW_ALIASES = show_aliases()
 
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
               question_item: bool = False, open_followup: bool = False) -> ListChip:
-    """Find the one Show chip. Needs me holds what waits for nate, Parked the hidden items, else the state."""
+    """Find the one Show chip. Needs me and Answered hold what waits for nate, Parked the hidden items."""
     if state is the_list.ItemState.CLOSED:
         # A closed question stays in view until nate reads its answer.
-        return ListChip.NEEDS_ME if question_item and unread_answer else ListChip.CLOSED
+        return ListChip.ANSWERED if question_item and unread_answer else ListChip.CLOSED
     if open_followup and not parked:
         # The producer has the next move: an answer to nate's follow-up.
         return ListChip.WORKING
+    if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
+        return ListChip.ANSWERED
     if unread_answer or open_ask:
         return ListChip.NEEDS_ME
     return ListChip.PARKED if parked else CHIP_BY_STATE[state]
@@ -5026,9 +5030,10 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.state==='Closed') return questionNeedsRead(data) ? 'needs-me' : 'closed';
+ if(data.state==='Closed') return questionNeedsRead(data) ? 'answered' : 'closed';
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(data.openFollowup==='true' && !parked) return 'working';
+ if(questionNeedsRead(data)) return 'answered';
  const native=data.questionItem!==undefined;
  const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
  if(unreadAnswer || data.openAsk==='true' || data.unreadChange==='true') return 'needs-me';
@@ -6142,7 +6147,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  filterFacets,
  counts:(items,count,{counts,keys})=>
-  count+' of '+(items.length+(keys.size ? 0 : closedPending.length))+' items shown · '+(counts.show['needs-me'] ?? 0)+' need you',
+  count+' of '+(items.length+(keys.size ? 0 : closedPending.length))+' items shown · '+((counts.show['needs-me'] ?? 0)+(counts.show.answered ?? 0))+' need you',
 });
 function listOwnsFocus(){
  if(parent===window || document.hasFocus()) return true;

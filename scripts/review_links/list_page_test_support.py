@@ -56,7 +56,7 @@ NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
     the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
@@ -1765,7 +1765,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         answer = "All controls fit on mobile."
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=answered")
             self.studio_review_check(r"""
  const item=row(1);
  const form=(await openRow(item)).querySelector('[data-question-read]');
