@@ -2532,7 +2532,9 @@ function installCardTransport(view){
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
         with self.assertRaisesRegex(LookupError, 'no longer open'):
             _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
-        detail = list_page.render(self.root, include_counts=False).decode()
+        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
+            detail = list_page.render(self.root, include_counts=False).decode()
+        self.assertIn('value="top">Make top priority</button>', detail)
         self.assertNotIn('value="approve"', detail)
         self.assertNotIn('value="decline"', detail)
         _ = the_list.update(keeper.id, 'L3', {'owner': unit.id}, source='morty')
