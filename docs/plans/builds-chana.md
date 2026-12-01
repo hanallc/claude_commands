@@ -132,26 +132,22 @@ The timing round runs one box at a time, so it fits.
 
 **Status:** done
 
-builds assigned this at 11:43 EST Dec 1. nate approved picture 58b35fc5f5fd at 11:42 EST.
+#### As-built
 
-#### Work Order
+- nate 09:15 EST: "the aws page must break these costs down - showing the used + the fixed and the total - the approved extra spend should not have the fixed cost represented". nate approved picture 58b35fc5f5fd at 11:42 EST.
+- The Today, Yesterday and Month to date cards each show the amount inside the daily limit and the amount outside it, also at zero.
+- Each card lists Used, Fixed, Hana storage (a part of Fixed), Booked rest of running machines and Total. Used is machine time inside the daily limit. Outside is machine time only.
+- `DailySpend` carries `parts: SpendParts` and `bill_so_far: BillSoFar | None`. Machine usage is a `SpotUsage:` or `BoxUsage:` bill line.
+- `spend.day_card` and `spend.month_card` give a `CardSpend`. Month to date is the sum of the day cards of the month, with the ledger estimate for a day whose bill has not settled.
+- Yesterday shows the AWS bill so far when the bill has not settled. It names the highest daily limit of that day (List 1042), from `spend.daily_limit_changes`.
 
-**Goal:** Build the three spend cards as the picture shows them.
+**Files:**
+- `scripts/aws_target/ledger.py` — `SpendParts`, `BillSoFar`, the day parts.
+- `scripts/aws_target/spend.py` — `CardSpend`, the card sums, the daily limit history.
+- `scripts/aws_target/aws_page.py`, `scripts/aws_target/aws_prices.html` — the card rows.
+- `docs/as-built/builds-aws-target.md` — the card rules.
 
-**Spec:**
-- nate 09:15 EST: "the aws page must break these costs down - showing the used + the fixed and the total - the approved extra spend should not have the fixed cost represented".
-- Each card shows the amount inside the daily limit and the amount outside it, also at zero.
-- Each card lists Used, Fixed, Hana storage (a part of Fixed), Booked rest of running machines and Total.
-- Used is machine time inside the daily limit. Outside is machine time only.
-- Yesterday shows the AWS bill so far when a bill read exists, split by usage type.
-- Yesterday names the highest daily limit of that day (List 1042), from the git history of `aws_target.conf`.
-- Month to date is the sum of the day breakdowns of the month.
-
-**Files:** `scripts/aws_target/ledger.py`, `scripts/aws_target/spend.py`, `scripts/aws_target/aws_page.py`, `scripts/aws_target/aws_prices.html`, their tests.
-
-**Workers:** none: no worker capacity, the director writes it.
-
-**Acceptance gate:** the spend tests pass, basedpyright reports zero, one dark desktop picture of the real page, and a green `--affected` run.
+**Gotchas:** the daily limit history reads `git log` of `aws_target.conf` (about 50 ms each page write). A limit change that is not committed does not show.
 
 ### Phase 1: first number with existing code
 
