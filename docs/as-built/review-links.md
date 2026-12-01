@@ -1666,6 +1666,7 @@ A failed save restores the prior color and shows `<name>: <reason>` in the statu
 
 The `next` column follows the role color swatch.
 A selected Claude group shows its first target in bold text with the target account color.
+A reset entry adds a muted **at reset** after the target. Its hover text gives the reset time in the user's zone.
 The same control serves units, showrunners, and producers.
 An empty group shows gray `none`.
 Its arrow button opens the move menu with a click, Enter, or Space.
@@ -1689,29 +1690,43 @@ Other lines show a gray Lucide minus icon; the total cell stays empty.
 An unavailable queue shows gray `unavailable`; selected Claude groups retain their buttons.
 The page uses the first queued entry for each group from the status read.
 The arrow opens the **Next move of <group>** dialog.
-The radio group lists the other Claude accounts in board order.
-Each account shows its weekly percent left when known.
-The first queued entry supplies the target, percent, and quota measure.
+The **Move to** radio group lists the other Claude accounts in board order.
+Each account shows its weekly percent left in an **all models** column and a **Fable** column.
+An unknown Fable percent shows `—`.
+The **When** radio group has three choices:
+1. **now**;
+2. **when <target> resets**, with the reset time in the user's zone;
+3. **<source> has N % left of** all models or Fable.
+The first queued entry supplies the target and its percent and measure, or its reset time.
+A saved reset entry shows the reset choice checked with the saved time, until that time passes.
+Otherwise the reset choice shows the target's next weekly reset from the status read.
+A target with no future reset turns off the reset choice and shows **<target> has no known reset time.** below it.
+A typed percent, or a click on the percent or its measure, checks the percent choice.
+**No next move** turns off the When choices.
 An empty group uses `next_move_percent` from `config/accounts.conf` and the **all models** measure.
 An unreadable queue shows **The next moves cannot be read now.**
-The dialog disables **Save** and **Move now** in that case.
+The dialog disables **Save** and the choices in that case.
 Editing a field changes only the form.
 Tab stays inside the dialog. Cancel and Escape discard edits and return focus to the arrow.
 The page pauses refresh while the dialog is open.
-**Save** sets the first entry to the selected target, percent, and measure.
+The note above the buttons reads **Save moves the <group> now, or at the reset, or at the %.**
+**Save** with the percent choice sets the first entry to the selected target, percent, and measure.
 The dialog checks the percent range from 0 to 100.
 An invalid percent keeps the dialog open and shows **The settings were not saved. Try again.**
+**Save** with the reset choice sets the first entry to move to the target when its weekly quota resets.
+A reset time that has passed gets **The reset time has passed. Reload the page.**
 **Save** with **No next move** removes the first entry and keeps later entries.
-**Move now** starts the CLI hand move in a detached process with the selected account as its target.
+**Save** with **now** starts the CLI hand move in a detached process with the selected account as its target.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
 The Moves card shows the console origin and reports a refusal if another move is active.
 When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
-The click leaves the next-move log unchanged. **No next move** disables the button.
+The **now** choice leaves the next-move log unchanged.
 A failure shows a short message in the dialog and keeps the edits.
 Success closes the dialog and refreshes the board.
-Save sends `group`, `to`, `percent`, and `measure`. Clear sends `group` and `clear`.
-Move now sends `group` and `move_now` and requires the console origin.
+The percent choice sends `group`, `to`, `percent`, and `measure`.
+The reset choice sends `group`, `to`, and `reset`, an ISO 8601 time. Clear sends `group` and `clear`.
+The **now** choice sends `group` and `move_now` and requires the console origin.
 The POST logs the exact cause of a dialog action failure. The dialog uses its own messages.
 
 The Roles table columns are role, swatch, **busy, last 24 h**, account, next, busy, idle and total.

@@ -249,11 +249,12 @@ class AutoMoveRule:
     to: str
     when: LeftAtMost
     fallback_targets: tuple[str, ...] = ()
+    at_reset: next_moves.TargetReset | next_moves.NoTargetReset = next_moves.NO_TARGET_RESET
 
     @classmethod
     def from_entry(cls, entry: next_moves.ClaudeGroupMove) -> AutoMoveRule:
         return cls(entry.id, entry.group, entry.to, LeftAtMost(entry.at_percent, entry.hold_mode, entry.measure),
-                   entry.fallback_targets)
+                   entry.fallback_targets, entry.at_reset)
 
 
 @dataclass(frozen=True)
@@ -1763,8 +1764,8 @@ def _remove_auto_move_entries(entry_ids: frozenset[str]) -> None:
         if isinstance(entry, next_moves.ClaudeGroupMove):
             positions[entry.group] += 1
             if entry.id in entry_ids:
-                threshold = next_moves.format_next_move_threshold(entry.at_percent, entry.measure)
-                lines.append(f"Removed next move {entry.group} {positions[entry.group]} at {threshold} to {entry.to}.")
+                trigger = next_moves.format_next_move_trigger(entry)
+                lines.append(f"Removed next move {entry.group} {positions[entry.group]} at {trigger} to {entry.to}.")
                 continue
         remaining.append(entry)
     if lines:
@@ -1814,6 +1815,10 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
         return AutoMoveCheck(AutoMoveTargetSelected(), NoActiveAutoHold())
     if isinstance(selection.account, accounts.GroupNotConfigured) or rule.group in moved_groups:
         return AutoMoveCheck(AutoMoveNotDue(), hold)
+    if isinstance(rule.at_reset, next_moves.TargetReset):
+        if now < rule.at_reset.at:
+            return AutoMoveCheck(AutoMoveNotDue(), NoActiveAutoHold())
+        return _chosen_auto_move(rule, selection.account, now, account_config, NoActiveAutoHold(), dry_run=dry_run)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
     if isinstance(source_readings, ReadLocalAutoMoveSources):
         login = accounts.claude_login(accounts.claude_account_dir(selection.account))
@@ -1840,9 +1845,14 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
         if (isinstance(hold.duration, next_moves.ResolvedHold)
                 and (now - hold.at).total_seconds() / 60 < hold.duration.minutes):
             return AutoMoveCheck(AutoMoveNotDue(), hold)
-    chosen = (_choose_auto_move_target(rule, selection.account, now, account_config, dry_run=True) if dry_run
-              else _choose_auto_move_target(rule, selection.account, now, account_config))
-    if isinstance(chosen, AutoMoveRule) and chosen.to == selection.account:
+    return _chosen_auto_move(rule, selection.account, now, account_config, hold, dry_run=dry_run)
+
+
+def _chosen_auto_move(rule: AutoMoveRule, account: str, now: datetime, account_config: conf.ConfigRead,
+                      hold: HoldStarted | NoActiveAutoHold, *, dry_run: bool) -> AutoMoveCheck:
+    chosen = (_choose_auto_move_target(rule, account, now, account_config, dry_run=True) if dry_run
+              else _choose_auto_move_target(rule, account, now, account_config))
+    if isinstance(chosen, AutoMoveRule) and chosen.to == account:
         return AutoMoveCheck(AutoMoveTargetSelected(), NoActiveAutoHold())
     return AutoMoveCheck(chosen, hold)
 
@@ -1893,8 +1903,9 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
             _ = state.get("auto_move_holds", {}).pop(rule.entry_id, None)
             _save_state(state)
             ids = tuple(member.session_id for member in members.get(rule.group, ()))
-            threshold = next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)
-            outcomes = accounts.move_sessions(ids, action.to, why=f"{selection.account} at {threshold}", cause="auto",
+            trigger = (f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
+                       f"{selection.account} at {next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)}")
+            outcomes = accounts.move_sessions(ids, action.to, why=trigger, cause="auto",
                                               intent=moves.FollowGroupAccount(rule.group)) if ids else ()
             return [f"{rule.group}: {why}; move from {selection.account} to {action.to}",
                     *(accounts.move_result_line(outcome) for outcome in outcomes)]

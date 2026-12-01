@@ -473,40 +473,54 @@ MOVE_DIALOG_PROBE = '''<script>
  const button=group=>document.querySelector('[data-next-button][data-move-group="'+group+'"]');
  const target=value=>form.querySelector('[name="target"][value="'+value+'"]');
  const measure=value=>form.querySelector('[name="measure"][value="'+value+'"]');
+ const when=value=>form.querySelector('[name="when"][value="'+value+'"]');
  const percent=form.elements.namedItem('percent'), save=form.querySelector('[data-move-submit]');
- const cancel=form.querySelector('[data-move-cancel]'), now=form.querySelector('[data-move-now]');
- const error=form.querySelector('[data-move-error]');
+ const cancel=form.querySelector('[data-move-cancel]'), whenSet=form.querySelector('[data-move-when]');
+ const resetName=form.querySelector('[data-move-reset-name]'), resetTime=form.querySelector('[data-move-reset-time]');
+ const reason=form.querySelector('[data-move-reset-reason]'), error=form.querySelector('[data-move-error]');
  let nativeValidation=0;form.addEventListener('invalid',()=>nativeValidation++,true);
- const fields=index=>Object.fromEntries(new URLSearchParams(saves[index].options.body));
+ const fields=index=>JSON.stringify(Object.fromEntries(new URLSearchParams(saves[index].options.body)));
  const reply=(index,ok,result)=>saves[index].resolve({ok,json:async()=>result});
  const key=(name,shiftKey=false)=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
   {key:name,bubbles:true,cancelable:true,shiftKey}));
  const starts=group=>{button(group).focus();key('Enter');};
  try{
   if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
-  frameElement.style.width='800px';frameElement.style.height='480px';await flush();
+  frameElement.style.width='800px';frameElement.style.height='560px';await flush();
   const state=()=>document.querySelector('[data-page-status]').dataset.state;
   starts('units');
   check(dialog.open && button('units').getAttribute('aria-haspopup')==='dialog','Enter opens a dialog');
   check(dialog.querySelector('#move-title').textContent==='Next move of units' &&
    dialog.querySelector('[data-move-current]').textContent==='The units run on claude1 now.','the form names the role and account');
-  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked,'the form reads the units settings');
-  check(target('claude2').parentElement.textContent==='claude260% left' &&
-   target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows quota and account color');
+  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
+   'the form reads the units settings');
+  check(target('claude2').parentElement.textContent==='claude260%—' &&
+   target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows both quotas and account color');
+  check(resetName.textContent==='claude2' && resetTime.textContent==='Mon 11-16 15:00 UTC' && !when('reset').disabled
+   && reason.hidden,'the reset choice names the target and its reset time');
+  check(form.querySelector('[data-move-group-name]').textContent==='units','the hint names the group');
   check(!target('claude1') && !target('codex1'),'the current and Codex accounts are excluded');
   check(document.activeElement===target('claude2') && state()==='Paused','focus enters the dialog and refresh pauses');
   key('Tab',true);check(document.activeElement===save,'Shift+Tab wraps to Save');
   key('Tab');check(document.activeElement===target('claude2'),'Tab wraps to the selected target');
-  target('claude3').click();measure('all-models').click();percent.value='7.5';
+  when('reset').click();target('claude3').click();
+  check(when('reset').disabled && when('percent').checked && !reason.hidden &&
+   reason.textContent==='claude3 has no known reset time.','a target with no reset turns off the reset choice and says why');
+  when('now').click();measure('all-models').click();
+  check(when('percent').checked,'a click on a measure picks the percent choice');
+  when('now').click();percent.value='7.5';percent.dispatchEvent(new Event('input',{bubbles:true}));
+  check(when('percent').checked,'a typed percent picks the percent choice');
   check(saves.length===0,'editing sends no request');
   key('Escape');
   check(!dialog.open && document.activeElement===button('units'),'Escape returns focus to the next cell');
   starts('showrunners');
-  check(percent.value==='2' && measure('all-models').checked && target('claude1').checked,'the form reads the other role settings');
+  check(percent.value==='3' && measure('all-models').checked && target('claude1').checked && when('reset').checked
+   && resetTime.textContent==='Sun 11-15 17:00 UTC','the dialog shows a saved reset entry checked with its time');
   cancel.click();
   check(!dialog.open && saves.length===0 && document.activeElement===button('showrunners'),'Cancel sends no request');
   starts('units');
-  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked,'reopening discards local edits');
+  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
+   'reopening discards local edits');
   const saveFailure='The settings were not saved. Try again.';
   target('claude3').click();
   for(const invalid of ['101','-1','']){
@@ -516,7 +530,7 @@ MOVE_DIALOG_PROBE = '''<script>
     'invalid percent shows the form message and keeps the edit: '+invalid);
   }
   percent.value='9.25';save.click();
-  check(JSON.stringify(fields(0))===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
+  check(fields(0)===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
    'Save sends the target, percent, and measure');
   const saveReason='The queue is busy.';
   reply(0,false,{reason:saveReason});await flush();
@@ -526,36 +540,43 @@ MOVE_DIALOG_PROBE = '''<script>
   save.click();reply(1,true,{state:'saved'});await flush();await flush();
   check(!dialog.open && document.activeElement===button('units'),'Save closes the dialog and keeps focus across a refresh');
   starts('units');
-  target('claude3').click();percent.value='88';measure('all-models').click();now.click();
-  check(JSON.stringify(fields(2))===JSON.stringify({group:'units',move_now:'claude3'}),
-   'Move now posts only the role and target');
-  saves[2].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
+  when('reset').click();save.click();
+  check(fields(2)===JSON.stringify({group:'units',to:'claude2',reset:'2026-11-16T15:00:00+00:00'}),
+   'Save sends the reset time of the target');
+  const passed='The reset time has passed. Reload the page.';
+  reply(2,false,{reason:passed});await flush();
+  check(dialog.open && error.textContent===passed && when('reset').checked,'a reset refusal shows the server reason');
+  cancel.click();
+  starts('units');
+  target('claude3').click();percent.value='88';measure('all-models').click();when('now').click();save.click();
+  check(fields(3)===JSON.stringify({group:'units',move_now:'claude3'}),'now posts only the role and target');
+  saves[3].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
   await flush();
   check(dialog.open && error.textContent==='Another move is in progress. Try again when it ends.',
-   'Move now shows the in-progress message');
-  now.click();reply(3,false,{reason:'private launcher error'});await flush();
+   'now shows the in-progress message');
+  save.click();reply(4,false,{reason:'private launcher error'});await flush();
   check(dialog.open && error.textContent===moveFailure,'a launch refusal shows the move message');
-  now.click();saves[4].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
-  check(dialog.open && error.textContent===moveFailure,'a Move now timeout shows the move message');
-  now.click();reply(5,true,{state:'saved'});await flush();await flush();
+  save.click();saves[5].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
+  check(dialog.open && error.textContent===moveFailure,'a move timeout shows the move message');
+  save.click();reply(6,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='4.5' && measure('fable').checked,'Move now did not save the edits');
-  target('').click();check(now.disabled && saves.length===6,'No next move disables Move now and sends no request');
+  check(percent.value==='4.5' && measure('fable').checked && when('percent').checked,'now did not save the edits');
+  target('').click();check(whenSet.disabled && saves.length===7,'No next move turns off the When choices and sends no request');
   percent.value='';save.click();
-  check(JSON.stringify(fields(6))===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
+  check(fields(7)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
   const clearReason='The group has no next move.';
-  reply(6,false,{reason:clearReason});await flush();
-  check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked,
+  reply(7,false,{reason:clearReason});await flush();
+  check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked && whenSet.disabled,
    'Clear failure keeps the dialog and selection and shows the server reason');
-  save.click();saves[7].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
+  save.click();saves[8].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
   check(dialog.open && error.textContent===saveFailure,'a bad Clear reply shows the save message');
-  save.click();saves[8].reject(new TypeError('fixture network error'));await flush();
+  save.click();saves[9].reject(new TypeError('fixture network error'));await flush();
   check(dialog.open && error.textContent===saveFailure,'a Clear network error shows the save message');
   save.click();
   freshPage=EMPTY_PAGE;
-  reply(9,true,{state:'saved'});await flush();await flush();
+  reply(10,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='3' && measure('all-models').checked && target('').checked && now.disabled,
+  check(percent.value==='3' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
   const edge=dialog.getBoundingClientRect();
   check(edge.left>=7.5 && edge.top>=7.5 && edge.right<=innerWidth-7.5 && edge.bottom<=innerHeight-7.5,
@@ -567,10 +588,10 @@ MOVE_DIALOG_PROBE = '''<script>
   const unavailable=form.querySelector('[data-move-unavailable]');
   check(dialog.open && !unavailable.hidden && unavailable.textContent==='The next moves cannot be read now.',
    'the dialog names an unavailable queue');
-  check(save.disabled && now.disabled && percent.matches(':disabled') && document.activeElement===cancel,
-   'an unavailable queue disables both actions and focuses Cancel');
+  check(save.disabled && whenSet.disabled && percent.matches(':disabled') && document.activeElement===cancel,
+   'an unavailable queue disables Save and the choices and focuses Cancel');
   key('Tab');check(document.activeElement===cancel,'focus stays in the unavailable dialog');
-  now.click();save.click();check(saves.length===10,'an unavailable queue sends no POST');
+  save.click();check(saves.length===11,'an unavailable queue sends no POST');
   cancel.click();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -3847,13 +3868,17 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             run.assert_not_called()
 
     def test_board_marks_the_selected_claude_group_lines_and_lists_the_claude_targets(self) -> None:
-        rows = (replace(status_row("claude1"), selected_roles=("units",)), replace(status_row("claude2"), weekly_left_percent=12.4),
+        rows = (replace(status_row("claude1"), selected_roles=("units",)),
+                replace(status_row("claude2"), weekly_left_percent=12.4, fable_left_percent=8.4, resets_at=AT),
                 replace(status_row("codex1"), tool="codex", selected_roles=("units",)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
         markup = accounts_page.board(reading)
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
-        targets = json.dumps([["claude1", "60%", "#af875f", "success"], ["claude2", "12%", "#b294bb", "warning"]])
+        # A reset at the reading time has passed, so claude2 offers no reset.
+        targets = json.dumps([["claude1", "60%", "#af875f", "success", "—", "default",
+                               "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
+                              ["claude2", "12%", "#b294bb", "warning", "8%", "error", "", ""]])
         self.assertIn('data-move-percent="1"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
@@ -4136,6 +4161,15 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                         status, body = post({**settings, **invalid})
                         self.assertEqual((status, json.loads(body)), (400, {"reason": reason}))
                         self.assertEqual(errors.getvalue().count(reason), 1)
+                reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+                self.assertEqual(post({"to": "claude3", "reset": reset.isoformat()})[0], 200)
+                first = next_moves.read_next_moves()[0]
+                assert isinstance(first, next_moves.ClaudeGroupMove)
+                self.assertEqual((first.to, first.at_percent, first.at_reset, first.hold_mode, first.fallback_targets),
+                                 ("claude3", 0, next_moves.TargetReset(reset), next_moves.FixedHold(0), ()))
+                status, body = post({"to": "claude3", "reset": (reset - timedelta(days=2)).isoformat()})
+                self.assertEqual((status, json.loads(body)), (400, {"reason": "The reset time has passed. Reload the page."}))
+                self.assertEqual(post({**settings, "reset": reset.isoformat()})[0], 400)
                 self.assertEqual(post({**settings, "move_now": "claude4"})[0], 400)
                 self.assertEqual(post({"to": "claude4"})[0], 400)
                 before = next_moves.next_moves_file().read_bytes()
@@ -4165,16 +4199,33 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 server.shutdown()
                 worker.join(TEST_HANG_GUARD_SECS)
 
+    def test_reset_entry_shows_at_reset_in_the_next_cell_and_offers_its_time_until_it_passes(self) -> None:
+        rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"))
+        entry = next_moves.ClaudeGroupMove("unit-fixture", "units", 0, 0, "claude2", AT,
+                                         at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
+        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
+        for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
+                                  (AT + timedelta(hours=3), ["", ""])):
+            with self.subTest(checked_at=checked_at), patch.object(
+                    accounts, "read_status", return_value=replace(reading, checked_at=checked_at)):
+                page = accounts_page.page().decode()
+                self.assertIn('<span class="next-muted" title="Moves when claude2 resets, Sun 11-15 17:00 UTC">'
+                              + "at reset</span>", page)
+                self.assertIn(html.escape(json.dumps({"units": ["3", "all-models", *saved]}), quote=True), page)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",)),
-                replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable")),
+                replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable"),
+                        resets_at=accounts.StatusUnavailable("unavailable")),
                 replace(status_row("codex1"), tool="codex"))
         units = next_moves.ClaudeGroupMove("unit-fixture", "units", 4.5, 0, "claude2", AT,
                                          measure=next_moves.QuotaMeasure.FABLE)
-        runners = next_moves.ClaudeGroupMove("runner-fixture", "showrunners", 2, 0, "claude1", AT)
+        runners = next_moves.ClaudeGroupMove("runner-fixture", "showrunners", 0, 0, "claude1", AT,
+                                           at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
             first_next_moves=first_moves(units, runners))
         with patch.object(accounts, "read_status", return_value=reading):

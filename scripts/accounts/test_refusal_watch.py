@@ -2876,6 +2876,27 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.cli()
         self.assertEqual(len(self.moves.calls), 1)
 
+    def test_reset_entry_waits_for_the_reset_and_moves_once_the_target_has_room(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        reset = NOW + timedelta(hours=1)
+        entry = next_moves.ClaudeGroupMove("units-reset", "units", 0, 0, "claude2", NOW,
+                                         at_reset=next_moves.TargetReset(reset))
+        self.next_entries(entry)
+        target_login = "main@example.invalid"
+        self.reading(target_login, 0, reset=reset)
+        for minutes, left in ((30, 100.0), (90, 0.0), (120, 100.0)):
+            at = NOW + timedelta(minutes=minutes)
+            WatchTime.at = at
+            # Room before the reset does not move; after it, an empty target blocks until it has room.
+            self.reading(target_login, left, at=at, reset=NOW + timedelta(days=7))
+            _ = refusal_watch.run(at)
+            if minutes < 120:
+                self.assertEqual((self.moves.calls, next_moves.read_next_moves()), ([], (entry,)), minutes)
+        self.assertEqual(self.moves.calls, [MoveCall("unit", "claude2", "claude2 reset")])
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+
     def test_automatic_producer_move_uses_the_inherited_source_and_saves_its_own_selection(self) -> None:
         path = self.groups(showrunners="claude1")
         owner = self.owner("producer")
