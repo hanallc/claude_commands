@@ -9407,7 +9407,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     self.assert_optional_action_words(item, 'later', words, later=until.isoformat())
                     self.assertEqual(review_later.times()[key], until)
 
-    def test_investigation_move_files_tags_and_closes_each_investigation(self) -> None:
+    def test_investigation_move_files_and_closes_each_investigation(self) -> None:
         unit = self.fixture.unit.id
         waiting = investigation.file(unit, 'Why is the page slow?', 'Time the page.',
                                      waiting_why='The owner must complete the investigation.')
@@ -9427,14 +9427,17 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
         with patch.object(review_link, 'review_root', return_value=self.root):
             before = items()
-            self.assertEqual(move(), '2 investigations move: 1 open or not read, 1 read.\n' +
-                                     '1 List items of investigations get the tag investigation.\n')
+            self.assertEqual(move(), '2 investigations move: 1 open or not read, 1 read.\n')
             self.assertEqual(items(), before)
             _ = move('--write')
             after = items()
             self.assertEqual(len(after), len(before) + 2)
-            self.assertTrue(all(investigation_items.TAG in item.tags for item in after.values()))
             moved = after[review_items.investigation_record_key(waiting)]
+            # The report kind gives the type; a moved investigation gets no tag (item 941).
+            self.assertIsInstance(moved.report, the_list.ListReport)
+            assert isinstance(moved.report, the_list.ListReport)
+            self.assertEqual((moved.report.kind, moved.tags, moved.state),
+                             (the_list.ReportKind.INVESTIGATION, (), the_list.ItemState.NEW))
             self.assertEqual(moved.title, 'Why is the page slow?')
             self.assertIsNot(moved.state, the_list.ItemState.CLOSED)
             self.assertIs(after[review_items.investigation_record_key(legacy)].state, the_list.ItemState.CLOSED)
@@ -9442,8 +9445,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                                  for entry in review_page.build_snapshot(self.root).entries))
             _ = investigation.answer(unit, waiting.id, 'The page reads every file twice.')
             self.assertIsInstance(items()[review_items.investigation_record_key(waiting)].unread_since, datetime)
-            self.assertEqual(move(), '0 investigations move: 0 open or not read, 0 read.\n' +
-                                     '0 List items of investigations get the tag investigation.\n')
+            self.assertEqual(move(), '0 investigations move: 0 open or not read, 0 read.\n')
 
     def test_efficiency_decline_sends_words_to_its_owner(self) -> None:
         _, efficiency = self.decisions()
