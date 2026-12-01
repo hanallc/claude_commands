@@ -112,7 +112,9 @@ Facts are keyed by the reader version only, so a selection change keeps every fa
 
 The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each ledger table except the Python refill memo tables gives it a new random value on each insert, update and delete. A random value, not a count, also changes when an older copy replaces the ledger and is written again. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
 
-Decision files are read every request (they are small). Their hash costs one read, which the request does anyway. The worktree is never read, so open changes in a worktree cannot make an answer stale.
+Decision files are read every request (they are small). Their hash costs one read, which the request does anyway.
+
+The S5 `next` reads more than this table names (style-unit, 2026-12-01): a snapshot of dirty reserved paths in the unit worktree for checkpoint pairs, the staff record (over `ssh` on the Mac), review-folder proposals, the held file, rule texts, approvals, the rename policy, crate manifests, the ripgrep configuration and the pushed style branch and peer branches. So `s6-answers` stores a checked answer, not an answer under a fixed key. The key holds the unit, the `--state` bytes, the program version, the ledger version, the rule catalog digest and the global mend configuration. The answer row also records each commit resolution and the sha256 of each outside file that the answer read. A hit checks each recorded input again. An answer that read a worktree snapshot is not stored.
 
 ## Where the cache lives
 
