@@ -121,7 +121,8 @@ Without a saved theme, each page follows the light or dark mode of the system, a
 A choice changes the shell and every open console page at once, without a reload.
 `console_theme.palette` gives each color token its light, dark and High contrast values.
 High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
-The dialog offers Bug, Question, Feedback, Proposal, Investigation, Enhancement, and Scheduled.
+The dialog offers Bug, Question, Proposal, Investigation, Enhancement, and Scheduled.
+The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
 On an unavailable AWS Machines page owned by the AWS unit, **To** selects its showrunner, builds.
@@ -1063,6 +1064,21 @@ The console unavailable view omits the owner controls and the dialog.
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
+Under **Where it goes**, **Change** opens the assignee menu at the end of the route.
+**None** is first, followed by the page role when there is one.
+Press **Enter** to apply the focused choice and close the assignee menu.
+**Other studio personnel** opens a chip list of the available studio personnel in alphabetical order.
+The page role chip starts selected when there is a page role.
+The chip list scrolls the selected chip into view when it opens.
+When the list changes size, it scrolls the focused chip into view.
+If no chip has focus, the list scrolls the selected chip into view.
+Select a chip to set the assignee and return to the route.
+The menu and the chip list close when focus leaves them.
+Press **Escape** or select **Change** again to close the open choices and return focus to **Change**.
+The open choices follow **Change** when the dialog moves.
+The choices check the available space again when the assignment row changes size.
+The choices open above **Change** if there is more room above and they cannot fit below.
+Scroll the menu or chip list to reach any choices that do not fit.
 Select **None** to send the item to the producer without an assignee.
 The route ends with **bob assigns it** when bob is the producer.
 **Where it goes** shows only the route, with no sentence below it.
@@ -1076,6 +1092,7 @@ Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 Changing the producer keeps **None** selected.
 The browser keeps the assignee choice in the submitted draft for recovery and Retry.
+**Undo** restores the assignee choice.
 **Send** closes the New item dialog at once.
 The user can work on the page while the **Undo** toast shows.
 The toast fades during the Undo time for every send.
@@ -2259,16 +2276,33 @@ A signed Unpark request from an earlier page can clear parking while the item wa
 That request moves the item to the chip for its state and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
-The Studio shows **Linked items** in the detail of an open item with `related_to` entries.
+The Studio shows **Linked items** in the detail of an open item with Related or After links.
 The heading shows how many links point to Closed items and how many links exist.
-The section lists the items in number order, with the Studio row state badges in one column.
-The titles use the same text color and hover and focus underline as the Top priority link.
+The section is a table in number order with the columns Item, On main, ETA, State and Order, and an **Unlink** button.
+The **Order** choice makes a link **Related** or **After** (List 941).
+A Related link is a `related_to` entry. An After link is a `blocked_by` entry with the condition Delivered.
+After makes a New or Working item Blocked until the item before it is Delivered, Repaired, Done or Closed.
+When the last item before it is done, the List moves a Blocked item to Working, if only After links hold it.
+Related, or Unlink of an After link, moves a Blocked item to Working when nothing else holds it.
+An After link that makes a circle is refused: "Item N already comes after this item. An After link cannot make a circle."
+A Blocked item shows **Waits for item N** under its state, in the row and in Linked items.
+An item with After links shows **Sequence** above Linked items, with the step of the item and the step count.
+Each item is in the latest step that is before all of the items that come after it.
+A step with two or more items shows **In parallel**. A note says the next item starts when all items before it are Delivered.
+The open item shows **this item**. A done item is dimmed. On a phone, the steps go down the page.
+`the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
+Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
+The item number is the link. The title follows it in plain text.
+On main shows **on main** when the item is Repaired, Delivered or Done, or was one of those before it closed.
+`the_list.reached_main` is the one rule for this column.
+An item that is not on main shows **not yet** and its ETA, as a short time; a range shows its end.
+A Closed item that never reached main shows — in both columns.
 The page uses the records it already reads for the snapshot.
 A related link appears in Linked items. Links shows blockers and URLs.
 A full snapshot replaces the links that an action response kept, even when the last link is gone.
 A missing record shows `#N not found`.
-The titled link opens the item.
-A Closed item opens with its linked items and no actions.
+The number link opens the item.
+A Closed item opens outside the results with its linked items and no actions.
 The snapshot keeps the Closed row summary of a linked item, so its link opens before the Closed rows load.
 The page requests the detail when the row opens.
 Mark read sends words from the box to the item's producer.
@@ -2691,6 +2725,16 @@ Save updates the row and shows the shared fading **Undo** notice.
 Undo restores the previous title while the saved title still matches.
 Both actions use the signed List update path and record the title change with source `nate`.
 The request receipt lets the browser retry if it loses the response.
+
+The detail of an item starts with **Description**: the ask in more detail than the title.
+Until nate saves a description, it shows the report words, or else the words that filed the item.
+The report section then leaves out the report words, so they show once.
+The box shows at most eight lines and scrolls for a longer description.
+An open item shows a pencil after the heading. Select it to edit the description in a text box.
+Select **Save** or press Ctrl+Enter to save. Press Escape or select **Cancel** to discard the edit.
+The save uses the signed List update path and records the `description` field with source `nate`.
+The save refuses a description that changed after the page showed it.
+On a wide screen the log column of the detail is 340 px wide, so the fields get the rest of the width.
 
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
 The tabs use `staff:<id>` values and the `#producer=<id>` fragment.
@@ -3358,6 +3402,11 @@ A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
 Each report keeps its original evidence key in storage.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+`backfill-items --write` saves each row's List item in its Item cell, in one list write per list.
+A matched row, or a row that `--matches` names, gets its item. An unmatched row with a closed verdict gets `before the List`.
+An unmatched open row gets a new open item. `--owner` sets the owner of a list with no routed owner.
+`backfill-items --trial <folder> --slices <n>` writes `trial.tsv` with each row's item, match and plan, and `slice-<n>.tsv` files with the unmatched rows for hand matching. It writes no List item.
+Backfill also links a row when its cells other than the title name one List item.
 Backfill can use an exact alias from `joined_rows`.
 It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
 It skips List references in trailers.
@@ -3402,8 +3451,14 @@ The existing `change_review.lands` function decides whether the verdict lands or
 
 An open Studio item shows the changes that name the item and have a saved link on it.
 The Changes heading counts Works verdicts as closed.
-The thumbs set or change a verdict without expanding the change.
-A thumb sends the text in **Your words** with the verdict.
+Each change row shows its number and title, On main, ETA and Verdict.
+A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
+The Verdict column shows a green thumbs-up for Works, a red thumbs-down for Does not work, or **Waiting for you**.
+A change that waits for nate shows a button row under it: **Works**, **Does not work**, **Ask showrunner to check**, **Ask question** and **Send feedback**.
+A change with a verdict shows the same row when you expand it, so you can change the verdict.
+**Works** and **Does not work** set or change a verdict without expanding the change.
+They send the text in **Your words** with the verdict.
+The other three buttons expand the change card and put the cursor in its comment box.
 The Studio loads a Review card when the user opens its change row.
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.

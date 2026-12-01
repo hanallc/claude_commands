@@ -31,7 +31,7 @@ from scripts.production.showrunners import registered_showrunners, require_compl
 from scripts.accounts import accounts  # noqa: E402
 from scripts.whoami import account  # noqa: E402
 from scripts.production import staff  # noqa: E402
-from scripts.lib import models_registry
+from scripts.lib import claude_flags, models_registry
 from scripts.lib import names as display_names  # noqa: E402
 
 USAGE = "usage: herdr_sessions.py list [--on <host>] | sort-tabs | attach <name> | focus <name> | attach-remote <host> <name> | start [--name N] [--cwd D] [-- <claude args>] | resume <name> --session-id ID --cwd D [--config-dir D] [--restore] [--prompt-file P] [--attach] [-- <claude args>]"
@@ -183,7 +183,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                                                      frozenset(unset_variables))
         if isinstance(prepared, herdr.nix_env.Refused):
             raise herdr_types.HerdrFailure(prepared.reason)
-        values = pane_launch.parse_claude_flags(claude_arguments).values
+        values = claude_flags.parse_claude_flags(claude_arguments).values
         member = record.by_member_reference(options.session_id) if "--autocompact" not in values else None
         if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
