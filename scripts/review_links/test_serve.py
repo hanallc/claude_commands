@@ -7930,6 +7930,47 @@ addEventListener('DOMContentLoaded', async () => {
   check(getComputedStyle(workspace).overflowY!=='auto','The page stops its scroll when the item closes.');
 """))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the wheel events.")
+    def test_browser_version_notice_tall_item_scrolls_to_its_last_button(self) -> None:
+        def evaluate(browser: Chrome, expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        place = r"""(()=>{
+ const workspace=document.querySelector('.workspace'),card=document.querySelector('iframe[data-version-card]');
+ const dialog=card.contentDocument.querySelector('[data-version-list-dialog][open]');
+ const last=[...dialog.querySelectorAll('button')].filter(node=>node.getClientRects().length && !node.disabled).at(-1);
+ const outer=card.getBoundingClientRect(),inner=last.getBoundingClientRect();
+ card.contentWindow.lastClicked='';
+ last.addEventListener('click',event=>{event.preventDefault();event.stopImmediatePropagation();
+  card.contentWindow.lastClicked=last.textContent;},{capture:true,once:true});
+ return {x:outer.left+inner.left+inner.width/2,y:outer.top+inner.top+inner.height/2,text:last.textContent,
+         tall:dialog.getBoundingClientRect().height>innerHeight,scroll:workspace.scrollTop};
+})()"""
+
+        def scroll_and_click(browser: Chrome) -> None:
+            start = cast(dict[str, object], evaluate(browser, place))
+            self.assertIs(start["tall"], True, start)
+            end = start
+            for _ in range(40):
+                if 0 < cast(float, end["y"]) < 880:
+                    break
+                # A gesture goes through the full input path, as a trackpad scroll does.
+                _ = browser.command("Input.synthesizeScrollGesture", {"x": 720, "y": 600, "yDistance": -200,
+                                                                      "gestureSourceType": "mouse", "speed": 4000},
+                                    browser.session)
+                end = cast(dict[str, object], evaluate(browser, place))
+            y = cast(float, end["y"])
+            self.assertTrue(0 < y < 900, f"The wheel brings the last button into the window: {start} then {end}")
+            point = {"x": end["x"], "y": y, "button": "left", "clickCount": 1}
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                _ = browser.command("Input.dispatchMouseEvent", {**point, "type": kind}, browser.session)
+            self.assertEqual(evaluate(browser, "document.querySelector('iframe[data-version-card]').contentWindow.lastClicked"),
+                             end["text"])
+
+        _ = self.check_version_notice_browser(version_card_probe(b""), tall_item=True, chrome=scroll_and_click)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
     def test_browser_version_notice_reads_again_after_focus_during_a_read(self) -> None:
         setup = br"""<script>
@@ -8342,7 +8383,9 @@ addEventListener('DOMContentLoaded', async () => {
     def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
                                      linked_items: bool = False, item_tag: the_list.Tag | None = None,
                                      undo_seconds: int | None = None, setup: bytes = b"",
-                                     extra_items: int = 0, console_page: str = "studio") -> tuple[version_notice.Notice, Path]:
+                                     extra_items: int = 0, console_page: str = "studio",
+                                     tall_item: bool = False,
+                                     chrome: Callable[[Chrome], None] | None = None) -> tuple[version_notice.Notice, Path]:
         self.server.verified_tailscale_address = "127.0.0.1"
         case = self.review_fixture(changes=1)
         keeper = fixture_member("producer", name="morty")
@@ -8382,6 +8425,11 @@ addEventListener('DOMContentLoaded', async () => {
                     _ = the_list.add_tag(keeper.id, item.id, item_tag, source="nate")
                 if linked_items:
                     _ = the_list.update(keeper.id, item.id, {"related_to": (492,)}, source="nate")
+                if tall_item:
+                    steps = "\n".join(f"Step {line}: the change is live and checked." for line in range(1, 41))
+                    _ = the_list.update(keeper.id, item.id, {
+                        "state": the_list.ItemState.DELIVERED, "next_step": the_list.NOTHING_OPEN,
+                        "latest_status": f"Done.\nHow: Open the Studio.\nWhen: Live now.\nProof: {steps}"}, source="nate")
             changes.append(version_notice.Change(number, f"{keeper.id}/{item.id}", title))
         for number in range(600, 600 + extra_items):
             _ = the_list.add(keeper.id, f"Producer item {number}", owner=the_list.UnassignedOwner.NATE,
@@ -8430,6 +8478,24 @@ addEventListener('DOMContentLoaded', async () => {
         route = "/version-browser?" + urlencode({"page": console_page})
 
         origin = f"http://127.0.0.1:{self.port}"
+        if chrome is not None:
+            # Chrome sends real wheel and mouse events after the probe opens the item.
+            handler = self.server.RequestHandlerClass
+            self.server.RequestHandlerClass = VersionBrowser
+            try:
+                browser = shared_chrome(self)
+                _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                    {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                browser.navigate(origin + route)
+                try:
+                    result = results.get(timeout=TEST_HANG_GUARD_SECS)
+                except queue.Empty:
+                    self.fail(f"The version notice probe stopped at this step. {step}")
+                self.assertEqual(result, [])
+                chrome(browser)
+            finally:
+                self.server.RequestHandlerClass = handler
+            return notice, root
         with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder, ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
