@@ -955,8 +955,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     if (!current?.dataset.url || document.visibilityState !== 'visible') return;
     try {
       // The Rebuilds page has no navigation entry, so its news request names no open page.
+      // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
+      const opened = current === rebuildLink || !document.hasFocus() ? '' : current.dataset.page;
       const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
-        body: new URLSearchParams({open: current === rebuildLink ? '' : current.dataset.page})});
+        body: new URLSearchParams({open: opened})});
       if (!response.ok) return;
       fresh = new Set((await response.json()).new);
       showNews();
