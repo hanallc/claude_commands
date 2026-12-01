@@ -3294,6 +3294,35 @@ def remove_folder(path: Path) -> None:
         raise PermissionError(f"{path}: {removal.value}")
 
 
+def _form_children(parent: Path) -> Iterator[Path]:
+    """List real child directories without following links."""
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield Path(entry.path)
+
+
+def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, FolderForm]]:
+    """List each folder with a form under the repository folders of the build root.
+
+    Skip the root exceptions, the protected names, old-* folders and links. Report an unverified path.
+    """
+    for repo in sorted(_form_children(root)):
+        if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
+            continue
+        yield from _form_paths(repo)
+
+
+def _form_paths(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+    for entry in _form_children(repo):
+        for path in (entry,) if entry.name == "main" else _form_children(entry):
+            form = parse_form(path)
+            if isinstance(form, (WorktreeOutput, BuildCopy, MainOutput, CiOutput)):
+                yield path, form
+            elif isinstance(form, UnverifiedFolderPath):
+                print(f"build folders: {path}: {form.error}", file=sys.stderr)
+
+
 def expired_folder(path: Path, *, cutoff: float) -> bool:
     """Check an old use stamp while the folder is free."""
     form = parse_form(path)

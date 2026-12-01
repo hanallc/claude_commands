@@ -282,6 +282,27 @@ Each copy keeps its Cargo output under `target`.
 The guest keeps the shell cache under `~/build/hana/main/shells` and holds the main output lock during use.
 
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents. The nightly gate invokes the sweep.
+The sweep and the build cleanup list folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
+
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/disks/build_cleanup.py` to list finished worktree output folders.
+A folder `<build root>/<repo>/<unit>/<short name>` is finished when `~/worktrees/<repo>` exists and one of these is true:
+
+1. `~/worktrees/<repo>/<unit>/<short name>` does not exist.
+2. That worktree has no change, no untracked file, and no commit outside `origin/HEAD`.
+
+The tool keeps a finished folder in these cases:
+
+1. A clean merged worktree folder had a write within `cleanup.live_hours` (48).
+2. A process has its working folder, root, an open file or a mapped file in the folder or its worktree.
+3. Another process holds a `.cargo-lock` in the top two levels of the folder.
+4. A mount is at or below the folder.
+5. In remove mode, the build folder lock is held.
+
+`cleanup.enabled` in `build_folders.conf` sets the mode. `report` (the default) only lists the folders.
+`remove` also removes each free folder under its exclusive folder lock and checks the folder again under that lock.
+Remove mode needs Nate's go.
+Each run writes `<stamp>-<mode>.txt` (path, size, reason and result per line) to `cleanup.state_dir` and appends a line to `runs.log` there.
+`scripts/disks/test_build_cleanup.py` proves the removal in bubblewrap with private `/build` and home folders.
 
 Use `build_copies.unused_build_folders` to list free numbered copies.
 The inventory also lists gone unit folders when all their numbered copies are free and the unit folder holds no other file.

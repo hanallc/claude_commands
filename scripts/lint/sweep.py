@@ -6157,29 +6157,6 @@ def rebuilds_main(argv: list[str]) -> int:
     return 0
 
 
-def _form_children(parent: Path) -> Iterator[Path]:
-    """List real child directories without following links."""
-    with os.scandir(parent) as entries:
-        for entry in entries:
-            if entry.is_dir(follow_symlinks=False):
-                yield Path(entry.path)
-
-
-def _unused_form_paths(repo: Path) -> Iterator[tuple[Path, build_folders.FolderForm]]:
-    for entry in _form_children(repo):
-        if entry.name == "main":
-            paths = (entry,)
-        else:
-            paths = _form_children(entry)
-        for path in paths:
-            form = build_folders.parse_form(path)
-            if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
-                                 build_folders.MainOutput, build_folders.CiOutput)):
-                yield path, form
-            elif isinstance(form, build_folders.UnverifiedFolderPath):
-                print(f"lint sweep: {path}: {form.error}", file=sys.stderr)
-
-
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
     """List expired build folders for review."""
     _ = lint_settings
@@ -6195,16 +6172,12 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
-    for repo in sorted(root.iterdir()):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
-                or repo.name.startswith("old-") or not removal_guard.is_real_directory(repo)):
+    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
+        if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
             continue
-        for path, form in _unused_form_paths(repo):
-            if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
-                continue
-            print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
     if isinstance(plan, removal_guard.RemovalList):
         plan.report()
     return 0
