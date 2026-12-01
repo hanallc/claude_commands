@@ -28,7 +28,9 @@
       "Bash(rebuild *)",
       "Bash(macrebuild)",
       "Bash(macrebuild *)",
-      "Edit(~/.claude5/**)"
+      "Edit(~/.claude5/**)",
+      "Edit(~/.claude6/**)",
+      "Edit(~/.claude7/**)"
     ]
   }
 }

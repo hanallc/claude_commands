@@ -42,6 +42,11 @@ Each executed module attempt records its wall-clock start and end in UTC ISO for
 `gate_modules.started_at` remains the gate run's start for existing keys and window queries.
 `gate_modules.folder_scans_set` and `gate_modules.content_reads_set` name rows of `gate_read_sets`.
 That table keeps each distinct sorted JSON list once. The `gate_module_reads` view gives the JSON per module attempt.
+The gate run row in the JSON lines also keeps each list once. Each module names its lists in
+`folder_scans_set` and `content_reads_set`: the sha256 of the JSON text.
+The file `<host>/read-sets/<first two digest characters>/<digest>.json` holds that text.
+A list whose file cannot be written stays in the row. An older row keeps its lists, and the index reads both forms.
+A missing or changed set file is no record, so that module runs on each change.
 Older records have NULL module times because they did not record them.
 Results from older cloud boxes can omit these times.
 A cloud row with only one of the two times records neither.
@@ -475,6 +480,7 @@ Gate jobs keep only the descriptor numbers that the gate passes to the child.
 Gate jobs drop the systemd socket count `LISTEN_FDS`.
 On Linux, the gate passes its source descriptor to test modules for interpreter startup.
 After the parallel pass, up to eight failed modules run once more, alone.
+A rerun runs only the failed tests of its module when each failure is inside a named test.
 The final test results decide the gate.
 On Linux, `module_run.py` adopts orphaned test processes in a separate parent before it imports test code.
 The parent reaps adopted processes while the test child runs.
@@ -1014,7 +1020,13 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   The gate reads `rerun.max_failed_modules` from `config/gate.conf` at start. The shipped value is 8.
   If more failures qualify, the gate reports the count and skips ordinary reruns.
   Memory stops use their separate retry count even when ordinary failures exceed this limit.
-  Each rerun uses the same launch, cleanup, arguments, environment, scope prefix, memory sampling, and time limit.
+  Each rerun uses the same launch, cleanup, environment, scope prefix, memory sampling, and time limit.
+  An ordinary rerun runs only the module's failed tests when each failed row in the first run's module times is `Class.test`.
+  `rerun_scope` gives `FailedTests`, and `module_run.py` takes the names after its pattern.
+  An import failure (`_FailedTest`), a class or module setup failure, or missing module times reruns the whole module.
+  A memory stop reruns the job that stopped: the whole module after the first pass, or the same failed tests after a partial rerun.
+  A rerun of failed tests only does not replace or add the module's CPU or peak record.
+  The record keeps each attempt, so the reads of a partial rerun join the reads of the first run.
   A pass replaces the first failure and prints `Rerun alone: <suite>/<module> passed (first run exit N, X s)`.
   The report retains the first output under `--- <suite>/<module> passed on rerun alone; first run exit=N ---`.
   A second failure prints both outputs in attempt order.

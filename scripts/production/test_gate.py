@@ -1369,9 +1369,11 @@ gate.run_gate_suites = fail_suites
         self.assertNotRegex(result.stdout, r"(?m)^tests:")
         launches = [call for call in self.calls() if call["tool"] == "suite-python"]
         runner = str(self.checkout / "scripts/test_times/module_run.py")
+        # Each rerun names the failed test after the module's own folder and file.
         self.assertCountEqual([call["args"] for call in launches],
-                              [[runner, str(folder), nested.name]
-                               for folder in (nested.parent, nested.parent.parent)] * 2)
+                              [[runner, str(folder), nested.name, *failed]
+                               for folder in (nested.parent, nested.parent.parent)
+                               for failed in ((), ("FixtureTest.test_gate_fixture",))])
         self.assertTrue(all(call["cwd"] == str(self.checkout) for call in launches))
         timings = gate.read_measures(self.state / "runner" / "module_seconds.json")
         self.assertEqual(set(timings), {"hooks/test_first.py", "hooks/tests/test_first.py"})

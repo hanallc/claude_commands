@@ -9,6 +9,7 @@ A module above the governor's memory limit stops and runs again alone.
 gate.conf sets the memory retry count. Each stop sends a message to sdlc.
 A job still running at the module time limit fails the gate (default 1800 s).
 After the parallel pass, up to eight failed test modules run once more, alone.
+A rerun names only the failed tests when each failure is inside a named test.
 Time-limited jobs and the type check do not run again. Each test module uses a
 builds.slice scope when its probe succeeds, unless disabled or already in that slice.
 --tests-only runs the same suite runner without changing git refs or files.
@@ -154,6 +155,8 @@ MEMORY_PEAK_MARGIN = 1.2
 SLOW_MODULE_FACTOR = 3.0
 SLOW_MODULE_FLOOR_S = 60.0
 MODULE_HISTORY_RUNS = 5
+# A failure inside a test has a Class.test row; an import failure is the class _FailedTest.
+RERUN_TEST_NAME = re.compile(r"(?!_FailedTest\.)[A-Za-z_]\w*\.[A-Za-z_]\w*")
 MEMORY_SAMPLE_SECONDS = 0.25
 # Restore dispositions and the mask in every child, including types. The runner
 # defers cancellation until the child is registered for cleanup.
@@ -296,12 +299,27 @@ class NamedModules:
 
 
 @dataclass(frozen=True)
+class WholeModule:
+    """Run every test of the module."""
+
+
+WHOLE_MODULE = WholeModule()
+
+
+@dataclass(frozen=True)
+class FailedTests:
+    """Run only the tests that failed in the module's first run, each named Class.test."""
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class GateJobRequest:
     """A job to start, with its original path retained for holds and retries."""
     suite: str
     path: Path
     module: str
     kind: GateJobKind = GateJobKind.TEST_MODULE
+    tests: WholeModule | FailedTests = WHOLE_MODULE
 
 
 @dataclass
@@ -1583,6 +1601,16 @@ def finish_gate_job(job: RunningGateJob, status: int) -> GateJobResult:
                          wall_clock=gate_record.WallClockSpan(job.started_at, time.time()))
 
 
+def rerun_scope(result: GateJobResult) -> WholeModule | FailedTests:
+    """Rerun only the failed tests when each failure is inside a named test, else the whole module."""
+    if isinstance(result.times, (gate_record.NoModuleTimes, gate_record.TimingNotApplicable)):
+        return WHOLE_MODULE
+    names = tuple(test["test"] for test in result.times["tests"] if test["status"] in gate_record.FAILED_STATUSES)
+    if not names or not all(RERUN_TEST_NAME.fullmatch(name) for name in names):
+        return WHOLE_MODULE
+    return FailedTests(names)
+
+
 @dataclass(frozen=True)
 class CleanTestTree:
     tree: str
@@ -2402,9 +2430,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         continue
                     progress_done += 1
                     publish_progress()
-                    if not job.killed_for:
+                    # A rerun of the failed tests only does not measure the whole module.
+                    whole = isinstance(requests[(job.kind, job.suite, job.module)].tests, WholeModule)
+                    if not job.killed_for and whole:
                         cpu_measures[cpu_key] = result.cpu_seconds
-                    if not job.killed_for and job.peak_memory_mib:
+                    if not job.killed_for and whole and job.peak_memory_mib:
                         if job.kind is GateJobKind.TYPE_CHECK:
                             types_peaks[types_key] = job.peak_memory_mib
                         else:
@@ -2509,7 +2539,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     argv = ([os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "--pythonpath", str(types_python),
                              *type_dirs]
                             if request.kind is GateJobKind.TYPE_CHECK else
-                            [*scope_prefix, python, str(runner), str(path.parent), path.name])
+                            [*scope_prefix, python, str(runner), str(path.parent), path.name,
+                             *(request.tests.names if isinstance(request.tests, FailedTests) else ())])
                     with cancellation.defer_cleanup_signals():
                         if request.kind is GateJobKind.TYPE_CHECK:
                             job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
@@ -2537,6 +2568,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         key = (result.suite, result.module)
                         memory_reruns[key] = memory_reruns.get(key, 0) + 1
                     rerunning = True
+                    for result in failed:
+                        request_key = (result.kind, result.suite, result.module)
+                        requests[request_key] = replace(requests[request_key], tests=rerun_scope(result))
                     for result in [*failed, *memory_failed]:
                         _ = first_runs.setdefault((result.suite, result.module), result)
                         pending.append(requests[(result.kind, result.suite, result.module)])

@@ -1323,7 +1323,7 @@ class FixtureCPU(unittest.TestCase):
                 capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
             )
             self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertEqual(result.stderr, "usage: module_run.py <start_dir> <pattern>\n")
+            self.assertEqual(result.stderr, "usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]\n")
 
     def test_output_and_exit_status_match_unittest(self) -> None:
         for fixture, status in ((self.outcomes, 1), (self.empty, 5), (self.success, 0)):

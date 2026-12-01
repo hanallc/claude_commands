@@ -33,10 +33,11 @@ UNROUTED_FOLDER = ".review-link-unrouted"
 
 def routing_setting(file: str, key: str, *, sources: list[Path] | None = None) -> str:
     """Read a routing setting. A collector recovers only a missing source."""
+    if sources is not None:
+        sources.append(conf.path(file))
     settings = conf.read(file)
     if sources is None:
         return settings.text(key)
-    sources.append(settings.source)
     result = settings.origin(key, str)
     if isinstance(result, conf.UsableLiveValue):
         return result.value
@@ -286,11 +287,11 @@ class StaffRouting:
 
     @cached_property
     def _configured_folder(self) -> Path:
-        return configured_lists_directory().resolve()
+        return configured_lists_directory(sources=self.sources).resolve()
 
     @cached_property
     def _review_root(self) -> Path:
-        return review_root()
+        return review_root(sources=self.sources)
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
