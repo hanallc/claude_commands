@@ -1,6 +1,6 @@
 """Make a worktree after checking for finished worktrees."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -132,20 +132,32 @@ def matches_repository(path: Path, common_dir: Path) -> bool:
         return False
 
 
-# Git changes these files in a worktree's own Git folder at each stage, commit, switch and reset.
-GIT_CHANGE_FILES = ("index", "HEAD", "logs/HEAD")
+def unstarted(path: Path, newest: str) -> bool:
+    """Check from the worktree record that this is the unit's newest worktree with no commit yet.
+
+    A worktree with no record, or with a record that cannot be read, counts as unstarted.
+    """
+    try:
+        record = worktree_records.checkout_record(path)
+    except (OSError, ValueError):
+        return True
+    if record is None:
+        return True
+    head = worktree_records.git(path, "rev-parse", "HEAD", check=False).stdout.strip()
+    return not head or head == record.base and record.made_at >= newest
 
 
-def last_git_change(path: Path) -> float:
-    """Give the time of the last Git change in a worktree, from the files in its own Git folder."""
-    git_dir = git_files.at(path).git_dir
-    times = [git_dir.stat().st_mtime]
-    for name in GIT_CHANGE_FILES:
+def newest_made_at(paths: Iterable[Path]) -> str:
+    """Give the latest make time among the worktree records, as ISO text, which sorts in time order."""
+    times: list[str] = []
+    for path in paths:
         try:
-            times.append((git_dir / name).stat().st_mtime)
-        except FileNotFoundError:
+            record = worktree_records.checkout_record(path)
+        except (OSError, ValueError):
             continue
-    return max(times)
+        if record is not None:
+            times.append(record.made_at)
+    return max(times, default="")
 
 
 def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: staff.StaffSnapshot, *,
@@ -166,10 +178,11 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                             read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                             = process_directories, paths: tuple[Path, ...] | None = None,
-                            changed_before: float | None = None) -> tuple[Path, ...]:
+                            keep_unstarted: bool = False) -> tuple[Path, ...]:
     """Return each finished worktree of the unit.
 
-    With changed_before, a worktree is finished only when its last Git change is older than that time.
+    With keep_unstarted, the unit's newest worktree stays while HEAD is still the commit it was made at.
+    The unit makes it for its next work and has not committed yet.
     """
     if paths is None:
         paths = tuple(tree.path for tree in worktrees.linked_trees(source))
@@ -179,18 +192,13 @@ def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot
     machine = local_machine()
     homes = {row.worktree.path.resolve() for row in snapshot.rows if row.kind == "unit"
              and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
+    own = [path for path in paths if path not in homes and matches_repository(path, common_dir)
+           and belongs_to_unit(path, unit_folder, unit, snapshot)]
+    newest = newest_made_at(own) if keep_unstarted else ""
     clean_landed: list[Path] = []
-    for path in paths:
-        if path in homes or not matches_repository(path, common_dir):
+    for path in own:
+        if keep_unstarted and unstarted(path, newest):
             continue
-        if not belongs_to_unit(path, unit_folder, unit, snapshot):
-            continue
-        if changed_before is not None:
-            try:
-                if last_git_change(path) >= changed_before:
-                    continue
-            except (OSError, git_files.GitFilesError):
-                continue
         ancestor = worktree_records.git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main",
                                  check=False)
         if ancestor.returncode:
