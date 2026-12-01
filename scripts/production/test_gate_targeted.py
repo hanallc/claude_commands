@@ -1,12 +1,16 @@
 """Targeted tests select affected modules through the shared real runner."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import ClassVar, cast, override
+import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_records
@@ -15,7 +19,8 @@ from scripts.production import gate
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production.affected_modules import NoCertifiedBase
+from scripts.lib.user_zone import user_zone
+from scripts.production.affected_modules import AffectedSelection, CertifiedBase, NoCertifiedBase, RecordsFresh
 from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE, gate_suites
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.test_times.gate_record_test_support import gate_run
@@ -269,3 +274,15 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertIn(f"affected: 0 of {self.module_count} modules", result.stdout)
         self.assertEqual(self.module_events(), [])
         self.assertEqual(self.pass_records()[-1]["kind"], "affected")
+
+
+class SelectionReportTests(unittest.TestCase):
+    def test_the_selection_report_names_the_read_record_age(self) -> None:
+        newest = datetime.now(UTC) - timedelta(hours=5, minutes=10)
+        selection = AffectedSelection(CertifiedBase("a" * 40, "2026-12-01T00:00:00+00:00"), ("x.py",), (),
+                                      records=RecordsFresh(newest, 48))
+        output = StringIO()
+        with redirect_stdout(output):
+            gate.report_selection(selection, 3)
+        when = newest.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+        self.assertIn(f"read records: newest full run {when}, 5 h old; limit 48 h\n", output.getvalue())

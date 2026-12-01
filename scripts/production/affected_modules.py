@@ -157,12 +157,20 @@ class UnresolvedRepositoryScan(RepositoryScan):
     """A scan that uses the repository root because its path is unknown."""
 
 
+def record_hours(newest: datetime) -> int:
+    """Give the whole hours since the newest full run with read records."""
+    return int((datetime.now(UTC) - newest) / timedelta(hours=1))
+
+
 @dataclass(frozen=True)
 class RecordsFresh:
     """The newest full run is within the age limit; its reads replace unresolved folder scans."""
 
     newest: datetime
     limit_hours: int
+
+    def age_hours(self) -> int:
+        return record_hours(self.newest)
 
 
 @dataclass(frozen=True)
@@ -172,9 +180,11 @@ class RecordsTooOld:
     newest: datetime
     limit_hours: int
 
+    def age_hours(self) -> int:
+        return record_hours(self.newest)
+
     def reason(self) -> str:
-        hours = int((datetime.now(UTC) - self.newest) / timedelta(hours=1))
-        return f"read records are {hours} h old; limit {self.limit_hours} h"
+        return f"read records are {self.age_hours()} h old; limit {self.limit_hours} h"
 
 
 @dataclass(frozen=True)
