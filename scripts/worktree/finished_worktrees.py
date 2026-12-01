@@ -132,6 +132,22 @@ def matches_repository(path: Path, common_dir: Path) -> bool:
         return False
 
 
+# Git changes these files in a worktree's own Git folder at each stage, commit, switch and reset.
+GIT_CHANGE_FILES = ("index", "HEAD", "logs/HEAD")
+
+
+def last_git_change(path: Path) -> float:
+    """Give the time of the last Git change in a worktree, from the files in its own Git folder."""
+    git_dir = git_files.at(path).git_dir
+    times = [git_dir.stat().st_mtime]
+    for name in GIT_CHANGE_FILES:
+        try:
+            times.append((git_dir / name).stat().st_mtime)
+        except FileNotFoundError:
+            continue
+    return max(times)
+
+
 def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                        read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                        = process_directories) -> tuple[Path, ...]:
@@ -143,6 +159,23 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
     if destination in paths and matches_repository(destination, common_dir):
         # A retry for a registered checkout creates no new worktree.
         return ()
+    return finished_unit_worktrees(source, destination.parent, unit, snapshot, read_directories=read_directories,
+                                   paths=paths)
+
+
+def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                            read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
+                            = process_directories, paths: tuple[Path, ...] | None = None,
+                            changed_before: float | None = None) -> tuple[Path, ...]:
+    """Return each finished worktree of the unit.
+
+    With changed_before, a worktree is finished only when its last Git change is older than that time.
+    """
+    if paths is None:
+        paths = tuple(tree.path for tree in worktrees.linked_trees(source))
+    if not paths:
+        return ()
+    common_dir = git_files.at(source).common_dir
     machine = local_machine()
     homes = {row.worktree.path.resolve() for row in snapshot.rows if row.kind == "unit"
              and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
@@ -150,8 +183,14 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
     for path in paths:
         if path in homes or not matches_repository(path, common_dir):
             continue
-        if not belongs_to_unit(path, destination.parent, unit, snapshot):
+        if not belongs_to_unit(path, unit_folder, unit, snapshot):
             continue
+        if changed_before is not None:
+            try:
+                if last_git_change(path) >= changed_before:
+                    continue
+            except (OSError, git_files.GitFilesError):
+                continue
         ancestor = worktree_records.git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main",
                                  check=False)
         if ancestor.returncode:

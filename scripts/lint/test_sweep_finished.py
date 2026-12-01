@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import fcntl
 import io
+import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,6 +17,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep
@@ -87,6 +91,95 @@ class FinishedFolderTests(unittest.TestCase):
         printed = self.sweep(removal_guard.Refused(removal_guard.RefusalReason.UNAVAILABLE_STAFF))
         self.assertIn("kept 2 finished build folders: ", printed)
         self.assertEqual(self.assessed, [])
+
+
+GIT_ENVIRONMENT = {
+    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Fixture",
+    "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_NAME": "Fixture",
+    "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+}
+OLD = 1_700_000_000
+
+
+class FinishedWorktreeTests(unittest.TestCase):
+    source: Path = Path()
+    workspace: Path = Path()
+    config: Path = Path()
+    base: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktrees-"))).resolve()
+        self.workspace = self.base / "worktrees"
+        self.source = self.base / "source"
+        environment = config_environment(self.base / "config")
+        self.config = Path(environment["CONF_DIR"]) / "build_folders.conf"
+        staff = self.base / "staff.json"
+        showrunner, unit = "33333333-3333-4333-8333-333333333333", "22222222-2222-4222-8222-222222222222"
+        home = self.workspace / "proof/unit/home"
+        _ = staff.write_text(json.dumps({"schema": 2, "rows": [
+            {"id": showrunner, "parent": None, "kind": "showrunner", "name": "proof"},
+            {"id": unit, "parent": showrunner, "kind": "unit", "name": "unit", "unit_type": "direct",
+             "worktree": {"machine": local_machine(), "path": str(home), "state": "present"}},
+        ]}))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **environment, **GIT_ENVIRONMENT, "HOME": str(self.base), "STAFF_FILE": str(staff),
+            "WORKTREES_STATE_DIR": str(self.base / "records"), "BUILDLOG_DIR": str(self.base / "buildlog"),
+        })))
+        origin = self.base / "proof.git"
+        self.git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(origin))
+        self.git(self.base, "clone", "-q", str(origin), str(self.source))
+        self.git(self.source, "commit", "-q", "--allow-empty", "-m", "Create the fixture")
+        self.git(self.source, "push", "-q", "origin", "main")
+        for name in ("home", "old", "fresh", "changed", "ahead"):
+            self.git(self.source, "worktree", "add", "-q", "--detach", str(self.workspace / "proof/unit" / name),
+                     "origin/main")
+        _ = (self.workspace / "proof/unit/changed/new.txt").write_text(CANARY)
+        self.git(self.workspace / "proof/unit/ahead", "commit", "-q", "--allow-empty", "-m", "Keep a local commit")
+        for name in ("home", "old", "changed", "ahead"):
+            self.age(self.workspace / "proof/unit" / name)
+
+    def git(self, path: Path, *arguments: str) -> None:
+        result = subprocess.run(["git", "-C", str(path), *arguments], capture_output=True, text=True, timeout=30,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def age(self, path: Path) -> None:
+        git_dir = Path(subprocess.run(["git", "-C", str(path), "rev-parse", "--absolute-git-dir"], text=True,
+                                      capture_output=True, check=True).stdout.strip())
+        for entry in (git_dir, git_dir / "index", git_dir / "HEAD", git_dir / "logs/HEAD"):
+            if entry.exists():
+                os.utime(entry, (OLD, OLD))
+
+    def sweep(self, mode: str) -> str:
+        settings = (f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n",
+                    f"removal.mode={mode}\nremoval.finished_worktree_idle_hours=1\n")
+        _ = write_config_fixture(self.config, "".join(settings))
+        text = io.StringIO()
+        with redirect_stdout(text):
+            status = sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint"))
+        self.assertEqual(status, 0, text.getvalue())
+        return text.getvalue()
+
+    def test_report_mode_lists_only_an_idle_clean_landed_worktree(self) -> None:
+        printed = self.sweep("report")
+        old = self.workspace / "proof/unit/old"
+        self.assertIn(f"kept for a manual removal list: {old} (sweep, finished worktree)", printed)
+        for name in ("home", "fresh", "changed", "ahead"):
+            self.assertNotIn(f"{self.workspace / 'proof/unit' / name} ", printed)
+        for name in ("home", "old", "fresh", "changed", "ahead"):
+            self.assertTrue((self.workspace / "proof/unit" / name / ".git").exists(), name)
+
+    def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
+        printed = self.sweep("remove")
+        old = self.workspace / "proof/unit/old"
+        self.assertIn(f"removed worktree {str(old)!r}", printed)
+        self.assertFalse(old.exists())
+        for name in ("home", "fresh", "changed", "ahead"):
+            self.assertTrue((self.workspace / "proof/unit" / name / ".git").exists(), name)
+        self.assertEqual((self.workspace / "proof/unit/changed/new.txt").read_text(), CANARY)
+        records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
+        self.assertIn('"finished worktree"', records)
 
 
 PROOF = """
@@ -186,6 +279,78 @@ class FinishedFolderProofTests(unittest.TestCase):
         self.assertIn('"finished worktree"', records)
         self.assertIn(str(PRIVATE / "gone"), records)
 
+
+
+WORKTREE_PROOF = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, tools, old_time = sys.argv[1:]
+os.environ["PATH"] = tools + ":" + os.environ["PATH"]
+os.environ.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Proof",
+                   "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_NAME": "Proof",
+                   "GIT_COMMITTER_EMAIL": "proof@example.invalid"})
+home = Path.home()
+
+
+def git(path, *arguments):
+    subprocess.run(["git", "-C", str(path), *arguments], check=True, capture_output=True)
+
+
+source = home / "rust/proof"
+git(home, "init", "-q", "--bare", "--initial-branch=main", str(home / "proof.git"))
+git(home, "clone", "-q", str(home / "proof.git"), str(source))
+(source / "escape").symlink_to(home / "keep.txt")
+git(source, "add", "escape")
+git(source, "commit", "-q", "-m", "Link outside the worktree")
+git(source, "push", "-q", "origin", "main")
+units = home / "worktrees/proof/unit"
+for name in ("old", "fresh", "changed"):
+    git(source, "worktree", "add", "-q", "--detach", str(units / name), "origin/main")
+(units / "changed/new.txt").write_text("keep")
+for name in ("old", "changed"):
+    git_dir = Path(subprocess.run(["git", "-C", str(units / name), "rev-parse", "--absolute-git-dir"], check=True,
+                                  capture_output=True, text=True).stdout.strip())
+    for entry in (git_dir, git_dir / "index", git_dir / "HEAD", git_dir / "logs/HEAD"):
+        if entry.exists():
+            os.utime(entry, (int(old_time), int(old_time)))
+result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                         "--unused-folders"], capture_output=True, text=True)
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class FinishedWorktreeProofTests(unittest.TestCase):
+    def test_remove_mode_removes_only_the_finished_worktree(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
+        text = settings.read_text()
+        self.assertIn("\nremoval.mode=report\n", text)
+        _ = settings.write_text(text.replace("\nremoval.mode=report\n", "\nremoval.mode=remove\n")
+                                + "removal.finished_worktree_idle_hours=1\n")
+        keep = sandbox.host_path(sandbox.home / "keep.txt")
+        _ = keep.write_text(CANARY)
+        outside = sandbox.outside.read_bytes()
+        git = shutil.which("git")
+        assert git is not None
+        result = sandbox.python("-c", WORKTREE_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), str(OLD))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        units = sandbox.home / "worktrees/proof/unit"
+        self.assertIn(f"removed worktree {str(units / 'old')!r}", printed)
+        local = sandbox.host_path(sandbox.home / "worktrees/proof/unit")
+        self.assertFalse((local / "old").exists())
+        self.assertTrue((local / "fresh" / ".git").exists())
+        self.assertEqual((local / "changed" / "new.txt").read_text(), "keep")
+        self.assertEqual(keep.read_text(), CANARY)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 if __name__ == "__main__":
     _ = unittest.main()
