@@ -2265,9 +2265,21 @@ A signed Unpark request from an earlier page can clear parking while the item wa
 That request moves the item to Producer answering and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
-The Studio shows **Linked items** in the detail of an open item with `related_to` entries.
+The Studio shows **Linked items** in the detail of an open item with Related or After links.
 The heading shows how many links point to Closed items and how many links exist.
-The section is a table in number order with the columns Item, On main, ETA and State, and an **Unlink** button.
+The section is a table in number order with the columns Item, On main, ETA, State and Order, and an **Unlink** button.
+The **Order** choice makes a link **Related** or **After** (List 941).
+A Related link is a `related_to` entry. An After link is a `blocked_by` entry with the condition Delivered.
+After makes a New or Working item Blocked until the item before it is Delivered, Repaired, Done or Closed.
+When the last item before it is done, the List moves a Blocked item to Working, if only After links hold it.
+Related, or Unlink of an After link, moves a Blocked item to Working when nothing else holds it.
+An After link that makes a circle is refused: "Item N already comes after this item. An After link cannot make a circle."
+A Blocked item shows **Waits for item N** under its state, in the row and in Linked items.
+An item with After links shows **Sequence** above Linked items, with the step of the item and the step count.
+Each item is in the latest step that is before all of the items that come after it.
+A step with two or more items shows **In parallel**. A note says the next item starts when all items before it are Delivered.
+The open item shows **this item**. A done item is dimmed. On a phone, the steps go down the page.
+`the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
 Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
 The item number is the link. The title follows it in plain text.
 On main shows **on main** when the item is Repaired, Delivered or Done, or was one of those before it closed.

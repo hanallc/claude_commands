@@ -1469,7 +1469,7 @@ if(example.filterOn){
         ])
         head = parsed.find('ul/li[@data-link-head]')
         assert head is not None
-        self.assertEqual([''.join(cell.itertext()) for cell in head], ['Item', 'On main', 'ETA', 'State', ''])
+        self.assertEqual([''.join(cell.itertext()) for cell in head], ['Item', 'On main', 'ETA', 'State', 'Order', ''])
         anchors = parsed.findall('ul/li/span/a')
         self.assertTrue(all(anchor.attrib.get('aria-haspopup') == 'dialog' for anchor in anchors))
         numbers = (210, 406, 413, 414, 464, 467)
@@ -2067,6 +2067,87 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(heading()==='Linked items · 1 of 3 closed','Undo restores the line and the heading.');
 ''', open_number=source.number)
         self.assertEqual(the_list.load(MORTY.id, source.id).related_to, before)
+
+    def add_after(self, item: the_list.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
+        """Make an item come After the named items, as the Order choice saves it."""
+        _ = the_list.update(MORTY.id, item.id, {
+            "related_to": related, "state": the_list.ItemState.BLOCKED,
+            "blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers),
+        }, source="morty")
+
+    def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
+        _ = self.add("Ship the store", the_list.ItemState.DELIVERED, number=1)
+        _ = self.add("Write the reader", number=2)
+        middle = self.add("Show the sequence", number=3)
+        last = self.add("Check the phone layout", number=4)
+        _ = self.add("Keep a note", number=5)
+        self.add_after(middle, 1, 2, related=(5,))
+        self.add_after(last, 3)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+
+        def panel(number: int) -> str:
+            return markup.split(f'data-number="{number}"', 1)[1].split('</tbody>', 1)[0]
+
+        def section(shown: str, name: str) -> ElementTree.Element:
+            body = shown.split(f'<section class="{name}"', 1)[1].split('</section>', 1)[0]
+            return ElementTree.fromstring(re.sub(r' (data-[a-z-]+)(?=[ >])', r' \1=""', f'<section{body}</section>'))
+
+        def text(element: ElementTree.Element, path: str) -> str:
+            found = element.find(path)
+            return '' if found is None else ''.join(found.itertext())
+
+        middle_panel = panel(3)
+        self.assertIn('<small data-list-waits>Waits for item 2</small>', middle_panel.split('</tr>', 1)[0])
+        sequence = section(middle_panel, 'item-sequence')
+        self.assertEqual(text(sequence, 'h3'), 'Sequence · step 2 of 3')
+        self.assertEqual(text(sequence, 'p'), list_page.SEQUENCE_NOTE)
+        steps = sequence.findall('ol/li')
+        self.assertEqual([[text(item, 'span/a') for item in step.findall('ol/li')] for step in steps],
+                         [['#1', '#2'], ['#3'], ['#4']])
+        self.assertEqual([step.get('class') for step in steps],
+                         ['sequence-step parallel', 'sequence-step', 'sequence-step'])
+        self.assertEqual(text(steps[0], 'span'), 'In parallel')
+        items = {text(item, 'span/a'): item for step in steps for item in step.findall('ol/li')}
+        self.assertEqual(items['#1'].get('class'), 'sequence-item done')
+        self.assertEqual((items['#3'].get('class'), items['#3'].get('aria-current')), ('sequence-item here', 'true'))
+        self.assertEqual(text(items['#3'], 'span/span'), 'this item')
+        self.assertEqual([text(items[name], 'span/small') for name in ('#1', '#2', '#3', '#4')],
+                         ['', '', 'Waits for item 2', 'Waits for item 3'])
+        links = section(middle_panel, 'item-links')
+        rows = [(text(line, 'span'), line.get('data-link-after'),
+                 [(option.get('value'), option.get('selected')) for option in line.findall('span/select/option')])
+                for line in links.findall('ul/li') if line.get('data-link-head') is None]
+        self.assertEqual(rows, [
+            ('#1 Ship the store', 'true', [('related', None), ('after', 'selected')]),
+            ('#2 Write the reader', 'true', [('related', None), ('after', 'selected')]),
+            ('#5 Keep a note', None, [('related', 'selected'), ('after', None)]),
+        ])
+        self.assertNotIn('data-sequence', panel(5))
+        self.assertIn('Sequence <span>· step 3 of 3</span>', panel(4))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_order_choice_makes_a_linked_item_wait_and_start(self) -> None:
+        _ = self.add("Write the reader", number=2)
+        source = self.add("Show the sequence", number=3, evidence="")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+
+        self.check_list_browser_actions(r'''
+ const detail=()=>recordDetails(row());
+ const order=()=>detail().querySelector('[data-link-order="2"]');
+ const state=()=>row().querySelector('.list-state')?.textContent;
+ const choose=value=>{order().value=value;order().dispatchEvent(new Event('change',{bubbles:true}));};
+ check(!detail().querySelector('[data-sequence]') && order().value==='related','A Related link shows no Sequence.');
+ choose('after');
+ await wait(()=>detail().querySelector('[data-sequence]') && state()==='Blocked' && !order().disabled);
+ check(detail().querySelector('[data-sequence] h3').textContent==='Sequence · step 2 of 2' &&
+       order().value==='after' && order().closest('li').dataset.linkAfter==='true','After shows the Sequence.');
+ check(row().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
+ choose('related');
+ await wait(()=>!detail().querySelector('[data-sequence]') && state()==='Working' && !order().disabled);
+ check(order().value==='related' && !row().querySelector('[data-list-waits]'),'Related starts the item again.');
+''', open_number=source.number)
+        saved = the_list.load(MORTY.id, source.id)
+        self.assertEqual((saved.state, saved.related_to, saved.blocked_by), (the_list.ItemState.WORKING, (2,), ()))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_snapshot_removes_the_last_link_after_an_action(self) -> None:
