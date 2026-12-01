@@ -120,6 +120,9 @@ MAC_BUILD_PS_TIMEOUT = 10
 MAC_TARGET_ARGUMENT = re.compile(rf"(?:^|\s){TARGET_DIR_FLAG}(?:=|\s+)(\S+)")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 FINGERPRINT_DIR = ".fingerprint"
+BUILD_DIR = "build"
+# Cargo's newer layout keeps a build script unit in build/<package>/<hash>/, with this fingerprint folder inside.
+UNIT_FINGERPRINT_DIR = "fingerprint"
 INCREMENTAL_DIR = "incremental"
 # The hashed directory a unit's own file stays in, and the directory, relative
 # to the build tree, that cargo copies it up into.
@@ -953,6 +956,44 @@ def unit_hash(name: str) -> UnitHash | NoUnitHash:
     if not separator or len(suffix) != HASH_LENGTH or not set(suffix) <= HEX_DIGITS:
         return NoUnitHash()
     return UnitHash(suffix)
+
+
+def is_unit_hash(name: str) -> bool:
+    return len(name) == HASH_LENGTH and set(name) <= HEX_DIGITS
+
+
+@dataclass(frozen=True)
+class HashedUnitEntry:
+    """One entry of a unit in a hashed Cargo directory, and the fingerprint folder that dates the unit's last use."""
+
+    entry: os.DirEntry[str]
+    digest: UnitHash
+    fingerprint: os.DirEntry[str] | None
+
+
+def hashed_unit_entries(tree: str, hashed: str, observations: ScanDirectoryObservations) -> Iterator[HashedUnitEntry]:
+    """Each unit entry in one hashed directory: <name>-<hash>, or build/<package>/<hash> in Cargo's newer layout.
+
+    A unit folder of the newer layout is one entry, so a removal takes its fingerprint, out and run folders together.
+    """
+    for entry in observations.entries(os.path.join(tree, hashed)):
+        digest = unit_hash(entry.name)
+        if isinstance(digest, UnitHash):
+            fingerprint = entry if hashed == FINGERPRINT_DIR and entry.is_dir(follow_symlinks=False) else None
+            yield HashedUnitEntry(entry, digest, fingerprint)
+        elif hashed == BUILD_DIR and entry.is_dir(follow_symlinks=False):
+            for unit in observations.entries(entry.path):
+                if is_unit_hash(unit.name) and unit.is_dir(follow_symlinks=False):
+                    fingerprint = next((child for child in observations.entries(unit.path)
+                                        if child.name == UNIT_FINGERPRINT_DIR and child.is_dir(follow_symlinks=False)),
+                                       None)
+                    yield HashedUnitEntry(unit, UnitHash(unit.name), fingerprint)
+
+
+def fingerprint_first(path: str) -> tuple[bool, str]:
+    """Put a unit's fingerprint first: a stopped removal then leaves no unit that Cargo calls fresh."""
+    parts = Path(path).parts
+    return (FINGERPRINT_DIR not in parts and parts[-1:] != (UNIT_FINGERPRINT_DIR,), path)
 
 
 def copied_name(name: str) -> str:
@@ -1816,10 +1857,8 @@ def group_roots(trees: list[str], scan: Scan, *,
                 break
         hashed_entries: dict[str, os.DirEntry[str]] = {}
         for hashed in HASHED_DIRS:
-            for entry in scan.observations.entries(os.path.join(tree, hashed)):
-                digest = unit_hash(entry.name)
-                if isinstance(digest, NoUnitHash):
-                    continue
+            for unit_entry in hashed_unit_entries(tree, hashed, scan.observations):
+                entry, digest = unit_entry.entry, unit_entry.digest
                 group = shared_units.get((workspace, profile, digest.value))
                 if group is None:
                     group = Group(kind="unit", build_tree=tree)
@@ -1828,8 +1867,12 @@ def group_roots(trees: list[str], scan: Scan, *,
                 units[digest.value] = group
                 attach(entry.path, group, roots)
                 hashed_entries[entry.path] = entry
-                if hashed == FINGERPRINT_DIR and entry.is_dir(follow_symlinks=False):
-                    used, compiled = newest_times(entry, scan.observations)
+                if unit_entry.fingerprint is not None:
+                    if unit_entry.fingerprint is not entry:
+                        # Its own entry, so the removal takes it before the unit's outputs.
+                        attach(unit_entry.fingerprint.path, group, roots)
+                        hashed_entries[unit_entry.fingerprint.path] = unit_entry.fingerprint
+                    used, compiled = newest_times(unit_entry.fingerprint, scan.observations)
                     group.last_used = max(group.last_used, used)
                     group.compiled = max(group.compiled, compiled)
                 if hashed in candidates:
@@ -4587,7 +4630,10 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
 
 
 def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf.ConfigRead) -> Scan:
-    """Give each loose file in a Cargo directory its own group."""
+    """Give each loose file directly in a Cargo directory its own group.
+
+    A file deeper down with no unit stays: removing it alone could leave its unit's fingerprint over a missing output.
+    """
     trees = _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings,
                          profile_markers=MAC_LOOSE_CARGO_DIRS)
     scan = Scan(discovered_targets=(root,))
@@ -4597,9 +4643,10 @@ def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf
         directory = path
         while directory != root and directory not in owners:
             if directory in loose_roots:
-                group = Group(kind="orphan", build_tree=loose_roots[directory])
-                attach(path, group, owners)
-                scan.groups.append(group)
+                if os.path.dirname(path) == directory:
+                    group = Group(kind="orphan", build_tree=loose_roots[directory])
+                    attach(path, group, owners)
+                    scan.groups.append(group)
                 break
             directory = os.path.dirname(directory)
     walk(root, None, owners, scan, lint_settings=lint_settings)
@@ -4650,7 +4697,8 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
         reached_floor = stop()
         if reached_floor:
             break
-        paths = tuple(Path(path) for path in sorted(set(group.entries)) if path in group.observed)
+        paths = tuple(Path(path) for path in sorted(set(group.entries), key=fingerprint_first)
+                      if path in group.observed)
         if not paths:
             continue
         result = remove_group(output, outputs[output], group, paths)

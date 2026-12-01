@@ -40,6 +40,8 @@ class ModuleTimes(TypedDict):
     config_reads: NotRequired[list[str]]
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
+    # The files and folders (a folder ends with "/") that the module and its children used; List 780 measures it.
+    used_reads: NotRequired[list[str]]
     wall_s: float
     cpu_s: float
     tests_s: float
@@ -61,6 +63,7 @@ class ModuleRun(TypedDict):
     config_reads: NotRequired[list[str]]
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
+    used_reads: NotRequired[list[str]]
     suite: str
     module: str
     attempt: int
@@ -266,10 +269,11 @@ def folder_scan_strings(scans: RecordedFolderScans) -> list[str]:
 # The set file holds that text in the read-sets folder of the host folder. An older row keeps its
 # lists, and the index reads both forms the same way.
 READ_SETS_FOLDER: Final = "read-sets"
-type ReadSetField = Literal["folder_scans", "content_reads"]
+type ReadSetField = Literal["folder_scans", "content_reads", "used_reads"]
 # Each list field and the field that names its kept set.
 READ_SET_FIELDS: Final[tuple[tuple[ReadSetField, str], ...]] = (("folder_scans", "folder_scans_set"),
-                                                                ("content_reads", "content_reads_set"))
+                                                                ("content_reads", "content_reads_set"),
+                                                                ("used_reads", "used_reads_set"))
 READ_SET_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 
 
@@ -278,6 +282,12 @@ def read_set_text(field: ReadSetField, value: object) -> str | None:
 
     A value that is not a list of paths raises ValueError.
     """
+    if field == "used_reads":
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(isinstance(entry, str) for entry in cast(list[object], value)):
+            raise ValueError(f"expected a list of {field} entries")
+        return json.dumps(sorted(set(cast(list[str], value))))
     if field == "folder_scans":
         folders = module_read_record(None, value, None).folder_scans
         return json.dumps(folder_scan_strings(folders)) if isinstance(folders, RecordedFolderScans) else None
@@ -415,6 +425,9 @@ def read_module_times(path: Path) -> ModuleTimes | NoModuleTimes:
             times["folder_scans"] = folder_scan_strings(reads.folder_scans)
         if isinstance(reads.content_reads, RecordedContentReads):
             times["content_reads"] = sorted(reads.content_reads.paths)
+        used = fields.get("used_reads")
+        if isinstance(used, list) and all(isinstance(path, str) for path in cast(list[object], used)):
+            times["used_reads"] = sorted(cast(list[str], used))
         return times
     except (OSError, UnicodeError, ValueError, KeyError, OverflowError, RecursionError) as error:
         return NoModuleTimes(f"{path}: {str(error).replace(chr(10), ' ')}")
@@ -462,6 +475,8 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
                 module["folder_scans"] = folder_scan_strings(reads.folder_scans)
             if isinstance(reads.content_reads, RecordedContentReads):
                 module["content_reads"] = sorted(reads.content_reads.paths)
+            if "used_reads" in times:
+                module["used_reads"] = times["used_reads"]
             module.update(tests_run=times["tests_run"], failures=times["failures"],
                           errors=times["errors"], skipped=times["skipped"], tests_s=times["tests_s"],
                           tests=kept_tests(times, slow_test_s))

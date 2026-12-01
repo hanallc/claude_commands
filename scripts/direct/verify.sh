@@ -1433,7 +1433,8 @@ run_step() {
     if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
         release_wait_claim
     fi
-    local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0
+    # The second attempt after a memory stop asks the queue for room and calm pressure (List 888).
+    local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0 RUN_MEMORY_KILL_RETRY=0
     local STEP_WRITES_TREE=0
     local VERIFY_COPY_SOURCE="" VERIFY_COPY_TREE="" VERIFY_COPY_HEAD=""
     if [[ "${PLACEMENT_OUTCOME:-}" == unresolved ]] && buildlog_step_compiles "$@"; then
@@ -1606,6 +1607,7 @@ run_step() {
         echo "killed for memory: $*; retrying once" >&2
         : > "$step_log"
         attempt=2
+        RUN_MEMORY_KILL_RETRY=1
     done
 }
 
@@ -3521,6 +3523,7 @@ placement_once() {
     fi
     [[ "${LOCAL_ONLY:-0}" == 0 ]] || placement_args+=(--local-only --local-reason "$LOCAL_REASON")
     [[ "${STEP_WRITES_TREE:-0}" == 0 ]] || placement_args+=(--writes-tree)
+    [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
     [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \

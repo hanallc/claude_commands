@@ -670,6 +670,17 @@ class PressureUnavailable:
     reason: str
 
 
+class FirstAttempt(_FieldlessTag):
+    """The step waits for its first attempt."""
+
+
+class RetryAfterMemoryStop(_FieldlessTag):
+    """A memory stop killed the first attempt; the retry takes no slot loan (List 888)."""
+
+
+StepAttempt = FirstAttempt | RetryAfterMemoryStop
+
+
 class PressureConditionNotRecorded(_FieldlessTag):
     """The pressure condition was not recorded."""
 
@@ -682,6 +693,7 @@ class MemoryPressure:
     swap_used_percent: float = 0.0
     next_start_at: float = 0.0
     condition: Literal["full", "some"] | PressureConditionNotRecorded = PressureConditionNotRecorded()
+    attempt: StepAttempt = field(default=FirstAttempt(), kw_only=True)
 
 
 class UnknownHostTotal(_FieldlessTag):
@@ -740,6 +752,7 @@ class Waiter(TypedDict):
     estimated_at: NotRequired[float]
     build_history_current: NotRequired[bool]
     fresh_test: NotRequired[bool]
+    memory_kill_retry: NotRequired[bool]
     repo_identity: NotRequired[str]
     repository_name: NotRequired[str]
     legacy_name: NotRequired[str]
@@ -957,6 +970,9 @@ class BetweenStepsSlot:
     bytes: int
     expires_at: float
     identity: EndedStepFacts | HoldPredatesStepFacts
+    # The sampled peak of the step that ended, in bytes; 0 when no sample exists.
+    # A retry after a memory stop needs at least this much (List 888).
+    ended_peak: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1160,6 +1176,7 @@ class NeedsMemory:
     threshold: int = 0
     growth: int = 0
     reserve: int = 0
+    attempt: StepAttempt = field(default=FirstAttempt(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2555,6 +2572,8 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
             return reason.reason
         case HomeHeld():
             return held_text(reason)
+        case MemoryPressure(attempt=RetryAfterMemoryStop()):
+            return "retry after a memory stop: pressure not calm"
         case MemoryPressure():
             return "memory pressure"
         case PressureUnavailable():
@@ -2563,6 +2582,8 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
             return "another step just started; the queue waits a few seconds between starts"
         case BuildSpaceLow() | BuildSpaceUnreadable():
             return build_space_text(reason)
+        case NeedsMemory(attempt=RetryAfterMemoryStop()):
+            return "retry after a memory stop: no room"
         case NeedsMemory():
             return "free memory"
         case placement.CargoFolderWait():

@@ -94,6 +94,13 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         return {**record, "source_key": source}
     if writing and record.get("verify") == {"kind": "NotVerifyCall"}:
         del record["verify"]
+    if (writing and schema.__name__ in ("MemoryPressure", "NeedsMemory")
+            and record.get("attempt") == {"kind": "FirstAttempt"}):
+        # A first attempt keeps the wire shape of the readers from before List 888.
+        del record["attempt"]
+    if writing and schema.__name__ == "BetweenStepsSlot" and record.get("ended_peak") == 0:
+        # A slot without a sampled peak keeps the wire shape of the readers from before List 888.
+        del record["ended_peak"]
     if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
             and record.get("what") == ""):
         # An identity with no caller text keeps the wire shape of the clients from before the what field.

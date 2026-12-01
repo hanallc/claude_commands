@@ -660,7 +660,21 @@ def push_destination_heads(repo: Path, url: str, *patterns: str) -> dict[str, st
     return {name: tip for tip, name in (line.split("\t", 1) for line in heads)}
 
 
-def origin_branch_state(record: WorktreeRecord) -> OriginBranchAbsent | OriginBranchRetained | CheckedOriginTip | Kept:
+class OriginHeads:
+    """The heads of each push destination, read once for a scan of many worktrees."""
+
+    def __init__(self) -> None:
+        self._heads: dict[tuple[Path, str], dict[str, str]] = {}
+
+    def tip(self, repo: Path, url: str, ref: str) -> str | None:
+        key = (repo.resolve(), url)
+        if key not in self._heads:
+            self._heads[key] = push_destination_heads(repo, url)
+        return self._heads[key].get(ref)
+
+
+def origin_branch_state(record: WorktreeRecord, heads: OriginHeads | None = None,
+                        ) -> OriginBranchAbsent | OriginBranchRetained | CheckedOriginTip | Kept:
     repo = Path(record.repo)
     ref = f"refs/heads/{record.branch}"
     if reason := origin_retention(ref):
@@ -669,7 +683,7 @@ def origin_branch_state(record: WorktreeRecord) -> OriginBranchAbsent | OriginBr
     if not urls:
         return OriginBranchAbsent()
     url = single_push_url(urls)
-    tip = push_destination_heads(repo, url, ref).get(ref)
+    tip = heads.tip(repo, url, ref) if heads else push_destination_heads(repo, url, ref).get(ref)
     if tip is None:
         return OriginBranchAbsent()
     return check_origin_landing(record, CheckedOriginTip(tip, url))
@@ -907,14 +921,14 @@ def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
     return None
 
 
-def review_present_record(record: WorktreeRecord) -> Kept:
+def review_present_record(record: WorktreeRecord, heads: OriginHeads | None = None) -> Kept:
     path, repo = Path(record.path), Path(record.repo)
     local = local_branch_tip(repo, record.branch)
     result = landed(record, f"refs/remotes/origin/{record.merge_branch}")
     if isinstance(result, NotLanded):
         detail = " ".join((*result.commits, *result.paths))
         return Kept(path, f"work has not landed: {detail}")
-    origin = origin_branch_state(record)
+    origin = origin_branch_state(record, heads)
     if isinstance(origin, Kept):
         return origin
     if local_branch_tip(repo, record.branch) != local:
@@ -1015,6 +1029,8 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
         return [Kept(folder, str(error))]
     results: list[Ended | Kept] = []
     registered: dict[Path, str] | None = None
+    # One read of the origin heads serves every present worktree; the review only keeps or reports them.
+    heads = OriginHeads()
     for path in records:
         if path.suffix != ".json":
             continue
@@ -1032,7 +1048,7 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
                 if record.merge_branch != merge_branch:
                     continue
                 if present is not False:
-                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record))
+                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
             elif present is not True:
                 results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision)))
         except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as record_error:

@@ -536,7 +536,7 @@ class PendingWorkerFolder:
 
 def claude_launch(arguments: Sequence[str]) -> ClaudeLaunch:
     """Keep resume options and give a new conversation its session ID."""
-    from scripts.herdr.pane_launch import RESUME_FLAGS, parse_claude_flags
+    from scripts.lib.claude_flags import RESUME_FLAGS, parse_claude_flags
 
     options = arguments[:arguments.index("--")] if "--" in arguments else arguments
     parsed = parse_claude_flags(options)
