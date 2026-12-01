@@ -3359,6 +3359,9 @@ process.stdout.write(JSON.stringify({
                 elif ending == 'hold':
                     self.assertIn("page proof stopped: debugger open\nopen DevTools requests: Target.createTarget (",
                                   result.stderr)
+                    # No proof tab is attached, so the stop names the stub's moves and reads no page state.
+                    self.assertIn("\nqueue move posts to the stub: 0, last none\n", result.stderr)
+                    self.assertNotIn("page state", result.stderr)
                 else:
                     self.assertIn("Chrome closed before its debugger started", result.stderr)
                 record = cast(dict[str, str], json.loads(report.read_text()))
