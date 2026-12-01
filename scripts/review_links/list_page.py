@@ -30,7 +30,7 @@ from scripts.production import change_review, delivery_state, footer_counts, rep
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import new_item_dialog, page_frame, page_version
+from scripts.review_links import new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
@@ -935,7 +935,7 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
         words = schedule.words
     return (f'<div class="list-schedule-fields" data-schedule-fields{attributes}>'
             + f'<label for="schedule-words-{key}">At that time, do this</label>'
-            + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words>'
+            + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words {pasted_image.ATTRIBUTE}>'
             + html.escape(words) + '</textarea>'
             + f'<small>Goes to {owner}, the owner. A copy goes to {producer}, the producer.</small>'
             + f'<label data-repeat-field for="repeat-{key}" hidden>Repeat</label>'
@@ -1064,7 +1064,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
                 picker_label, field="until", action="action", value="park", identity="park-" + key, allow_delivery=True)
             + '</div></div></div>'
-            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" '
+            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
             + repair + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
             + ask + tell + '</div>' + schedule_editor + '</form>')
@@ -4105,11 +4105,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         else:
             rows.append(row)
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
+    # Item 1009: with the Settings switch off, the Studio hides closed items and counts none.
+    show_closed = settings_page.studio_shows_closed(root)
     for index, entry in enumerate(closed):
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selection.tags <= tags
-        counted = selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False) and (
+        counted = show_closed and selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False) and (
             record_table.count_filter_row(
                 FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
@@ -4125,12 +4127,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                    links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
     closed_rows = closed_filter_rows(closed, owner_display)
     shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
-             for chip in ListChip]
+             for chip in ListChip if show_closed or chip is not ListChip.CLOSED]
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
     producer_chips = staff_chips(members, producers, chip_totals["producer"])
     owner_selected = f'staff:{selection.selected["owner"]}' if selection.selected["owner"] else "all"
     producer_selected = f'staff:{selection.selected["producer"]}' if selection.selected["producer"] else "all"
-    show_selected = selection.selected["show"] or "all"
+    # With the switch off, the Closed chip is gone, so a Closed selection shows All.
+    hidden_show = not show_closed and selection.selected["show"] == ListChip.CLOSED
+    show_selected = "all" if hidden_show else selection.selected["show"] or "all"
     words = selection.words
     hide_empty = ' hidden' if shown or not query else ''
     hide_link = '' if linked_row else ' hidden'
@@ -4182,6 +4186,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-tag-undo-seconds="{undo_seconds}"'
                + f' {card_motion.attributes()}'
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
+               + f' data-show-closed="{str(show_closed).lower()}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
                + f' data-closed-version="{closed_version(closed_rows, today)}"'
                + (f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"' if version_item is None else '')
@@ -5130,6 +5135,10 @@ const versionHost=versionItem && window.frameElement?.hasAttribute('data-version
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
+// Item 1009: the Settings switch; when it is off, a closed item shows only while a link or the reader opens it.
+const closedShown=()=>content.dataset.showClosed!=='false';
+const closedHidden=data=>!closedShown() && chipFor(data)==='closed' &&
+ data.key!==tableView.linkedItem && !tableView.opened.has(data.key);
 let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
@@ -5208,7 +5217,7 @@ function closedRowsShown(){
  if(!closedRowsSelection || !closedPending.length) return false;
  const {active,matches,count}=closedRowsSelection;
  if(closedKeys.has(tableView.linkedItem) || [...active.keys].some(key=>closedKeys.has(key))) return true;
- if(!closedPending.some(entry=>matches(entry,active))) return false;
+ if(!closedShown() || !closedPending.some(entry=>matches(entry,active))) return false;
  return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
 }
 // Rows that the page read once stay current on each new version.
@@ -6215,11 +6224,13 @@ const tableView=createRecordTable({content:()=>content,
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
   if(versionHost) return 'all';
+  if(closedHidden(data)) return;
   return chipFor(data);
  },
  filterFacets,
  counts:(items,count,{counts,keys})=>
-  count+' of '+(items.length+(keys.size ? 0 : closedPending.length))+' items shown · '+((counts.show['needs-me'] ?? 0)+(counts.show.answered ?? 0))+' need you',
+  count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
+   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+((counts.show['needs-me'] ?? 0)+(counts.show.answered ?? 0))+' need you',
 });
 function listOwnsFocus(){
  if(parent===window || document.hasFocus()) return true;

@@ -1,4 +1,4 @@
-"""Check how the console reads its Undo time and theme."""
+"""Check how the console reads its Undo time, its theme and the Studio closed-items switch."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -28,6 +28,24 @@ class UndoTimeTests(TestCase):
                 with self.subTest(contents=contents):
                     _ = path.write_text(contents, encoding="utf-8")
                     self.assertEqual(settings_page.undo_seconds(root, config), 10)
+
+
+class StudioClosedSwitchTests(TestCase):
+    def test_the_switch_is_off_until_saved_and_a_damaged_file_reads_off(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertFalse(settings_page.studio_shows_closed(root))
+            with self.assertRaises(ValueError):
+                _ = settings_page.save_studio_closed(root, "yes")
+            self.assertFalse((root / settings_page.STUDIO_CLOSED_FILE).exists())
+            self.assertTrue(settings_page.save_studio_closed(root, "on"))
+            self.assertTrue(settings_page.studio_shows_closed(root))
+            self.assertFalse(settings_page.save_studio_closed(root, "off"))
+            self.assertFalse(settings_page.studio_shows_closed(root))
+            for contents in ("{", "[]", '{"show_closed":1}', '{"show_closed":"true"}'):
+                with self.subTest(contents=contents):
+                    _ = (root / settings_page.STUDIO_CLOSED_FILE).write_text(contents, encoding="utf-8")
+                    self.assertFalse(settings_page.studio_shows_closed(root))
 
 
 class ThemeTests(TestCase):
