@@ -836,6 +836,27 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn("followup", saved.item)
         self.assertEqual(saved.item.get("followups"), [{"followup": "Which layout is ready?", "reply": answer}])
 
+    def test_a_reply_written_before_a_join_finds_the_moved_row(self) -> None:
+        from scripts.lib.user_zone import user_zone
+        from scripts.production.issues import Issue, frontmatter
+
+        path = self.temporary / "proposal.md"
+        _ = path.write_text("---\nstatus: open\nstage: backlog\nreview_state: waiting\n---\nThe layout.\n")
+        owner = self.showrunner_id
+        moved = review_items.proposal_item("proposal", Issue(path, frontmatter(path)), owner, owner,
+                                           "The layout", datetime.now(user_zone()), staff.snapshot())
+
+        class Reached(Exception):
+            pass
+
+        status = change_page.DeliveryStatus(self.root)
+        with (patch.object(review_items, "read", side_effect=[[], [moved]]),
+              patch.object(change_review, "joined_key", return_value=moved.key) as joined,
+              patch.object(change_page.DeliveryStatus, "slots", side_effect=Reached)):
+            with self.assertRaises(Reached):
+                _ = change_page.answer_item("before/C1", "Use the new layout.", "Q1", status)
+        joined.assert_called_once_with("before/C1")
+
     def test_native_decision_replies_refuse_a_record_closed_during_review(self) -> None:
         from scripts.lib.user_zone import user_zone
         from scripts.production import proposal_issue

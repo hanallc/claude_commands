@@ -44,14 +44,19 @@ When a Review action files on the new holder, it updates the saved `Item` cell.
 A join records that it moved the List links for an old key.
 Publication can then reuse a link added after the join.
 The link can point to an open or Closed item.
-The saved Item can be Closed.
-The item in the `Item` cell records the user's verdict words in its log.
+The item in the `Item` cell records the user's **Does not work** words in its log.
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
 It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
 Plain log notes keep their old text.
 Each report keeps its original evidence key in storage.
+Destination rows keep their numbers in a join, so an old destination key never names another change.
+A source row takes a new number when the destination used that number.
+A dropped duplicate row gives its number to the retained row.
+A join keeps a same-title row as its own row when either row is the evidence of a List report.
+Then each report shows only its own reply and check result.
+A reply or verdict command written before a join follows `joined_rows` to the moved row.
 If a join drops a duplicate row, it uses the holder of the retained row's original key.
 If the retained row's original key has no holder, the joined row has no holder.
 The retained row keeps its own `Item` cell.
@@ -60,9 +65,35 @@ If an unreadable item names any joined row in its review links, the join stops b
 The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
+When standalone Review files a report on a **Waiting for nate** or **Delivered** item, the item moves to **Working**.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
 The item with the report shows its reply regardless of the review link location.
+
+The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
+The section counts the changes with a **Works** verdict.
+Both verdicts stay available while a change waits for a reply.
+A verdict ends a pending showrunner check.
+An open question can still receive its reply after either verdict.
+**Works** closes the change and keeps the List item in its current state.
+**Does not work** keeps the change open and returns the List item to **Working**.
+The List shows a failed standalone Review verdict as an open change.
+A verdict preserves the linked change's image and other row fields.
+Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.
+Each verdict record sends the words once.
+The linked item dialog updates the selected thumb, the count of closed changes, and the item state after the save.
+While the dialog is open, List refreshes update its Changes section and keep the current draft.
+The change card keeps each question and shows its answer below it, including questions from older logs.
+A follow-up preserves the earlier exchange and its saved read state.
+An unread change answer marks the change and the List item with **New answer**.
+An unparked item appears under **Answers** until the user selects **Mark read** on the item.
+**Mark read** reads the item's answers and the linked change answers shown on the item.
+Reading a linked change answer keeps the item state and saves no next-step notice.
+When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
+After a title conflict, the next save uses the current title as its starting value.
+A Question that waits for nate offers **Mark read** when either source has an unread answer.
+The List refuses **Mark read** if a linked answer arrives after the form loads.
+A parked item with an unread change answer appears under **Needs me**.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.

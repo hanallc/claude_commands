@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import fuzzy_search, page_frame
 
 
 DELIVERY_WINDOW_SECONDS = 30
@@ -433,7 +433,7 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 }
 '''
 
-SCRIPT = (DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
           + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
           + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
@@ -1022,7 +1022,7 @@ function keepOpenRow(){
  const children=[...recordDetails(next).childNodes],wasMissing=!detailMissing.hidden;
  next.replaceWith(item);
  detailMissing.hidden=true;
- presentNewDetail(item,children,wasMissing);
+ if(children.length || !options.retainEmptyDetail) presentNewDetail(item,children,wasMissing);
 }
 function mount(data){
  const key=data.key;

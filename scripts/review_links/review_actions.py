@@ -7,7 +7,7 @@ import re
 import secrets
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
@@ -213,6 +213,75 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
             return destination
     except (the_list.ListError, staff.StaffRefused) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
+
+
+def linked_change_target(keeper: staff.StaffId, item: the_list.ListItem,
+                         change: review_items.ReviewItem) -> change_page.LinkedChange | None:
+    source = change.source
+    if (not isinstance(source, review_items.ChangeSource) or change.key not in item.reviews
+            or source.row.get(change_review.ITEM) != item.id):
+        return None
+    owner = staff.StaffId('') if isinstance(item.owner, the_list.UnassignedOwner) else item.owner
+    return change_page.LinkedChange(keeper, item.id, owner, item.producer)
+
+
+def read_linked_change_target(address: str, change: review_items.ReviewItem) -> change_page.LinkedChange:
+    keeper_name, _, identity = address.partition('/')
+    if not keeper_name or not re.fullmatch(r'L[1-9][0-9]*', identity):
+        raise review_items.ReviewRecordChanged('Open the change on its List item.')
+    keeper = staff.StaffId(keeper_name)
+    try:
+        item = the_list.load(keeper, identity)
+    except (FileNotFoundError, the_list.ListError) as error:
+        raise review_items.ReviewRecordChanged('The List item is unavailable.') from error
+    target = linked_change_target(keeper, item, change)
+    if target is None or item.state is the_list.ItemState.CLOSED:
+        raise review_items.ReviewRecordChanged('The change is no longer on this open List item.')
+    return target
+
+
+def file_linked_change_reply(root: Path, item: review_items.ReviewItem, members: staff.StaffSnapshot) -> None:
+    """Use the shared reply filer with the linked item's destination."""
+    from scripts.review_links import answer_sources
+
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    zone = user_zone()
+
+    def reload() -> Iterable[answer_sources.Exchange]:
+        accepted = answer_sources._reload_review(  # pyright: ignore[reportPrivateUsage]
+            root, item, members, zone, filing=the_list.QuestionFiling.LIVE)
+        if not isinstance(accepted, answer_sources.AcceptedExchanges) or not accepted.exchanges:
+            return accepted
+        links = accepted.exchanges[0].list_links
+        if not links:
+            return ()
+        if len(links) == 1:
+            return accepted
+        # A separate report can name this change without carrying its List link.
+        linked: list[investigation.ListDestination] = []
+        for link in links:
+            if not isinstance(link, investigation.ListDestination):
+                return accepted
+            row = the_list.load(link.keeper, f'L{link.number}')
+            if item.key in row.reviews:
+                if row.id != source.row.get(change_review.ITEM):
+                    return accepted
+                linked.append(link)
+        if len(linked) != 1:
+            return accepted
+        destination, = linked
+        return replace(accepted, exchanges=tuple(replace(exchange, list_links=(destination,))
+                                                 for exchange in accepted.exchanges))
+
+    answer_sources._file_live(reload, members, item.key)  # pyright: ignore[reportPrivateUsage]
+
+
+def require_linked_fault_target(target: change_page.LinkedChange) -> None:
+    if not target.fault_recipients:
+        raise question_record.AnswerRefused('Assign an owner before saving Does not work.')
+    if the_list.load(target.keeper, target.item).state is the_list.ItemState.SCHEDULED:
+        raise question_record.AnswerRefused('Save Does not work after the item starts.')
 
 
 def record_superseded(item: review_items.ReviewItem, action: str, *,
@@ -533,7 +602,7 @@ def action_feedback_page(status: change_page.DeliveryStatus, key: str, action: s
 
 def retry_action_feedback(status: change_page.DeliveryStatus, key: str, action: str, words: str,
                           revision: str, until: str) -> ActionFeedbackResult | NoActionFeedbackReceipt:
-    if action not in ('later', 'read', 'decline') or not words.strip():
+    if action not in ('later', 'read', 'decline', 'feedback') or not words.strip():
         return NoActionFeedbackReceipt()
     page = action_feedback_page(status, key, action, words.strip(), revision, until)
     row = page.rows[0]
@@ -602,6 +671,27 @@ def later_action(item: review_items.ReviewItem, value: str, words: str, status: 
     return save_action_feedback(item, 'later', 'Later', words,
         lambda _delivery: later(item, value, words, verify_revision=verify_revision, root=root), status,
         revision=feedback_revision, until=value)
+
+
+def linked_change_feedback(item: review_items.ReviewItem, words: str, status: change_page.DeliveryStatus, *,
+                           revision: str, check: Callable[[], object]) -> ActionFeedbackResult:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    production = source.assignment.production
+    assert isinstance(production, Path)
+    recipients = source.assignment.owner.showrunner_recipients
+    if not recipients or not words.strip():
+        raise question_record.AnswerRefused('Enter feedback for the showrunner.')
+
+    def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
+        assert isinstance(delivery, ReviewActionWordsDelivery)
+        with change_review.checked_review_write(source.path, status.root, check):
+            change_review.record_review_log(source.path, source.row['#'], 'feedback: ' + words, production,
+                                            feedback_request_id=delivery.key)
+        return 'feedback sent'
+
+    return save_action_feedback(replace(item, owner=recipients[0]), 'feedback', 'Feedback', words,
+                                save, status, revision=revision)
 
 
 def send(item: review_items.ReviewItem, path: Path, row: str, message: str, save: Callable[[], object],
