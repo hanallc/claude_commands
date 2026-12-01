@@ -10201,6 +10201,49 @@ addEventListener('DOMContentLoaded', async () => {
                              (200, {'outcome': 'saved', 'words_saved': True}))
         self.assertEqual(investigation.records(morty.id), [])
 
+    def test_expiry_deletes_old_review_save_receipts(self) -> None:
+        attempts = self.server.review_attempts
+        renewed_hold, old_hold = send_hold.new_hold_id(), send_hold.new_hold_id()
+        names = ('settled', 'recent', 'running', 'unwritten', 'renewed', 'ended')
+        ids = {name: secrets.token_hex(16) for name in names}
+
+        def path(attempt: str) -> Path:
+            return attempts.folder / attempt[:2] / f'{attempt}.json'
+
+        for name in ('settled', 'recent', 'running', 'unwritten'):
+            _ = attempts.start_save(ids[name])
+            attempts.finish(ids[name], serve.SavedReviewAttempt(True))
+        with patch.object(attempts, '_write', side_effect=OSError('The receipt cannot be written.')):
+            attempts.record_delivery(ids['unwritten'], serve.SavedReviewAttempt(True, delivery_id='later'))
+        for name, hold_id in (('renewed', renewed_hold), ('ended', old_hold)):
+            _ = attempts.hold(ids[name], hold_id, lambda hold: {'hold': hold, 'seconds': 30})
+        cut = path(ids['settled']).with_name('.cut.json.tmp')
+        _ = cut.write_text('pending')
+        for file in attempts.folder.glob('*/*'):
+            if file not in (path(ids['recent']), path(renewed_hold)):
+                os.utime(file, (100, 100))
+        with attempts.retrying(ids['running']):
+            attempts.expire(200)
+        self.assertEqual({file for file in attempts.folder.glob('*/*')},
+                         {path(name) for name in (ids['recent'], ids['running'], ids['unwritten'],
+                                                  ids['renewed'], renewed_hold)})
+
+    def test_expiry_continues_after_a_receipt_cannot_be_deleted(self) -> None:
+        attempts = self.server.review_attempts
+        ids = secrets.token_hex(16), secrets.token_hex(16)
+        for attempt in ids:
+            _ = attempts.start_save(attempt)
+        unlink = Path.unlink
+
+        def fail_first(path: Path, missing_ok: bool = False) -> None:
+            if path.stem == ids[0]:
+                raise OSError('The receipt cannot be deleted.')
+            unlink(path, missing_ok=missing_ok)
+
+        with patch.object(Path, 'unlink', fail_first):
+            attempts.expire(time.time() + 1)
+        self.assertEqual([file.stem for file in attempts.folder.glob('*/*')], [ids[0]])
+
     def test_lost_review_mark_read_reply_confirms_the_action_without_the_words(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         key = case.change_with_unread_answer()
@@ -18542,6 +18585,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
         server.send_holds = send_hold.Holds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
+        server.review_attempts = cast(serve.ReviewSaveAttempts, Mock(spec=serve.ReviewSaveAttempts))
         server.next_tailscale_check = 200.0
         server.next_sweep = 300.0
         server.next_code_check = 400.0
@@ -18550,6 +18594,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
         with (patch.object(time, "monotonic", return_value=100.0) as elapsed,
               patch.object(conf, "read", wraps=conf.read) as read,
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1") as address,
+              patch.object(server.review_attempts, "expire") as expire,
+              patch.object(time, "time", return_value=1_000_000.0),
               patch.object(serve, "sweep_snapshots", return_value=0) as sweep):
             server.service_actions()
             server.service_actions()
@@ -18567,6 +18613,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
             server.service_actions()
             self.assertEqual(read.call_count, 2)
             sweep.assert_called_once()
+            expire.assert_called_once_with(1_000_000.0 - conf.read("review_links").number("snapshot_retention_seconds"))
             self.assertEqual(server.next_sweep, 3900.0)
 
     def test_snapshot_sweeps_read_the_retention_setting_at_use(self) -> None:

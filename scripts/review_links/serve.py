@@ -1103,7 +1103,7 @@ type ReviewAttemptEntry = ReviewSaveReceipt | ReviewAttemptHoldReference | Liter
 
 
 class ReviewSaveAttempts:
-    """Keep Review outcomes after the HTTP reply and any Undo result expire."""
+    """Keep Review outcomes after the HTTP reply and any Undo result expire. The snapshot retention ends them."""
 
     def __init__(self, folder: Path) -> None:
         self.folder: Path = folder
@@ -1450,6 +1450,30 @@ class ReviewSaveAttempts:
         with self._lock:
             if isinstance(self._read(hold_id), HeldReviewSave):
                 self._remember(hold_id, ReviewSaveAttemptState.UNDONE)
+
+    def expire(self, oldest: float) -> None:
+        """Delete each receipt, and each file of a cut write, that is older than this time."""
+        for path in self.folder.glob('*/*'):
+            try:
+                with self._lock:
+                    if self._expired(path, oldest):
+                        path.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"review-links Review save receipt sweep: {error}", file=sys.stderr)
+
+    def _expired(self, path: Path, oldest: float) -> bool:
+        attempt = path.stem
+        if attempt in self._active or attempt in self._unwritten or path.lstat().st_mtime >= oldest:
+            return False
+        try:
+            entry = self._read(attempt)
+        except ValueError:
+            return True
+        if not isinstance(entry, ReviewAttemptHoldReference):
+            return True
+        # A reference lasts as long as its hold.
+        hold = self._path(entry.hold_id)
+        return not hold.exists() or self._expired(hold, oldest)
 
 
 
@@ -4820,6 +4844,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return
+        self.review_attempts.expire(time.time() - settings.number("snapshot_retention_seconds"))
         self.kill_actions.resume()
         recover_changes = change_page.recover_pending
         recover_list = list_page.recover_pending
@@ -5308,6 +5333,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             try:
                 _ = sweep_snapshots(self.root, time.time())
                 self.page_captures.expire()
+                self.review_attempts.expire(time.time() - settings.number("snapshot_retention_seconds"))
                 self.send_holds.expire()
             except OSError as error:
                 print(f"review-links sweep: {error}", file=sys.stderr)
