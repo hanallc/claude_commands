@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import pwd
+import subprocess
 import tempfile
 import unittest
 from collections.abc import Callable
@@ -134,14 +135,24 @@ class PromptRecordTests(unittest.TestCase):
         prompt_record.record_queued(outside)
         self.assertEqual(self.lines(), [])
 
-    def test_the_stop_hook_records_queued_words_only_for_the_session_transcript(self) -> None:
-        hook = import_module("scripts.hooks.stop-conversation-pause")
-        record = cast(Callable[[str, str], None], getattr(hook, "_record_queued"))
+    def test_queued_words_are_recorded_only_from_the_session_transcript(self) -> None:
         _ = prompt_record.import_recent(NOW)
         path = self.session("s1", queued_row("hold it", NOW + timedelta(minutes=1)))
-        for session, transcript in (("s1", ""), ("s2", str(path)), ("s1", str(path))):
-            record(session, transcript)
+        for session in ("s2", "s1"):
+            self.assertEqual(prompt_record.main(["queued", session, str(path)]), 0)
         self.assertEqual(self.sources(), [("s1", prompt_ledger.digest("hold it"), "queued")])
+
+    def test_the_stop_hook_starts_the_queued_read_in_its_own_process(self) -> None:
+        hook = import_module("scripts.hooks.stop-conversation-pause")
+        record = cast(Callable[[str, str], None], getattr(hook, "_record_queued"))
+        with patch.object(subprocess, "Popen") as popen:
+            record("s1", "")
+            popen.assert_not_called()
+            record("s1", "/fixture/s1.jsonl")
+        command = cast(list[str], popen.call_args.args[0])
+        self.assertEqual(Path(command[1]).resolve(), Path(prompt_record.__file__).resolve())
+        self.assertEqual(command[2:], ["queued", "s1", "/fixture/s1.jsonl"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
 
 
 if __name__ == "__main__":

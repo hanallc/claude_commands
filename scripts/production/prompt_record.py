@@ -106,6 +106,13 @@ def record_queued(path: Path) -> None:
         _save(folder, state)
 
 
+def record_session_queued(session_id: str, transcript: str) -> None:
+    """Record the queued prompts of one session, only from that session's own transcript."""
+    source = Path(transcript).resolve()
+    if source.stem == session_id and transcripts.in_account_projects(source):
+        record_queued(source)
+
+
 def _session_files(home: Path) -> list[Path]:
     """The top-level conversation files of every account, once each."""
     return sorted({path.resolve() for path in home.glob(".claude*/projects/*/*.jsonl")})
@@ -174,8 +181,15 @@ def start_import_if_new() -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("action", choices=("import",))
-    _ = parser.parse_args(argv)
+    actions = parser.add_subparsers(dest="action", required=True)
+    _ = actions.add_parser("import", help="add the prompts of the last days once")
+    queued = actions.add_parser("queued", help="add the queued prompts of one session transcript")
+    _ = queued.add_argument("session_id")
+    _ = queued.add_argument("transcript")
+    arguments = parser.parse_args(argv)
+    if cast(str, arguments.action) == "queued":
+        record_session_queued(cast(str, arguments.session_id), cast(str, arguments.transcript))
+        return 0
     print(f"Imported {import_recent(datetime.now(UTC))} prompts.")
     return 0
 

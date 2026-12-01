@@ -8,6 +8,8 @@ except FileNotFoundError:
     pass
 
 import json
+import os
+import subprocess
 import sys
 from typing import TypedDict, cast
 
@@ -29,22 +31,22 @@ class StopPayload(TypedDict, total=False):
     session_crons: list[ScheduledWakeup]
 
 
+PROMPT_RECORD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "production", "prompt_record.py")
+
+
 def _record_queued(session_id: str, transcript: str) -> None:
-    """Add the prompts nate typed during the turn to the prompt record (List 923)."""
+    """Start the read of the prompts nate typed during the turn in its own process (List 923).
+
+    The Stop worker imports no production module, so the record write runs outside it.
+    """
+    if not transcript:
+        return
     try:
-        from pathlib import Path
-
-        from scripts.lib import transcripts
-        from scripts.production import prompt_record
-
-        source = Path(transcript).resolve() if transcript else None
-        if source is None or source.stem != session_id or not transcripts.in_account_projects(source):
-            return
-        prompt_record.record_queued(source)
-    except Exception as error:
-        lines = str(error).splitlines()
-        detail = lines[0] if lines else ""
-        print(f"conversation-pause: prompt record: {type(error).__name__}: {detail}", file=sys.stderr)
+        _ = subprocess.Popen([sys.executable, PROMPT_RECORD, "queued", session_id, transcript],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except OSError as error:
+        print(f"conversation-pause: prompt record: {type(error).__name__}: {error.strerror}", file=sys.stderr)
 
 
 def main(*, budgeted: bool = False) -> None:

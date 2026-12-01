@@ -20,7 +20,8 @@ Each line has one source:
 - `console`: a Go button press writes it, with `item`, `action` and `signature`. List 232 adds the press and the signature check.
 
 Claude Code runs no hook for a queued prompt. The prompt reaches the conversation file only.
-The Stop hook reads each conversation file from the offset of its last read and writes a `queued` line for each new prompt.
+The Stop hook starts `prompt_record.py queued <session> <transcript>` in its own process, so the Stop worker imports no production module.
+That process reads the conversation file from the offset of its last read and writes a `queued` line for each new prompt.
 A quote check that finds no line for a queued prompt reads the file once more first.
 A file new to the record is read from its start, and its prompts before the record start stay out.
 Both hooks write only for the session transcript in an account folder.
