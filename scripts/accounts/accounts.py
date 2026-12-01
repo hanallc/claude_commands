@@ -24,6 +24,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter, OrderedDict
 from contextvars import Context, ContextVar
@@ -444,6 +445,13 @@ class AccountsError(ValueError):
 class GroupMoveBusy(AccountsError):
     def __init__(self) -> None:
         super().__init__(moves.GROUP_MOVE_BUSY_REASON)
+
+
+class GroupHeldByQuotaCheck(AccountsError):
+    """The role map host refuses a forwarded move by hand while its quota check holds the group."""
+
+    def __init__(self) -> None:
+        super().__init__(moves.QUOTA_CHECK_HOLDS_REASON)
 
 
 class GroupMoveTargetRefused(AccountsError):
@@ -2803,7 +2811,8 @@ ACQUIRE_GROUP_SELECTION_CLAIM = AcquireGroupSelectionClaim()
 
 @contextmanager
 def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
-                          wait: moves.HandMoveWait | None = None) -> Generator[GroupSelectionClaim]:
+                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None
+                          ) -> Generator[GroupSelectionClaim]:
     with moves.group_move_lock(group, holder, wait) as claim:
         if claim is file_lock.LockResult.BUSY:
             raise GroupMoveBusy()
@@ -2846,17 +2855,36 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
         at = now if isinstance(now, datetime) else datetime.now(timezone.utc)
         fields = move_origin_fields(origin)
         decision = move_id or uuid4().hex
-        try:
-            write_role_map(RoleMapChange(group, label, why, at.isoformat(), decision,
-                fields["cause"], fields["window"], fields.get("reset", "")))
-        except AccountsError as error:
-            remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
-            if isinstance(remote_error, role_map.RemoteCommandRefused) and str(remote_error) == moves.GROUP_MOVE_BUSY_REASON:
-                raise GroupMoveBusy() from error
-            raise
+        _write_group_selection(RoleMapChange(group, label, why, at.isoformat(), decision,
+            fields["cause"], fields["window"], fields.get("reset", "")), hand_wait)
         if keep_claim is not None:
             _ = keep_claim.enter_context(selection.pop_all())
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
+
+
+def _write_group_selection(change: RoleMapChange, hand_wait: moves.HandMoveWait | None) -> None:
+    """Write the selection; a move by hand from the Mac tries again while the quota check on the host holds the group."""
+    waiting = False
+    try:
+        while True:
+            try:
+                write_role_map(change)
+                return
+            except AccountsError as error:
+                remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
+                reason = str(remote_error) if isinstance(remote_error, role_map.RemoteCommandRefused) else ""
+                if reason == moves.QUOTA_CHECK_HOLDS_REASON and hand_wait is not None:
+                    if not waiting:
+                        hand_wait.begin(moves.GroupLockHolder.QUOTA_CHECK.value)
+                        waiting = True
+                    time.sleep(conf.read("accounts").number("role_map_busy_retry_seconds"))
+                    continue
+                if reason in (moves.GROUP_MOVE_BUSY_REASON, moves.QUOTA_CHECK_HOLDS_REASON):
+                    raise GroupMoveBusy() from error
+                raise
+    finally:
+        if waiting and hand_wait is not None:
+            hand_wait.end()
 
 
 def placement_report(now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -8332,8 +8360,13 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             else:
                 change = role_map.decode_role_map_change(options.change)
                 if isinstance(change, RoleMapChange) and change.role in CLAUDE_GROUPS:
-                    with claim_group_selection(change.role):
-                        write_role_map(change)
+                    # A move by hand from the other machine waits there while the quota check holds the group here.
+                    forwarded = moves.ForwardedHandMove() if change.cause == "by hand" else None
+                    try:
+                        with claim_group_selection(change.role, wait=forwarded):
+                            write_role_map(change)
+                    except moves.QuotaCheckHolds:
+                        raise GroupHeldByQuotaCheck() from None
                 else:
                     write_role_map(change)
             return 0

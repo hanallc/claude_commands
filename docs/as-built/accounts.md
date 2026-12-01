@@ -1026,6 +1026,11 @@ A lock file with no name gets ten more reads, 50 ms apart, before the hand move 
 While it waits, its progress record has one request row in the `waiting` state with the holder's name.
 The Moves card shows **Now: Waits for the quota check to end.** for that row.
 The record goes when the wait ends; the move then writes its own record.
+A hand move from the Mac sends its selection to natedev, which cannot wait inside the ssh call.
+For a `by hand` selection, natedev refuses with **The quota check holds the group. The move tries again when it ends.** when the quota check holds the claim and no move is active.
+The Mac move then writes its own `waiting` record, prints `<group>: waits for the quota check to end.`, and sends the selection again.
+`role_map_busy_retry_seconds` in `config/accounts.conf` sets the pause between tries (1 second). The tries have no limit.
+Any other refusal from natedev gives the Mac move the **Another move is in progress** refusal.
 The Moves card shows the refusal message for a refused console request.
 A watcher keeps its pending rule or refusal and tries again on its next pass.
 The watcher compares the account and transition under the claim before it writes a group decision.

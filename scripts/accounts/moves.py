@@ -715,7 +715,27 @@ class HandMoveWait:
         _progress_path(self.batch_id).unlink(missing_ok=True)
 
 
-def _group_move_running(group: role_map.ClaudeGroup, wait: HandMoveWait | None) -> bool:
+QUOTA_CHECK_HOLDS_REASON = "The quota check holds the group. The move tries again when it ends."
+
+
+class QuotaCheckHolds(Exception):
+    """The quota check holds the group lock and no move runs."""
+
+
+@dataclass(frozen=True)
+class ForwardedHandMove:
+    """A move by hand from the other machine: it waits there, so the quota check here refuses it with its own reason."""
+
+    batch_id: str = ""
+
+    def begin(self, holder: str) -> None:
+        raise QuotaCheckHolds(holder)
+
+    def end(self) -> None:
+        pass
+
+
+def _group_move_running(group: role_map.ClaudeGroup, wait: HandMoveWait | ForwardedHandMove | None) -> bool:
     own = wait.batch_id if wait is not None else ""
     active = tuple(move for move in read_move_progress()
                    if move.group == group and move.active and move.batch_id != own)
@@ -731,7 +751,8 @@ def _group_move_running(group: role_map.ClaudeGroup, wait: HandMoveWait | None) 
 UNNAMED_HOLDER_READS = 10
 
 
-def _take_for_hand_move(group: role_map.ClaudeGroup, wait: HandMoveWait) -> file_lock.ExclusiveLock | None:
+def _take_for_hand_move(group: role_map.ClaudeGroup,
+                        wait: HandMoveWait | ForwardedHandMove) -> file_lock.ExclusiveLock | None:
     """Take the lock, waiting with no time limit while the quota check holds it; None when a move holds it."""
     path = _group_lock_path(group)
     waiting = False
@@ -758,7 +779,7 @@ def _take_for_hand_move(group: role_map.ClaudeGroup, wait: HandMoveWait) -> file
 
 @contextmanager
 def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = GroupLockHolder.MOVE,
-                    wait: HandMoveWait | None = None) -> Generator[file_lock.LockResult]:
+                    wait: HandMoveWait | ForwardedHandMove | None = None) -> Generator[file_lock.LockResult]:
     """Keep the group selection stable while a move requests its members.
 
     With a wait, a move by hand waits for the quota check, then starts; another move holding the lock refuses it.
