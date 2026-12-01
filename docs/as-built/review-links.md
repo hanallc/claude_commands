@@ -3403,6 +3403,8 @@ In that case, its owner remains unrouted and receives no message.
 
 `merge_checkpoint` and `gate` call `change_review.list_ready` to store each checkpoint unit's Producer ID.
 A row covers a text-matched change when its merge contains that checkpoint or its merge is unknown.
+A row of another merge covers a checkpoint that its merge brought, with any words.
+An approved Images page answer for the line's picture covers the line, and no row is added.
 An edited row covers a change from the same merge only when its Producer matches the checkpoint unit's fixed staff id.
 Within each producer, pair ready changes first, in commit order.
 Pair held changes next only when all uncovered held changes for that producer wait on one step.
