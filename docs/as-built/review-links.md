@@ -668,7 +668,9 @@ Temporary change images stay outside the Images page and its new mark.
 A page without an items function, or an unavailable page, never shows the icon.
 The console posts `open=<id>` for the page it shows to `/console/news`.
 While the Rebuilds page is open, it posts an empty `open=`, which records no page as seen.
-It posts when it loads, at each page choice, and at each `page_refresh_seconds` interval while the browser tab is visible.
+A window without focus also posts an empty `open=`.
+Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
+It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
