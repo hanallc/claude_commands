@@ -72,6 +72,9 @@ def without_scripts(markup: str) -> str:
 
 
 FIXTURE_ETA = "Nov 16 15:00 EST"
+# A New item send in the live window test makes up to three real server saves and a recipient read.
+# A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
+LIVE_WINDOW_STEP_MS = 30_000
 
 
 def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
@@ -329,15 +332,17 @@ class ListPageFixture(unittest.TestCase):
  result.id='probe-results';
  const until=(element,ready,step)=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(finish);
+  const started=performance.now();
   const timer=setTimeout(()=>{
    observer.disconnect();
    const dialog=document.querySelector('#review-new-item');
    const send=dialog.querySelector('[type="submit"]');
    const error=dialog.querySelector('.new-item-error');
    reject(new Error(step+' did not settle. '+JSON.stringify({
-    open:dialog.open,disabled:send.disabled,error:error.textContent,hidden:error.hidden
+    open:dialog.open,disabled:send.disabled,error:error.textContent,hidden:error.hidden,
+    ms:Math.round(performance.now()-started)
    })));
-  },5000);
+  },__STEP_MS__);
   function finish(){
    if(ready()){clearTimeout(timer);observer.disconnect();resolve();}
   }
@@ -392,6 +397,7 @@ class ListPageFixture(unittest.TestCase):
 </script>"""
         probe = probe.replace("__WORDS__", json.dumps(words)).replace("__RETRY__", json.dumps(lose_reply))
         probe = probe.replace("__KIND__", json.dumps(kind)).replace("__PRODUCER__", json.dumps(MORTY.id))
+        probe = probe.replace("__STEP_MS__", str(LIVE_WINDOW_STEP_MS))
 
         @final
         class TrackedDeliveryServer(serve.ReviewLinksServer):
