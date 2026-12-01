@@ -165,7 +165,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1),toggle=item.querySelector('.list-toggle');
- toggle.click();await paint();
+ toggle.click();await until(()=>recordDetails(item)?.querySelector('[data-question-read]'));
  const form=recordDetails(item).querySelector('[data-question-read]');
  const words=form.elements.words,status=form.querySelector('[data-send-status]');
  const realFetch=window.fetch.bind(window);
@@ -536,9 +536,15 @@ class ListPageDeliveryTests(ListPageFixture):
                         self.assertEqual(evaluate("performance.getEntriesByType('navigation')[0].type"), "reload")
 
                     result_url = json.dumps(f"{send_hold.HOLD_PATH}/{hold['hold']}")
-                    result = evaluate(f"""fetch({result_url}, {{cache:"no-store"}}).then(async response=>({{
- status:response.status,result:await response.json()
-}}))""")
+                    # The server answers 202 while the send waits; the page reads again, so the test does too.
+                    result = evaluate(f"""(async()=>{{
+ const end=Date.now()+60000;
+ for(;;){{
+  const response=await fetch({result_url}, {{cache:"no-store"}});
+  const answer={{status:response.status,result:await response.json()}};
+  if(answer.status!==202 || Date.now()>end) return answer;
+ }}
+}})()""")
                     self.assertIsInstance(result, dict)
                     saved = cast(dict[str, object], result)
                     self.assertEqual(saved["status"], 200, saved)
@@ -612,6 +618,39 @@ const result=document.createElement('p');result.id='probe-results';
 result.textContent=JSON.stringify(failures);document.body.append(result);
 </script>""", reduced_motion=True)
 
+    def test_make_it_a_work_item_keeps_the_number_and_words_and_sets_the_kind(self) -> None:
+        root = self.root / "reviews"
+        answered = list_exchange.Exchange(
+            list_exchange.Source.SCOPED_REPLY, "submission/question/chart", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Why is the chart empty?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("The chart skips compile jobs.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(answered.source_key) as source:
+            _ = the_list.file_exchanges(source, (answered,), "Question: why is the chart empty",
+                                        linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=staff.snapshot())
+        question = next(entry.item for entry in the_list.display_list_records(include_closed=False)
+                        if entry.item.title == "Question: why is the chart empty")
+        self.assertEqual(question.state, the_list.ItemState.ANSWERED)
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        self.assertIn(f"Item {question.number} keeps its number and your words.", markup)
+        self.assertEqual(re.findall(r'role="menuitem" name="action" value="([a-z-]+)"', markup),
+                         ["work-item-bug", "work-item-enhancement", "work-item-investigation",
+                          "work-item-proposal", "work-item-efficiency"])
+        _, state = list_page.save_action(root, urlencode(self.fields(question, "work-item-investigation")),
+                                         include_detail=True)
+        assert state is not None
+        work = the_list.load(MORTY.id, question.id)
+        self.assertEqual((work.number, work.title, work.state, work.tags, work.question_kind, work.unread_since),
+                         (question.number, "why is the chart empty", the_list.ItemState.WORKING,
+                          (the_list.Tag("investigation"),), the_list.NoQuestionItem.ORDINARY, the_list.NoTimestamp.UNSET))
+        self.assertEqual(work.filed_exchanges, question.filed_exchanges)
+        self.assertEqual(state["item_state"], "Working")
+        self.assertNotIn('<div class="work-item-menu"', self.render_card_fixture(root, include_counts=False).decode())
+        with self.assertRaisesRegex(the_list.ListError, "Only a question item can become a work item."):
+            _ = list_page.save_action(root, urlencode(self.fields(work, "work-item-bug")))
+        self.assertEqual(the_list.work_item_title("Question: a slow page", the_list.WorkItemKind.BUG), "Bug: a slow page")
+        self.assertEqual(the_list.work_item_title("a slow page", the_list.WorkItemKind.ENHANCEMENT),
+                         "Enhancement: a slow page")
+
     def test_report_verdicts_use_a_signed_repair_and_send_to_both_recipients(self) -> None:
         root = self.root / "reviews"
         for kind in the_list.ReportKind:
@@ -681,14 +720,15 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 delivered = the_list.load(MORTY.id, item.id)
                 self.assertEqual((delivered.state, delivered.state_entered),
                                  (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
-                self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
+                self.assertEqual((delivered.next_step, delivered.eta),
+                                 (the_list.NOTHING_OPEN, the_list.EtaStatus.DELIVERED))
                 live = shown_time(NOW + timedelta(minutes=3), labeled=True)
                 pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
                 self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
                                  + f"Proof: nate pressed Works on {pressed}.")
                 self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
                     "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
-                    "next_step": the_list.NOTHING_OPEN}))
+                    "next_step": the_list.NOTHING_OPEN, "eta": the_list.EtaStatus.DELIVERED}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")

@@ -236,6 +236,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Limit the search for the nearest Claude process to six processes.",
     ),
     InternalLiteral(
+        "scripts/lib/prompt_ledger.py", "TAIL_BYTES",
+        "Read the last line of a month file from a fixed tail.",
+    ),
+    InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),

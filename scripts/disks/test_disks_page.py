@@ -916,7 +916,6 @@ async function checkSessionLayout() {
 
     def test_a_started_request_passes_its_lock_and_target_to_the_child(self) -> None:
         child_code = """
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -927,7 +926,7 @@ folder, generation, descriptor = Path(sys.argv[1]), int(sys.argv[2]), int(sys.ar
 assert sys.stdin.read(1) == 'x'
 reservation = measure.MeasureReservation(generation, file_lock.ExclusiveLock(descriptor))
 raise SystemExit(measure.measure(settings(folder, str(folder)), floors=no_floors,
-    runner=lambda argv, timeout: subprocess.CompletedProcess(argv, 0, json.dumps({"name": str(folder), "size": "1B", "children": []}), ''),
+    runner=lambda argv, timeout: subprocess.CompletedProcess(argv, 0, f'1\\t{folder}\\0', ''),
     reservation=reservation))
 """
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):

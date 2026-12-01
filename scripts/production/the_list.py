@@ -2814,6 +2814,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
         print(f"List folders {root}: {error}", file=sys.stderr)
         if on_read_error is not None:
             on_read_error(root, error)
+        if isinstance(sources, record_store.RecordReadFailures):
+            sources.unavailable.add(root)
         return found
     for owner in owners:
         keeper = staff.StaffId(owner.name)
@@ -2832,10 +2834,12 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
             if physical in seen:
                 continue
             items = records(keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
                 on_read_error(path, error)
+            if isinstance(sources, record_store.RecordReadFailures):
+                sources.unavailable.add(path)
             continue
         seen.add(physical)
         found.extend(ScannedListRow(keeper, item) for item in items)
@@ -3524,6 +3528,7 @@ class QuestionMove(Enum):
     FOLLOW_UP = "ask a follow-up"
     READ = "mark read"
     ASKER_CLOSE = "asker closes"
+    MAKE_WORK_ITEM = "make it a work item"
     OTHER = "ordinary item action"
 
 
@@ -3539,6 +3544,8 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.FILE, ItemState.ANSWERED),
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
+    *((kind, state, QuestionMove.MAKE_WORK_ITEM, ItemState.WORKING) for kind in QuestionItemKind
+      for state in (ItemState.NEW, ItemState.WAITING_FOR_NATE, ItemState.ANSWERED)),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.FILE, target)
       for state in (ItemState.NEW, ItemState.WAITING_FOR_NATE, ItemState.WORKING, ItemState.ANSWERED)
       for target in (ItemState.WAITING_FOR_NATE, ItemState.WORKING, ItemState.CLOSED)),
@@ -4567,7 +4574,9 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             if follow is not None:
                 entries.extend(follow(item, changed, moment))
             stays_unread = unread(changed) if callable(unread) else unread
-            keep_reply_update = (not reads_question and isinstance(item.native_question, NativeQuestionItem)
+            # A question made a work item drops its unread mark with its question kind.
+            keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
+                                 and isinstance(item.native_question, NativeQuestionItem)
                                  and bool(unread_answer_ids(item)))
             unread_since = (item.unread_since if tags_only or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
@@ -4663,14 +4672,15 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
         repaired = item.state_entered
         facts = DeliveryFacts(item.next_step or item.title, "",
                               f"nate pressed Works on {shown_time(moment, labeled=True)}")
-        status = delivery_status(facts, repaired if isinstance(repaired, datetime) else moment)
-        return replace(item, state=state, latest_status=status, next_step=NOTHING_OPEN)
+        live = repaired if isinstance(repaired, datetime) else moment
+        status = delivery_status(facts, f"Live since {shown_time(live, labeled=True)}")
+        return replace(item, state=state, latest_status=status, next_step=NOTHING_OPEN, eta=EtaStatus.DELIVERED)
 
     def event(item: ListItem) -> FieldChange:
         if verdict is ReportVerdict.NOT_FIXED:
             return FieldChange("Updated", {"state": state, "next_step": ""})
         return FieldChange("Updated", {"state": state, "latest_status": item.latest_status,
-                                       "next_step": item.next_step})
+                                       "next_step": item.next_step, "eta": item.eta})
 
     action = (PageItemNotice(request, words, ReportVerdict.NOT_FIXED, origin=PageNoticeOrigin.STUDIO)
               if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, ""))
@@ -5493,6 +5503,8 @@ NOTHING_OPEN = "Nothing is open."
 NOT_PROVED = "Live, not proved yet."
 DELIVER_COMMAND = "Use deliver with --how, --where and --proof to move an item to Delivered."
 FIXED_DELIVERY = "The Delivered status is fixed. Move the item to another state to change it."
+CONVERSION_PROOF = "Give --proof to write the status of an item that is already Delivered."
+NOT_FIXED_STATES = "Use not-fixed only on a Delivered or Repaired report item."
 
 
 class DeliveryRule(Enum):
@@ -5501,6 +5513,7 @@ class DeliveryRule(Enum):
     FREE = "an internal write"
     FIXED = "a CLI update: no move to Delivered, and no new status or next step on a Delivered item"
     SCRIPTED = "the deliver command: no second delivery of a Delivered item"
+    CONVERTED = "the deliver command: write the fixed status once on an item that went Delivered without it"
 
 
 @dataclass(frozen=True)
@@ -5519,7 +5532,11 @@ def _fact(name: str, text: str) -> str:
     return fact + "."
 
 
-def delivery_status(facts: DeliveryFacts, live_since: datetime) -> str:
+def delivered_when(moment: datetime) -> str:
+    return f"Delivered {shown_time(moment, labeled=True)}"
+
+
+def delivery_status(facts: DeliveryFacts, when: str) -> str:
     """Build the fixed Delivered status: one line each for How, Where, When and Proof.
 
     An empty where leaves the Where line out. An empty proof gives the not proved status.
@@ -5527,7 +5544,7 @@ def delivery_status(facts: DeliveryFacts, live_since: datetime) -> str:
     lines = [f"How: {_fact('how', facts.how)}"]
     if facts.where.strip():
         lines.append(f"Where: {_fact('where', facts.where)}")
-    lines.append(f"When: Live since {shown_time(live_since, labeled=True)}.")
+    lines.append(f"When: {when}.")
     if not facts.proof.strip():
         return "\n".join((NOT_PROVED, *lines))
     return "\n".join((DELIVERED_MARK, *lines, f"Proof: {_fact('proof', facts.proof)}"))
@@ -5541,18 +5558,68 @@ def delivered_status_lines(item: ListItem) -> tuple[str, ...]:
     return tuple(rest.splitlines())
 
 
+def first_delivered_time(item: ListItem) -> datetime:
+    """Read the time of the first log entry that moved the item to Delivered."""
+    for entry in item.log:
+        if isinstance(entry.what, FieldChange) and entry.what.fields.get("state") == ItemState.DELIVERED:
+            return entry.time
+    if isinstance(item.state_entered, datetime):
+        return item.state_entered
+    raise ListError(f"{item.id}: the log does not show when the item went Delivered.")
+
+
 def deliver(keeper: staff.StaffId, identity: str, facts: DeliveryFacts, *, source: str,
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED) -> ListEdit:
     """Move an item to Delivered with the fixed status that the script writes.
 
     The when comes from the clock. Without a proof the item stays Working as live, not proved yet.
+    An item that went Delivered before the fixed status existed gets the status once,
+    with the time it first went Delivered.
     """
     _ = _fact("where", facts.where)
-    status = delivery_status(facts, now())
-    changes: ItemChanges = ({"state": ItemState.DELIVERED, "latest_status": status, "next_step": NOTHING_OPEN}
+    item = load(keeper, identity)
+    rule = DeliveryRule.SCRIPTED
+    moment = now()
+    if item.state is ItemState.DELIVERED and not delivered_status_lines(item):
+        if not facts.proof.strip():
+            raise ListError(CONVERSION_PROOF)
+        rule, moment = DeliveryRule.CONVERTED, first_delivered_time(item)
+    status = delivery_status(facts, delivered_when(moment))
+    changes: ItemChanges = ({"state": ItemState.DELIVERED, "latest_status": status, "next_step": NOTHING_OPEN,
+                             "eta": EtaStatus.DELIVERED}
                             if facts.proof.strip() else {"state": ItemState.WORKING, "latest_status": status})
     return _update(keeper, identity, changes, source=source, schedule_edits={}, assigned_to=assigned_to,
-                   delivery=DeliveryRule.SCRIPTED)
+                   delivery=rule)
+
+
+def not_fixed(keeper: staff.StaffId, identity: str, words: str, reason: str, *, source: str,
+              assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED) -> ListItem:
+    """Record nate's Not fixed, said outside the Studio, on a Delivered or Repaired report item.
+
+    The item goes to Working with the same state change as the Studio button, under the producer's name.
+    The latest status quotes nate's words and gives the reason.
+    """
+    words = " ".join(words.split())
+    reason = _fact("reason", reason)
+    if not words:
+        raise ListError("--words needs nate's words.")
+    scope: staff.StaffId | AllItems = AllItems.INCLUDED
+    if assigned_to is not AllItems.INCLUDED:
+        source, scope = assigned_to.name, assigned_to.id
+
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        _open(item)
+        if not isinstance(item.report, ListReport) or item.state not in (ItemState.DELIVERED, ItemState.REPAIRED):
+            raise ListError(NOT_FIXED_STATES)
+        eta = EtaStatus.NO_TIME_YET if item.eta == EtaStatus.DELIVERED else item.eta
+        return replace(item, state=ItemState.WORKING, latest_status=f'Not fixed: "{words}" {reason}', next_step="",
+                       eta=eta)
+
+    def event(item: ListItem) -> FieldChange:
+        return FieldChange("Updated", {"state": item.state, "latest_status": item.latest_status, "next_step": "",
+                                       "eta": item.eta})
+
+    return _change(keeper, identity, edit, event, source, assigned_to=scope).item
 
 
 def save_title(keeper: staff.StaffId, identity: str, request: str, before: str, title: str) -> ListItem:
@@ -5695,6 +5762,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
         if delivery is DeliveryRule.SCRIPTED and item.state is ItemState.DELIVERED:
+            raise ListError(FIXED_DELIVERY)
+        if delivery is DeliveryRule.CONVERTED and (item.state is not ItemState.DELIVERED
+                                                   or delivered_status_lines(item)):
             raise ListError(FIXED_DELIVERY)
         if delivery is DeliveryRule.FIXED and state is ItemState.DELIVERED:
             if item.state is not ItemState.DELIVERED:
@@ -5990,6 +6060,51 @@ def add_tag(keeper: staff.StaffId, identity: str, tag: Tag, *, source: str,
 def remove_tag(keeper: staff.StaffId, identity: str, tag: Tag, *, source: str,
                assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED) -> ListItem:
     return _change_tags(keeper, identity, tag, remove=True, source=source, assigned_to=assigned_to)
+
+
+class WorkItemKind(StrEnum):
+    """The kinds of work a question item can become."""
+
+    BUG = "Bug"
+    ENHANCEMENT = "Enhancement"
+    INVESTIGATION = "Investigation"
+    PROPOSAL = "Proposal"
+    EFFICIENCY = "Efficiency"
+
+
+# These kinds use the tags of the items moved from their Review sources (List 758, 759 and 760).
+WORK_ITEM_TAGS: dict[WorkItemKind, Tag] = {
+    WorkItemKind.INVESTIGATION: Tag("investigation"),
+    WorkItemKind.PROPOSAL: Tag("proposal"),
+    WorkItemKind.EFFICIENCY: Tag("efficiency"),
+}
+# Bug and Enhancement items name their kind first in the title, as New item files them.
+WORK_ITEM_TITLE_KINDS = (WorkItemKind.BUG, WorkItemKind.ENHANCEMENT)
+QUESTION_TITLE_PREFIX = "Question: "
+
+
+def work_item_title(title: str, kind: WorkItemKind) -> str:
+    """Keep the words of the question title and name a Bug or Enhancement first."""
+    words = title.removeprefix(QUESTION_TITLE_PREFIX)
+    return f"{kind.value}: {words}" if kind in WORK_ITEM_TITLE_KINDS else words
+
+
+def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
+    """Make an open question item a Working item of the kind; it keeps its number, words and log."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        if not isinstance(item.question_kind, QuestionItemKind):
+            raise ListError("Only a question item can become a work item.")
+        if item.state is ItemState.CLOSED:
+            raise ListError("This question is closed.")
+        tag = WORK_ITEM_TAGS.get(kind)
+        tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
+        return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
+                       native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+
+    # The edit logs the tag change after this entry.
+    return _change(keeper, identity, edit,
+                   lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
+                   unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
 
 
 def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
@@ -7704,19 +7819,23 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = tag_action.add_argument("--add")
     _ = tag_action.add_argument("--remove")
     _ = commands.add_parser("tags", help="list tags and open item counts")
-    for name in ("add", "update", "deliver", "park", "unpark", "close", "reopen", "mark-read", "clean-evidence", "link",
-                 "unlink", "list"):
+    for name in ("add", "update", "deliver", "not-fixed", "park", "unpark", "close", "reopen", "mark-read",
+                 "clean-evidence", "link", "unlink", "list"):
         command = commands.add_parser(name)
         if name != "list":
-            _ = command.add_argument("--source", required=name not in ("update", "deliver"))
+            _ = command.add_argument("--source", required=name not in ("update", "deliver", "not-fixed"))
         if name in ("link", "unlink"):
             _ = command.add_argument("id")
             _ = command.add_argument("--review", dest="reviews", action="append", type=ReviewByShownId, default=[])
             _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[])
         elif name not in ("add", "list", "clean-evidence"):
             _ = command.add_argument("--id", required=True)
-        if name in ("update", "deliver"):
+        if name in ("update", "deliver", "not-fixed"):
             _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
+        if name == "not-fixed":
+            _ = command.add_argument("--words", required=True, help="nate's words, quoted as he said them")
+            _ = command.add_argument("--reason", required=True,
+                                     help="one sentence: where nate said it and why the item is not fixed")
         if name == "deliver":
             _ = command.add_argument("--how", required=True, help="one sentence: what nate can now do")
             _ = command.add_argument("--where", required=True, help="one sentence: the page, command or machine")
@@ -7942,6 +8061,19 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 delivered = deliver(keeper, identity, facts, source=source)
             print(f"{identity} {delivered.item.state.value}")
+            return 0
+        if name == "not-fixed":
+            identity = _cli_item_id(cast(str, args.id))
+            keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
+                                    policy=_KeeperRouting.UPDATE)
+            words, reason = cast(str, args.words), cast(str, args.reason)
+            if assigned_to is not AllItems.INCLUDED:
+                reopened = not_fixed(keeper, identity, words, reason, source=source or "", assigned_to=caller)
+            elif source is None:
+                parser.error("not-fixed requires --source for morty")
+            else:
+                reopened = not_fixed(keeper, identity, words, reason, source=source)
+            print(f"{identity} {reopened.state.value}")
             return 0
         if name == "top-priority":
             clear = cast(bool, args.clear)

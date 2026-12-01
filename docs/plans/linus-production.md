@@ -9,7 +9,7 @@
 - **Repository:** `/home/natepiano/.claude`
 - **Merge branch:** `linus`. Every unit merges into this branch. Only the showrunner pushes it. It started from main on 2026-11-29. The old `natedev` branch holds 95 commits that never reached main. Tests failed when the old branch merged with main.
 - **Showrunner session:** natedev
-- **Log:** `docs/plans/natedev-log.md` — git-excluded; one line per event
+- The showrunner log is git-excluded. Write one line per event. The staff row names its path.
 - **Change review:** `~/rust/hanadocs/change-review/change-review - linus.md` — changes for the user to check, read only when the user asks; never open questions
 - **Proposals:** `~/rust/hanadocs/issues`
 - **User zone:** read it with `python3 ~/.claude/scripts/lib/user_zone.py`. user_zone.conf is the one setting, and every time a report gives is in that zone. This doc stores no zone, because a stored copy goes stale when the user moves (it read AST after the move to EST).

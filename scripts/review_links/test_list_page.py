@@ -3509,6 +3509,35 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
+        self.file_answered_studio_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1);
+ item.querySelector('.list-toggle').click();await paint();
+ const menu=recordDetails(item).querySelector('[data-work-item-menu]');
+ const toggle=menu.querySelector('[data-work-item-toggle]'),choices=menu.querySelector('[role=menu]');
+ check(choices.hidden && toggle.textContent==='Make it a work item ▾','The menu starts closed.');
+ toggle.click();await paint();
+ check(!choices.hidden && toggle.getAttribute('aria-expanded')==='true','The button opens the menu.');
+ check([...choices.querySelectorAll('[role=menuitem] b')].map(kind=>kind.textContent).join()===
+  'Bug,Enhancement,Investigation,Proposal,Efficiency','The menu lists the five kinds.');
+ check(choices.querySelector('p').textContent==='Item 1 keeps its number and your words.','The menu names the item.');
+ toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await paint();
+ check(choices.hidden && toggle.getAttribute('aria-expanded')==='false' && !recordDetails(item).hidden,
+  'Escape closes the menu and keeps the card open.');
+ toggle.click();await paint();
+ menu.closest('form').elements.words.click();await paint();
+ check(choices.hidden,'A click outside closes the menu.');
+ toggle.click();await paint();
+ choices.querySelector('[value="work-item-investigation"]').click();
+ await until(()=>item.dataset.state==='Working');
+ check(!recordDetails(item).querySelector('[data-work-item-menu]'),'A work item has no menu.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_shows_an_open_question_update_on_request(self) -> None:
         with self.subTest(reply="List follow-up"):
             self.browser_studio_question_updates("refresh")
@@ -4307,7 +4336,9 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('<h3>Linked items · 1 of 1 closed</h3>', row)
         link = html.escape(list_page.item_link(MORTY.id, related.number), quote=True)
         self.assertEqual(row.count(f'href="{link}&amp;reveal=1"'), 1)
-        self.assertNotIn(f'href="{link}"', row)
+        # The log names the relation by its item number, as a link to the item.
+        self.assertEqual(row.count(f'href="{link}"'), 1)
+        self.assertIn(f'<dt>Related to</dt><dd><a data-list-linked-card aria-haspopup="dialog" href="{link}">#210</a></dd>', row)
         section = row.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
         parsed = ElementTree.fromstring(f"<section>{section.replace(' data-record-jump ', ' data-record-jump="" ')}</section>")
         anchors = parsed.findall("ul/li/a")
@@ -4557,6 +4588,29 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(log.count("13:20 EST"), 1)
         self.assertNotIn("09:00 CST", log)
 
+    def test_question_item_shows_only_item_numbers(self) -> None:
+        item = self.add("Ask about the review")
+        _ = self.add("First related item", number=750)
+        _ = self.add("Second related item", number=916)
+        _ = the_list.link(MORTY.id, item.id, ("question/morty/Q748",), source="morty")
+        _ = the_list.update(MORTY.id, item.id, {"related_to": (916, 750)}, source="morty")
+        saved = the_list.load(MORTY.id, item.id)
+        question = replace(saved, native_question=the_list.NativeQuestionItem(
+            the_list.QuestionItemKind.FROM_NATE, "submission/question/item-numbers"))
+        self.assertEqual(list_page.linked_review_keys(question), ())
+        self.assertEqual(list_page.review_summary(question, {}, NOW), "")
+        self.assertEqual(list_page.review_links(question, {}, NOW), "<div data-list-review-links></div>")
+        log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
+        self.assertNotIn("Linked reviews", log)
+        self.assertNotIn("morty/Q748", log)
+        links = [html.escape(list_page.item_link(MORTY.id, number), quote=True) for number in (916, 750)]
+        self.assertIn("Related to</dt><dd>" + ", ".join(
+            f'<a data-list-linked-card aria-haspopup="dialog" href="{href}">#{number}</a>'
+            for href, number in zip(links, (916, 750), strict=True)) + "</dd>", log)
+        ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
+        self.assertIn("Linked reviews: question/morty/Q748", ordinary)
+        self.assertEqual(list_page.linked_review_keys(saved), ("question/morty/Q748",))
+
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -4786,7 +4840,10 @@ document.body.append(result);
 
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
-                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each")
+                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each\n"
+                   "/Users/n/Library/Application Support/CleanShot/media/media_AcLB/CleanShot 2026-11-24 at 10.34.06@2x.png"
+                   " the list page loads slowly\n"
+                   "/Users/n/Desktop/Phone shots/IMG 8812.HEIC is the phone view")
         item = the_list.add(MORTY.id, "Region in the tooltip", owner=OWNER.id, number=7, source="nate",
                             changes={"state": the_list.ItemState.WORKING, "latest_status": request})
         root = self.root / "reviews"
@@ -4797,8 +4854,11 @@ document.body.append(result);
             assert row is not None
             return not row[1].endswith(" hidden")
 
-        self.assertEqual({words: shown(words) for words in ("749", "cleanshot", "scratch", "show the region", "/new_item")},
-                         {"749": False, "cleanshot": False, "scratch": False, "show the region": True, "/new_item": True})
+        searches = ("749", "cleanshot", "scratch", "2026", "10.34", "support", "8812", "show the region", "/new_item",
+                    "loads slowly", "phone view")
+        self.assertEqual({words: shown(words) for words in searches},
+                         {"749": False, "cleanshot": False, "scratch": False, "2026": False, "10.34": False, "support": False,
+                          "8812": False, "show the region": True, "/new_item": True, "loads slowly": True, "phone view": True})
 
     def test_text_search_allows_a_typing_error(self) -> None:
         # List 817: the Studio filter uses fuzzy search, with the same rule as the page script.
@@ -4963,7 +5023,12 @@ document.body.append(result);
         root = self.root / "reviews"
         with patch.object(list_page, "read_linked_reviews", return_value=reviews) as read, patch.object(list_page, "counts_strip", return_value=""):
             body = self.render_card_fixture(root).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args, (root,))
+        called = cast(dict[str, object], read.call_args.kwargs)
+        self.assertEqual(called["members"], staff.snapshot())
+        # The page passes its source stamps, so one unreadable record shows as a notice.
+        self.assertIsInstance(called["sources"], review_items.ReviewSourceStamps)
         for item, (identities, expected) in zip(items, cases):
             with self.subTest(item=item.id):
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
@@ -5004,7 +5069,11 @@ document.body.append(result);
         with (patch.object(list_page, "read_linked_reviews", return_value=reviews) as read,
               patch.object(list_page, "counts_strip", return_value="")):
             partial = self.render_card_fixture(root, review_records={}).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args, (root,))
+        called = cast(dict[str, object], read.call_args.kwargs)
+        self.assertEqual(called["members"], staff.snapshot())
+        self.assertIsInstance(called["sources"], review_items.ReviewSourceStamps)
         first = partial.split(f'data-key="{MORTY.id}/{items[0].id}"', 1)[1].split('</tbody>', 1)[0]
         self.assertIn("2 changes for you", first)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
@@ -7489,14 +7558,14 @@ window.fetch=async(_path,options={})=>{
   check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
-  const padding=item===row ? '8px' : '12px';
+  const padding=item===row ? '6px' : '12px';
   check(['[value=remove]','[data-later-toggle]'].every(selector=>
    getComputedStyle(pick(selector)).paddingInlineStart===padding),'The row uses its expected control padding.');
   if(item===row){
    const top=pick('[value=top]');
    check(top?.textContent==='Make top priority' && near(rectangle(top).top,remove.top),
     'The parked row shows Make top priority on the control row.');
-   check(near(park.left-rectangle(pick('[value=unpark]')).right,8),'parking controls are adjacent');
+   check(near(park.left-rectangle(pick('[value=unpark]')).right,6),'parking controls are adjacent');
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();

@@ -638,12 +638,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
-        "review_modes=config rust messages\n"
         "note_path=~/rust/hanadocs/nightly improvement list.md\n"
-        "primary_showrunner_name=natedev\n"
-        "sessions_directory=~/.claude/sessions\n"
         "state_directory=~/.local/state\n"
-        "command_path=~/.claude/commands/nightly_review.md\n"
     ),
     "nix_env.conf": (
         "command_timeout_seconds=30\n"

@@ -517,6 +517,12 @@ UNDO_CORNER_PROBE = r"""<script>
 </script>"""
 
 
+class ResultWaitTests(unittest.TestCase):
+    def test_a_result_read_answers_pending_before_the_page_limit_ends(self) -> None:
+        self.assertEqual(send_hold.result_wait(15), 7.5)
+        self.assertEqual(send_hold.result_wait(120), send_hold.RESULT_WAIT_SECONDS)
+
+
 class HeldSendScriptTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_the_undo_toast_uses_the_bottom_right_corner(self) -> None:

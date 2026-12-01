@@ -70,7 +70,7 @@ from scripts.notify.push_catalog import (NATE_ADHOC_TEXT_ID, NEEDS_GO_ASK, NEEDS
                                          remaining_credit_accounts)
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllowed, ActionRefused,
                          ActionRequired, ActionUnstated, UserAction, notification_body, notification_header,
-                         notification_message, parse_user_action, read_notification, refused_at,
+                         notification_message, parse_user_action, phone_message, read_notification, refused_at,
                          NotificationSession, NO_SESSION_LINE, split_session, session_prefix, typed_texts)
 from scripts.production import record_store, staff, the_list
 from scripts.whoami import token_expiry
@@ -939,7 +939,7 @@ def _post_message(identity: push_reference.PushIdentity, priority: str, title: s
         return PostRejected("no sender", 2)
     action, body, session = read_notification(message, header)
     footer = _phone_footer(sender, text_id)
-    message = notification_message(action, body, session)[:MESSAGE_MAX - len(footer)].rstrip()
+    message = phone_message(action, body, session)[:MESSAGE_MAX - len(footer)].rstrip()
     sent_header = notification_header(action, session)[:len(message)]
     message = message + footer if message else footer.lstrip("\n")
     keys = read_keys(keys_file)

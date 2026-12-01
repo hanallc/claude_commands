@@ -46,7 +46,8 @@ from scripts.statusline import rebuild_row
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                         current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"))
 OWNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "sdlc", staff.StaffRoot(),
-                        current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"))
+                        current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"),
+                        showrunner_log=staff.ShowrunnerLog(Path("progress.log")))
 OTHER = staff.StaffRow(staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"), "showrunner", "builds", staff.StaffRoot(),
                         current_session=staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"))
 DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "producer", "dwight", staff.StaffRoot(),
@@ -1157,7 +1158,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         doc = checkout / "sdlc.md"
         _ = doc.write_text('# Production\n> **Status: PRODUCTION — running.**\n'
                            + f'- **Proposals:** `{self.root / "proposals"}`\n'
-                           + '- **Merge branch:** main\n- **Log:** progress.log\n')
+                           + '- **Merge branch:** main\n')
         owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))
         members = staff.StaffSnapshot((MORTY, owner))
         with (patch.object(staff, "snapshot", return_value=members),
