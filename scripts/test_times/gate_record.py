@@ -267,12 +267,11 @@ def folder_scan_strings(scans: RecordedFolderScans) -> list[str]:
 # The set file holds that text in the read-sets folder of the host folder. An older row keeps its
 # lists, and the index reads both forms the same way.
 READ_SETS_FOLDER: Final = "read-sets"
-type ReadSetField = Literal["folder_scans", "content_reads", "used_reads", "used_functions"]
+type ReadSetField = Literal["folder_scans", "content_reads", "used_reads"]
 # Each list field and the field that names its kept set.
 READ_SET_FIELDS: Final[tuple[tuple[ReadSetField, str], ...]] = (("folder_scans", "folder_scans_set"),
                                                                 ("content_reads", "content_reads_set"),
-                                                                ("used_reads", "used_reads_set"),
-                                                                ("used_functions", "used_functions_set"))
+                                                                ("used_reads", "used_reads_set"))
 READ_SET_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 
 
@@ -281,7 +280,7 @@ def read_set_text(field: ReadSetField, value: object) -> str | None:
 
     A value that is not a list of paths raises ValueError.
     """
-    if field in ("used_reads", "used_functions"):
+    if field == "used_reads":
         if value is None:
             return None
         if not isinstance(value, list) or not all(isinstance(entry, str) for entry in cast(list[object], value)):

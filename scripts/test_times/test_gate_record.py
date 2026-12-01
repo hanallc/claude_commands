@@ -215,17 +215,13 @@ class GateRecordTests(unittest.TestCase):
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.NoGateTimeLimit(
             "no passing full gate history for 32 vCPUs at 16 jobs"))
 
-    def test_used_reads_and_used_functions_are_kept_read_sets(self) -> None:
+    def test_used_reads_are_a_kept_read_set(self) -> None:
         module: dict[str, object] = {"suite": "fixture", "module": "test_one.py",
-                                     "used_reads": ["scripts/b.py", "scripts/a.py", "scripts/b.py"],
-                                     "used_functions": ["scripts/a.py:f", "scripts/a.py:<body>"]}
+                                     "used_reads": ["scripts/b.py", "scripts/a.py", "scripts/b.py"]}
         kept = gate_record.kept_read_sets(module, self.root)
         self.assertNotIn("used_reads", kept)
-        self.assertNotIn("used_functions", kept)
         self.assertEqual(gate_record.kept_read_set_text(self.root, "used_reads", kept["used_reads_set"]),
                          '["scripts/a.py", "scripts/b.py"]')
-        self.assertEqual(gate_record.kept_read_set_text(self.root, "used_functions", kept["used_functions_set"]),
-                         '["scripts/a.py:<body>", "scripts/a.py:f"]')
         # A list that is not of paths stays in the row.
         self.assertEqual(gate_record.kept_read_sets({"used_reads": [1]}, self.root), {"used_reads": [1]})
 
