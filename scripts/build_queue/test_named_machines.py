@@ -12,6 +12,7 @@ import uuid
 
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
+from scripts.build_queue import admission_wire
 from scripts.build_queue import named_machines, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.placement_test_support import placement_request
@@ -186,13 +187,24 @@ class NamedMachineServiceTests(unittest.TestCase):
             + "and the caller is a Codex worker. Drop the machine names to use the configured machines, "
             + "or ask your showrunner for this run.")])
 
-    def test_a_mac_queue_run_pin_to_the_mac_is_not_a_named_machine(self) -> None:
+    def test_the_mac_queue_route_passes_and_a_verify_pin_to_the_mac_is_refused(self) -> None:
         # The nightly Mac folder sweep runs mac_queue_run.py from a timer, with no Claude session.
+        mac_queue = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False, mac_queue=True)
+        self.assertIsInstance(mac_queue, target_config.MacQueueRoute)
         case = self.service()
         case.role_for(named_machines.NotShowrunner("no Claude session on its process chain"))
-        request = case.request(names=None, route=target_config.PinnedTarget(target_config.MAC_TARGET))
+        request = case.request(names=None, route=mac_queue)
+        # The wire keeps the mark, so the service reads the same route.
+        self.assertEqual(admission_wire.parse_request(admission_wire.encode_request(request)), request)
         self.assertEqual(named_refusals(case.replies(request)), [])
         self.assertEqual(case.peers, [])
+        verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
+        case = self.service()
+        case.role_for(named_machines.NotShowrunner("the unit verify"))
+        self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), [wire.Refused(
+            "List 845: a named machine needs a showrunner. This run names mac, "
+            + "and the caller is the unit verify. Drop the machine names to use the configured machines, "
+            + "or ask your showrunner for this run.")])
 
     def test_the_configured_default_and_a_showrunner_pass(self) -> None:
         cases = {

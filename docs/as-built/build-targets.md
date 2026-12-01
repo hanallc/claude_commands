@@ -62,7 +62,7 @@ The staff record of that session must have the kind `showrunner`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
 A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record gets one refusal line.
 The configured default needs no proof. `--mac` and `--local` are not named machines.
-A pin to the Mac target is the Mac route, as `--mac` is: `mac_queue_run.py` pins each Mac command to it, also from a timer.
+`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target, and List 845 does not count it as a named machine. A `verify.sh --target mac` pin is still a named machine.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.

@@ -98,16 +98,26 @@ class PinnedTarget:
     target: str
 
 
-# The Mac target. mac_queue_run.py pins each Mac command to it.
+# The Mac target. The Mac queue route pins each Mac command to it.
 MAC_TARGET = "mac"
 
 
+@dataclass(frozen=True)
+class MacQueueRoute(PinnedTarget):
+    """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
+
+    It places as a pin to the Mac target. List 845 does not count it as a named machine;
+    a verify.sh --target pin to the Mac is still one.
+    """
+
+
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
-StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
+StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget | MacQueueRoute
 MAC_ONLY = MacOnly()
 
 
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
+def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "",
+               mac_queue: bool = False) -> StepRoute:
     """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
     if local_reason:
         return LocalRequired(local_reason)
@@ -117,6 +127,8 @@ def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, l
         return LOCAL_CALLER
     if mac_only:
         return MAC_ONLY
+    if mac_queue:
+        return MacQueueRoute(MAC_TARGET)
     if target:
         return PinnedTarget(target)
     return ANY_ELIGIBLE_TARGET
