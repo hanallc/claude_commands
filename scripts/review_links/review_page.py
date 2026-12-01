@@ -742,6 +742,25 @@ class PublishedSubmission:
     members: staff.StaffSnapshot
 
 
+@dataclass(frozen=True)
+class SubmittedReview:
+    """Name the card and the revision that the form shows."""
+    card: str
+    action: str
+    revision: str
+    studio_item: str
+
+    @classmethod
+    def read(cls, fields: Mapping[str, list[str]]) -> SubmittedReview:
+        return cls(fields['row'][0], fields['outcome'][0], fields.get('revision', [''])[0], fields.get('studio_item', [''])[0])
+
+
+class SubmittedProof(Enum):
+    WORDS_SAVED = 'words saved'
+    ACTION_SAVED = 'action saved'
+    NOT_SAVED = 'not saved'
+
+
 @dataclass
 class ReviewSnapshotCache:
     """Publish complete snapshots from one background worker and retain the last good snapshot."""
@@ -880,6 +899,25 @@ class ReviewSnapshotCache:
                 self.invalidate()
             return ReviewSave(action.delivery, answer, version, item, retained.type,
                               words_saved=action.words_saved, detail=detail)
+
+    def submitted_proof(self, save: SubmittedReview, words: str) -> SubmittedProof:
+        """Read the native record to learn what an interrupted save wrote."""
+        members = staff.snapshot()
+        if save.revision in shown_revisions(self.root, self.get(), save, members):
+            return SubmittedProof.NOT_SAVED
+        sent = ' '.join(words.split())
+        if save.card.startswith('action/'):
+            return SubmittedProof.ACTION_SAVED if ActionStore().get(save.card).status == 'done' else SubmittedProof.NOT_SAVED
+        if not sent:
+            return SubmittedProof.ACTION_SAVED
+        try:
+            log = review_items.read_reply_target(self.root, save.card, members).log
+        except review_items.ReviewRecordMissing:
+            log = ()
+        if any(sent in ' '.join(event.words.split()) for event in log):
+            return SubmittedProof.WORDS_SAVED
+        # Mark read acknowledges the answer and keeps no words.
+        return SubmittedProof.ACTION_SAVED if save.action == 'read' else SubmittedProof.NOT_SAVED
 
     def publish_delivery_result(self, key: str) -> None:
         """Publish the delivery result before reporting that delivery ended."""
@@ -1990,6 +2028,29 @@ def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrows
     answer = {'validate': 'asked the showrunner to check', 'question': 'question saved',
               'feedback': 'feedback sent'}.get(outcome, outcome)
     return ReviewActionSave(delivery, answer, words_saved=bool(words.strip()))
+
+
+def shown_revisions(root: Path, snapshot: ReviewSnapshot, save: SubmittedReview, members: staff.StaffSnapshot) -> set[str]:
+    """Return the revisions that the open card would submit now."""
+    if save.studio_item:
+        retained = read_linked_changes(root, {save.card}, members, zone=user_zone()).get(save.card)
+    else:
+        retained = snapshot.records.get(save.card)
+    if retained is None:
+        return set()
+    assets: dict[str, str] = {}
+    try:
+        if save.studio_item:
+            target = review_actions.read_linked_change_target(save.studio_item, retained)
+            return {linked_change_revision(retained, target)}
+        current = review_items.read_current(root, retained, members)
+        retain_asset(current, assets)
+    except (FileNotFoundError, review_items.ReviewRecordChanged):
+        return set()
+    revisions = {record_revision(current, assets, members)}
+    if studio_question_open(current):
+        revisions.add(record_revision(current, assets, members, studio_target=review_actions.studio_question_target(current)))
+    return revisions
 
 
 def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields: dict[str, list[str]],

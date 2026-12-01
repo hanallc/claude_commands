@@ -10243,28 +10243,118 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         self.assertEqual(report['outcome'], 'missing')
 
-    def test_review_restart_keeps_a_pending_receipt_when_completion_cannot_persist(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        key = 'page-owner/C1'
-        form = case.card_body(cache.get(), key, 'works', 'Keep these saved words.')
-        attempt = secrets.token_hex(16)
-        attempts = self.server.review_attempts
+    @staticmethod
+    def fail_finished_receipts(folder: Path, *, started: str = '') -> Callable[..., None]:
+        """Keep the receipts of started saves and deliveries on disk."""
         write_atomic = atomic_file.write_text_atomic
 
-        def fail_completion(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
-            if attempts.folder in path.parents and json.loads(text) != 'pending':
+        def write(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            finished = '"outcome": "saved"' in text or '"refused"' in text
+            if folder in path.parents and finished and not (started and started in text):
                 raise OSError('The completed receipt cannot be written.')
             write_atomic(path, text, new_file_mode=new_file_mode)
 
-        with patch.object(atomic_file, 'write_text_atomic', side_effect=fail_completion):
+        return write
+
+    def test_review_restart_confirms_a_native_save_when_completion_cannot_persist(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        folder = self.server.review_attempts.folder
+        for key, words, words_saved in (('page-owner/C1', 'Keep these saved words.\n\nKeep | the second line.', True),
+                                        ('page-owner/C2', '', False)):
+            with self.subTest(key=key):
+                form = case.card_body(cache.get(), key, 'works', words)
+                attempt = secrets.token_hex(16)
+                with patch.object(atomic_file, 'write_text_atomic', side_effect=self.fail_finished_receipts(folder)):
+                    status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+                self.assertEqual(status, 200)
+                self.assertNotIn(key, cache.get().records)
+                for _ in range(2):
+                    with patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)):
+                        self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
+                                         (200, {'outcome': 'saved', 'words_saved': words_saved}))
+        self.assertEqual(investigation.records(morty.id), [])
+
+    def test_review_restart_reads_the_words_that_each_native_save_kept(self) -> None:
+        morty, case, _ = self.review_save_bug_fixture()
+        report = case.legacy_investigation()
+        change = case.change_with_unread_answer()
+        answered, parked = case.question(), case.question('Which layout comes next?')
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        folder = self.server.review_attempts.folder
+        with patch.object(self.server, 'review_cache', cache), patch.object(change_page, 'deliver'):
+            for key, action, words, extra, words_saved in (
+                (f'investigation/{report.owner}/{report.id}', 'read', 'I checked the repair.', '', True),
+                (answered, 'answer', 'Use the wide layout.', '', True),
+                (parked, 'later', '', '&later=2030-12-02T18%3A30', False),
+                (change, 'read', 'These words are still a draft.', '', False),
+            ):
+                with self.subTest(key=key, action=action):
+                    form = case.card_body(cache.get(), key, action, words) + extra
+                    attempt = secrets.token_hex(16)
+                    with patch.object(atomic_file, 'write_text_atomic', side_effect=self.fail_finished_receipts(folder)):
+                        status, _ = self.post(review_page.PAGE_PATH, form,
+                                              headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+                    self.assertEqual(status, 200)
+                    with patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)):
+                        self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
+                                         (200, {'outcome': 'saved', 'words_saved': words_saved}))
+        self.assertEqual(investigation.records(morty.id), [])
+
+    def test_review_restart_confirms_a_held_native_save_when_completion_cannot_persist(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the held verdict words.')
+        attempt = secrets.token_hex(16)
+        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        status, _, held = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+        self.assertEqual(status, 202)
+        hold_id = cast(str, held['hold'])
+        folder = self.server.review_attempts.folder
+        with (patch.object(atomic_file, 'write_text_atomic', side_effect=self.fail_finished_receipts(folder)),
+              patch.object(change_page, 'send_to_staff')):
+            self.assertTrue(self.server.send_holds.send_now(hold_id))
+            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+        with patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)):
+            self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
+                             (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
+        self.assertEqual(investigation.records(morty.id), [])
+
+    def test_review_restart_confirms_a_save_when_the_delivery_result_cannot_persist(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'question', 'Which case did you test?')
+        attempt = secrets.token_hex(16)
+        folder = self.server.review_attempts.folder
+        with patch.object(atomic_file, 'write_text_atomic',
+                          side_effect=self.fail_finished_receipts(folder, started='delivery_running')):
             status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
         self.assertEqual(status, 200)
-        self.assertNotIn(key, cache.get().records)
-        reopened = serve.ReviewSaveAttempts(attempts.folder)
-        with patch.object(self.server, 'review_attempts', reopened):
+        with patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)):
             self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
-                             (202, {'outcome': 'pending'}))
+                             (200, {'outcome': 'saved', 'words_saved': True}))
         self.assertEqual(investigation.records(morty.id), [])
+
+    def test_review_restart_reports_a_started_save_that_the_record_does_not_show(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        folder = self.server.review_attempts.folder
+        lost = 'The connection dropped.'
+        for key, changed in (('page-owner/C1', False), ('page-owner/C2', True)):
+            with self.subTest(key=key):
+                words = f'Keep the words for {key}.'
+                form = case.card_body(cache.get(), key, 'question', words)
+                attempt = secrets.token_hex(16)
+                with (patch.object(cache, 'save', side_effect=OSError('The server stopped before the save.')),
+                      patch.object(atomic_file, 'write_text_atomic', side_effect=self.fail_finished_receipts(folder))):
+                    status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+                self.assertEqual(status, 503)
+                if changed:
+                    change_review.record_review_log(case.fixture.review_list, 'C2', 'question: Other words.',
+                                                    case.fixture.production)
+                with patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)):
+                    status, report = self.review_save_report(form, attempt, lost)
+                self.assertEqual((status, report['outcome'], report['reason']), (200, 'missing', lost))
+                self.assertIn(report['bug'], [self.review_bug_link(bug) for bug in investigation.records(morty.id)
+                                              if words in bug.question + str(bug.log)])
 
     def test_lost_held_review_reply_uses_the_saved_outcome_after_expiry(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
