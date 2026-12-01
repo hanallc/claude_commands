@@ -591,7 +591,8 @@ class ItemLog(NamedTuple):
 
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
-             unread_answers: frozenset[the_list.UnreadAnswerId]) -> ItemLog:
+             unread_answers: frozenset[the_list.UnreadAnswerId], *,
+             extra_rows: Sequence[tuple[datetime, str]] = ()) -> ItemLog:
     item = record.item
     row_id = html.escape(record.key.replace("/", "-"), quote=True)
     answers = {question.question_id for question in item.questions if question.answer is not None}
@@ -631,7 +632,9 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                                            answer_body + item_text_html(answer.text, paragraphs=True), today,
                                            question="Answer")))
     rows.reverse()
-    if answers.difference(unread_answers) or (item.questions and item.question_kind is not the_list.NoQuestionItem.ORDINARY):
+    rows.extend(extra_rows)
+    if (extra_rows or answers.difference(unread_answers)
+            or (item.questions and item.question_kind is not the_list.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
     return ItemLog(''.join(markup for _, markup in rows), url_candidates)
 
@@ -1204,19 +1207,38 @@ def from_question_html(entry: ListRecord, links: ListLinks, today: datetime, nam
             + f' · answered by {who}{when}</p></section>')
 
 
-def filed_exchange_sections(item: the_list.ListItem, today: datetime, names: staff_names.StaffNames,
-                            unread_answers: frozenset[the_list.UnreadAnswerId], *,
-                            change_keys: frozenset[str] = NO_CHANGE_KEYS, answer_links: AnswerLinks | None = None) -> str:
+@dataclass(frozen=True)
+class QuestionCard:
+    """Item 1087: one question card, the time of its newest part, and its log rows when the log holds it."""
+
+    markup: str
+    time: datetime | None
+    waits: bool
+    log_rows: tuple[tuple[datetime, str], ...]
+
+
+def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_names.StaffNames,
+                         unread_answers: frozenset[the_list.UnreadAnswerId], *,
+                         change_keys: frozenset[str] = NO_CHANGE_KEYS,
+                         answer_links: AnswerLinks | None = None) -> list[QuestionCard]:
     returned = {entry.what.identity for entry in item.log if isinstance(entry.what, the_list.ReturnedAnswer)}
     native = item.question_kind is not the_list.NoQuestionItem.ORDINARY
-    sections: list[str] = []
+    cards: list[QuestionCard] = []
     open_cards: set[str] = set()
     for exchange in item.filed_exchanges:
         if exchange.source is list_exchange.Source.LIST or exchange.source_key in change_keys:
             continue
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
-        asked = time_html(exchange.asked_at, today) if isinstance(exchange.asked_at, datetime) else ""
-        body = f'<h3>Question from {asker}</h3>{asked}<p>{item_text_html(exchange.question)}</p>'
+        asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
+        asked = time_html(asked_at, today) if asked_at is not None else ""
+        question = item_text_html(exchange.question)
+        body = f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3><p>{question}</p>'
+        row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
+        rows: list[tuple[datetime, str]] = []
+        if asked_at is not None:
+            rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
+                                           + item_text_html(exchange.question, paragraphs=True), today,
+                                           question="Question")))
         answer = exchange.answer
         if (item.state is not the_list.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
                 and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE):
@@ -1224,24 +1246,43 @@ def filed_exchange_sections(item: the_list.ListItem, today: datetime, names: sta
                 continue
             open_cards.add(exchange.source_key)
             key = html.escape(exchange.source_key, quote=True)
-            sections.append(f'<section class="page-question" data-studio-question-card="{key}">'
-                            + body + '<p role="status" data-send-status hidden></p></section>')
+            cards.append(QuestionCard(f'<section class="page-question" data-studio-question-card="{key}">'
+                                      + body + '<p role="status" data-send-status hidden></p></section>',
+                                      asked_at, True, tuple(rows)))
             continue
         identity = the_list.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
         answer_key = ''
+        newest = asked_at
         if isinstance(answer, list_exchange.ExchangeAnswer) and (native or identity not in returned):
             key = html.escape(json.dumps((identity.source_key, identity.exchange_id)), quote=True)
             answer_key = f' data-filed-answer="{key}"'
             actor = exchange.answerer
             answerer = html.escape(actor.name) if isinstance(actor, list_exchange.RecordedAnswerer) else names.html(actor, owner_name(names.members, staff.StaffId(actor)))
-            answered = time_html(answer.time, today) if isinstance(answer.time, datetime) else ""
+            answered_at = answer.time if isinstance(answer.time, datetime) else None
+            answered = " · " + time_html(answered_at, today) if answered_at is not None else ""
             unread = (' <span class="question-unread">Unread</span>'
                       if item.state is not the_list.ItemState.CLOSED
                       and (identity in unread_answers if native else answer.read is list_exchange.AnswerRead.UNREAD)
                       else "")
-            body += f'<h3>Answer from {answerer}{unread}</h3>{answered}' + answer_html(answer.text, answer_links)
-        sections.append(f'<section class="page-question"{answer_key}>' + body + '</section>')
-    return ''.join(sections)
+            body += f'<h3>Answer from {answerer}{unread}{answered}</h3>' + answer_html(answer.text, answer_links)
+            if answered_at is not None:
+                newest = answered_at if newest is None else max(newest, answered_at)
+                rows.append((answered_at, log_row(f"{row_key}-answered", answered_at, f" <small>— {answerer}</small>"
+                                                  + item_text_html(answer.text, paragraphs=True), today,
+                                                  question="Answer")))
+        cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
+                                  newest, False, tuple(rows)))
+    return cards
+
+
+def shown_question_cards(cards: list[QuestionCard]) -> tuple[list[QuestionCard], list[tuple[datetime, str]]]:
+    """Item 1087: show the newest question and each question that waits for nate; the log holds the others."""
+    if not cards:
+        return [], []
+    newest = max(range(len(cards)), key=lambda index: (cards[index].time is not None, cards[index].time or datetime.min.replace(tzinfo=UTC), index))
+    shown = [card for index, card in enumerate(cards) if index == newest or card.waits]
+    logged = [row for index, card in enumerate(cards) if not (index == newest or card.waits) for row in card.log_rows]
+    return shown, logged
 
 
 ASK_HEADINGS = {the_list.AskKind.GO: "Needs your go", the_list.AskKind.APPROVAL: "Needs your approval"}
@@ -1626,6 +1667,17 @@ def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
 
 LINK_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Item</span><span>On main</span>'
                    + '<span>ETA</span><span>State</span><span>Order</span><span></span></li>')
+# Item 1090: the Unlink control is the kill icon of the Builds page.
+KILL_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86z'
+             + 'M15 9l-6 6m0-6 6 6"/></svg>')
+# Item 1089: link another item from the table; matches show under the field.
+LINK_ADD_ROW = ('<div class="link-add" data-link-add><span class="link-add-field">'
+                + '<input type="text" data-link-add-input placeholder="Link another item: number or words"'
+                + ' aria-label="Link another item" autocomplete="off" role="combobox" aria-expanded="false">'
+                + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span>'
+                + '<select class="link-order" data-link-add-order aria-label="Order of the new link">'
+                + ''.join(f'<option value="{order.value}">{order.value.capitalize()}</option>' for order in the_list.LinkOrder)
+                + '</select><button type="button" data-link-add-submit>Link</button></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
 NO_ETA = '<span class="link-eta">—</span>'
 
@@ -1679,7 +1731,8 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
         after = number in afters
         attrs = (' data-linked-closed="true"' if is_closed else '') + (' data-link-after="true"' if after else '')
         rows.append(f'<li{attrs}>{cells}{link_order_html(number, after)}<span><button type="button"'
-                    + f' data-unlink-item="{number}" aria-label="Unlink #{number}">Unlink</button></span></li>')
+                    + f' data-unlink-item="{number}" aria-label="Unlink #{number}" title="Unlink #{number}">'
+                    + KILL_ICON + '</button></span></li>')
     shown_sequence = sequence_html(entry, sequence if sequence is not None else ItemSequence.of(entry.item, links))
     if not rows:
         return shown_sequence
@@ -1688,7 +1741,8 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
             + f'<section class="item-links" data-linked-items><h3>Linked items · {closed} of {len(rows)} closed</h3>'
             + f'<ul class="link-table" data-related-to="{json.dumps(entry.item.related_to)}"'
             + f' data-unlink-request="{html.escape(request, quote=True)}" data-unlink-token="{token}">'
-            + LINK_TABLE_HEAD + ''.join(rows) + '</ul><p data-unlink-error="" role="status" hidden="hidden"></p></section>')
+            + LINK_TABLE_HEAD + ''.join(rows) + '</ul>' + LINK_ADD_ROW
+            + '<p data-unlink-error="" role="status" hidden="hidden"></p></section>')
 
 
 def single_linked_items_html(entry: ListRecord, secret: str, links: ListLinks | None = None) -> str:
@@ -1911,52 +1965,87 @@ def list_answer_ids(item: the_list.ListItem, change_keys: frozenset[str]) -> fro
                      if not isinstance(answer, the_list.ReturnedAnswerId) or answer.source_key not in change_keys)
 
 
+def log_toggle_html(log_id: str, count: int) -> str:
+    """Item 1084: the log is folded under the buttons; one click opens it."""
+    return (f'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false" aria-controls="{log_id}-panel">'
+            + f'<span class="list-log-caret" aria-hidden="true"></span>Log <b>{count}</b></button>')
+
+
+def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames) -> str:
+    """Item 1029: the status of a question item says the state of its answer, never the question again."""
+    answered = [exchange for exchange in item.filed_exchanges if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
+    if not answered:
+        return ""
+    actor = answered[-1].answerer
+    who = actor.name if isinstance(actor, list_exchange.RecordedAnswerer) else owner_name(names.members, staff.StaffId(actor))
+    return f"Answered by {who}."
+
+
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
                  links: ListLinks | None = None) -> str:
+    """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
+
+    Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
+    """
+    del schedule
     links = ListLinks.loaded(entry.keeper) if links is None else links
-    log = item_log(entry, today, names, unread_answers)
-    log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
     item = entry.item
-    status_time = progress.status_time
-    status_stamp = " · " + time_html(status_time, today) if progress.latest_status and isinstance(status_time, datetime) else ""
+    question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
+    cards = filed_exchange_cards(item, today, names, unread_answers, change_keys=change_keys,
+                                 answer_links=AnswerLinks(entry.keeper, links))
+    shown_cards, logged_rows = shown_question_cards(cards)
+    log = item_log(entry, today, names, unread_answers, extra_rows=logged_rows)
+    log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
+    asked: frozenset[str] = frozenset(
+        (the_list.item_description(item).strip(), item.title.strip(),
+         *(exchange.question.strip() for exchange in item.filed_exchanges))) if question else frozenset()
+    latest_status = progress.latest_status
+    status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
+    if question and (not latest_status.strip() or latest_status.strip() in asked):
+        latest_status = answer_state_text(item, names)
     delivered = the_list.delivered_status_lines(item)
     duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
-                                           and progress.latest_status.strip() == item.report.words.strip())
-    state_stamp = report_state_time(item, today)
-    eta, _ = displayed_work(item, schedule)
-    question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
+                                           and latest_status.strip() == item.report.words.strip())
+    newest_card = max((card.time for card in shown_cards if card.time is not None), default=None)
+    # Item 1087: a question that is newer than the status takes the first place alone.
+    question_is_newest = newest_card is not None and (status_time is None or newest_card > status_time)
+    status = ''
+    if latest_status and not duplicate_status and not (question_is_newest and not question):
+        stamp = " · " + time_html(status_time, today) if status_time is not None else ""
+        status = (f'<section class="list-field-latest_status list-lead"><h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>'
+                  + field_html("latest_status", latest_status, today, names) + '</section>')
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
-        + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field])
-        + (status_stamp if field == "latest_status" else "") + '</h3>'
+        + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
         + (progress.next_step_html(link_urls=True) if field == "next_step" else field_html(field, value, today, names))
-        + (' · ' + state_stamp if field == "state" and state_stamp else '') + '</section>'
-        for field, value in (("state", item.state), ("eta", eta), ("latest_status", progress.latest_status),
-                             ("next_step", item.next_step), ("done_when", item.done_when))
-        if (field != "latest_status" or not duplicate_status) and (field != "next_step" or progress.show_next_step)
-        and (not question or value and value is not the_list.EtaStatus.NOT_ASKED))
+        + '</section>'
+        for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
+        if (field != "next_step" or progress.show_next_step) and (not question or value))
+    if question and the_list.item_description(item).strip() in asked:
+        description = ''
     report = (review_page.list_report_details(
         item.report, words=the_list.item_description(item).strip() != item.report.words.strip())
         if isinstance(item.report, the_list.ListReport) else '')
     item_links = item_links_html(entry, log, progress.next_step)
-    exchanges = filed_exchange_sections(item, today, names, unread_answers, change_keys=change_keys,
-                                        answer_links=AnswerLinks(entry.keeper, links))
+    exchanges = ''.join(card.markup for card in shown_cards)
+    lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
-    question_first = item.state is the_list.ItemState.NEEDS_ME and item.question_kind is the_list.QuestionItemKind.TO_NATE
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
             + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
                       for label, _, text in (line.partition(": ") for line in delivered))
             + '</section>') if delivered else ''
-    return ('<div class="list-panel"><div>' + needs_me_html(item) + done + report + asks
-            + (exchanges if question_first else '')
+    count = log.markup.count(' data-log-index="')
+    return ('<div class="list-panel list-panel-column"><div>' + needs_me_html(item) + done + report + asks
+            + '<div class="list-lead-cards">' + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
-            + ('' if question_first else exchanges)
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
-            + '</div>' + record_table.log_panel(log_id, log.markup) + '</div>')
+            + log_toggle_html(log_id, count)
+            + f'<div class="list-log-fold" id="{log_id}-panel" hidden>' + record_table.log_panel(log_id, log.markup) + '</div>'
+            + '</div></div>')
 
 
 class LinkedReviewRead(StrEnum):
@@ -3126,7 +3215,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     changed_item: the_list.ListItem | None = None
     removed_tags: list[str] = []
     edits_tags = action in (ListTagAction.ADD, ListTagAction.REMOVE)
-    edits_links = action in ("unlink-item", "undo-unlink-item", "link-order")
+    edits_links = action in ("unlink-item", "undo-unlink-item", "link-order", "link-item")
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
@@ -3171,6 +3260,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         delivery = change_page.NoMessageDelivery()
     elif action == "link-order":
         changed_item = the_list.save_link_order(keeper, identity, the_list.PageRequest(request, action, words))
+        delivery = change_page.NoMessageDelivery()
+    elif action == "link-item":
+        changed_item = the_list.save_link_item(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif (kind := work_item_kind(action)) is not None:
         changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
@@ -4517,7 +4609,21 @@ font-weight:700}
 .item-links ul{list-style:none;padding:0;margin:0 0 16px}
 .item-links li{padding:6px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .item-links li:first-child{padding-top:0;border-top:0}
-@media(min-width:961px){[data-detail] .list-panel{grid-template-columns:minmax(0,1fr) 340px;gap:28px}}
+.list-panel.list-panel-column{display:block}
+.list-lead-cards:empty{display:none}
+.list-lead-cards>section{margin:12px 0 14px;padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);
+ border-radius:10px;background:var(--card)}
+.list-lead-cards>section h3:first-child{margin-top:0}
+.list-lead-cards .list-field-latest_status p{font-size:15px;line-height:1.5;color:var(--ink)}
+.list-lead-cards>.page-question[data-studio-question-card]{padding-block:12px;border-bottom:1px solid var(--line)}
+.list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
+ border-radius:999px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.list-log-toggle b{color:var(--ink-2);font-weight:600}
+.list-log-caret::before{content:'▶';font-size:11px;color:var(--ink-2)}
+.list-log-toggle[aria-expanded="true"] .list-log-caret::before{content:'▼'}
+.list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.list-log-fold>.list-log-panel{contain:none}.list-log-fold>.list-log-panel>h3{display:none}
+.list-log-fold .list-log-scroll{max-height:560px}
 .item-links .link-table,.list-changes .link-table{display:grid;grid-template-columns:minmax(0,1fr) 62px 116px 104px 64px;
 column-gap:12px;list-style:none;padding:0;margin:0 0 16px;font-size:14px}
 .link-table>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;padding:5px 0;
@@ -4528,11 +4634,28 @@ font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)
 .link-table .not-yet{color:var(--ink-3)}
 .link-table .list-state{font-size:11px;padding:1px 7px}
 .link-table>li>:last-child{justify-self:end}
-[data-unlink-item]{min-height:26px;margin:0;padding:0 8px;border:1px solid var(--line);border-radius:5px;
-background:var(--card);color:var(--ink-3);font:inherit;font-size:12px;cursor:pointer}
-[data-unlink-item]:hover{color:var(--ink);border-color:var(--ink-3)}
+[data-unlink-item]{display:inline-grid;place-items:center;width:26px;height:26px;margin:0;padding:0;border:0;
+background:none;color:var(--ink-3);cursor:pointer}
+[data-unlink-item] svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+[data-unlink-item]:hover{color:#e5675c}
+.link-table>li.link-undo{display:block;grid-column:1/-1;padding:6px 0;color:var(--ink-2)}
+.link-undo .list-tag-notice{padding:0;min-height:0;border:0;background:none;box-shadow:none}
 [data-unlink-error]{color:var(--error);font-size:13px}
-.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 104px 92px 64px}
+.link-add{display:flex;align-items:center;gap:8px;margin:0 0 16px}
+.link-add-field{position:relative;flex:1;min-width:0}
+.link-add input{box-sizing:border-box;width:100%;min-height:30px;padding:4px 10px;border:1px solid var(--line);border-radius:6px;
+background:var(--card);color:var(--ink);font:inherit;font-size:13px}
+.link-add select{min-height:30px}
+[data-link-add-submit]{min-height:30px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--card);
+color:var(--ink);font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+[data-link-add-submit]:disabled{cursor:default;opacity:.6}
+.link-add-matches{position:absolute;z-index:4;left:0;right:0;top:calc(100% + 4px);max-height:280px;overflow:auto;margin:0;
+padding:4px 0;list-style:none;border:1px solid var(--line);border-radius:8px;background:var(--card);
+box-shadow:0 8px 24px rgb(0 0 0 / .35);font-size:13px}
+.link-add-matches li{padding:7px 12px;cursor:pointer;overflow-wrap:anywhere}
+.link-add-matches li:hover,.link-add-matches li[aria-selected="true"]{background:var(--hover)}
+.link-add-matches b{margin-right:6px;color:var(--accent)}
+.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 104px 92px 26px}
 .link-table .link-state,.sequence-state{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
 [data-list-waits]{display:block;font-size:12px;color:var(--ink-3)}
 .link-order{min-height:26px;margin:0;padding:0 6px;border:1px solid var(--line);border-radius:5px;
@@ -5100,14 +5223,14 @@ function updateListTags(item,tags,keepFocus){
 function placeUndoNotices(){
  const active=tableView.openItem;
  const slot=active && !active.hidden ? listTagEditor(active)?.querySelector('[data-tag-undo-slot]') : null;
- for(const [notice,{key,fixed}] of undoItems){
-  const place=fixed
+ for(const [notice,{key,fixed,row}] of undoItems){
+  const place=row?.isConnected ? row : fixed
    ? (activeListCard?.item?.dataset.key===key ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices)
    : (slot && active.dataset.key===key ? slot : undoNotices);
   if(notice.parentNode!==place) place.append(notice);
  }
 }
-function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
+function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure,row=null}){
  const duration=Number(content.dataset.tagUndoSeconds)*1000;
  if(!duration) return;
  const notice=document.createElement('div'),label=document.createElement('span'),button=document.createElement('button');
@@ -5117,10 +5240,10 @@ function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
  button.type='button';button.textContent='Undo';
  button.setAttribute('aria-label',ariaLabel);
  notice.append(label,button);
- undoItems.set(notice,{key,fixed});
+ undoItems.set(notice,{key,fixed,row});
  placeUndoNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
- const remove=()=>{undoItems.delete(notice);notice.remove();publishVersionCardIdle();};
+ const remove=()=>{undoItems.delete(notice);notice.remove();row?.remove();publishVersionCardIdle();};
  void fade.finished.then(remove,remove);
  button.addEventListener('click',async()=>{
   if(button.disabled || fade.playState==='finished') return;
@@ -8718,6 +8841,14 @@ async function saveLinkedItem(key,signed,action,words,request,showError){
  }
  return saved;
 }
+/** Item 1084: the log is folded under the buttons; one click opens or folds it. */
+function toggleItemLog(button){
+ const fold=document.getElementById(button.getAttribute('aria-controls'));
+ if(!fold) return;
+ const open=button.getAttribute('aria-expanded')!=='true';
+ button.setAttribute('aria-expanded',String(open));
+ fold.hidden=!open;
+}
 async function unlinkListItem(button){
  const item=recordFromDetail(button);
  const key=item?.dataset.key,section=button.closest('[data-linked-items]');
@@ -8728,6 +8859,8 @@ async function unlinkListItem(button){
  const words=JSON.stringify(line.dataset.linkAfter==='true' ? [number,related,'after'] : [number,related]);
  const request=freshListRequest(signed.request);
  const heading=section.querySelector('h3'),previous=heading.textContent,error=section.querySelector('[data-unlink-error]');
+ const detail=section.closest('[data-detail]');
+ const place=[...list.querySelectorAll('li:not([data-link-head])')].indexOf(line);
  error.hidden=true;
  line.hidden=true;
  const remaining=list.querySelectorAll('li:not([hidden],[data-link-head])');
@@ -8740,8 +8873,91 @@ async function unlinkListItem(button){
  });
  if(saved) offerListUndo({key,fixed:true,text:'Unlinked #'+number+'.',ariaLabel:'Undo unlink of #'+number,
   restore:()=>saveLinkedItem(key,signed,'undo-unlink-item',request,freshListRequest(signed.request)),
-  failure:'Could not restore #'+number+'.'});
+  failure:'Could not restore #'+number+'.',row:unlinkedRowPlace(detail,place)});
 }
+/** Item 1090: the fading Undo line takes the place of the unlinked row in the new table. */
+function unlinkedRowPlace(detail,place){
+ const list=detail?.isConnected ? detail.querySelector('[data-linked-items] ul') : null;
+ if(!list) return null;
+ const row=document.createElement('li');row.className='link-undo';
+ list.insertBefore(row,list.querySelectorAll('li:not([data-link-head])')[place] ?? null);
+ return row;
+}
+/** Item 1089: show the page rows that match the typed number or words, without the item and its links. */
+function showLinkMatches(input){
+ const add=input.closest('[data-link-add]'),box=add.querySelector('[data-link-add-matches]');
+ const words=input.value.trim().toLowerCase().replace(/^#/,'');
+ const own=recordFromDetail(input)?.dataset.number;
+ const table=add.closest('[data-linked-items]').querySelector('ul.link-table');
+ const linked=new Set([...table.querySelectorAll('[data-unlink-item]')].map(button=>button.dataset.unlinkItem));
+ const found=new Map();
+ for(const row of words ? document.querySelectorAll('tbody[data-list-item]') : []){
+  const number=row.dataset.number;
+  if(!number || number===own || linked.has(number) || found.has(number)) continue;
+  const title=row.querySelector('td[data-label="Item"] strong')?.textContent ?? '';
+  if(number.startsWith(words) || title.toLowerCase().includes(words)) found.set(number,title);
+  if(found.size===8) break;
+ }
+ box.replaceChildren(...[...found].map(([number,title],index)=>{
+  const option=document.createElement('li'),mark=document.createElement('b');
+  option.setAttribute('role','option');option.setAttribute('aria-selected',String(index===0));
+  option.dataset.linkAddNumber=number;mark.textContent='#'+number;option.append(mark,title);
+  return option;
+ }));
+ box.hidden=!found.size;
+ input.setAttribute('aria-expanded',String(!box.hidden));
+}
+function hideLinkMatches(add){
+ const box=add.querySelector('[data-link-add-matches]');
+ box.hidden=true;box.replaceChildren();
+ add.querySelector('[data-link-add-input]').setAttribute('aria-expanded','false');
+}
+function moveLinkMatch(add,step){
+ const options=[...add.querySelectorAll('[data-link-add-number]')];
+ if(!options.length) return;
+ const current=options.findIndex(option=>option.getAttribute('aria-selected')==='true');
+ const next=(current+step+options.length)%options.length;
+ options.forEach((option,index)=>option.setAttribute('aria-selected',String(index===next)));
+ options[next].scrollIntoView({block:'nearest'});
+}
+async function linkListItem(add,picked=null){
+ const input=add.querySelector('[data-link-add-input]'),button=add.querySelector('[data-link-add-submit]');
+ const chosen=picked ?? add.querySelector('[data-link-add-number][aria-selected="true"]');
+ const typed=input.value.trim().replace(/^#/,'');
+ const number=chosen ? Number(chosen.dataset.linkAddNumber) : (/^[0-9]+$/.test(typed) ? Number(typed) : 0);
+ const section=add.closest('[data-linked-items]'),error=section.querySelector('[data-unlink-error]');
+ if(!number){error.textContent='Type an item number or choose a match.';error.hidden=false;return;}
+ const key=recordFromDetail(add)?.dataset.key;
+ if(!key || linkedItemSaves.has(key)) return;
+ const table=section.querySelector('ul.link-table');
+ const signed={request:table.dataset.unlinkRequest,token:table.dataset.unlinkToken};
+ const order=add.querySelector('[data-link-add-order]').value;
+ error.hidden=true;hideLinkMatches(add);button.disabled=true;
+ const saved=await saveLinkedItem(key,signed,'link-item',JSON.stringify([number,order]),freshListRequest(signed.request),message=>{
+  error.textContent=message;error.hidden=false;
+ });
+ if(button.isConnected) button.disabled=false;
+ if(saved && input.isConnected) input.value='';
+}
+document.addEventListener('input',event=>{
+ const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');
+ if(input instanceof HTMLInputElement) showLinkMatches(input);
+});
+document.addEventListener('keydown',event=>{
+ const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');
+ if(!(input instanceof HTMLInputElement)) return;
+ const add=input.closest('[data-link-add]');
+ if(event.key==='ArrowDown' || event.key==='ArrowUp'){event.preventDefault();moveLinkMatch(add,event.key==='ArrowDown' ? 1 : -1);}
+ else if(event.key==='Enter'){event.preventDefault();void linkListItem(add);}
+ else if(event.key==='Escape' && !add.querySelector('[data-link-add-matches]').hidden){event.preventDefault();event.stopPropagation();hideLinkMatches(add);}
+});
+document.addEventListener('mousedown',event=>{
+ if(event.target instanceof Element && event.target.closest('[data-link-add-number]')) event.preventDefault();
+});
+document.addEventListener('focusout',event=>{
+ const add=event.target instanceof Element && event.target.closest('[data-link-add]');
+ if(add && !(event.relatedTarget instanceof Node && add.contains(event.relatedTarget))) hideLinkMatches(add);
+});
 async function orderLinkedItem(select){
  const item=recordFromDetail(select),line=select.closest('li');
  const key=item?.dataset.key,section=select.closest('[data-linked-items]');
@@ -8772,6 +8988,12 @@ document.addEventListener('click',event=>{
  if(titleButton && !event.defaultPrevented && event.button===0){showTitleEditor(titleButton);return;}
  const unlink=event.target instanceof Element && event.target.closest('[data-unlink-item]');
  if(unlink && !event.defaultPrevented && event.button===0){void unlinkListItem(unlink);return;}
+ const linkAdd=event.target instanceof Element && event.target.closest('[data-link-add-submit],[data-link-add-number]');
+ if(linkAdd && !event.defaultPrevented && event.button===0){
+  void linkListItem(linkAdd.closest('[data-link-add]'),linkAdd.matches('[data-link-add-number]') ? linkAdd : null);return;
+ }
+ const logToggle=event.target instanceof Element && event.target.closest('[data-log-toggle]');
+ if(logToggle && !event.defaultPrevented && event.button===0){toggleItemLog(logToggle);return;}
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
  const row=recordFromDetail(link);

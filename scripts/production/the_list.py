@@ -326,7 +326,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "link-order", "edit-title", "edit-description",
+                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -6185,6 +6185,34 @@ def save_related_item_action(keeper: staff.StaffId, identity: str, request: Page
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
+def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Item 1089: link another item from the linked items table, as Related or After.
+
+    The words name the item number and the order.
+    """
+    number, rest = _shown_link(request.words)
+    shown_order = rest[0] if len(rest) == 1 else None
+    if not isinstance(shown_order, str) or shown_order not in tuple(LinkOrder):
+        raise ListError("Choose Related or After.")
+    order = LinkOrder(shown_order)
+    try:
+        _ = load(keeper, f"L{number}")
+    except (ListError, OSError):
+        raise ListError(f"Item {number} does not exist.") from None
+
+    def edit(item: ListItem) -> ListItem:
+        if number == item.number:
+            raise ListError("An item cannot link to itself.")
+        if number in item.related_to or number in after_numbers(item):
+            raise ListError(f"Item {number} is already linked.")
+        if order is LinkOrder.AFTER:
+            return _wait_after(keeper, item, number)
+        return replace(item, related_to=(*item.related_to, number))
+
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
+
+
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
                            "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
@@ -7332,7 +7360,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "link-order", "edit-title", "edit-description"):
+                          "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
