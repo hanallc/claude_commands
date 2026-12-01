@@ -77,7 +77,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
-    reply_proofs, reply_tokens, review_link, review_submissions,
+    reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
@@ -13534,7 +13534,9 @@ addEventListener('DOMContentLoaded', async () => {
         _ = the_list.update(morty.id, item.id, {"title": "Read the new List page"}, source="morty")
         self.assertIn(b"Read the new List page", self.request(studio_page.PAGE_PATH).body)
         self.assertNotEqual(self.post(list_page.PAGE_PATH, "id=L1")[0], 200)
-        with patch.object(list_page, "render", side_effect=OSError("fixture read failed")):
+        # The inputs are the same as for the kept page, so only a page past its age renders again.
+        with (patch.object(list_page, "render", side_effect=OSError("fixture read failed")),
+              patch.object(studio_cache, "refresh_seconds", return_value=-1.0)):
             failed = self.request(studio_page.PAGE_PATH)
             self.assertEqual(failed.status, 503)
             self.assertIn(b"The Studio page is not available.", failed.body)
@@ -13986,7 +13988,9 @@ addEventListener('DOMContentLoaded', async () => {
 
     def list_filter_markup(self, query: str = "", *,
                            path: str = studio_page.PAGE_PATH) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
-        with patch.object(record_table, "count_filter_row", wraps=record_table.count_filter_row) as count:
+        # The kept Studio page skips the render, so the count check needs a render on each read.
+        with (patch.object(studio_cache, "refresh_seconds", return_value=-1.0),
+              patch.object(record_table, "count_filter_row", wraps=record_table.count_filter_row) as count):
             response = self.request(path + query)
         self.assertEqual(response.status, 200)
         count.assert_called()

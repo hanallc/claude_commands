@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -38,13 +39,20 @@ class Renderer:
         self.failure: Exception | None = None
         self.rendered: threading.Event = threading.Event()
 
-    def build(self, query: str, sources: studio_cache.StampedSources) -> bytes:
-        sources.append(self.record)
+    def build(self, query: str) -> bytes:
+        text = self.record.read_text(encoding="utf-8")
         if self.failure is not None:
             raise self.failure
         self.renders += 1
         self.rendered.set()
-        return f"{query}:{self.record.read_text(encoding='utf-8')}:{self.renders}".encode()
+        return f"{query}:{text}:{self.renders}".encode()
+
+
+def write(path: Path, text: str) -> None:
+    """Replace the file in one step, as the List writer does."""
+    staged = path.with_suffix(".tmp")
+    _ = staged.write_text(text, encoding="utf-8")
+    _ = staged.replace(path)
 
 
 @contextmanager
@@ -94,10 +102,26 @@ class StudioPageCacheTests(unittest.TestCase):
         case = self.fixture()
         with periods(60):
             _ = case.cache.read("")
-            _ = case.record.write_text("second", encoding="utf-8")
+            write(case.record, "second")
             page = case.cache.read("")
             case.cache.close()
         self.assertEqual(page.body, b":second:2")
+
+    def test_a_new_file_in_a_read_folder_makes_the_next_read_render_again(self) -> None:
+        case = self.fixture()
+        listed: list[list[str]] = []
+
+        def build(query: str) -> bytes:
+            listed.append(sorted(os.listdir(case.record.parent)))
+            return case.renderer.build(query)
+
+        cache = studio_cache.StudioPageCache(build, case.inputs.read)
+        with periods(60):
+            _ = cache.read("")
+            _ = cache.read("")
+            write(case.record.parent / "other.md", "new")
+            _ = cache.read("")
+        self.assertEqual(listed, [["item.md"], ["item.md", "other.md"]])
 
     def test_a_staff_zone_or_review_change_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
@@ -132,7 +156,7 @@ class StudioPageCacheTests(unittest.TestCase):
             _ = case.cache.read("")
             case.renderer.rendered.clear()
             case.cache.start()
-            _ = case.record.write_text("second", encoding="utf-8")
+            write(case.record, "second")
             self.assertTrue(case.renderer.rendered.wait(10))
             page = case.cache.read("")
             case.cache.close()
@@ -145,7 +169,7 @@ class StudioPageCacheTests(unittest.TestCase):
             _ = case.cache.read("")
             case.renderer.rendered.clear()
             case.cache.start()
-            _ = case.record.write_text("second", encoding="utf-8")
+            write(case.record, "second")
             self.assertFalse(case.renderer.rendered.wait(0.3))
             case.cache.close()
         self.assertEqual(case.renderer.renders, 1)

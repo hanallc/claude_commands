@@ -4905,20 +4905,20 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if done is not None:
             _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
 
-    def studio_document(self, query: str, sources: record_store.RecordReadFailures | None = None) -> bytes:
+    def studio_document(self, query: str) -> bytes:
         """Render the Studio page with its owner control."""
         live = self.mode is ServerMode.LIVE
         reviews = self.list_review_records()
         content = list_page.render(self.root, include_counts=live, defer_counts=True,
-                                   status=self.delivery_status, query=query, sources=sources,
+                                   status=self.delivery_status, query=query,
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if live and reviews is list_page.LinkedReviewRead.FROM_DISK
                                                    else reviews))
         return owned_document(content, "studio")
 
-    def studio_build(self, query: str, sources: studio_cache.StampedSources) -> bytes:
+    def studio_build(self, query: str) -> bytes:
         with self.list_store_access(), self.staff_read_scope():
-            return self.studio_document(query, sources)
+            return self.studio_document(query)
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
