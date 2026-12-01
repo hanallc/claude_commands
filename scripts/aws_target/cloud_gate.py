@@ -1976,7 +1976,8 @@ def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
 
 
 def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
-                    selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES) -> dict[str, object]:
+                    selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
+                    type_dirs: Sequence[str] = ()) -> dict[str, object]:
     head = gate.checked_git(repo, 'rev-parse', 'HEAD')
     tree, dirty = working_tree(repo)
     require_selected_tree(repo, tree, selected)
@@ -1995,6 +1996,9 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         'mode': mode.wire, 'modules': modules, 'source_key': '',
         'expires': int(time.time()) + settings().whole('lifetime_minutes') * 60,
         'module_time_limit_s': min(limit, settings().number('module_time_limit_s'))}
+    if type_dirs:
+        # A box with the type tools runs the type check; natedev runs it when the result has none.
+        request['type_dirs'] = list(type_dirs)
     return request
 
 
@@ -2179,9 +2183,9 @@ def settle_incompatible_attempt(folder: Path, book: ledger.CostLedger,
 def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
             selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
             gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
-            source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE
-            ) -> dict[str, object]:
-    request = prepare_request(repo, folder, mode, limit, selected=selected)
+            source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource = gate_source.PUBLIC_CLONE_SOURCE,
+            type_dirs: Sequence[str] = ()) -> dict[str, object]:
+    request = prepare_request(repo, folder, mode, limit, selected=selected, type_dirs=type_dirs)
     commit, base = (ledger.text(request, key) for key in ('commit', 'origin_main'))
     if isinstance(source, gate_source.CurrentFilesSource):
         request['source_form'] = gate_source.SOURCE_FORM
@@ -2229,14 +2233,15 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
         gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
         service: Callable[[Sequence[str]], int] = run_user_service,
-        dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> CloudDeclined | CloudCompleted:
+        dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
+        type_dirs: Sequence[str] = ()) -> CloudDeclined | CloudCompleted:
     # Record the final failure here so worker replies and service errors produce one row.
     directory = (dispatch.binding.directory if isinstance(dispatch, AssignedCloudGate)
                  else target_config.ssh_target_state_directory('aws'))
     attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch)
     try:
         outcome = run_cloud(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                            selected=selected, service=service, attempt=attempt)
+                            selected=selected, service=service, attempt=attempt, type_dirs=type_dirs)
     except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError,
             GateRefused, affected_modules.GraphError) as error:
         if isinstance(dispatch, AssignedCloudGate) and isinstance(dispatch.outcome, CloudCompleted):
@@ -2316,7 +2321,8 @@ def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, obje
 
 def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
               service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
-              selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES) -> CloudDeclined | CloudCompleted:
+              selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
+              type_dirs: Sequence[str] = ()) -> CloudDeclined | CloudCompleted:
     switch = aws_switch(settings())
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
@@ -2453,7 +2459,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     saved_deployment = folder / 'deployment.json'
                     attempt_deployment = read(saved_deployment) if saved_request and saved_deployment.is_file() else deployment
                     request = saved_request or prepare(repo, folder, mode, module_time_limit_s,
-                        selected=selected, gate_job=attempt.gate_job, source=gate_source.deployment_source(attempt_deployment))
+                        selected=selected, gate_job=attempt.gate_job, source=gate_source.deployment_source(attempt_deployment),
+                        type_dirs=type_dirs)
                     if not saved_request:
                         # The new box does not run again what passed on a box that AWS ended.
                         keep_lost_passes(request, lost_boxes)
@@ -2765,7 +2772,8 @@ def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch:
 
 def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                    assignment: placement.PlacementAssignment, selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
-                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED) -> gate.GateRun:
+                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
+                   type_dirs: Sequence[str] = ()) -> gate.GateRun:
     """Use the assignment once and report its verdict or its lack of a verdict."""
     dispatch = begin_assigned_gate(assignment)
     settlement = None
@@ -2778,7 +2786,7 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
                 report = False
                 raise
             outcome = run(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                          selected=selected, gate_job=gate_job, dispatch=dispatch)
+                          selected=selected, gate_job=gate_job, dispatch=dispatch, type_dirs=type_dirs)
             # Enter the mask inside the try so a signal during entry still reports.
             settlement_signals.enter_context(cancellation.defer_cleanup_signals())
             if not isinstance(dispatch.outcome, CloudCompleted):

@@ -289,7 +289,7 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     if "--affected" in arguments:
         return _test_job(arguments, affected=True)
     branch = _option(arguments, "--merge-branch")
-    if "--nightly" in arguments:
+    if "--nightly" in arguments or "--types-only" in arguments:
         return StepJob("test-nightly", branch=branch)
     if "--promote-only" in arguments:
         return StepJob("promote", branch=branch)

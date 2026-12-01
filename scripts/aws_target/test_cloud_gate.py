@@ -6004,6 +6004,15 @@ print('200', end='')
         self.assertEqual(gate.checked_git(self.repo, 'rev-parse', 'HEAD'), head)
         self.assertEqual((self.repo / '.git/index').read_bytes(), index)
 
+    def test_request_names_type_dirs_only_when_the_gate_asks_for_a_type_check(self) -> None:
+        plain = cloud_gate.prepare_request(self.repo, self.root / 'plain', gate.SuiteMode.GATE, 1800)
+        typed = cloud_gate.prepare_request(self.repo, self.root / 'typed', gate.SuiteMode.GATE, 1800,
+                                           type_dirs=('scripts',))
+
+        self.assertNotIn('type_dirs', plain)
+        self.assertEqual(typed['type_dirs'], ['scripts'])
+        self.assertEqual({key: value for key, value in typed.items() if key != 'type_dirs'}.keys(), plain.keys())
+
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:
         _ = gate.checked_git(self.repo, 'config', 'core.trustctime', 'false')
         source = self.repo / 'racy'

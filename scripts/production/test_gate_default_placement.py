@@ -989,6 +989,50 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(guest.call_args.kwargs['type_dirs'], ('scripts',) if tools else ())
                 self.assertEqual(aws.call_count, int(target == 'aws'))
 
+    def test_types_only_runs_no_test_module_on_each_target(self) -> None:
+        box_types = gate.GateJobResult('types', 'basedpyright', 0, 0, '', kind=gate.GateJobKind.TYPE_CHECK)
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / 'scripts').mkdir()
+            for target, tools in (('natedev', False), ('mac-linux', True), ('mac-linux', False),
+                                  ('aws', True), ('aws', False)):
+                remote = gate.GateRun((box_types,) if tools else (), 1, 0, selection_certified=True)
+                assignment = placed(target)
+                with (self.subTest(target=target, tools=tools),
+                      mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                      mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
+                      mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
+                      mock.patch.object(gate, 'guest_has_type_tools', return_value=tools),
+                      mock.patch.object(mac_linux, 'route', return_value=remote) as guest,
+                      mock.patch.object(cloud_gate, 'route', return_value=remote) as aws,
+                      mock.patch.object(gate, 'run_suites',
+                                        return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
+                    run = gate.run_gate_suites(repo, ('scripts',), full=True, nightly_types=True, types_only=True,
+                                               target=gate.placement_target(assignment))
+                self.assertTrue(run.passed)
+                # natedev checks types when the target has no type tools; a target with them returns its own check.
+                self.assertEqual(local.call_count, int(not tools))
+                if local.called:
+                    self.assertEqual(local.call_args.args[1], ('scripts',))
+                    self.assertEqual(local.call_args.kwargs['selected'], gate.SelectedModules(()))
+                for route, name in ((guest, 'mac-linux'), (aws, 'aws')):
+                    self.assertEqual(route.call_count, int(target == name))
+                    if route.called:
+                        self.assertEqual(route.call_args.kwargs['selected'], gate.TreeSelection((), 'tree'))
+                if target == 'aws':
+                    self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',))
+
+    def test_box_keeps_type_dirs_only_with_both_type_tools(self) -> None:
+        environment = {'GATE_BASEDPYRIGHT': 'fixture-basedpyright', 'GATE_UV': 'fixture-uv'}
+        for tools, expected in (({'fixture-basedpyright', 'fixture-uv'}, ('scripts',)),
+                                ({'fixture-uv'}, ()), ({'fixture-basedpyright'}, ()), (set[str](), ())):
+            def which(name: str, tools: set[str] = tools) -> str | None:
+                return f'/fixture/bin/{name}' if name in tools else None
+
+            with (self.subTest(tools=sorted(tools)), mock.patch.dict(os.environ, environment),
+                  mock.patch('shutil.which', side_effect=which)):
+                self.assertEqual(gate.box_type_dirs(['scripts']), expected)
+
     def test_nightly_places_the_fetched_checkout_before_running_suites(self) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory)
