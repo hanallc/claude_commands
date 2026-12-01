@@ -6,6 +6,7 @@ from scripts.build_queue import admission_records, admission_service, execution_
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
+import ctypes
 import functools
 import json
 import io
@@ -22,6 +23,8 @@ from decimal import Decimal
 from http.client import HTTPConnection
 from pathlib import Path
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -60,7 +63,8 @@ from scripts.lint.memory_test_support import write_pressure_reading
 from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
-from scripts.lib.process_group import run_process_group
+from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
+from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE, GateJobNotRecorded, StepJob
 from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, read_step_names
@@ -3307,7 +3311,7 @@ process.stdout.write(JSON.stringify({
             record = {'profile': profile, 'temporary': os.environ['TMPDIR'], 'allocated': allocated}
             report = Path(os.environ['CHROME_REPORT'])
             report.write_text(json.dumps(record))
-            if os.environ['CHROME_END'] == 'request':
+            if os.environ['CHROME_END'] in ('request', 'hold'):
                 with socket.socket() as server:
                     server.bind(('127.0.0.1', 0))
                     server.listen(1)
@@ -3330,6 +3334,10 @@ process.stdout.write(JSON.stringify({
                         payload = bytes(value ^ mask[index % 4] for index, value in enumerate(stream.read(size)))
                         record['request'] = json.loads(payload)['method']
                         report.write_text(json.dumps(record))
+                        if os.environ['CHROME_END'] == 'hold':
+                            # Chrome holds its answer; the stop comes as the hang guard sends it.
+                            os.kill(os.getppid(), signal.SIGTERM)
+                            stream.read()
                         os.kill(os.getpid(), signal.SIGKILL)
             if os.environ['CHROME_END'] == 'kill':
                 os.kill(os.getpid(), signal.SIGKILL)
@@ -3337,7 +3345,7 @@ process.stdout.write(JSON.stringify({
         """))
         chrome.chmod(0o755)
         proof = self.root / "proof"
-        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ())):
+        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ())):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
@@ -3348,10 +3356,13 @@ process.stdout.write(JSON.stringify({
                 self.assertNotEqual(result.returncode, 0)
                 if ending == 'request':
                     self.assertRegex(result.stderr, "Chrome (closed during a debugger request|debugger connection closed)")
+                elif ending == 'hold':
+                    self.assertIn("page proof stopped: debugger open\nopen DevTools requests: Target.createTarget (",
+                                  result.stderr)
                 else:
                     self.assertIn("Chrome closed before its debugger started", result.stderr)
                 record = cast(dict[str, str], json.loads(report.read_text()))
-                if ending == 'request':
+                if ending in ('request', 'hold'):
                     self.assertEqual(record['request'], 'Target.createTarget')
                 profile, temporary, allocated = (Path(record[key]) for key in ("profile", "temporary", "allocated"))
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
@@ -3362,6 +3373,45 @@ process.stdout.write(JSON.stringify({
                 self.assertTrue(allocated.is_relative_to(temporary))
                 self.assertFalse(profile.exists())
                 self.assertEqual(list(caller.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "the parent death signal is Linux only")
+    def test_a_stopped_test_process_ends_its_shared_chrome_and_keeps_its_profile_in_its_temporary_folder(self) -> None:
+        # The holder outlives SIGTERM, so a group SIGTERM shows whether Chrome is in its group.
+        holder_source = textwrap.dedent("""
+            import signal, sys, unittest
+            from scripts.build_queue.test_memory_feed import shared_chrome_debugger
+            class Holder(unittest.TestCase):
+                pass
+            address = shared_chrome_debugger(Holder)
+            signal.signal(signal.SIGTERM, lambda *_: None)
+            print(address, flush=True)
+            sys.stdin.read()
+            """)
+        for stop in ("group SIGTERM", "test process SIGKILL"):
+            with self.subTest(stop=stop):
+                run = self.root / stop.replace(" ", "-")
+                run.mkdir()
+                holder = subprocess.Popen([sys.executable, "-c", holder_source], cwd=Path(__file__).resolve().parents[2],
+                                          env={**os.environ, "TMPDIR": str(run)}, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, text=True, start_new_session=True)
+                self.addCleanup(stop_process_group, holder)
+                assert holder.stdout is not None
+                address = cast(str, holder.stdout.readline())
+                found = re.search(r"ws://127\.0\.0\.1:(\d+)/", address)
+                assert found is not None, address
+                port = int(found[1])
+                self.assertTrue(debugger_answers(port))
+                if stop == "group SIGTERM":
+                    send_process_group(holder.pid, signal.SIGTERM)
+                else:
+                    holder.kill()
+                deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+                while debugger_answers(port) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertFalse(debugger_answers(port))
+                if stop == "group SIGTERM":
+                    self.assertIsNone(holder.poll())
+                self.assertTrue(any(folder.name.startswith("builds-page-chrome-") for folder in run.iterdir()))
 
     def test_live_aws_cost_proof_starts_chrome_without_python_fixture_setup(self) -> None:
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
@@ -7097,21 +7147,51 @@ class PageTextTests(unittest.TestCase):
 KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
 
 
+def debugger_answers(port: int) -> bool:
+    """Return whether a Chrome debugger still accepts connections on the port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def end_with_this_thread() -> Callable[[], None]:
+    """Return a fork hook that ends the child with SIGKILL when the thread that starts it ends.
+
+    PR_SET_PDEATHSIG follows the starting thread, so the caller starts the child from the main thread.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    parent = os.getpid()
+
+    def set_death_signal() -> None:
+        # A parent that died before prctl already gave the child to another process; the child ends at once.
+        if cast(int, libc.prctl(1, signal.SIGKILL, 0, 0, 0)) != 0 or os.getppid() != parent:
+            os._exit(1)
+
+    return set_death_signal
+
+
 def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
-    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab."""
+    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab.
+
+    Chrome lives no longer than the test process: it stays in the test's process group, so a group stop
+    reaches it, and its parent death signal ends it when the test process dies. Its folders stay under
+    the run's TMPDIR, so a stopped run leaves nothing outside its own folder. Only its sockets use the
+    short browser socket folder, which the next sweep removes after a stopped run.
+    """
     names = ("google-chrome-stable", "google-chrome", "chromium")
     executable = os.environ.get("CHROME") or next((found for name in names if (found := shutil.which(name))), "")
     if not executable:
         raise AssertionError("No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.")
-    # Chrome needs a short path for its Unix sockets.
-    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-", dir="/tmp")))
-    temporary = profile / "tmp"
-    temporary.mkdir()
+    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-")))
+    environment = case.enterClassContext(browser_socket_environment())
     chrome = subprocess.Popen([executable, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                                "--no-first-run", "--disable-extensions", "--disable-background-networking",
                                "--remote-debugging-port=0", f"--user-data-dir={profile / 'profile'}", "about:blank"],
-                              env={**os.environ, "TMPDIR": str(temporary)}, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                              env=environment, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                              preexec_fn=end_with_this_thread() if sys.platform == "linux" else None)
     errors: IO[str] | None = chrome.stderr
     assert errors is not None
     case.addClassCleanup(errors.close)
@@ -7158,8 +7238,7 @@ class BuildsPageProofTests(unittest.TestCase):
         source = Path(__file__).resolve()
         executable = node_executable()
         proof = source.with_name("memory_page_proof.mjs")
-        # Chrome needs a short path for its Unix sockets.
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-", dir="/tmp")))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-")))
         command = [executable, str(proof), *(["--gate"] if gate else []), str(directory)]
         if mode is not None:
             command.append(mode)
@@ -7172,9 +7251,13 @@ class BuildsPageProofTests(unittest.TestCase):
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
         _ = write_config_fixture(directory / "review_links.conf")
         _ = write_config_fixture(directory / "user_zone.conf")
-        result = run_process_group(command,
-            env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
-            timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        try:
+            result = run_process_group(command,
+                env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
+                timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired as stopped:
+            # The proof names its open DevTools requests on the guard's stop; the failure keeps that text.
+            self.fail(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         verdict = cast(dict[str, object], json.loads(result.stdout.splitlines()[-1]))
         self.assertIs(verdict.get("pass"), True)

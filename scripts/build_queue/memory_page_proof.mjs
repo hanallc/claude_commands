@@ -38,7 +38,7 @@
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
-import {accessSync, constants, statSync} from 'node:fs';
+import {accessSync, constants, statSync, writeSync} from 'node:fs';
 import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
@@ -738,6 +738,18 @@ try {
       };
       chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
       chrome?.once('error', rejectPending);
+      // The test's hang guard stops the proof with SIGTERM. The proof then names what it still waits for.
+      process.once('SIGTERM', () => {
+        const opened = Date.now();
+        const requests = [...pending.values()].map(request =>
+          `${[request.method, request.detail].filter(Boolean).join(' ')} (${Math.round((opened - request.sent) / 1000)} s)`);
+        const lines = [`page proof stopped: debugger ${ws ? ['connecting', 'open', 'closing', 'closed'][ws.readyState] : 'not started'}`,
+          `open DevTools requests: ${requests.length ? requests.join('; ') : 'none'}`,
+          `open DevTools events: ${events.size ? [...events.keys()].join('; ') : 'none'}`];
+        writeSync(2, lines.join('\n') + '\n');
+        // The open requests fail, so the proof ends through its own cleanup.
+        rejectPending(new Error('The page proof was stopped.'));
+      });
       browserProof: try {
         const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
           let output = '';
@@ -769,7 +781,8 @@ try {
         const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
           if (debuggerError) { reject(debuggerError); return; }
           const next = ++id;
-          pending.set(next, {resolve,reject});
+          const detail = method === 'Runtime.evaluate' ? JSON.stringify(params.expression.trim().slice(0, 160)) : '';
+          pending.set(next, {resolve,reject,method,detail,sent:Date.now()});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
         // A tab behind another tab in its window is hidden, and its animation frames never run.
