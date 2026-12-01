@@ -12,6 +12,7 @@ import sys
 import time
 from uuid import uuid4
 
+from scripts.aws_target.gate_pin import GatePin, command_pin, read_pin_refusal
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
@@ -367,12 +368,29 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
         return placement.GateTargets((), ())
     names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
-        return caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
+        selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
+    else:
+        eligible = eligible_gate_targets(source, arguments)
+        if isinstance(eligible, NoEnabledTarget):
+            raise FirstStepRefused(eligible.reason)
+        selected = eligible
+    pin = command_pin(arguments)
+    return selected if not pin.pinned else pinned_gate_targets(selected, pin)
 
-    selected = eligible_gate_targets(source, arguments)
-    if isinstance(selected, NoEnabledTarget):
-        raise FirstStepRefused(selected.reason)
-    return selected
+
+def pinned_gate_targets(selected: placement.GateTargets, pin: GatePin) -> placement.GateTargets:
+    """Keep only the AWS targets for a pinned run, or refuse a pin that no AWS target can take (List 931)."""
+    from scripts.lib.build_steps import gate_target_kind
+
+    if (refusal := read_pin_refusal(pin)) is not None:
+        raise FirstStepRefused(refusal)
+    reason = f'gate.py {pin.words()} runs only on AWS'
+    previous = dict(selected.exclusions)
+    names = tuple(name for name in selected.names if gate_target_kind(name) not in ('natedev', 'mac-linux'))
+    if not names:
+        raise FirstStepRefused(f"{reason}: {previous.get('aws', 'AWS is not a target of this run')}")
+    return placement.GateTargets(names, tuple((machine, previous.get(machine, reason))
+        for machine in placement.GATE_MACHINES if machine != 'aws'), selected.caller_supplied)
 
 
 @contextmanager

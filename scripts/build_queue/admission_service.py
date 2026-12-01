@@ -38,6 +38,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
+from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -172,7 +173,7 @@ def _aws_call_limit() -> float:
 
 
 class CloudGateProvider(Protocol):
-    def availability(self, *, mode: SuiteMode, daily_limit: DailyLimitScope
+    def availability(self, *, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                      ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
     def reconcile_dispatch(self, binding: gate_dispatch.GateDispatchBinding) -> None: ...
@@ -187,9 +188,10 @@ def scaler_provider() -> CloudGateProvider:
 type ScalerEligibility = placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded
 
 
-def scaler_availability(mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> ScalerEligibility:
+def scaler_availability(mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                        pin: GatePin = NO_PIN) -> ScalerEligibility:
     try:
-        result = scaler_provider().availability(mode=mode, daily_limit=daily_limit)
+        result = scaler_provider().availability(mode=mode, daily_limit=daily_limit, pin=pin)
     except AttributeError:
         return placement.TemporaryExclusion("AWS availability is unavailable")
     if isinstance(result, placement.Available):
@@ -199,7 +201,8 @@ def scaler_availability(mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_
 
 
 class ScalerReader(Protocol):
-    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> ScalerEligibility: ...
+    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+             pin: GatePin = NO_PIN) -> ScalerEligibility: ...
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]: ...
@@ -210,8 +213,9 @@ class ScalerReader(Protocol):
 class InProcessScalerReader:
     """Read AWS availability and check AWS spending on the calling thread."""
 
-    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> ScalerEligibility:
-        return scaler_availability(mode, daily_limit)
+    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+             pin: GatePin = NO_PIN) -> ScalerEligibility:
+        return scaler_availability(mode, daily_limit, pin)
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]:
@@ -2862,7 +2866,7 @@ class AdmissionServer:
         self.mac_disk_retry_at: dict[str, float] = {}
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
-        self.scaler_readings: dict[tuple[str, SuiteMode, type[DailyLimitScope]], ScalerReading] = {}
+        self.scaler_readings: dict[tuple[str, SuiteMode, type[DailyLimitScope], GatePin], ScalerReading] = {}
         self.scaler_reader: ScalerReader = scaler_reader if scaler_reader is not None else InProcessScalerReader()
         # The newest finished AWS spending check, and the check that runs, for each daily limit scope.
         self.aws_spending: dict[type[DailyLimitScope], SpendingAnswer] = {}
@@ -5659,18 +5663,18 @@ class AdmissionServer:
                 reader.seed_cached_evidence(previous)
         return self.host_readers[key]
 
-    def _scaler_reading(self, target: str, mode: SuiteMode, daily_limit: DailyLimitScope) -> ScalerReading:
-        """Read AWS availability at most once in each waiting pass for all scaler keys of the target, mode and scope.
+    def _scaler_reading(self, target: str, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin) -> ScalerReading:
+        """Read AWS availability at most once in each waiting pass for all scaler keys of the target, mode, scope and pin.
 
         Each key of a waiting AWS run has its own probe. One reading costs seconds of CPU, so the keys share it.
         A shared reading keeps its start time, so its evidence expires as if each key had read it.
-        A run outside the daily limit gets the reading of its own scope.
+        A run outside the daily limit gets the reading of its own scope, and a pinned run reads only its pinned rows.
         """
-        shared = (target, mode, type(daily_limit))
+        shared = (target, mode, type(daily_limit), pin)
         reading = self.scaler_readings.get(shared)
         if reading is None or self.clock.now() - reading.finished_at >= self._waiting_pass_interval():
             started_at = self.clock.now()
-            eligibility = self.scaler_reader.read(mode, daily_limit)
+            eligibility = self.scaler_reader.read(mode, daily_limit, pin)
             reading = ScalerReading(started_at, self.clock.now(), eligibility)
             self.scaler_readings[shared] = reading
         return reading
@@ -5934,7 +5938,7 @@ class AdmissionServer:
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
                 mode = SuiteMode.TARGETED if SuiteMode.step(key.step) == SuiteMode.TARGETED.value else SuiteMode.GATE
-                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command))
+                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
         if is_mac_linux_guest(destination):

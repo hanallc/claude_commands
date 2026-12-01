@@ -18,6 +18,7 @@ from unittest import mock
 
 from scripts.aws_target import cloud_gate, gate_box, ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
+from scripts.aws_target.gate_pin import NO_PIN
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, progress_profile
@@ -180,7 +181,8 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_called_once_with(
             self.checkout, mode=SuiteMode.TARGETED, full=False,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=TreeSelection(paths, tree),
-            gate_job=gate_job, assignment=self.aws_assignment().assignment, daily_limit=COUNTED_IN_DAILY_LIMIT)
+            gate_job=gate_job, assignment=self.aws_assignment().assignment, daily_limit=COUNTED_IN_DAILY_LIMIT,
+            pin=NO_PIN)
         self.assertFalse((self.state / "mac-call.json").exists())
 
     def start_fixture_mac(self) -> AbstractContextManager[mac_gate_process.MacGateProcess]:
@@ -1114,7 +1116,7 @@ class MacGateSuitesTests(GateSuitesFixture):
             self.checkout, mode=SuiteMode.TARGETED, full=True,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=gate.ALL_MODULES,
             gate_job=GATE_JOB_NOT_RECORDED, assignment=aws.assignment,
-            daily_limit=COUNTED_IN_DAILY_LIMIT)
+            daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
         self.assertEqual(self.module_events(), [])
 
     @gate_suites("lib")

@@ -19,6 +19,7 @@ import threading
 from typing import IO, TYPE_CHECKING, Protocol, cast
 
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.build_queue import placement
 from scripts.production.gate_routes import SuiteMode
 
@@ -35,7 +36,7 @@ type Eligibility = placement.AllowedHost | placement.TemporaryExclusion | placem
 
 
 class _Provider(Protocol):
-    def availability(self, *, mode: SuiteMode, daily_limit: DailyLimitScope
+    def availability(self, *, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                      ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
 
@@ -43,6 +44,7 @@ class _Provider(Protocol):
 class _AvailabilityRequest:
     mode: SuiteMode
     daily_limit: DailyLimitScope
+    pin: GatePin
 
 
 @dataclass(frozen=True)
@@ -159,9 +161,10 @@ class ScalerChild:
         self.spending_child: _Child = _Child(provider_module)
         self.spending_thread: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aws-spending")
 
-    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Eligibility:
+    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+             pin: GatePin = NO_PIN) -> Eligibility:
         """Read AWS availability on the calling evidence worker."""
-        return self.availability.ask(_AvailabilityRequest(mode, daily_limit))
+        return self.availability.ask(_AvailabilityRequest(mode, daily_limit, pin))
 
     def spending(self, bindings: tuple[GateDispatchBinding, ...], now: int,
                  wake: Callable[[], None], daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[Eligibility]:
@@ -200,7 +203,7 @@ def _answer(provider: _Provider, request: _AvailabilityRequest | _SpendingReques
             return aws_gate_spending(request.bindings, request.now, daily_limit=request.daily_limit,
                                      spending_reader=spending_reader)
         try:
-            result = provider.availability(mode=request.mode, daily_limit=request.daily_limit)
+            result = provider.availability(mode=request.mode, daily_limit=request.daily_limit, pin=request.pin)
         except AttributeError:
             return placement.TemporaryExclusion(UNAVAILABLE_PROVIDER)
     except Exception as error:

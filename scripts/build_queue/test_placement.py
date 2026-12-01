@@ -27,6 +27,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.aws_target import cloud_gate, gate_dispatch, hana_placement as hana, ledger as aws_ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, gate_pin
 from scripts.aws_target.ledger_test_support import account_fixture_path
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
@@ -1037,7 +1038,7 @@ class PlacementTests(unittest.TestCase):
                     worker = fixture.server.host_targets[("scaler", candidate.destination.target)]
                     assert isinstance(worker, ManualEvidenceWorker)
                     _ = worker.probe_next()
-                    availability.assert_called_once_with(mode=mode, daily_limit=COUNTED_IN_DAILY_LIMIT)
+                    availability.assert_called_once_with(mode=mode, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
                     _ = fixture.run_pass()
                     self.assertEqual(assignment_for(fixture, request).destination, candidate.destination)
 
@@ -1053,22 +1054,28 @@ class PlacementTests(unittest.TestCase):
             with mock.patch.object(service, "scaler_provider", return_value=provider):
                 started = fixture.clock.now()
                 evidence = [fixture.read_host_evidence(key) for key in (first, second)]
-                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT)])
+                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)])
                 for item in evidence:
                     assert isinstance(item, placement.FreshHostEvidence), item
                     self.assertEqual((item.observed_at, item.eligibility), (started, placement.AllowedHost()))
                 with self.subTest(mode=SuiteMode.TARGETED):
                     _ = fixture.read_host_evidence(targeted)
-                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED, daily_limit=COUNTED_IN_DAILY_LIMIT))
+                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN))
                 availability.reset_mock()
                 fixture.clock.advance(0.5)
                 _ = fixture.read_host_evidence(second)
                 availability.assert_not_called()
                 fixture.clock.advance(0.5)
                 renewed = fixture.read_host_evidence(second)
-                availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT)
+                availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
                 assert isinstance(renewed, placement.FreshHostEvidence), renewed
                 self.assertEqual(renewed.observed_at, fixture.clock.now())
+                with self.subTest(pin="--box-type"):
+                    # List 931: a pinned run reads only its own rows, so it never shares the reading of an unpinned run.
+                    availability.reset_mock()
+                    _ = fixture.read_host_evidence(replace(first, command=(*first.command, "--box-type", "c7a.8xlarge")))
+                    availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT,
+                                                         pin=gate_pin("c7a.8xlarge", ""))
 
     def test_a_run_with_a_current_scaler_assignment_shows_only_in_running(self) -> None:
         with PlacementFixture(private_child_starts=True) as fixture:
