@@ -5226,6 +5226,38 @@ raise SystemExit(2)
                               [(tree, "the checkout landed and requires manual review") for tree in trees])
         self.assertEqual(len(reads), 1, reads)
 
+    def test_end_landed_reads_the_origin_heads_once_for_all_absent_records(self) -> None:
+        # A batch resume scans the absent records once for each row. A network read for each record made a row take minutes.
+        trees = [self.trees / name for name in ("first", "second", "third")]
+        tips: dict[Path, str] = {}
+        for tree in trees:
+            self.make(tree, tree.name)
+            tips[tree] = self.commit(tree, f"{tree.name}.txt", "landed\n")
+            self.publish(tree, tree.name)
+            self.land(tree.name)
+            if tree is trees[0]:
+                _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+            _ = self.git(self.repository, "worktree", "remove", str(tree))
+        reads: list[tuple[str, ...]] = []
+        run_git = worktrees.git
+
+        def counted(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if "ls-remote" in arguments and "--get-url" not in arguments:
+                reads.append(arguments)
+            return run_git(repo, *arguments, check=check, input_text=input_text)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
+            results = worktrees.end_landed(self.repository, "integration", present=False)
+
+        self.assertCountEqual(
+            [(type(result).__name__, result.path) for result in results],
+            [("Ended", trees[0]), ("Kept", trees[1]), ("Kept", trees[2])])
+        self.assertCountEqual(
+            [result.reason for result in results if isinstance(result, worktrees.Kept)],
+            [f"{tree.name}: work has not reached main (local, origin): {tips[tree]}" for tree in trees[1:]])
+        self.assertEqual(len(reads), 1, reads)
+
     def test_cherry_picked_content_ends_under_a_different_commit_hash(self) -> None:
         tree, branch = self.trees / "cherry", "cherry"
         self.make(tree, branch)
