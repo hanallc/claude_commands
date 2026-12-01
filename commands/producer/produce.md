@@ -92,8 +92,13 @@ Use `Waiting for nate`, `Paused`, or `Delivered` only when that is the state.
 Move an item to Delivered only with this command:
 `the_list.py deliver --id L<n> --how "<what nate can now do>" --where "<page, command or machine>" --proof "<the one real use>"`.
 Write one short sentence for each fact.
-The script adds the time and writes the status and the next step. You cannot change them after Delivered.
+The script adds the time and writes the status, the next step and the ETA. You cannot change them after Delivered.
 Without a real use, leave out `--proof`. The item stays Working with "Live, not proved yet".
+An item that went Delivered before this command has no fixed status. Run `deliver` with `--proof` on it once.
+The When line then gives the time the item first went Delivered.
+When nate says a Delivered or Repaired report item does not work, record it with this command:
+`the_list.py not-fixed --id L<n> --words "<nate's words>" --reason "<where he said it and why>"`.
+The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
 Use `No time yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.

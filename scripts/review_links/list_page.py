@@ -33,7 +33,7 @@ from scripts.production.update_registration import QuestionStaff, RegistrationFa
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import new_item_dialog, page_frame, page_version
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
-from scripts.review_links import search_fold, settings_page, staff_names, studio_page
+from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
 from scripts.statusline import counts_row, rebuild_row
@@ -482,7 +482,7 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         dependencies = cast(tuple[the_list.ItemDependency, ...], value)
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"
     if field == "related_to":
-        return ", ".join(f"L{number}" for number in cast(tuple[int, ...], value)) or "None"
+        return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
     if field in ("state", "requested_by"):
         return html.escape(cast(str, value)) or "Not recorded"
     return item_text_html(cast(str, value)) or "Not recorded"
@@ -506,7 +506,11 @@ def log_row(index: str, moment: datetime, body: str, today: datetime, *,
     return f'<li{color_class} data-log-index="{index}">' + time_html(moment, today) + '<div>' + body + '</div></li>'
 
 
-def log_field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames, evidence_id: str) -> str:
+def log_field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames, evidence_id: str,
+                   keeper: staff.StaffId) -> str:
+    if field == "related_to":
+        return ", ".join(f'<a data-list-linked-card aria-haspopup="dialog" href="{html.escape(item_link(keeper, number))}">'
+                         + f'#{number}</a>' for number in cast(tuple[int, ...], value)) or "None"
     if field == "evidence":
         text = item_text_html(cast(str, value)) or "Not recorded"
         return f'<details class="log-evidence"><summary id="{evidence_id}">Details</summary><div>{text}</div></details>'
@@ -535,7 +539,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
             body += '<dl>' + ''.join(
-                f'<dt>{names.role_label(field, FIELD_LABELS[field])}</dt><dd>{log_field_html(field, value, today, names, evidence_id)}</dd>'
+                f'<dt>{names.role_label(field, FIELD_LABELS[field])}</dt><dd>{log_field_html(field, value, today, names, evidence_id, keeper)}</dd>'
                 for field, value in visible_fields) + '</dl>'
     elif isinstance(content, the_list.PageFeedback):
         if not content.can_deliver():
@@ -616,6 +620,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         content = change.what
         if isinstance(content, the_list.QuestionAnswered) and content.question_id in answers:
             answer_entries[content.question_id] = change
+        elif isinstance(content, the_list.ReviewLinksChanged) and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+            continue
         elif not the_list.is_page_request_receipt(change):
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper)
             rows.append((change.time, markup))
@@ -888,6 +894,33 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+WORK_ITEM_ACTION_PREFIX = "work-item-"
+WORK_ITEM_LINES: dict[the_list.WorkItemKind, str] = {
+    the_list.WorkItemKind.BUG: "Something is wrong; fix it.",
+    the_list.WorkItemKind.ENHANCEMENT: "Make something better.",
+    the_list.WorkItemKind.INVESTIGATION: "Find out and report.",
+    the_list.WorkItemKind.PROPOSAL: "Suggest a plan to approve.",
+    the_list.WorkItemKind.EFFICIENCY: "Make it faster or cheaper.",
+}
+
+
+def work_item_action(kind: the_list.WorkItemKind) -> str:
+    return WORK_ITEM_ACTION_PREFIX + kind.value.lower()
+
+
+def work_item_kind(action: str) -> the_list.WorkItemKind | None:
+    return next((kind for kind in the_list.WorkItemKind if work_item_action(kind) == action), None)
+
+
+def work_item_menu(number: int) -> str:
+    """Offer each work kind for an answered question item."""
+    choices = ''.join(f'<button role="menuitem" name="action" value="{work_item_action(kind)}">'
+                      + f'<b>{kind.value}</b><span>{html.escape(line)}</span></button>'
+                      for kind, line in WORK_ITEM_LINES.items())
+    return ('<div class="work-item-menu" data-work-item-menu>'
+            + '<button type="button" aria-haspopup="menu" aria-expanded="false" data-work-item-toggle>'
+            + 'Make it a work item ▾</button><div role="menu" hidden>'
+            + f'<p>Item {number} keeps its number and your words.</p>{choices}</div></div>')
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 
 
@@ -912,7 +945,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000)
                 + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + f'<button {tooltip}name="action" value="read">Mark read</button></div></form>')
+                + ask + f'<button {tooltip}name="action" value="read">Mark read</button>'
+                + work_item_menu(entry.item.number) + '</div></form>')
     can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
                 if question else bool(change_read) or isinstance(entry.item.unread_since, datetime))
     read = '<button name="action" value="read">Mark read</button>' if can_read else ''
@@ -930,7 +964,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     recipient_name = owner_name(members, feedback_recipient(entry.item))
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
-    remove = ('<button name="action" value="remove">Close</button>'
+    remove = ('<button name="action" value="remove">Close item</button>'
               if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
     repair = ''
     if isinstance(entry.item.report, the_list.ListReport):
@@ -974,6 +1008,9 @@ def review_card_link(key: str, label: str) -> str:
 
 
 def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
+    """Name the Review records an item shows. A question item shows only item numbers, so it shows none."""
+    if item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+        return ()
     origin = item.native_question
     if isinstance(origin, the_list.NativeQuestionItem) and origin.kind is the_list.QuestionItemKind.TO_NATE:
         return tuple(key for key in item.reviews if key != origin.source_key)
@@ -1356,17 +1393,6 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -
     return '<section class="item-links"><h3>Links</h3><ul>' + ''.join(blockers) + ''.join(links.values()) + '</ul></section>'
 
 
-def linked_rows(entry: ListRecord) -> list[ListRecord]:
-    """Read the rows that one item links to. A removed row stays out, so its link shows not found."""
-    rows: list[ListRecord] = []
-    for number in sorted(entry.item.related_to):
-        try:
-            rows.append(ListRecord(entry.keeper, the_list.load(entry.keeper, f"L{number}")))
-        except (FileNotFoundError, the_list.ListError):
-            continue
-    return rows
-
-
 def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord], secret: str) -> str:
     rows: list[str] = []
     closed = 0
@@ -1636,6 +1662,10 @@ def _review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] 
     return keys
 
 
+def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
+    return all(key in reviews for key in _review_detail_keys(item))
+
+
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
                         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL
                         ) -> list[review_items.ReviewItem]:
@@ -1668,7 +1698,9 @@ class LinkedReviewCache:
         self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
         self._missing: tuple[set[str], Mapping[Path, record_store.FileStamp]] | None = None
 
-    def read(self, root: Path, members: staff.StaffSnapshot, *, keys: Iterable[str] = ()) -> ReviewRecords:
+    def read(self, root: Path, members: staff.StaffSnapshot, *, keys: Iterable[str] = (),
+             sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
+        """Read the linked reviews; sources gets the notice of each record a disk read could not load."""
         with self._lock:
             projection = self.projection
             zone = user_zone()
@@ -1679,7 +1711,7 @@ class LinkedReviewCache:
             else:
                 self.projection = LinkedReviewRead.FROM_DISK
                 self._missing = None
-                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT)
+                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, sources)
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, stamps, reviews)
 
@@ -1690,15 +1722,16 @@ class LinkedReviewCache:
                 known, stamps = self._missing
                 if missing <= known and review_sources_current(stamps):
                     return reviews
-            full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL)
+            full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, sources)
             absent = missing - full.keys()
             self._missing = (absent, stamps) if absent and stamps is not None else None
             return {**reviews, **{key: full[key] for key in missing & full.keys()}}
 
     @staticmethod
-    def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope
+    def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
+                   failures: review_items.ReviewSourceStamps | None
                    ) -> tuple[ReviewRecords, Mapping[Path, record_store.FileStamp] | None]:
-        sources = review_items.LinkedReviewSourceStamps()
+        sources = review_items.LinkedReviewSourceStamps(failures.failure_filer if failures is not None else None)
         sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
         try:
             items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
@@ -1707,6 +1740,8 @@ class LinkedReviewCache:
         except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
             pass
         else:
+            if failures is not None:
+                failures.notices.update(sources.notices)
             if not sources.retry_without_stamps:
                 stamps = (sources.before_read
                           if not sources.notices and review_sources_current(sources.before_read) else None)
@@ -1717,13 +1752,14 @@ class LinkedReviewCache:
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
-                   disk_cache: LinkedReviewCache | None = None) -> ReviewRecords:
+                   disk_cache: LinkedReviewCache | None = None,
+                   sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
     keys = {key for item in items for key in _review_detail_keys(item)}
     if records is not LinkedReviewRead.FROM_DISK and (defer_missing or keys <= records.keys()):
         return records
     if disk_cache is None:
-        return {review.key: review for review in read_linked_reviews(root, members=members)}
-    return disk_cache.read(root, members, keys=keys)
+        return {review.key: review for review in read_linked_reviews(root, members=members, sources=sources)}
+    return disk_cache.read(root, members, keys=keys, sources=sources)
 
 
 def validation_result(report: the_list.ListReport, number: int, review: review_items.ReviewItem) -> str:
@@ -1777,21 +1813,32 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
 def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords, *,
                           disk_cache: LinkedReviewCache | None = None) -> str:
     """Render Review links and report details for items on the List."""
-    entries = [entry for entry in records() if _review_detail_keys(entry.item)]
+    failures = record_store.RecordReadFailures()
+    entries = [entry for entry in records(sources=failures) if _review_detail_keys(entry.item)]
+    notice = list_read_notice(f'List record {path.name}' for path in sorted(failures.unavailable))
     if not entries:
-        return ""
-    reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries), disk_cache=disk_cache)
+        return notice
+    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries), disk_cache=disk_cache,
+                             sources=sources)
     today = the_list.now()
     changes = review_page.read_linked_changes(root, {key for entry in entries for key in entry.item.reviews},
                                              members, zone=user_zone())
     updates: list[str] = []
     for entry in entries:
+        incomplete = bool(sources.notices) and not _has_all_review_details(entry.item, reviews)
+        if incomplete and not any(key in reviews for key in _review_detail_keys(entry.item)):
+            continue
+        flag = ' data-list-review-read-incomplete' if incomplete else ''
         change_keys = item_changes(entry, changes).keys
         updates.append(f'<template data-list-review-key="{record_table.identity_attribute(entry.key)}"'
-                       + f' data-list-review-version="{review_version(entry.item)}">'
+                       + f' data-list-review-version="{review_version(entry.item)}"{flag}>'
                        + '<span data-list-review-summary>'
                        + review_summary(entry.item, reviews, today, change_keys=change_keys) + '</span>'
                        + review_links(entry.item, reviews, today, change_keys=change_keys) + '</template>')
+    if sources.notices:
+        updates.append('<template data-list-review-read-error></template>')
+    updates.append(notice)
     return ''.join(updates)
 
 
@@ -1955,9 +2002,12 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     return (f'<div data-list-card-detail>{body}</div>').encode()
 
 
-# A pasted file path: in quotes, or bare with backslash spaces. A bare path has two or more parts,
-# so a command such as /new_item stays searchable. A cut title can end inside an open quote.
+# A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
+# A bare path has two or more parts, so a command such as /new_item stays searchable.
+# A cut title can end inside an open quote.
 _PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)[^\n]*?"
+                                     + r"\.(?i:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
                                      r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
 
 
@@ -2731,6 +2781,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     elif action in ("unlink-item", "undo-unlink-item"):
         changed_item = the_list.save_related_item_action(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
+    elif (kind := work_item_kind(action)) is not None:
+        changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
+        delivery = change_page.NoMessageDelivery()
     elif action == "read":
         observed = observed_change_answers(prefix, fields.get("change_read", [""])[0])
         with change_review.linked_answer_read_lock(root):
@@ -3237,10 +3290,19 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                 print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
-def change_counts() -> dict[str, int]:
+def change_counts(sources: review_items.ReviewSourceStamps | None = None) -> dict[str, int]:
     """Count each Changes page tab from one read of the global lists."""
-    snapshots = {path: change_review.review_snapshot(path, include_reviewed=False)
-                 for path in sorted(change_review.lists_directory().glob(change_review.PREFIX + "*.md"))}
+    folder = change_review.lists_directory()
+    snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
+    if sources is None:
+        # A caller without stamps needs every list: one damaged list fails the count.
+        snapshots = {path: change_review.review_snapshot(path, include_reviewed=False)
+                     for path in sorted(folder.glob(change_review.PREFIX + "*.md"))}
+    else:
+        with review_items.guard_source(folder, sources):
+            for path in sorted(folder.glob(change_review.PREFIX + "*.md")):
+                with review_items.guard_source(path, sources):
+                    snapshots[path] = review_items.read_change_list(path, sources, include_reviewed=False)
     prepared = change_review.PreparedChangeLists(snapshots, change_page.list_routing(snapshots))
     totals: dict[str, int] = {}
     for _, owner, _ in prepared.routed:
@@ -3254,16 +3316,24 @@ def count_link(page: str, place: str, text: str) -> str:
     return f'<a href="{html.escape(path, quote=True)}" target="_top">{text}</a>'
 
 
+def list_read_notice(labels: Iterable[str]) -> str:
+    unavailable = ', '.join(labels)
+    return ('<p data-list-source-failure role="status">Unavailable sources · '
+            + html.escape(unavailable) + '. '
+            + '<button type="button" data-retry-list-read>Retry</button></p>') if unavailable else ''
+
+
 def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames) -> str:
     """Use the status line readers for the counts beside their existing pages."""
     chips: list[str] = []
     owners = tuple(sorted((owner for owner in staff.active(members, "showrunner") if isinstance(owner.doc, staff.LiveDoc)),
                           key=lambda member: member.name.casefold()))
     errors = (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure)
+    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
     changes: dict[str, int] = {}
     if owners:
         try:
-            changes = change_counts()
+            changes = change_counts(sources)
         except errors:
             pass
     try:
@@ -3297,8 +3367,9 @@ def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames) ->
         chips.append('<span class="list-count-chip">'
                      + count_link("rebuilds", "/console/rebuilds.html", f'<b>{len(machines)}</b> {label}')
                      + '</span>')
-    return ('<aside class="list-counts" aria-label="Waiting on other pages"><span>Waiting on other pages:</span>'
-            + ''.join(chips) + '</aside>') if chips else ''
+    counts = ('<aside class="list-counts" aria-label="Waiting on other pages"><span>Waiting on other pages:</span>'
+              + ''.join(chips) + '</aside>') if chips else ''
+    return list_read_notice(str(path) for path in dict.fromkeys(path for path, _ in sources.notices)) + counts
 
 
 def staff_chips(members: staff.StaffSnapshot, identities: Iterable[the_list.ItemOwner],
@@ -3447,7 +3518,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
-    snapshot = [version_item] if version_item is not None else records(include_closed=True, aliases=folder_aliases)
+    failures = record_store.RecordReadFailures()
+    snapshot = ([version_item] if version_item is not None
+                else records(include_closed=True, sources=failures, aliases=folder_aliases))
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
@@ -3459,19 +3532,23 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot if entry.item.related_to for number in entry.item.related_to}
-    # One shown item has no full snapshot, so its links read their own rows.
-    linked_snapshot = snapshot if version_item is None else [version_item, *linked_rows(version_item)]
-    linked_records = {key: entry for entry in linked_snapshot
+    linked_records = {key: entry for entry in snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
     if version_item is not None:
         linked_records = related_records(version_item)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
+    review_links_unavailable = False
+    review_sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
     if any(_review_detail_keys(entry.item) for entry in items):
-        reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
-                   else linked_reviews(root, members, review_records, (entry.item for entry in items),
-                                       defer_missing=include_counts and defer_counts))
+        try:
+            reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
+                       else linked_reviews(root, members, review_records, (entry.item for entry in items),
+                                           defer_missing=include_counts and defer_counts, sources=review_sources))
+        except (OSError, ValueError, change_review.ChangeReviewError):
+            review_links_unavailable = True
+            reviews = LinkedReviewRead.AFTER_RENDER
     zone = user_zone()
     today = datetime.fromtimestamp(read_at, zone)
     ordered_items = [(entry, the_list.parking_active(entry.item.parked_until, today),
@@ -3622,6 +3699,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
         else:
             counts = counts_strip(members, names)
+    unavailable = [f'List record {path.name}' for path in sorted(failures.unavailable)]
+    if review_links_unavailable or review_sources.notices:
+        unavailable.append('linked Review records')
+    read_status = list_read_notice(unavailable)
     # The filter box and the count stay in the frozen top beside the picture tabs.
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
@@ -3648,7 +3729,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
-               + top_bands(top_items, today, names, producers)
+               + top_bands(top_items, today, names, producers) + read_status
+               + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
+               + '<button type="button" data-retry-linked-read>Retry</button></p>'
                + '<template data-top-item-band>' + TOP_ITEM_BAND_TEMPLATE + '</template>'
                + f'<template data-top-item-mark><span {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span></template>'
                + '<p data-missing-item role="status" hidden></p>'
@@ -3928,8 +4011,11 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 [data-list-item][data-parked]:not([data-parked="false"])
  [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
  :is(.list-actions:not(.list-repair-actions)>button,.list-parking-actions>button,.list-park [data-later-toggle]){
- padding-inline:8px
+ padding-inline:6px
 }
+[data-list-item][data-parked]:not([data-parked="false"])
+ [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
+ .list-actions:not(.list-repair-actions){column-gap:6px}
 .list-tell>[data-send-status]:empty{display:none}
 [data-feedback-form] button[value="read"][aria-description]{position:relative}
 [data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after{
@@ -3993,6 +4079,13 @@ font-weight:600;cursor:pointer}
 }
 .list-table[data-park-overflow],.list-table tbody[data-park-overflow]{overflow:visible}
 .list-tell{display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap}
+.work-item-menu{position:relative}
+.work-item-menu>[role=menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:10;min-width:330px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);box-shadow:0 6px 20px #0006}
+.work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
+.work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.work-item-menu [role=menuitem] b{font-weight:600}
+.work-item-menu [role=menuitem] span{color:var(--ink-2)}
 .list-tell [value="tell"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
@@ -5477,6 +5570,9 @@ function sizeListColumns(){
 }
 addEventListener('resize',sizeListColumns);
 function bindListControls(){
+ for(const retry of content.querySelectorAll('[data-retry-list-read]'))
+  retry.onclick=()=>void pageRefresh.refresh(true);
+ content.querySelector('[data-retry-linked-read]')?.addEventListener('click',()=>void loadListCounts());
  bindListTags();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
@@ -6966,7 +7062,12 @@ async function refreshListCounts(source){
   // A failed read keeps the rows on Checking; the next page refresh reads them again.
   if(source!==listCountsSource() || markup===undefined) return;
   const rows=pendingRows().filter(wasRequested);
-  tableView.preserveRecordRowTop(()=>updateLinkedRows(rows,fillListCounts(source,markup)));
+  const failure=content.querySelector('[data-list-linked-read-failure]');
+  tableView.preserveRecordRowTop(()=>{
+   const updates=fillListCounts(source,markup);
+   if(failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
+   updateLinkedRows(rows,updates);
+  });
  }catch(_){}finally{
   listCounts=null;
   if(source!==listCountsSource() || pendingRows().some(row=>!wasRequested(row))) await loadListCounts();
@@ -6974,6 +7075,8 @@ async function refreshListCounts(source){
 }
 function fillListCounts(footer,markup){
  footer.innerHTML=markup;
+ for(const retry of footer.querySelectorAll('[data-retry-list-read]'))
+  retry.onclick=()=>void refreshListCounts(footer);
  const updates=new Map();
  for(const update of footer.querySelectorAll('template[data-list-review-key]')){
   updates.set(decodeURIComponent(update.dataset.listReviewKey),update);
@@ -7003,7 +7106,7 @@ function applyLinkedReviewUpdate(row,update,view){
   summary.dataset.listReviewSummary='';
  }
  presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);
- delete row.dataset.listReviewVersion;
+ if(!update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
 }
 function keepRowBelowHeader(update){
  tableView.preserveRecordRowTop(()=>{
@@ -7631,6 +7734,30 @@ document.addEventListener('submit',event=>{
  event.preventDefault();
  if(!hiddenListControl(event.target)) void submitTitleEditor(event.target);
 });
+// The work item menu opens from its button and closes on a choice, Escape or a click outside it.
+function setWorkItemMenu(menu,open){
+ const toggle=menu.querySelector('[data-work-item-toggle]');
+ toggle.setAttribute('aria-expanded',String(open));
+ menu.querySelector('[role=menu]').hidden=!open;
+}
+document.addEventListener('click',event=>{
+ const target=event.target instanceof Element ? event.target : null;
+ const toggle=target?.closest('[data-work-item-toggle]');
+ for(const menu of document.querySelectorAll('[data-work-item-menu]'))
+  if(!toggle || !menu.contains(toggle)) setWorkItemMenu(menu,false);
+ if(toggle){
+  const menu=toggle.closest('[data-work-item-menu]');
+  setWorkItemMenu(menu,toggle.getAttribute('aria-expanded')!=='true');
+ }
+});
+// The capture phase runs before the card's Escape handler, so Escape closes only the menu.
+document.addEventListener('keydown',event=>{
+ const menu=event.target instanceof Element && event.target.closest('[data-work-item-menu]');
+ if(!menu || event.key!=='Escape' || menu.querySelector('[role=menu]').hidden) return;
+ event.preventDefault();
+ setWorkItemMenu(menu,false);
+ menu.querySelector('[data-work-item-toggle]').focus();
+},true);
 document.addEventListener('keydown',event=>{
  const form=event.target.closest('[data-title-editor]');
  if(!form || event.key!=='Escape' || event.isComposing || form.hidden) return;

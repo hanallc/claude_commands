@@ -99,25 +99,28 @@ def fresh_mac_weekly_window(window: object, now: datetime, stale_after: timedelt
 
 
 @dataclass(frozen=True)
-class ClaudeWeeklyZero:
+class WeeklyZero:
+    """The natedev reading that found an account's weekly allowance at zero."""
+
+    tool: Literal["Claude", "Codex"]
     login: str
     observed_at: datetime
 
     def verify_no_newer_allowance(self) -> None:
-        weekly = usage_store.load().get(usage_store.key("Claude", self.login), {}).get("weekly")
+        weekly = usage_store.load().get(usage_store.key(self.tool, self.login), {}).get("weekly")
         if weekly is None:
             return
         stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
         reading = fresh_mac_weekly_window(weekly, datetime.now(timezone.utc), stale_after)
         if (isinstance(reading, FreshMacWeeklyWindow) and reading.stored["left"] > 0
                 and reading.observed_at > self.observed_at):
-            raise PermissionError("a newer Mac weekly reading shows Claude allowance")
+            raise PermissionError(f"a newer Mac weekly reading shows {self.tool} allowance")
 
 
 @dataclass(frozen=True)
-class MacClaudeStopAuthorization:
+class MacStopAuthorization:
     channel: MacStopRequestChannel
-    weekly_zero: ClaudeWeeklyZero
+    weekly_zero: WeeklyZero
 
     def verify_before_signal(self) -> None:
         self.weekly_zero.verify_no_newer_allowance()
@@ -605,7 +608,7 @@ def _wait_for_exit(observer: select.poll, pending: dict[int, int], deadline: flo
 def unconfirmed_exits(processes: set[ProcessLifetime]) -> tuple[ProcessLifetime, ...]:
     """Check whether any recorded process lifetime still exists."""
     if sys.platform == "darwin":
-        reader = MacClaudeProcesses()
+        reader = MacProcesses()
         remaining: list[ProcessLifetime] = []
         for process in sorted(processes, key=lambda process: process.pid):
             try:
@@ -633,11 +636,11 @@ def stop_live(home: Path | ClaudeConfigHome, *,
               move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard = StopWithoutMoveGuard.REQUESTED,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
               after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
-              mac_authorization: MacClaudeStopAuthorization | LocalStop = LocalStop.REQUESTED,
+              mac_authorization: MacStopAuthorization | LocalStop = LocalStop.REQUESTED,
               ) -> HardStopReport:
     """Verify account processes, send SIGKILL, and check their exits."""
-    if sys.platform == "darwin" and agent == "claude":
-        return _stop_mac_claude(home, move_guard, before_signal, after_signals, mac_authorization)
+    if sys.platform == "darwin":
+        return _stop_mac(home, agent, move_guard, before_signal, after_signals, mac_authorization)
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
     root = proc_root()
@@ -705,6 +708,7 @@ class _MacBSDIdentity(ctypes.Structure):
     ]
     status: int = 0
     pid: int = 0
+    parent_pid: int = 0
     uid: int = 0
     seconds: int = 0
     microseconds: int = 0
@@ -716,10 +720,12 @@ class _MacBSDIdentity(ctypes.Structure):
 class MacSignalTarget:
     lifetime: ProcessLifetime
     pid_version: int
+    # A parent can exit and leave its child to launchd; the child stays the same process.
+    parent: int = field(default=0, compare=False)
 
 
 @final
-class MacClaudeProcesses:
+class MacProcesses:
     """Read and signal macOS processes through libproc and kqueue."""
 
     def __init__(self) -> None:
@@ -762,7 +768,7 @@ class MacClaudeProcesses:
         if info.status == 5:  # SZOMB
             return process_start.Gone()
         return MacSignalTarget(ProcessLifetime(pid, f"{info.seconds}.{info.microseconds:06d}/{info.unique_id}"),
-                               info.version)
+                               info.version, info.parent_pid)
 
     def executable(self, pid: int) -> str:
         buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
@@ -863,36 +869,157 @@ def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
     return AccountStopProcess(process, target.lifetime)
 
 
-def _stop_mac_claude(home: Path | ClaudeConfigHome, move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard,
-                     before_signal: AccountCleanupStep | StopWithoutCleanup,
-                     after_signals: AccountSignalStep | StopWithoutCleanup,
-                     authorization: MacClaudeStopAuthorization | LocalStop) -> HardStopReport:
-    account = _account_directory(home)
-    grace = conf.read("shutdown").whole("kill_grace_seconds")
-    reader = MacClaudeProcesses()
+@dataclass(frozen=True)
+class _MacSelection:
+    """The verified macOS matches of one agent, and how each one is checked again before its signal."""
+
+    checked: dict[AccountStopProcess, MacSignalTarget]
+    unverified: list[ProcessStopFailure]
+    verify: Callable[[AccountStopProcess, MacSignalTarget, bytes], None]
+
+
+def _mac_claude_selection(reader: MacProcesses, account: AccountDirectory | ClaudeAccountDirectories,
+                          move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard) -> _MacSelection:
     installed_scripts = agent_program.verified_claude_scripts()
     checked: dict[AccountStopProcess, MacSignalTarget] = {}
     unverified: list[ProcessStopFailure] = []
-    with closing(reader.exit_queue()) as queue:
-        for pid in reader.pids():
-            if pid <= 1 or pid == os.getpid():
+    for pid in reader.pids():
+        if pid <= 1 or pid == os.getpid():
+            continue
+        try:
+            target = reader.identity(pid)
+            if not isinstance(target, MacSignalTarget):
                 continue
-            try:
-                target = reader.identity(pid)
-                if not isinstance(target, MacSignalTarget):
-                    continue
-                executable = reader.executable(pid)
-                match = _mac_claude_match(reader.arguments(pid), executable, target, account, installed_scripts)
-                if isinstance(match, ProcessNotEligible):
-                    if match is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
-                        unverified.append(ProcessStopFailure(pid, match.value))
-                    continue
-                if not isinstance(move_guard, StopWithoutMoveGuard) and move_guard(match.member):
-                    continue
-                reader.watch_exit(queue, pid)
-                checked[match] = target
-            except (OSError, ValueError) as error:
-                unverified.append(ProcessStopFailure(pid, str(error)))
+            executable = reader.executable(pid)
+            match = _mac_claude_match(reader.arguments(pid), executable, target, account, installed_scripts)
+            if isinstance(match, ProcessNotEligible):
+                if match is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
+                    unverified.append(ProcessStopFailure(pid, match.value))
+                continue
+            if not isinstance(move_guard, StopWithoutMoveGuard) and move_guard(match.member):
+                continue
+            checked[match] = target
+        except (OSError, ValueError) as error:
+            unverified.append(ProcessStopFailure(pid, str(error)))
+
+    def verify(match: AccountStopProcess, target: MacSignalTarget, payload: bytes) -> None:
+        try:
+            verified = _mac_claude_match(payload, match.member.executable, target, account, installed_scripts)
+        except ValueError as error:
+            raise PermissionError("the macOS process arguments changed before the signal") from error
+        if isinstance(verified, ProcessNotEligible):
+            raise PermissionError("the macOS process no longer matches the account and agent")
+
+    return _MacSelection(checked, unverified, verify)
+
+
+@dataclass(frozen=True)
+class _MacCodexRow:
+    target: MacSignalTarget
+    process: AccountProcess
+    home: AccountDirectory | ProcessNotEligible
+
+
+def _mac_codex_environment(payload: bytes) -> tuple[tuple[str, ...], Path | ProcessNotEligible]:
+    """Read the arguments and the Codex home of one macOS process, as the Linux scan reads them."""
+    from scripts.whoami.account import procargs2_parts
+
+    counts: dict[str, int] = {}
+
+    def keep(name: str) -> bool:
+        if name not in {"HOME", "CODEX_HOME"}:
+            return False
+        counts[name] = counts.get(name, 0) + 1
+        if name == "CODEX_HOME" and counts[name] > 1:
+            raise ValueError("the process has more than one CODEX_HOME")
+        return True
+
+    parts = procargs2_parts(payload, keep)
+    if "CODEX_HOME" in parts.environment:
+        directory = parts.environment["CODEX_HOME"]
+        if not os.path.isabs(directory):
+            raise ValueError("CODEX_HOME is relative")
+        return parts.arguments, Path(directory)
+    default = parts.environment.get("HOME", "")
+    if counts.get("HOME") != 1 or not os.path.isabs(default):
+        return parts.arguments, ProcessNotEligible.NO_LIVE_MATCH
+    return parts.arguments, Path(default) / ".codex"
+
+
+def _mac_codex_home(directory: Path | ProcessNotEligible, homes: dict[Path, AccountDirectory | ProcessNotEligible]
+                    ) -> AccountDirectory | ProcessNotEligible:
+    if isinstance(directory, ProcessNotEligible):
+        return directory
+    if directory not in homes:
+        try:
+            homes[directory] = AccountDirectory.from_stat(directory.stat())
+        except FileNotFoundError:
+            homes[directory] = ProcessNotEligible.NO_LIVE_MATCH
+    return homes[directory]
+
+
+def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory) -> _MacSelection:
+    """Select each process whose own Codex home and nearest Codex ancestor both use the account."""
+    rows: dict[int, _MacCodexRow] = {}
+    unverified: list[ProcessStopFailure] = []
+    homes: dict[Path, AccountDirectory | ProcessNotEligible] = {}
+    for pid in reader.pids():
+        if pid <= 1 or pid == os.getpid():
+            continue
+        try:
+            target = reader.identity(pid)
+            if not isinstance(target, MacSignalTarget):
+                continue
+            executable = reader.executable(pid)
+            arguments, directory = _mac_codex_environment(reader.arguments(pid))
+            rows[pid] = _MacCodexRow(target, AccountProcess(target.lifetime, executable, arguments),
+                                     _mac_codex_home(directory, homes))
+        except (OSError, ValueError) as error:
+            unverified.append(ProcessStopFailure(pid, str(error)))
+    checked: dict[AccountStopProcess, MacSignalTarget] = {}
+    for pid, row in rows.items():
+        if row.home != account or row.process.runs_claude():
+            continue
+        branch, visited = pid, {pid}
+        while (current := rows.get(branch)) is not None:
+            if current.process.runs_codex() and not current.process.runs_claude():
+                if current.home == account:
+                    checked[AccountStopProcess(row.process, current.target.lifetime)] = row.target
+                break
+            branch = current.target.parent
+            if branch <= 1 or branch in visited:
+                break
+            visited.add(branch)
+
+    def verify(_match: AccountStopProcess, _target: MacSignalTarget, payload: bytes) -> None:
+        try:
+            _, directory = _mac_codex_environment(payload)
+        except ValueError as error:
+            raise PermissionError("the macOS process arguments changed before the signal") from error
+        if _mac_codex_home(directory, {}) != account:
+            raise PermissionError("the macOS process no longer uses the Codex account home")
+
+    return _MacSelection(checked, unverified, verify)
+
+
+def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
+              move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard,
+              before_signal: AccountCleanupStep | StopWithoutCleanup,
+              after_signals: AccountSignalStep | StopWithoutCleanup,
+              authorization: MacStopAuthorization | LocalStop) -> HardStopReport:
+    account = _account_directory(home)
+    grace = conf.read("shutdown").whole("kill_grace_seconds")
+    reader = MacProcesses()
+    if agent == "claude":
+        selection = _mac_claude_selection(reader, account, move_guard)
+    elif isinstance(account, AccountDirectory):
+        selection = _mac_codex_selection(reader, account)
+    else:
+        raise ValueError("a Codex stop needs a Codex home")
+    checked = selection.checked
+    with closing(reader.exit_queue()) as queue:
+        for target in checked.values():
+            reader.watch_exit(queue, target.lifetime.pid)
         if checked and _account_directory(home) != account:
             raise PermissionError("the account home changed during the process check")
 
@@ -901,16 +1028,10 @@ def _stop_mac_claude(home: Path | ClaudeConfigHome, move_guard: Callable[[Accoun
             target = checked[match]
             if reader.identity(target.lifetime.pid) != target:
                 raise ProcessLookupError("the macOS process identity changed before the signal")
-            executable = reader.executable(target.lifetime.pid)
-            if executable != match.member.executable:
+            if reader.executable(target.lifetime.pid) != match.member.executable:
                 raise PermissionError("the macOS executable changed before the signal")
-            try:
-                verified = _mac_claude_match(reader.arguments(target.lifetime.pid), executable, target, account, installed_scripts)
-            except ValueError as error:
-                raise PermissionError("the macOS process arguments changed before the signal") from error
-            if isinstance(verified, ProcessNotEligible):
-                raise PermissionError("the macOS process no longer matches the account and agent")
-            if isinstance(authorization, MacClaudeStopAuthorization):
+            selection.verify(match, target, reader.arguments(target.lifetime.pid))
+            if isinstance(authorization, MacStopAuthorization):
                 authorization.verify_before_signal()
             reader.kill(target)
 
@@ -928,7 +1049,7 @@ def _stop_mac_claude(home: Path | ClaudeConfigHome, move_guard: Callable[[Accoun
             exit_failure = "kqueue exit check failed"
     awaiting = tuple(match.member.lifetime for match in checked if match.member.lifetime.pid in pending)
     failures = tuple(ProcessStopFailure(process.pid, exit_failure) for process in awaiting)
-    return HardStopReport(report.killed, (*report.failures, *failures), awaiting, tuple(unverified))
+    return HardStopReport(report.killed, (*report.failures, *failures), awaiting, tuple(selection.unverified))
 
 
 @dataclass(frozen=True)
@@ -955,7 +1076,7 @@ class ClaudeMoveProtection:
 @dataclass(frozen=True)
 class MacClaudeStopRequest:
     home_name: str
-    weekly_zero: ClaudeWeeklyZero
+    weekly_zero: WeeklyZero
     protection: ClaudeMoveProtection
 
     def encode(self) -> str:
@@ -978,11 +1099,33 @@ class MacClaudeStopRequest:
                 or not isinstance(login, str) or not login or not isinstance(observed, str) or not isinstance(unknown, bool)
                 or not isinstance(sessions, list) or not all(isinstance(item, str) for item in cast(list[object], sessions))):
             raise ValueError("invalid Mac Claude stop request")
-        observed_at = datetime.fromisoformat(observed)
-        if observed_at.tzinfo is None:
-            raise ValueError("the weekly zero observation time needs an offset")
-        return cls(home, ClaudeWeeklyZero(login, observed_at),
+        return cls(home, WeeklyZero("Claude", login, _observation_time(observed)),
                    ClaudeMoveProtection(frozenset(cast(list[str], sessions)), unknown))
+
+
+def _observation_time(text: str) -> datetime:
+    observed_at = datetime.fromisoformat(text)
+    if observed_at.tzinfo is None:
+        raise ValueError("the weekly zero observation time needs an offset")
+    return observed_at
+
+
+@dataclass(frozen=True)
+class MacCodexStopRequest:
+    """Stop each Mac Codex home that holds the login natedev found at zero."""
+
+    weekly_zero: WeeklyZero
+
+    def encode(self) -> str:
+        return json.dumps({"login": self.weekly_zero.login, "observed_at": self.weekly_zero.observed_at.isoformat()})
+
+    @classmethod
+    def decode(cls, text: str) -> MacCodexStopRequest:
+        fields = _mac_stop_object(cast(object, json.loads(text)))
+        login, observed = fields.get("login"), fields.get("observed_at")
+        if set(fields) != {"login", "observed_at"} or not isinstance(login, str) or not login or not isinstance(observed, str):
+            raise ValueError("invalid Mac Codex stop request")
+        return cls(WeeklyZero("Codex", login, _observation_time(observed)))
 
 
 def _mac_stop_object(value: object) -> dict[str, object]:
@@ -991,15 +1134,53 @@ def _mac_stop_object(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
+def _mac_request_channel(stdin: int) -> MacStopRequestChannel:
+    if sys.platform != "darwin":
+        raise OSError("the Mac stop command requires macOS")
+    os.set_blocking(stdin, False)
+    channel = MacStopRequestChannel(stdin)
+    channel.verify_open()
+    return channel
+
+
+def run_mac_codex_stop(request: MacCodexStopRequest, stdin: int) -> HardStopReport:
+    """Stop the Codex processes of each home that holds the login, as natedev authorized."""
+    from scripts.whoami import agent_accounts
+
+    channel = _mac_request_channel(stdin)
+    login = request.weekly_zero.login.casefold()
+
+    def holds_login(home: Path) -> bool:
+        held = agent_accounts.codex_email_on_disk(home)
+        return bool(held) and held.casefold() == login
+
+    killed: list[int] = []
+    failures: list[ProcessStopFailure] = []
+    awaiting: list[ProcessLifetime] = []
+    unverified: list[ProcessStopFailure] = []
+    for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home()):
+        # A linked home shares its folder with the home it names.
+        if home.is_symlink() or not holds_login(home):
+            continue
+
+        def verify_home_before_signal(_processes: tuple[AccountStopProcess, ...], home: Path = home) -> None:
+            if not holds_login(home):
+                raise PermissionError("the Mac Codex login changed before the stop")
+
+        report = stop_live(home, before_signal=verify_home_before_signal,
+                           mac_authorization=MacStopAuthorization(channel, request.weekly_zero))
+        killed.extend(report.killed)
+        failures.extend(report.failures)
+        awaiting.extend(report.awaiting_exit)
+        unverified.extend(report.unverified)
+    return HardStopReport(tuple(killed), tuple(failures), tuple(awaiting), tuple(unverified))
+
+
 def run_mac_claude_stop(request: MacClaudeStopRequest, stdin: int) -> HardStopReport:
     """Check one home and apply the stop authorized by natedev."""
     from scripts.whoami import agent_accounts
 
-    if sys.platform != "darwin":
-        raise OSError("the Claude stop command requires macOS")
-    os.set_blocking(stdin, False)
-    channel = MacStopRequestChannel(stdin)
-    channel.verify_open()
+    channel = _mac_request_channel(stdin)
     home = Path.home() / request.home_name
     try:
         _ = home.stat()
@@ -1019,7 +1200,7 @@ def run_mac_claude_stop(request: MacClaudeStopRequest, stdin: int) -> HardStopRe
     report = HardStopReport((), ())
     if same_login():
         report = stop_live(home, agent="claude", move_guard=request.protection.protects,
-            before_signal=verify_home_before_signal, mac_authorization=MacClaudeStopAuthorization(channel, request.weekly_zero))
+            before_signal=verify_home_before_signal, mac_authorization=MacStopAuthorization(channel, request.weekly_zero))
     return report
 
 

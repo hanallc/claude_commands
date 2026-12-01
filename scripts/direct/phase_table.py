@@ -65,7 +65,7 @@ def read_production(path: Path, *, resolver: session_staff.RowResolver | None = 
     except ProductionPathsError as error:
         raise Refusal(str(error)) from error
     if not enrolled:
-        binding = session_staff.showrunner_log_binding(doc.path, owner.showrunner_log, lines=doc.text.splitlines())
+        binding = session_staff.showrunner_log_binding(doc.path, owner.showrunner_log)
         if doc.machine == remote.local_machine():
             _ = session_staff.showrunner_log(doc.path, binding, session_staff.showrunner_folder(doc.path))
     return Production(doc.path, owner.name, user_zone())

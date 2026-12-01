@@ -319,3 +319,113 @@ class SpotPlacementTests(CostFixture):
         placement.assert_called_once_with(self.settings, self.state)
         self.assertIn('price snapshot failed: OSError', errors.getvalue())
         self.assertIn('placement snapshot failed: OSError', errors.getvalue())
+
+
+class AccountChargeReadTests(unittest.TestCase):
+    def test_a_usage_group_with_an_empty_quantity_unit_is_read(self) -> None:
+        """The 2026-11-30 outage: one Cost Explorer group had an empty UsageQuantity Unit, and no gate launched."""
+        groups = [{'Keys': ['USE2-SpotUsage:m7a.8xlarge'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '1.5', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '3', 'Unit': 'Hrs'}}},
+                  {'Keys': ['USE2-DataTransfer-Out-Bytes'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '0', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '0', 'Unit': ''}}},
+                  {'Keys': ['USE2-Requests-Tier1'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '0', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '0'}}}]
+        reply = {'ResultsByTime': [{'TimePeriod': {'Start': '2026-11-30', 'End': '2026-12-01'},
+                                    'Estimated': True, 'Groups': groups}]}
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            del capture_output, text, timeout, check, env
+            self.assertIn('get-cost-and-usage', arguments)
+            return subprocess.CompletedProcess(list(arguments), 0, json.dumps(reply), '')
+
+        api = aws_target.AwsCli('fixture', 'us-east-1', 5.0, execute)
+        readings = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
+                                                    instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
+
+        self.assertEqual([(row.usage_type, row.usd, row.quantity, row.unit) for row in readings[0].usage_types],
+                         [('USE2-DataTransfer-Out-Bytes', Decimal(0), Decimal(0), ''),
+                          ('USE2-Requests-Tier1', Decimal(0), Decimal(0), ''),
+                          ('USE2-SpotUsage:m7a.8xlarge', Decimal('1.5'), Decimal(3), 'Hrs')])
+
+    def test_a_read_that_fails_after_a_paid_page_carries_the_page_fee(self) -> None:
+        """List 947: a failed read still costs its answered pages, so the ledger can count the fee."""
+        groups = [{'Keys': ['USE2-SpotUsage:m7a.8xlarge'],
+                   'Metrics': {'UnblendedCost': {'Amount': '1.5', 'Unit': 'EUR'},
+                               'UsageQuantity': {'Amount': '3', 'Unit': 'Hrs'}}}]
+        reply = {'ResultsByTime': [{'TimePeriod': {'Start': '2026-11-30', 'End': '2026-12-01'}, 'Estimated': True,
+                                    'Groups': groups}]}
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            del capture_output, text, timeout, check, env
+            return subprocess.CompletedProcess(list(arguments), 0, json.dumps(reply), '')
+        api = aws_target.AwsCli('fixture', 'us-east-1', 5.0, execute)
+        with self.assertRaises(ledger.ChargeReadError) as raised:
+            _ = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
+                                                 instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
+        self.assertEqual((str(raised.exception), raised.exception.query_usd), ('Cost Explorer requires USD', Decimal('0.01')))
+
+
+class TurnOnPriceReadTests(CostFixture):
+    """L959: the hourly read skips while AWS is off, so the tick reads Spot quotas once when none is current."""
+    now: int = 1768478400
+    reads: list[str] = []
+    starts: list[tuple[Path, Path]] = []
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.configure_gate('enabled=on\nspot_candidate_regions=us-east-1')
+        self.reads = []
+        self.starts = []
+        _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials',
+                                                side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')))
+        _ = self.enterContext(mock.patch.object(aws_target.AccountRefresh, 'refresh_charges'))
+
+    def refuse(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+               check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, timeout, check, env
+        self.reads.append(arguments[1])
+        raise AwsUnavailable('aws: [ERROR]: An error occurred (RequestLimitExceeded) when calling the fixture operation')
+
+    def tick(self) -> None:
+        aws_target.AccountRefresh(self.settings, self.state, clock=lambda: float(self.now),
+                                  start_read=lambda settings, directory: self.starts.append((settings, directory))).tick()
+
+    def read(self) -> int:
+        with redirect_stderr(StringIO()):
+            return aws_target.snapshot(self.settings, self.state, execute=self.refuse, clock=lambda: self.now,
+                                       notify=lambda _key, _push, _timeout: True, allow_aws_unavailable=True)
+
+    def test_the_tick_starts_one_read_when_no_quota_row_is_current(self) -> None:
+        self.tick()
+        self.assertEqual(self.starts, [(self.settings, self.state)])
+
+    def test_the_tick_starts_no_read_while_a_quota_row_is_current(self) -> None:
+        _ = (self.state / 'spot-prices.json').write_text(json.dumps({'prices': [], 'regions': [
+            {'region': 'us-east-1', 'read_at': self.now - 60, 'standard_vcpus': '256', 'gpu_vcpus': '8'}]}))
+        self.tick()
+        self.assertEqual(self.starts, [])
+
+    def test_a_failed_read_does_not_repeat_before_the_next_hourly_read(self) -> None:
+        self.assertEqual(self.read(), 0)
+        self.assertTrue(self.reads)
+        first = len(self.reads)
+        self.now += 60
+        self.tick()
+        self.assertEqual(self.read(), 0)
+        self.assertEqual((self.starts, len(self.reads)), ([], first))
+        self.now += conf.read(self.settings).whole('price_refresh_seconds')
+        self.tick()
+        self.assertEqual(self.starts, [(self.settings, self.state)])
+
+    def test_a_read_that_stops_before_its_end_does_not_repeat_within_the_hour(self) -> None:
+        with mock.patch.object(aws_target, 'write_text_atomic', side_effect=OSError('disk fixture')), \
+             self.assertRaises(OSError):
+            _ = self.read()
+        first = len(self.reads)
+        self.now += 60
+        self.tick()
+        self.assertEqual(self.read(), 0)
+        self.assertEqual((self.starts, len(self.reads)), ([], first))

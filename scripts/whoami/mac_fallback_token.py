@@ -20,10 +20,6 @@ from scripts.lib.agent_program import CLAUDE_OAUTH_TOKEN_ENV as ENV_NAME, CLAUDE
 from scripts.whoami import note_file
 
 NOTE_NAME = "Mac fallback token.md"
-OBSERVATION_MAX_AGE = timedelta(days=1)
-# Write the note at most once in each interval, so the vault sync commits it rarely.
-# A missed write still leaves half the stale limit.
-OBSERVATION_INTERVAL = OBSERVATION_MAX_AGE / 2
 
 
 class Unknown(Enum):
@@ -49,8 +45,15 @@ class MacFallbackToken:
     def expires(self) -> datetime:
         return self.made + timedelta(days=365)
 
-    def recently_checked(self, now: datetime, max_age: timedelta = OBSERVATION_MAX_AGE) -> bool:
-        return isinstance(self.checked_at, datetime) and timedelta(0) <= now - self.checked_at <= max_age
+    def recently_checked(self, now: datetime,
+                         max_age: timedelta | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> bool:
+        if not isinstance(self.checked_at, datetime):
+            return False
+        try:
+            limit = note_file.observation_max_age() if isinstance(max_age, conf.UseConfiguredValue) else max_age
+        except conf.Unusable:
+            return False
+        return timedelta(0) <= now - self.checked_at <= limit
 
     def active_login_failure(self, now: datetime) -> datetime | Unknown:
         failure, good = self.last_login_failure, self.last_good_use
@@ -170,7 +173,7 @@ def publish_metadata(*, now: datetime | None = None) -> None:
         previous = _read(path)
         token = previous if isinstance(previous, MacFallbackToken) and previous.made == made else MacFallbackToken(made)
         at = now if now is not None else datetime.now(timezone.utc)
-        if not token.recently_checked(at, OBSERVATION_INTERVAL):
+        if not token.recently_checked(at, note_file.observation_max_age() / 2):
             _write(path, replace(token, checked_at=at))
 
 

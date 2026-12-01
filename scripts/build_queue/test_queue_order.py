@@ -243,7 +243,8 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual(fixture.queue_pids(), [head.owner.pid, continuation.owner.pid])
             self.assertEqual(result.policy.returned_claims, {grant.reservation})
 
-    def test_a_parked_placement_invalidates_the_previous_move_revision(self) -> None:
+    def test_a_move_applies_while_a_parked_placement_joins_the_line(self) -> None:
+        """List 944: a move with the page's old revision applies while the queue changes."""
         with PlacementFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
@@ -262,20 +263,62 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual(peer.replies(), [])
             self.assertNotIn(middle.episode, fixture.server.waiters)
 
-            conflict, = fixture.server.handle_request(wire.QueueMoveRequest(
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "move-during-gap", second_member.row_id, line.revision, wire.QueueDrop(first_member.row_id, "before")))
-            assert isinstance(conflict, wire.QueueMoveConflict)
-            self.assertNotEqual(line.revision, conflict.line.revision)
-            first_row, parked_row, second_row = conflict.line.members
-            self.assertEqual((first_row, second_row), (first_member, second_member))
-            self.assertTrue(parked_row.movable)
-            self.assertFalse(fixture.server.queue_pins)
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertNotEqual(line.revision, moved.line.revision)
+            moved_id, first_id, parked_id = ids(moved.line)
+            self.assertEqual((moved_id, first_id), (second_member.row_id, first_member.row_id))
+            self.assertEqual(fixture.server.queue_pins, (QueuePin(moved_id, QueueHeadAnchor()),))
 
             fixture.clock.advance(0.25)
             _ = fixture.run_pass()
             self.assertIsInstance(peer.replies()[0], wire.PlacementWait)
-            current = move_line(fixture)
-            self.assertEqual(current.members, (first_member, parked_row, second_member))
+            self.assertEqual(ids(move_line(fixture)), [moved_id, first_id, parked_id])
+
+    def test_a_drop_beside_a_row_that_left_goes_after_the_nearest_row_above(self) -> None:
+        """List 944: the page saw a row that left since; the drop keeps the place the person chose."""
+        with PlacementFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            leaving = placement_request(fixture, since=now + 1.5)
+            leaving = replace(leaving, constraints=replace(leaving.constraints,
+                candidates=(*leaving.constraints.candidates, local_candidate(fixture))))
+            _ = publish_candidate(fixture, leaving, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(leaving)[0], wire.PlacementWait)
+            for offset in range(4):
+                _ = fixture.server.handle_request(fixture.request(since=now + offset))
+            seen = move_line(fixture)
+            first, second, gone, fourth, last = ids(seen)
+            self.assertEqual(fixture.server.handle_request(wire.CancelPlacement(
+                "cancel-gone", leaving.episode, leaving.owner, "fixture")), [wire.Ok()])
+            _ = fixture.run_pass()
+            self.assertEqual(ids(move_line(fixture)), [first, second, fourth, last])
+
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "drop-beside-gone", last, seen.revision, wire.QueueDrop(gone, "before")))
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertEqual(ids(moved.line), [first, second, last, fourth])
+            self.assertEqual((moved.old_place, moved.new_place), (4, 3))
+
+    def test_a_move_of_a_row_that_left_is_refused(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            requests = [fixture.request(since=fixture.clock.now() + index) for index in range(3)]
+            for request in requests:
+                _ = fixture.server.handle_request(request)
+            seen = move_line(fixture)
+            first, second, leaving = ids(seen)
+            fixture.proc.kill(requests[2].owner)
+            _ = fixture.run_pass()
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "move-gone", leaving, seen.revision, wire.QueueHeadDrop()))
+            assert isinstance(reply, wire.QueueMoveConflict)
+            self.assertEqual(reply.reason, "That step left the queue.")
+            self.assertEqual(ids(reply.line), [first, second])
+            self.assertEqual(fixture.server.queue_pins, ())
 
     def test_a_dragged_head_starts_when_the_pass_returns_the_blocked_claim(self) -> None:
         with AdmissionFixture() as fixture:
@@ -1176,8 +1219,6 @@ class QueueMoveTests(unittest.TestCase):
             current = move_line(fixture)
             self.assertEqual(ids(current), [third, merge, urgent, second, new_id, first])
             self.assertEqual(fixture.server.handle_request(request), [moved])
-            self.assertIsInstance(fixture.server.handle_request(wire.QueueMoveRequest(
-                "stale", first, line.revision, wire.QueueDrop(third, "before")))[0], wire.QueueMoveConflict)
             self.assertEqual(fixture.server.handle_request(
                 wire.PriorityClearRequest("clear-later", "fixture", unit="later-unit", why="clear words")), [wire.Ok()])
             after_clear = [third, merge, urgent, new_id, first, second]
@@ -1267,7 +1308,8 @@ class QueueMoveTests(unittest.TestCase):
                 "missing-neighbor", second, current.revision, "move-again"))
             self.assertEqual(reply, wire.QueueMoveConflict(current, "The old neighbor left the queue."))
 
-    def test_mac_only_join_refuses_a_confirm_with_an_old_revision(self) -> None:
+    def test_mac_only_join_keeps_a_move_with_an_old_revision(self) -> None:
+        """List 944: a Mac-only wait that joins after the page read does not stop the move."""
         with PlacementFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
@@ -1283,11 +1325,11 @@ class QueueMoveTests(unittest.TestCase):
 
             reply, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "stale", second_id, before.revision, wire.QueueDrop(first_id, "before")))
-            assert isinstance(reply, wire.QueueMoveConflict)
+            assert isinstance(reply, wire.QueueMoved)
             self.assertNotEqual(reply.line.revision, before.revision)
             self.assertTrue(reply.line.members[0].movable)
-            self.assertEqual(reply.line.members[1:], before.members)
-            self.assertEqual(fixture.server.queue_pins, ())
+            self.assertEqual(ids(reply.line)[1:], [second_id, first_id])
+            self.assertEqual(fixture.server.queue_pins, (QueuePin(second_id, QueueRowAnchor(reply.line.members[0].row_id)),))
 
     def test_a_mac_only_waiter_moves_like_a_local_waiter(self) -> None:
         """List 836: a wait for the Mac only has a move handle, and the move sets its place."""
