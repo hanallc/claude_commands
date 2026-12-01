@@ -4144,8 +4144,11 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
             print(f"Assign the fix: gate.py nightly-assigned --result {identity} --unit UNIT", flush=True)
 
 
-def type_check(args: GateArguments, repo: Path, target: GateTarget) -> int:
-    """Type check this checkout on its queue placement, and report a red as the nightly run does."""
+def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]) -> int:
+    """Type check this checkout on its queue placement, and report a red as the nightly run does.
+
+    The placement check runs here, so a refused placement also tells the owner.
+    """
     from scripts.build_queue import first_step
     result_sent = False
     try:
@@ -4153,7 +4156,7 @@ def type_check(args: GateArguments, repo: Path, target: GateTarget) -> int:
         tree = checked_git(repo, "rev-parse", "HEAD^{tree}")
         owner = nightly_owner(args)
         with gate_cleanup_scope() as cleanup:
-            assigned = cleanup.enter_context(gate_suite_target(args, repo, target))
+            assigned = cleanup.enter_context(gate_suite_target(args, repo, target()))
             try:
                 run = run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
                                       full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
@@ -4993,6 +4996,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             words = shlex.join(command).replace("\n", "'$'\\n''")
             print(f"~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py {words}", file=sys.stderr, flush=True)
             return 1
+        if args.types_only:
+            with unwind_gate_on_sigterm():
+                return type_check(args, Path(args.repo).expanduser().resolve(), partial(checked_gate_target, args))
         target = checked_gate_target(args)
         with ExitStack() as scope:
             if isinstance(target, NoGateAssignment):
@@ -5001,7 +5007,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
                     target = "natedev"
-            checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only or args.types_only)
+            checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm() if not checkpoint else nullcontext():
                 return run_gate_command(args, target)
     except GatePlacementIncomplete as error:
@@ -5022,8 +5028,6 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
             assigned = cleanup.enter_context(gate_suite_target(args, source, target))
             return run_tests_only(args, mode, assigned)
     try:
-        if args.types_only:
-            return type_check(args, Path(args.repo).expanduser().resolve(), target)
         if args.nightly:
             args.unit = _nightly_unit(args)
         document = gate_production(args) if not args.nightly else None

@@ -11,7 +11,7 @@ from threading import Event
 import io
 import json
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import os
 import subprocess
@@ -974,9 +974,9 @@ class NightlyPushTests(unittest.TestCase):
             self.assertNotIn("\n", values["reason"])
             self.assertIn("word word", values["reason"])
 
-    def type_check(self) -> int:
+    def type_check(self, target: Callable[[], gate.GateTarget] = lambda: "natedev") -> int:
         args = gate.GateArguments(repo=str(self.root), merge_branch="main", production="sdlc", types_only=True)
-        return gate.type_check(args, self.root, "natedev")
+        return gate.type_check(args, self.root, target)
 
     def test_types_only_green_push_says_the_tests_did_not_run(self) -> None:
         types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
@@ -1000,6 +1000,22 @@ class NightlyPushTests(unittest.TestCase):
                 self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
                 notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:main",
                                                f"The test nightly job gave no result on main. {reason}.")
+
+    def test_types_only_refused_placement_tells_the_owner(self) -> None:
+        failure = gate.GateAssignmentRefused("The placement owner's command does not match this gate job")
+
+        def refused() -> gate.GateTarget:
+            raise failure
+
+        with (self.execution(gate.GateRun((), 0, 0)) as sent,
+              mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
+              self.assertRaises(gate.GateAssignmentRefused) as caught, redirect_stdout(io.StringIO())):
+            _ = self.type_check(refused)
+        self.assertIs(caught.exception, failure)
+        reason = "The placement owner's command does not match this gate job"
+        self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
+        notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:main",
+                                       f"The test nightly job gave no result on main. {reason}.")
 
     def test_types_only_placement_retry_sends_no_notice(self) -> None:
         failure = GateResultUnknown("fixture guest gave no verdict")

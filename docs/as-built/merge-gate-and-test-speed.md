@@ -815,7 +815,9 @@ A green run sends `nightly.result`, with the tests shown as `did not run`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
 A run with no result sends `nightly.not_run` and tells the production owner.
-These runs have no result: a failed fetch, a refused or failed copy, a gate failure before the check ends, and a placement exit.
+These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
+The gate checks the types-only placement inside the type check, so a refused placement sends the notice once.
+The queue reads the gate job of the `copies.py basedpyright` owner as its gate command, `gate.py --types-only`.
 The notice names the files and gives a `basedpyright` command.
 When the file list exceeds 512 bytes, the notice shows part of the list and gives the command for all of `scripts`.
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
