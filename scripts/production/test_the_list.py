@@ -205,12 +205,24 @@ class TheListTests(unittest.TestCase):
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
 
-    def old_record(self, title: str = "Deliver the page") -> the_list.ListItem:
-        """Item 753: only a record from before the type field has no type."""
-        item = self.add(title)
+    def old_record(self, title: str = "Deliver the page", *,
+                   changes: the_list.ItemChanges | None = None) -> the_list.ListItem:
+        """Item 753: only a record from before the type field has no type, in its fields or in its log."""
+        item = self.add(title, changes=changes)
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
-        stored = path.read_text()
-        _ = path.write_text(re.sub(r"^item_type: .*\n", "", stored, count=1, flags=re.MULTILINE))
+        stored = re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE)
+
+        def untyped(line: str) -> str:
+            if not line.startswith("- {"):
+                return line
+            entry = cast(dict[str, object], json.loads(line[2:]))
+            fields = entry.get("fields")
+            if isinstance(fields, dict):
+                _ = cast(dict[str, object], fields).pop("item_type", None)
+            return "- " + json.dumps(entry, ensure_ascii=False)
+
+        _ = path.write_text("".join(untyped(line.removesuffix("\n")) + line[len(line.removesuffix("\n")):]
+                                    for line in stored.splitlines(keepends=True)))
         return the_list.load(MORTY.id, item.id)
 
     def test_reached_main_reads_the_state_and_the_states_before_a_close(self) -> None:
@@ -467,7 +479,7 @@ class TheListTests(unittest.TestCase):
 
     def test_previous_reader_accepts_tag_add_and_last_removal(self) -> None:
         previous = self.previous_list_reader()
-        item = self.add(changes={"latest_status": "The page is ready."})
+        item = self.old_record(changes={"latest_status": "The page is ready."})
         original = previous.load(MORTY.id, item.id)
         tag = the_list.Tag('Review "flow"')
         added = the_list.add_tag(MORTY.id, item.id, tag, source="morty")
@@ -502,7 +514,7 @@ class TheListTests(unittest.TestCase):
                          [{"tags": (tag,)}, {"next_step": "Run checks."}, {"tags": ()}])
 
     def test_tag_edits_leave_unread_and_mark_read_target_unchanged(self) -> None:
-        item = self.add()
+        item = self.old_record()
         target = the_list.unread_update(item)
         assert isinstance(target, the_list.UnreadUpdate)
         tag = the_list.Tag("build")
@@ -526,9 +538,9 @@ class TheListTests(unittest.TestCase):
 
     def test_previous_reader_keeps_added_fields_and_status_time_with_tags(self) -> None:
         previous = self.previous_list_reader()
-        original = self.add(changes={"latest_status": "The page is ready."})
+        original = self.old_record(changes={"latest_status": "The page is ready."})
         tag = the_list.Tag("review flow")
-        tagged = self.add(changes={"latest_status": original.latest_status, "tags": (tag,)})
+        tagged = self.old_record(changes={"latest_status": original.latest_status, "tags": (tag,)})
         original_saved = previous.load(MORTY.id, original.id)
         tagged_saved = previous.load(MORTY.id, tagged.id)
         with self.subTest(operation="add"):
@@ -3366,7 +3378,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")
-        item = self.add()
+        item = self.old_record()
         key = "runner/C11"
         single = "Check the margin."
         multiple = single + "\r\n\nKeep the second paragraph."
