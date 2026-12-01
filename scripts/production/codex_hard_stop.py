@@ -878,6 +878,29 @@ class _MacSelection:
     verify: Callable[[AccountStopProcess, MacSignalTarget, bytes], None]
 
 
+# Waits before each new read of a macOS process that failed a read. A process that exits
+# during the scan fails its reads for a short time before libproc reports it gone.
+_MAC_REREAD_WAITS_SECONDS = (0.0, 0.05, 0.2)
+
+
+def _read_mac_process[Row](reader: MacProcesses, pid: int,
+                           read: Callable[[MacSignalTarget], Row]) -> Row | process_start.Gone:
+    """Read one listed macOS process, and skip a short-lived process that exits during the read.
+
+    A failed read is tried again after each wait; the failure after the last wait propagates.
+    """
+    def read_once() -> Row | process_start.Gone:
+        target = reader.identity(pid)
+        return read(target) if isinstance(target, MacSignalTarget) else target
+
+    for wait in _MAC_REREAD_WAITS_SECONDS:
+        try:
+            return read_once()
+        except (OSError, ValueError):
+            time.sleep(wait)
+    return read_once()
+
+
 def _mac_claude_selection(reader: MacProcesses, account: AccountDirectory | ClaudeAccountDirectories,
                           move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard) -> _MacSelection:
     installed_scripts = agent_program.verified_claude_scripts()
@@ -887,11 +910,11 @@ def _mac_claude_selection(reader: MacProcesses, account: AccountDirectory | Clau
         if pid <= 1 or pid == os.getpid():
             continue
         try:
-            target = reader.identity(pid)
-            if not isinstance(target, MacSignalTarget):
+            read = _read_mac_process(reader, pid, lambda target: (target, _mac_claude_match(
+                reader.arguments(pid), reader.executable(pid), target, account, installed_scripts)))
+            if isinstance(read, process_start.Gone):
                 continue
-            executable = reader.executable(pid)
-            match = _mac_claude_match(reader.arguments(pid), executable, target, account, installed_scripts)
+            target, match = read
             if isinstance(match, ProcessNotEligible):
                 if match is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
                     unverified.append(ProcessStopFailure(pid, match.value))
@@ -966,14 +989,16 @@ def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory) -> _Ma
     for pid in reader.pids():
         if pid <= 1 or pid == os.getpid():
             continue
-        try:
-            target = reader.identity(pid)
-            if not isinstance(target, MacSignalTarget):
-                continue
+        def read_row(target: MacSignalTarget) -> _MacCodexRow:
             executable = reader.executable(pid)
             arguments, directory = _mac_codex_environment(reader.arguments(pid))
-            rows[pid] = _MacCodexRow(target, AccountProcess(target.lifetime, executable, arguments),
-                                     _mac_codex_home(directory, homes))
+            return _MacCodexRow(target, AccountProcess(target.lifetime, executable, arguments),
+                                _mac_codex_home(directory, homes))
+
+        try:
+            row = _read_mac_process(reader, pid, read_row)
+            if not isinstance(row, process_start.Gone):
+                rows[pid] = row
         except (OSError, ValueError) as error:
             unverified.append(ProcessStopFailure(pid, str(error)))
     checked: dict[AccountStopProcess, MacSignalTarget] = {}
