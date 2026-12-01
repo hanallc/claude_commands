@@ -376,7 +376,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-emphasis.lift { outline: 1px solid #4f8ff0; box-shadow: 0 6px 18px #0005; transform: translateY(-2px); }
 .queue-feedback { display: inline-flex; align-items: baseline; gap: 12px; margin: 8px 0 0; padding: 6px 12px;
   border-radius: 7px; background: var(--ink); color: var(--card); font-size: 0.88rem; }
-.queue-feedback.cancelled { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
+.queue-feedback:is(.cancelled, .conflict) { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
   z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
 .queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
@@ -3328,19 +3328,21 @@ const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
 let queueAccess = null;
 let queueDrag = null;
-let queueSending = false;
-let queueReply = null;
+// Moves show at once and stay until a reading written after the service answered them (List 944).
+let queueMoves = [];
+let queueSends = Promise.resolve();
 let queueHighlight = "";
 let queueHighlightTimer;
 let queueMessageTimer;
 let queueAction = null;
 
-function queueMessage(text, action = null) {
+function queueMessage(text, action = null, conflict = false) {
   clearTimeout(queueMessageTimer);
   const feedback = $("queue-feedback");
   const cancelled = text === queueOutsideMessage;
   feedback.hidden = !text;
   feedback.classList.toggle("cancelled", cancelled);
+  feedback.classList.toggle("conflict", conflict);
   $("queue-status").textContent = text;
   const button = $("queue-action");
   button.hidden = !action;
@@ -3349,14 +3351,17 @@ function queueMessage(text, action = null) {
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
 }
 
+// The reading with each move the person made that the reading does not hold yet.
 function queueReading(d) {
-  if (!queueReply || !d.move_revision) return d;
-  if (!queueReply.previousRevisions.includes(d.move_revision)) {
-    queueReply = null;
-    return d;
+  if (!d.move_line || !queueMoves.length) return d;
+  let line = d.move_line;
+  for (const move of queueMoves) {
+    const ids = queueLineIds(line);
+    if (ids.includes(move.rowId) && (move.drop.kind === "QueueHeadDrop" || ids.includes(move.drop.neighbor))) {
+      line = lineWithMove(line, move.rowId, move.drop);
+    }
   }
-  if (queueReply.conflict) return {...d, queueReady:false};
-  return queueWithOrder(d, queueReply.line);
+  return queueWithOrder(d, line);
 }
 
 function showQueue(d) {
@@ -3365,7 +3370,12 @@ function showQueue(d) {
     void fetch(queueMovePath, {cache:"no-store"}).then(response => response.ok ? response.json() : {})
       .then(access => { queueAccess = access; if (latest) showQueue(latest); }).catch(() => {});
   }
-  if (!queueDrag && !queueSending) showWalk(queueReading(d));
+  if (d.move_line) {
+    // A reading written after the service answered a move holds it; a row that left ends its move.
+    const ids = queueLineIds(d.move_line);
+    queueMoves = queueMoves.filter(move => ids.includes(move.rowId) && !(move.answeredAt && d.read_at > move.answeredAt));
+  }
+  if (!queueDrag) showWalk(queueReading(d));
 }
 
 function showWalk(d) {
@@ -3382,7 +3392,7 @@ function showWalk(d) {
 }
 
 function beginQueueDrag(id, pointer) {
-  if (!latest || queueSending || !queueAccess?.token) return false;
+  if (!latest || !queueAccess?.token) return false;
   const reading = queueReading(latest);
   if (!reading.move_line || reading.queueReady === false) return false;
   const row = queueItems(reading).find(item => item.move.row_id === id);
@@ -3400,7 +3410,7 @@ function queueItems(reading) {
 
 // The move line after one row moves. The full order holds the waiting members, hidden ones included,
 // and the kept places, as the service orders them (List 835).
-function lineWithMove(line, rowId, drop) {
+function queueLineOrder(line) {
   const kept = line.kept ?? [], keptRuns = line.kept_runs ?? [];
   const order = [];
   let placed = 0;
@@ -3412,6 +3422,15 @@ function lineWithMove(line, rowId, drop) {
     order.push({member});
   }
   placeKept(keptRuns.length);
+  return order;
+}
+
+function queueLineIds(line) {
+  return queueLineOrder(line).map(item => item.member?.row_id);
+}
+
+function lineWithMove(line, rowId, drop) {
+  const order = queueLineOrder(line);
   const [moving] = order.splice(order.findIndex(item => item.member?.row_id === rowId), 1);
   order.splice(drop.kind === "QueueHeadDrop" ? 0
     : order.findIndex(item => item.member?.row_id === drop.neighbor) + Number(drop.side === "after"), 0, moving);
@@ -3438,7 +3457,7 @@ function previewQueueMove(neighbor) {
   drag.destination = to === 0 ? {kind:"QueueHeadDrop"}
     : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
   const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
-  const place = queuePlace(preview, drag.row.move.row_id, preview.move_revision);
+  const place = queuePlace(preview, drag.row.move.row_id);
   queueMessage(drag.pointer === null ? `Place ${place}` : "");
   showWalk(preview);
 }
@@ -3452,10 +3471,9 @@ function finishQueueDrag(commit, message = "") {
   if (drag.pointer !== null && walk.hasPointerCapture(drag.pointer)) walk.releasePointerCapture(drag.pointer);
   const moved = drag.pointer === null
     ? drag.items.indexOf(drag.row) !== queueItems(drag.reading).indexOf(drag.row)
-    : queuePlace(displayedQueue, drag.row.move.row_id, drag.reading.move_revision)
-      !== queuePlace(drag.reading, drag.row.move.row_id, drag.reading.move_revision);
+    : queuePlace(displayedQueue, drag.row.move.row_id) !== queuePlace(drag.reading, drag.row.move.row_id);
   if (commit && drag.destination && moved) {
-    void sendQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination});
+    addQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination}, drag.destination);
   } else {
     queueMessage(message);
     if (latest) showQueue(latest);
@@ -3466,60 +3484,73 @@ function queueRequestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function queuePlace(reading, id, revision) {
-  if (reading.queueReady === false || reading.move_revision !== revision) return 0;
+function queuePlace(reading, id) {
+  if (reading.queueReady === false) return 0;
   const row = queueItems(reading).find(item => item.move.row_id === id);
   return (row?.kind === "held" ? row.position : row?.place) ?? 0;
 }
 
-async function sendQueueMove(row, reading, request, id = queueRequestId()) {
-  const revision = reading.move_revision;
-  if (queueSending) return;
-  queueSending = true;
+function queueRowLabel(row) {
+  const {unit, step} = row.kind === "held" ? {unit:row.unit, step:"kept place"} : row.title ?? olderStepTitle(row);
+  return [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
+}
+
+// The drop that puts a row back after the row above it in the line before the move.
+function queueRestoreDrop(line, rowId) {
+  const ids = queueLineIds(line);
+  const above = ids.slice(0, ids.indexOf(rowId)).reverse().find(Boolean);
+  return above ? {kind:"QueueDrop", neighbor:above, side:"after"} : {kind:"QueueHeadDrop"};
+}
+
+// Show the move at once; the service confirms it behind the page, in the order the person made the moves.
+function addQueueMove(row, reading, request, drop, id = queueRequestId()) {
+  const rowId = row.move.row_id;
+  const move = {id, rowId, drop, answeredAt:0};
+  queueMoves.push(move);
+  const shown = queueReading(latest);
+  const from = queuePlace(reading, rowId), to = queuePlace(shown, rowId);
+  const label = queueRowLabel(row);
   const undo = request.kind === "QueueUndoRequest";
-  const previousRevisions = queueReply?.line.revision === revision
-    ? [...queueReply.previousRevisions, revision] : [revision];
-  queueMessage(undo ? "Restoring the queue place…" : "Saving the queue place…");
+  queueHighlight = rowId;
+  clearTimeout(queueHighlightTimer);
+  queueHighlightTimer = setTimeout(() => {
+    queueHighlight = "";
+    if (latest) showQueue(latest);
+  }, queueAccess.highlight_seconds * 1000);
+  queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
+    undo ? null : {label:"Undo", run:() => {
+      const current = queueReading(latest);
+      if (current.queueReady === false || !queueItems(current).some(item =>
+        item.move.row_id === rowId && item.move.movable !== false)) {
+        queueMessage("Undo not available");
+        return;
+      }
+      addQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id}, queueRestoreDrop(reading.move_line, rowId));
+    }});
+  if (!queueDrag) showWalk(shown);
+  queueSends = queueSends.then(() => sendQueueMove(move, row, reading.move_revision, request, drop));
+}
+
+async function sendQueueMove(move, row, revision, request, drop) {
+  const retry = reason => {
+    queueMoves = queueMoves.filter(item => item !== move);
+    queueMessage(reason, {label:"Retry", run:() => addQueueMove(row, queueReading(latest), request, drop, move.id)});
+  };
   try {
     const response = await fetch(queueMovePath, {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:id, row_id:row.move.row_id, revision, token:queueAccess.token})});
+      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})});
     const result = await response.json();
-    if (response.status === 409) {
-      if (result.line.revision !== revision) queueReply = {line:result.line, previousRevisions, conflict:true};
-      queueMessage(result.reason);
-    } else if (response.ok) {
-      queueReply = {line:result.line, previousRevisions};
-      queueHighlight = row.move.row_id;
-      clearTimeout(queueHighlightTimer);
-      queueHighlightTimer = setTimeout(() => {
-        queueHighlight = "";
-        if (latest) showQueue(latest);
-      }, queueAccess.highlight_seconds * 1000);
-      const {unit, step} = row.kind === "held" ? {unit:row.unit, step:"kept place"} : row.title ?? olderStepTitle(row);
-      const label = [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
-      const updated = queueReading(latest);
-      const from = queuePlace(reading, row.move.row_id, revision);
-      const to = queuePlace(updated, row.move.row_id, result.line.revision);
-      queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
-        undo ? null : {label:"Undo", run:() => {
-          const current = queueReading(latest);
-          if (current.queueReady === false || !current.move_revision || !queueItems(current).some(item =>
-            item.move.row_id === row.move.row_id && item.move.movable !== false)) {
-            queueMessage("Undo not available");
-            return;
-          }
-          void sendQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id});
-        }});
+    if (response.ok) {
+      move.answeredAt = result.answered_at;
     } else if (response.status === 503) {
-      queueMessage(result.reason, {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
+      retry(result.reason);
     } else {
-      queueMessage(result.reason || "The queue move was refused.");
+      queueMoves = queueMoves.filter(item => item !== move);
+      queueMessage(result.reason || "The queue move was refused.", null, true);
     }
   } catch {
-    queueMessage("The queue could not confirm the move.",
-      {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
+    retry("The queue could not confirm the move.");
   } finally {
-    queueSending = false;
     if (latest) showQueue(latest);
     void pageRefresh.refresh(true);
   }

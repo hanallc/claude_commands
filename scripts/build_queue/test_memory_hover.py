@@ -1972,12 +1972,11 @@ document.querySelector('#result').textContent = JSON.stringify(
           const preview = positions(painted);
           const previewHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
           // A head drop goes ahead of the kept place too (List 835): the service orders kept places with the waits.
-          queueReply = {previousRevisions:[data.move_revision], line:{...data.move_line, revision:"confirmed",
-            members:[{row_id:"last", kept_before:0}, {row_id:"first", kept_before:0}]}};
+          queueMoves = [{id:"move", rowId:"last", drop:{kind:"QueueHeadDrop"}, answeredAt:0}];
           const confirmed = queueReading(data);
           showWalk(confirmed);
           const confirmedHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
-          return [original, preview, positions(confirmed), queuePlace(confirmed, "last", "confirmed"),
+          return [original, preview, positions(confirmed), queuePlace(confirmed, "last"),
             previewHover, confirmedHover, snapshot === JSON.stringify(data)];
         })()""", reading, walk=True, queue_move=True)
         self.assertEqual(result, [
@@ -2026,7 +2025,7 @@ document.querySelector('#result').textContent = JSON.stringify(
           const after = [positions(painted), queueDrag.destination, painted.move_line.kept_runs,
             painted.move_line.members.map(member => [member.row_id, member.kept_before])];
           previewQueueMove(data.waiters[0]);
-          const head = [positions(painted), queueDrag.destination, queuePlace(painted, "kept-1", "original")];
+          const head = [positions(painted), queueDrag.destination, queuePlace(painted, "kept-1")];
           return [after, head];
         })()""", reading, walk=True, queue_move=True)
         self.assertEqual(result, [
@@ -2071,14 +2070,14 @@ document.querySelector('#result').textContent = JSON.stringify(
           queueDrag = {reading:data, items:queueItems(data), row:data.waiters[1], pointer:null};
           previewQueueMove(data.waiters[2]);
           const preview = kept(painted);
-          queueReply = {previousRevisions:[data.move_revision], line:data.confirmed};
+          queueMoves = [{id:"move", rowId:"moving", drop:{kind:"QueueDrop", neighbor:"last", side:"after"}, answeredAt:0}];
           const confirmed = queueReading(data);
           showWalk(confirmed);
           const published = {...data, move_revision:"confirmed", move_line:data.confirmed,
             held_places:[{...data.held_places[0], position:3}],
             waiters:[data.waiters[0], {...data.waiters[2], place:4}, {...data.waiters[1], place:5}]};
           return [preview, kept(confirmed), kept(queueReading(published)),
-            queuePlace(confirmed, "moving", "confirmed"), painted.waiters.map(row => row.place)];
+            queuePlace(confirmed, "moving"), painted.waiters.map(row => row.place)];
         })()""", {**reading, "confirmed": confirmed}, walk=True, queue_move=True)
         self.assertEqual(result, [3, 3, 3, 5, [1, 4, 5]])
 

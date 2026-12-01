@@ -712,6 +712,9 @@ The service retries a failed history write before it applies another change.
 
 `/build:bump` resolves the waiting step's recorded unit before it checks roster labels.
 The no-unit display placeholder supplies no unit.
+A step with no unit gets a bump record with an empty unit (List 949).
+The service applies it as the head move of that row, with the same pin as a drag to place 1 on the Builds page.
+It adds no unit priority.
 Unknown units keep the saved priority and return exit 3 with a refusal on stdout.
 Each pass applies bump records in file order before it ranks the waiters.
 The service saves the byte offset with the priority change in `admission/state.json`.
@@ -3233,16 +3236,26 @@ Speculative Mac copy rows show the newest-first rule.
 A speculative Mac copy waits for placement outside the table while its parent holds local memory.
 A refusal before launch keeps the pin. Closing the attempt removes the local waiter and drops its slot claim.
 
-The service checks the order revision for all rows, including rows without handles.
+A move applies in each queue state (List 944). The service checks no order revision and no unit.
+The service refuses a move only when the moved row left the queue: `That step left the queue.`
+A drop beside a row that left goes after the nearest remaining row above that row.
+The service finds that place in the line of the page's revision, from the last 32 lines it saved in memory.
+For an older revision, the moved row keeps its place.
+A bump of a run with no unit uses the same move path as a page move.
 The replay ledger records the reply and the anchor from before the move.
 Undo restores the step to that anchor in the full order.
 The anchor is the head or the row that directly preceded the step.
 If that row left the full order, the service refuses Undo.
 Undo saves pins as a new move.
-A conflict supplies the current order. If the revision changed, the page waits for a fresh reading.
+A conflict supplies the current order and its reason.
 A move sends the drop target.
 A drop above the first shown row uses the head anchor, ahead of unnamed and absent waits.
 Other drops use their neighbor in the full order.
 An Undo request identifies the move to restore. The service reads the saved anchor from the replay ledger.
-The page applies the confirmed order to the rows it shows.
+The page shows a move at once and sends it behind the screen; moves go to the service in the order the person made them.
+A drag can start while an earlier move is still sending.
+The move answer carries `answered_at`, the time the page server got the answer.
+The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
+The service writes its view in the same loop that handles moves, so such a reading holds the move.
+A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.

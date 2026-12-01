@@ -84,6 +84,7 @@ const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
+const queueConflictProof = previousPage === '--queue-conflict';
 const newItemProof = previousPage === '--new-item-focus';
 const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
@@ -100,8 +101,9 @@ const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : u
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
-const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || guestMemoryProof || runningTipProof || standingProof || handlerTipProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
+  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
+  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -594,7 +596,8 @@ try {
       const ordered = rows.filter(row => row.move);
       const {members} = fixtureMoveLine(queueFixture);
       const line = () => ({...fixtureMoveLine(queueFixture), members});
-      if (revision !== queueFixture.move_revision) return json(409, {reason:'The queue changed.', line:line()});
+      assert.ok(revision);
+      if (!members.some(item => item.row_id === row_id)) return json(409, {reason:'That step left the queue.', line:line()});
       const undo = request.kind === 'QueueUndoRequest';
       if (!undo) assert.equal(request.kind, 'QueueMoveRequest');
       assert.deepEqual(Object.keys(request).sort(), undo
@@ -619,8 +622,10 @@ try {
       let indexShown = 0;
       setQueueWaiters(rows.map(item => item.move ? shown[indexShown++] : item));
       queueFixture.move_revision += '1';
+      // Readings of this fixture written after the answer hold the move.
+      queueFixture.read_at += 1;
       confirmedQueueLine = line();
-      return json(200, {line:confirmedQueueLine});
+      return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
     }
     if (req.url === killPath || req.url.startsWith(killPath + '?')) {
       res.setHeader('Content-Type','application/json');
@@ -2235,6 +2240,11 @@ try {
           }
           await call('Emulation.setDeviceMetricsOverride', {width:gateMode ? 1400 : 1600,height:1200,deviceScaleFactor:1,mobile:false});
         }
+        if (queueConflictProof) {
+          await checkLongQueueDrag(navigate, evaluate, call);
+          console.log(JSON.stringify({pass:true,proof:'Queue conflict'}));
+          break browserProof;
+        }
         await checkQueueDrag(navigate, evaluate, call);
         await checkLongQueueDrag(navigate, evaluate, call);
         if (queueDragProof) {
@@ -2360,6 +2370,7 @@ try {
           });
           observer.observe(node, {childList:true, characterData:true, subtree:true});
         })`);
+        const sent = () => evaluate('queueSends.then(() => true)');
         await waitForLine('typesafe · test affected moved from 5 to 2');
         assert.equal((await snapshot()).action,'Undo');
         await evaluate("document.querySelector('#queue-action').click(); true");
@@ -2378,6 +2389,7 @@ try {
         assert.equal((await snapshot()).line, 'Place 1');
         await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
         await waitForLine('unit-board · test affected moved from 3 to 1');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unit-board', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
@@ -2406,12 +2418,20 @@ try {
           name:'remote startup', machine:'mac', targets:['mac'], reason:'remote startup',
           move:{row_id:'remote-start', movable:false}}, ...queueFixture.waiters]);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...moveTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('The queue changed.');
-        assert.deepEqual((await snapshot()).handles, []);
-        assert.ok(await evaluate('queueReading(latest).move_revision !== ' + JSON.stringify(queueFixture.move_revision)));
+        const changed = ['natemerge', 'typesafe', 'aws', 'unit-board', 'postmaster'];
+        await waitForLine('typesafe · test affected moved from 5 to 2');
+        assert.deepEqual((await snapshot()).handles, changed);
+        await sent();
+        // A reading written before the answer keeps the move on the page.
+        await evaluate('pageRefresh.refresh(true)');
+        assert.deepEqual((await snapshot()).handles, changed);
+        assert.equal(await evaluate('queueMoves.length'), 1);
         servedReading = queueFixture;
         await evaluate('pageRefresh.refresh(true)');
-        assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
+        assert.deepEqual((await snapshot()).handles, changed);
+        assert.equal(await evaluate('queueMoves.length'), 0);
+        assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
+          document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
         queueFixture.move_revision += 'new-unit';
         setQueueWaiters(queueFixture.waiters.toSpliced(2, 0, {...template, key:'new-unit', unit:'new-unit', pid:650,
           name:'test affected', since:fixtureTime - 60, title:{unit:'new-unit', step:'test affected'},
@@ -2422,12 +2442,12 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...retryStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 7 to 3');
+        await waitForLine('typesafe · test affected moved from 4 to 3');
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
         const nextStart = await grip('typesafe');
-        const nextTarget = await cell('postmaster', 'machine');
+        const nextTarget = await cell('aws', 'machine');
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...nextStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...nextTarget, button:'left', buttons:1});
         queueFixture = {...queueFixture, move_revision:queueFixture.move_revision + 'left'};
@@ -2437,12 +2457,14 @@ try {
         assert.ok(await evaluate('!latest.waiters.some(row => row.key === "remote-start")'));
         assert.ok(await evaluate(`Boolean(document.querySelector('tr[data-tip="wait:remote-start"]'))`));
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...nextTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('The queue changed.');
-        assert.equal(await evaluate(`document.querySelector('tr[data-tip="wait:typesafe"] .place').textContent`), '2');
+        await waitForLine('typesafe · test affected moved from 3 to 4');
+        await sent();
+        assert.deepEqual((await snapshot()).handles, ['natemerge', 'new-unit', 'aws', 'typesafe', 'unit-board', 'postmaster']);
+        assert.ok(await evaluate('!document.querySelector(\'tr[data-tip="wait:remote-start"]\')'));
 
         queueFixture.move_revision += 'mac-only';
         // The waiting row uses its eligible targets to select the dim icons.
-        setQueueWaiters(queueFixture.waiters.toSpliced(3, 0, {...template, key:'mac-only', pid:652,
+        setQueueWaiters(queueFixture.waiters.toSpliced(2, 0, {...template, key:'mac-only', pid:652,
           name:'Speculative Mac copy', since:fixtureTime - 75, machine:'mac', targets:['mac'], reason:'waiting for mac', why:'target',
           order_note:'Newest eligible copy starts first',
           move:{row_id:'mac-only', movable:false}}));
@@ -2452,7 +2474,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...macStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...macTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...macTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 2 to 1');
+        await waitForLine('typesafe · test affected moved from 5 to 1');
         assert.deepEqual(await evaluate(`['typesafe', 'natemerge', 'new-unit', 'mac-only'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '2', '3', '4']);
         assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr[data-tip="wait:mac-only"] td.machine .machine')]
@@ -2473,10 +2495,12 @@ try {
           return true;
         })()`);
         await waitForLine('typesafe · test affected moved from 1 to 3');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unnamed-wait', 'natemerge', 'typesafe']);
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('typesafe · test affected moved from 3 to 1');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['typesafe', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles.slice(0, 2), ['typesafe', 'natemerge']);
@@ -2512,22 +2536,23 @@ try {
         const mouse = (type, position) => call('Input.dispatchMouseEvent', {
           type, ...position, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
         });
-        const start = async (held, align = 'center', id = moving) => {
+        const start = async (held, align = 'center', id = moving, place = '26') => {
           unnamedPlace = -1;
           queuePost = null;
           queuePostCount = 0;
           queueFixture = {...structuredClone(readings.spacing), move_revision:'fixture-long',
             held_places:[{kind:'held', key:'drag-held', unit:'held',
               position:held, verify:'', step:'', kept_until:'12:00 UTC', targets:['natedev']}],
-            waiters:Array.from({length:27}, (_, index) => {
+            waiters:Array.from({length:queueConflictProof ? 25 : 27}, (_, index) => {
               const unit = `drag-${index + 1}`;
+              const machine = queueConflictProof && index === 9 ? 'mac' : 'natedev';
               return {...template, key:unit, unit, detail:unit, name:'test affected', title:{unit, step:'test affected'},
-                machine:'natedev', move:{row_id:unit, kept_before:Number(index + 1 >= held)}};
+                machine, move:{row_id:unit, movable:machine === 'natedev', kept_before:Number(index + 1 >= held)}};
             })};
           servedReading = queueFixture;
           await navigate('memory_live.html');
           await waitForMoveHandle(evaluate, id);
-          assert.equal(await movingPlace(id), '26');
+          assert.equal(await movingPlace(id), place);
           await evaluate(`document.querySelector('.queue-grip[data-move-id="${id}"]')
             .scrollIntoView({block:'${align}'}); true`);
           await mouse('mousePressed', await grip(id));
@@ -2538,16 +2563,40 @@ try {
         const movingPlace = id => evaluate(`document.querySelector(${JSON.stringify(placeCell(id))}).textContent`);
         const release = async position => {
           await mouse('mouseReleased', position);
-          const message = await evaluate(`new Promise(resolve => {
-            const status = document.querySelector('#queue-status');
-            if (!queueSending) return resolve(status.textContent);
-            const observer = new MutationObserver(() => {
-              if (!queueSending) { observer.disconnect(); resolve(status.textContent); }
-            });
-            observer.observe(status, {childList:true});
-          })`);
+          const message = await evaluate(`queueSends.then(() => document.querySelector('#queue-status').textContent)`);
           return {destination:queuePost?.destination ?? null, message};
         };
+
+        if (queueConflictProof) {
+          const id = 'drag-11';
+          await start(5, 'center', id, '12');
+          const target = await point(placeCell('drag-7'));
+          await mouse('mouseMoved', target);
+          assert.equal(await movingPlace(id), '8');
+          // The moved row leaves the queue during the drag; only that refuses a move (List 944).
+          await evaluate('window.render = window.renderReading; true');
+          queueFixture.move_revision += 'left';
+          queueFixture.read_at += 1;
+          setQueueWaiters(queueFixture.waiters.filter(row => row.key !== id));
+          assert.deepEqual(await release(target), {
+            destination:{kind:'QueueDrop', neighbor:'drag-7', side:'before'},
+            message:'That step left the queue.',
+          });
+          assert.ok(await evaluate(`(() => {
+            const {top, bottom, height} = document.querySelector('#queue-feedback').getBoundingClientRect();
+            return height > 0 && top >= 0 && bottom <= innerHeight;
+          })()`), 'The refusal reason must be visible at the drop position.');
+          assert.ok(await evaluate(`new Promise(resolve => {
+            const started = performance.now();
+            const check = () => {
+              if (!document.querySelector(${JSON.stringify(placeCell(id))})) resolve(true);
+              else if (performance.now() - started > 5000) resolve(false);
+              else setTimeout(check, 50);
+            };
+            check();
+          })`), 'The row that left must leave the page after the refusal.');
+          return;
+        }
 
         const edgeRow = 'drag-26';
         await start(27, 'end', edgeRow);

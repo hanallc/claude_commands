@@ -16624,7 +16624,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "subprocess", Mock(wraps=subprocess, run=tailscale)),
               patch.object(admission_client, "move_queue",
-                           return_value=admission.QueueMoveConflict(line, "The queue changed.")) as move):
+                           return_value=admission.QueueMoveConflict(line, "That step left the queue.")) as move):
             self.assertEqual(self.request(serve.QUEUE_MOVE_PATH).status, 403)
             remote_user["ID"] = 7
             remote_node["Tags"] = ["tag:fixture"]
@@ -16653,12 +16653,20 @@ addEventListener('DOMContentLoaded', async () => {
             move.assert_not_called()
             status, reply = self.post(serve.QUEUE_MOVE_PATH, body, origin=origin, headers=headers)
             self.assertEqual(status, 409)
-            self.assertIn(b'"reason": "The queue changed."', reply)
+            self.assertIn(b'"reason": "That step left the queue."', reply)
             move.assert_called_once_with(request, 3)
             move.reset_mock()
             status, _ = self.post(serve.QUEUE_MOVE_PATH, json.dumps(undo_content), origin=origin, headers=headers)
             self.assertEqual(status, 409)
             move.assert_called_once_with(undo, 3)
+            # List 944: the answer time tells the page which readings hold the move.
+            move.return_value = admission.QueueMoved(request.row_id, line, 2, 1)
+            before = time.time()
+            status, reply = self.post(serve.QUEUE_MOVE_PATH, body, origin=origin, headers=headers)
+            self.assertEqual(status, 200)
+            answered = cast(dict[str, object], json.loads(reply))["answered_at"]
+            assert isinstance(answered, float)
+            self.assertGreaterEqual(answered, before)
     def test_build_kill_requires_origin_operator_token_and_bounded_body(self) -> None:
         settings = self.root.parent / "kill-config"
         settings.mkdir()
