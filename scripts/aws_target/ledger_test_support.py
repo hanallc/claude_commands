@@ -268,6 +268,8 @@ class AwsSettingsFixture(unittest.TestCase):
             del os.environ[name]
         # A test in a detached run must not add gate controllers to the live run slice index.
         _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
+        # A test tick must not start a real price read process.
+        _ = self.enterContext(mock.patch('scripts.aws_target.aws_target.start_price_read'))
 
     def fixture_environment(self) -> dict[str, str]:
         return {"CONF_DIR": str(self.root)}
