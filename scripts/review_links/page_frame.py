@@ -1783,7 +1783,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
 }
 async function readHeldResult(hold,request,undo,resumable,
                               {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
- let signal=resumable ? undoRequestSignal() : undefined;
+ let signal=resumable ? undoRequestSignal() : undefined,nextRead;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
   const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
@@ -1791,7 +1791,11 @@ async function readHeldResult(hold,request,undo,resumable,
   // Read at once if Undo was uncertain or the hold had no Undo time.
   // A timer can end up to a clock step early, so the wait repeats until the clock passes the release time.
   if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
-  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+(undoExpired ? 0 : remainingReleaseMs));
+  const releaseMs=undoExpired ? 0 : remainingReleaseMs;
+  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+releaseMs);
+  // A pending answer shows that the server still sends. The next read gets a new time limit until the replay limit.
+  const replayEnds=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000+releaseMs);
+  nextRead=()=>AbortSignal.any([AbortSignal.timeout(requestTimeoutSeconds*1000),replayEnds]);
  }
  try{
   for(let failures=0;;){
@@ -1803,8 +1807,9 @@ async function readHeldResult(hold,request,undo,resumable,
      if(onPending && onPending(await response.json())){
       onPending=undefined;
       signal=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
+      nextRead=undefined;
       if(typeof undo==='function') await undo(response,true);
-     }
+     }else if(nextRead) signal=nextRead();
      continue;
     }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();

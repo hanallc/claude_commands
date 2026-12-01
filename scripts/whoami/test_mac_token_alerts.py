@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, silence
 from scripts.whoami import mac_fallback_token, quota_alert, quota_alert_test_support as support
 
@@ -358,6 +359,7 @@ class MacTokenAlertTests(support.SeededQuotaReminderFixture):
                 self.assertIn("quota-alert: token expiry days unavailable", log)
 
     def test_both_alerts_require_a_current_observation(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "note_observation_max_age_hours=24\n")
         made = self.now - timedelta(days=345)
         failure = self.now.isoformat()
         for observed in ("unknown", (self.now - timedelta(days=1, seconds=1)).isoformat(),

@@ -2524,6 +2524,32 @@ assert not loaded, sorted(loaded)
         self.assertEqual(self.git(path, "rev-parse", "HEAD"), commit)
         self.assertEqual((path / "work").read_text(), "keep this commit\n")
 
+    def assert_clone_kept_for(self, path: Path, ref: str) -> None:
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"\t{cleanup_old_folders.SOURCE_LACKS_DATA}: {ref}, dirty: no", output)
+        self.assertNotIn("would remove", output)
+        self.assertTrue(path.is_dir())
+
+    def test_clone_with_notes_its_source_lacks_stays(self) -> None:
+        _, path = self.clone_fixture()
+        _ = self.git(path, "notes", "add", "-m", "clone note", "HEAD")
+        self.assert_clone_kept_for(path, "refs/notes/commits")
+
+    def test_clone_with_a_tag_object_its_source_lacks_stays(self) -> None:
+        source, path = self.clone_fixture()
+        _ = self.git(source, "tag", "-a", "v1", "-m", "source tag")
+        _ = self.git(path, "fetch", "-q", "origin", "refs/tags/v1:refs/tags/v1")
+        _ = self.git(path, "tag", "-a", "v2", "-m", "clone tag")
+        _ = self.git(path, "tag", "v3")
+        self.assert_clone_kept_for(path, "refs/tags/v2")
+
+    def test_clone_with_a_commit_its_source_lacks_stays(self) -> None:
+        _, path = self.clone_fixture()
+        commit = self.git(path, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "clone only")
+        _ = self.git(path, "update-ref", "refs/keep/work", commit)
+        self.assert_clone_kept_for(path, "refs/keep/work")
+
     def test_git_config_includes_keep_the_clone_without_running_git(self) -> None:
         _, path = self.clone_fixture()
         protected = self.home / "rust/hanadocs/private.conf"

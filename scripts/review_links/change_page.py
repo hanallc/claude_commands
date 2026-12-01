@@ -2015,10 +2015,11 @@ class DeliveryReadView:
     status: DeliveryStatus
     paths: frozenset[Path]
 
-    def slots(self, page: ReviewPage, row: str) -> DeliverySlots:
-        if not self.paths or self.status.path(page, row) not in self.paths:
+    def slots(self, page: ReviewPage, row: str, *, sources: list[Path] | None = None) -> DeliverySlots:
+        path = self.status.path(page, row)
+        if path not in self.paths:
             return DeliverySlots(NoDelivery(), NoDelivery())
-        return self.status.slots(page, row)
+        return read_change_delivery(path, sources=sources)
 
 
 CHANGE_IMAGE_STYLE = """main:not(:has(>.page-status)):has(.change-image){max-width:1056px}
@@ -2352,7 +2353,9 @@ def shown_rows(page: ReviewPage) -> list[dict[str, str]]:
 
 def answer_rows(page: ReviewPage) -> list[dict[str, str]]:
     """Allow older unclassified rows when the browser supplied a signed row token."""
-    found = {row["#"]: row for row in change_review.review_rows(page.review_list)}
+    # The Review page reports a malformed row, so an answer to a valid row skips it here.
+    snapshot = change_review.review_snapshot(page.review_list, skipped_row=lambda _row, _error: None)
+    found = {row["#"]: row for row in (*snapshot.pending, *snapshot.reviewed)}
     if any(row not in found for row in page.rows):
         raise question_record.AnswerRefused("this change is no longer on the review list")
     return [found[row] for row in page.rows]
@@ -4018,15 +4021,16 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
         except review_submissions.SubmissionError as error:
             raise question_record.AnswerRefused(str(error)) from error
     from scripts.production import investigation
-    items = review_items.read(status.root)
-    item = next((item for item in items if key and key in (item.key,item.id)),None)
-    if item is None and key and (moved := change_review.joined_key(key)) is not None:
+    members = staff.snapshot()
+    targets = review_items.read(status.root, members=members, reply_target=key) if key else []
+    if not targets and key and (moved := change_review.joined_key(key)) is not None:
         # A reply command written before a join names the row's old key.
-        item = next((item for item in items if item.key == moved),None)
-    if item is None:
-        raise question_record.AnswerRefused('the Review item does not exist')
+        targets = review_items.read(status.root, members=members, reply_target=moved)
+    if not targets:
+        raise question_record.AnswerRefused('The Review item does not exist.')
+    item, = targets
     source = item.source
-    who = review_items.name(item.owner,staff.snapshot())
+    who = review_items.name(item.owner, members)
 
     def file_exchange() -> None:
         with review_items.after_store_write(item.key):

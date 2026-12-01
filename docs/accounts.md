@@ -404,7 +404,6 @@ When the first argument is `update`, the launcher uses the shared `~/.codex` ins
 Configured groups select accounts for Claude unit, showrunner, and producer launches.
 Until the producers group has a selection, Claude producers use the showrunners account.
 Codex producers use the workers account.
-Nightly reviews use the units account.
 Set a group with `agents move units|showrunners|producers claudeN`.
 An unconfigured group refuses with that command.
 Explicit launch overrides must name the configured account.
@@ -537,7 +536,7 @@ A Claude account has 10 steps:
 5. Browser: the same on the Mac.
 6. Log in: run the printed command in a terminal on the Mac, then press Enter. The Mac keychain is not open over ssh.
 7. Settings: the three `~/.claude/settings.json` lines; one y/N, then a commit on main, a push and a Mac pull.
-8. Config: the nightly review deny rule and the footer color in `config/statusline.conf`; committed and pushed the same way.
+8. Config: the footer color in `config/statusline.conf`; committed and pushed the same way.
 9. Rebuild: the alias lines in both nixos shell modules (one y/N for the nixos commit and push), then a rebuild prompt for each machine.
 10. Check: the command, the footer name and the Accounts row on both machines.
 

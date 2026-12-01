@@ -1292,9 +1292,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         fake_ssh = binaries / "ssh"
         _ = fake_ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import json, os, sys\n"
+            + "import base64, gzip, json, os, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            + "print(os.environ['SSH_SNAPSHOT'])\n",
+            + "print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n",
             encoding="utf-8",
         )
         fake_ssh.chmod(0o755)
@@ -8792,10 +8792,10 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         ssh = binaries / "ssh"
         _ = ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import json, os, sys\n"
+            + "import base64, gzip, json, os, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps({'args': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
             + "if 'roster.py' in sys.argv[-1]:\n"
-            + "    print(os.environ['SSH_SNAPSHOT'])\n"
+            + "    print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "    raise SystemExit(int(os.environ.get('SSH_ROSTER_STATUS', '0')))\n"
             + "print(os.environ.get('SSH_SEND_RESULT', 'SENT: fixture recipient'))\n"
             + "raise SystemExit(int(os.environ.get('SSH_SEND_STATUS', '0')))\n",
@@ -8863,17 +8863,6 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         if not self.ssh_log.exists():
             return []
         return [cast(dict[str, object], json.loads(line)) for line in self.ssh_log.read_text().splitlines()]
-
-    def ssh_hosts(self) -> set[str]:
-        """Each call's host: the first argument after its -o options."""
-        hosts: set[str] = set()
-        for call in self.ssh_calls():
-            arguments = cast(list[str], call["args"])
-            index = 0
-            while arguments[index] == "-o":
-                index += 2
-            hosts.add(arguments[index])
-        return hosts
 
     def forwarded(self) -> list[list[str]]:
         calls = [cast(list[str], call["args"]) for call in self.ssh_calls()]
@@ -9048,7 +9037,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual((status, errors), (0, ""), output)
         forwarded = self.forwarded()[-1]
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "session:registry-peer")
-        self.assertEqual(self.ssh_hosts(), {"mac"})
+        self.assertTrue(all(cast(list[str], call["args"])[2] == "mac" for call in self.ssh_calls()))
         self.assertEqual(self.relayed + self.daemon_calls, [])
         status, output, errors = self.run_main("mac", "--machine", "mac", text="Explicit machine")
         self.assertEqual((status, errors), (0, ""), output)
@@ -9071,7 +9060,8 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertEqual(self.ssh_hosts(), {printed["machine"]})
+                self.assertTrue(all(cast(list[str], call["args"])[2] == printed["machine"]
+                                    for call in self.ssh_calls()))
         self.assertEqual(len(self.forwarded()), 3)
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.daemon_calls, [])
