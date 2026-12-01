@@ -426,6 +426,9 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+/* Keep the shared cell in the table grid. Show only its vCPU part. */
+.walk-table .vcpus[colspan="2"] { position: relative; right: var(--tokens-width, 0px);
+  clip-path: inset(0 0 0 var(--tokens-width, 0px)); }
 .kill-run { position: relative; display: inline-flex; vertical-align: middle; align-items: center; justify-content: center;
   width: 26px; height: 26px; margin-left: 4px; padding: 0; border: 0; border-radius: 6px;
   color: var(--ink-3); background: transparent; cursor: pointer; }
@@ -4245,6 +4248,8 @@ function fitWalkDetails() {
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
+    const tokensWidth = table.querySelector("thead .tokens").getBoundingClientRect().width;
+    table.style.setProperty("--tokens-width", `${tokensWidth}px`);
     queueRow.style.height = queueSpacer.style.height = "";
     const height = Math.ceil(Math.max(queueRow.getBoundingClientRect().height, queueSpacer.getBoundingClientRect().height));
     queueRow.style.height = queueSpacer.style.height = `${height}px`;

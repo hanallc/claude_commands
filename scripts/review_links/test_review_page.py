@@ -49,10 +49,10 @@ from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
 from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
-from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import page_version, question_path, question_record, review_link
-from scripts.review_links import list_page, send_hold, staff_names, test_change_page
+from scripts.review_links import decision_items, list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -2504,6 +2504,120 @@ function installCardTransport(view){
         fields = self.body(key, outcome, words)
         revision = re.search(rb'name="revision" value="([^"]+)"', snapshot.body(key))
         return fields+'&'+urlencode({'revision':revision[1].decode()}) if revision else fields
+
+    def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        unit = fixture_member("producer", name="ledger-owner")
+        ledger = self.fixture.temporary / 'efficiency.md'
+        _ = ledger.write_text('- 2026-11-01 tests: Faster checks — proposed\n'
+                              + '- 2026-11-02 tests: An old change — declined\n'
+                              + '- 2026-11-03 tests: Fewer builds — proposed\n')
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f'- **Efficiency ledger:** {ledger}\n')
+        open_key, closed_key = f'efficiency/{ledger}/0', f'efficiency/{ledger}/1'
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ['3 efficiencies move: 2 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
+                          '0 List items of closed efficiencies close.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2',
+                          'page-owner/E3: List item 3',
+                          '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
+                          '0 List items of closed efficiencies close.'])
+        opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        efficiency = the_list.Tag('efficiency')
+        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.NEW, (efficiency,)))
+        self.assertEqual((closed.state, closed.tags, closed.closing_words),
+                         (the_list.ItemState.CLOSED, (efficiency,), 'The efficiency ledger records: declined.'))
+        self.assertEqual([row.report for row in (opened, closed)],
+                         [the_list.ListReport(the_list.ReportKind.EFFICIENCY, key, title)
+                          for key, title in ((open_key, 'tests: Faster checks'), (closed_key, 'tests: An old change'))])
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
+        with self.assertRaisesRegex(LookupError, 'no longer open'):
+            _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
+        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
+            detail = list_page.render(self.root, include_counts=False).decode()
+        self.assertIn('value="top">Make top priority</button>', detail)
+        self.assertNotIn('value="approve"', detail)
+        self.assertNotIn('value="decline"', detail)
+        _ = the_list.update(keeper.id, 'L3', {'owner': unit.id}, source='morty')
+        lines = ledger.read_text().splitlines()
+        self.assertTrue(lines[2].endswith(' — proposed'))
+        self.assertEqual([(event.words, event.who) for event in efficiency_reviews.read(ledger)['E3'].log],
+                         [('moved to List item 3', 'nate'), ('Approve: List item 3 assigned to ledger-owner', 'nate')])
+        self.assertIs(efficiency_reviews.read(ledger)['E3'].mark, review_events.ReviewMark.DONE)
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+        self.assertIn('0 List items of closed efficiencies close.', output.getvalue().splitlines())
+        self.assertIs(the_list.load(keeper.id, 'L3').state, the_list.ItemState.NEW)
+        _ = the_list.close(keeper.id, 'L3', 'Done with it.', source='morty')
+        self.assertTrue(ledger.read_text().splitlines()[2].endswith(' — proposed'))
+        _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
+        self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
+        self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E1'].log],
+                         ['moved to List item 1', 'Decline: List item 1 closed'])
+        done = the_list.load(keeper.id, 'L1')
+        self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
+
+    def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        folder = self.fixture.temporary / 'moved-proposals'
+        folder.mkdir()
+        head = f'---\ntags: [proposal]\nstage: backlog\nproposed_by: {self.fixture.unit.id}\ndate_created: 2026-11-01\n'
+        for number, extra, title in ((1, 'status: open\n', 'Fewer checks'),
+                                     (2, 'status: open\nstyle_answer: declined\n', 'Old idea'),
+                                     (3, 'status: open\n', 'Some later idea'),
+                                     (4, 'status: open\n', 'Tidy logs')):
+            _ = (folder / f'{title}.md').write_text(f'{head}{extra}proposal_id: P{number}\n---\n# {title}\n\nRun fewer checks.\n')
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f'- **Proposals:** {folder}\n')
+        open_key, declined_key, later_key, logs_key = (f'proposal/{folder}/{title}.md' for title in
+                                                       ('Fewer checks', 'Old idea', 'Some later idea', 'Tidy logs'))
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('proposal', write=True), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:2], ['4 proposals move: 3 open, 1 closed.', '0 List items of closed proposals close.'])
+        opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
+                         [('Fewer checks', the_list.ItemState.NEW, ()),
+                          ('Old idea', the_list.ItemState.CLOSED, ()),
+                          ('Some later idea', the_list.ItemState.NEW, ()),
+                          ('Tidy logs', the_list.ItemState.NEW, ())])
+        self.assertEqual(declined.closing_words, 'You declined the proposal.')
+        self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later, logs)
+                          if isinstance(row.report, the_list.ListReport)],
+                         [(the_list.ReportKind.PROPOSAL, key) for key in (open_key, declined_key, later_key, logs_key)])
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('proposal/')])
+        with self.assertRaisesRegex(LookupError, 'no longer open'):
+            _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
+        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
+            detail = list_page.render(self.root, include_counts=False).decode()
+        self.assertIn('Run fewer checks.', detail)
+        self.assertIn('value="top">Make top priority</button>', detail)
+        self.assertNotIn('value="approve"', detail)
+        self.assertNotIn('value="decline"', detail)
+        _ = the_list.update(keeper.id, 'L1', {'owner': self.fixture.unit.id}, source='morty')
+        issue = Issue(folder / 'Fewer checks.md', issue_store.frontmatter(folder / 'Fewer checks.md'))
+        self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
+        self.assertEqual(issue.value('unit'), self.fixture.unit.id)
+        self.assertIn('Approve: List item 1 assigned to', proposal_issue.review_log(issue)[-1].words)
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
+        _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
+        logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
+        self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
+        self.assertEqual(logs_issue.value('style_answer_words'), 'Not now.')
+        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: List item 4 closed')
+        later_issue = folder / 'Some later idea.md'
+        _ = later_issue.write_text(later_issue.read_text().replace('status: open', 'status: closed', 1))
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('proposal', write=True), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ['0 proposals move: 0 open, 0 closed.', '1 List items of closed proposals close.',
+                          'List item 3: closed'])
+        self.assertEqual(the_list.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
 
     def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
         issue, efficiency = self.decisions()
@@ -9464,6 +9578,46 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     until = now + delay
                     self.assert_optional_action_words(item, 'later', words, later=until.isoformat())
                     self.assertEqual(review_later.times()[key], until)
+
+    def test_investigation_move_files_and_closes_each_investigation(self) -> None:
+        unit = self.fixture.unit.id
+        waiting = investigation.file(unit, 'Why is the page slow?', 'Time the page.',
+                                     waiting_why='The owner must complete the investigation.')
+        _ = self.investigation()
+        legacy = self.legacy_investigation()
+        _ = investigation.mark_read(unit, legacy.id)
+
+        def items() -> dict[str, the_list.ListItem]:
+            return {report.evidence_key if isinstance(report := entry.item.report, the_list.ListReport) else entry.item.id:
+                    entry.item for entry in the_list.display_list_records(include_closed=True)}
+
+        def move(*arguments: str) -> str:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(investigation_items.main(['move', *arguments]), 0)
+            return output.getvalue()
+
+        with patch.object(review_link, 'review_root', return_value=self.root):
+            before = items()
+            self.assertEqual(move(), '2 investigations move: 1 open or not read, 1 read.\n')
+            self.assertEqual(items(), before)
+            _ = move('--write')
+            after = items()
+            self.assertEqual(len(after), len(before) + 2)
+            moved = after[review_items.investigation_record_key(waiting)]
+            # The report kind gives the type; a moved investigation gets no tag (item 941).
+            self.assertIsInstance(moved.report, the_list.ListReport)
+            assert isinstance(moved.report, the_list.ListReport)
+            self.assertEqual((moved.report.kind, moved.tags, moved.state),
+                             (the_list.ReportKind.INVESTIGATION, (), the_list.ItemState.NEW))
+            self.assertEqual(moved.title, 'Why is the page slow?')
+            self.assertIsNot(moved.state, the_list.ItemState.CLOSED)
+            self.assertIs(after[review_items.investigation_record_key(legacy)].state, the_list.ItemState.CLOSED)
+            self.assertFalse(any(entry['key'].startswith('investigation/')
+                                 for entry in review_page.build_snapshot(self.root).entries))
+            _ = investigation.answer(unit, waiting.id, 'The page reads every file twice.')
+            self.assertIsInstance(items()[review_items.investigation_record_key(waiting)].unread_since, datetime)
+            self.assertEqual(move(), '0 investigations move: 0 open or not read, 0 read.\n')
 
     def test_efficiency_decline_sends_words_to_its_owner(self) -> None:
         _, efficiency = self.decisions()
