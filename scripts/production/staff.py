@@ -41,7 +41,6 @@ if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
     from scripts.accounts import role_map
-    from scripts.lib.models_registry import ProducerProfile
 
 OWNER_MACHINE = "natedev"
 StaffId = NewType("StaffId", str)
@@ -2776,26 +2775,25 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
     return _transaction(edit)
 
 
-def create_producer_clone(name: str, identity: str, clone_of: ProducerClone,
-                          folder: PresentWorktree, home: SessionHome, *, profile: ProducerProfile) -> StaffRow:
-    """Publish the launch profile before admitting the producer clone."""
-    from scripts.agents import producer_creation, producer_lifecycle
-    from scripts.lib import models_registry
+class CloneProfile(Protocol):
+    """The launch profile that a producer clone admission writes inside its staff write."""
 
-    validate_name("session", name)
-    producer_lifecycle.check_name(name)
-    if not home.path.is_absolute():
-        raise StaffRefused(f"{name}: the session home must be absolute")
-    if not is_owner():
-        row = _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
-                           "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
-                           "--profile", profile.value()])
-        try:
-            producer_creation.sync_profile(name)
-        except (OSError, ValueError) as error:
-            raise StaffUnreadable(f"{name}: cannot read the shared launch profile: {error}") from error
-        return row
+    def check(self, source: StaffRow) -> None: ...
+    def write(self) -> None: ...
+    def remove(self) -> None: ...
 
+
+def remote_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
+                          home: SessionHome, profile: str) -> StaffRow:
+    """Ask the staff owner to admit a producer clone and write its launch profile."""
+    return _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
+                        "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
+                        "--profile", profile])
+
+
+def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
+                         home: SessionHome, *, profile: CloneProfile) -> StaffRow:
+    """Admit a producer clone and write its profile in one staff write; remove the profile when that write fails."""
     profile_write_started = False
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -2805,39 +2803,33 @@ def create_producer_clone(name: str, identity: str, clone_of: ProducerClone,
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        profiles = models_registry.parse_registry(models_registry.registry_text()).get("producers", {})
-        if any(key.casefold() == name.casefold() for key in profiles):
-            raise StaffRefused(f"{name}: the registry already has a producer key")
-        if profiles.get(source.name) != profile.value():
-            raise StaffRefused(f"{source.name}: the registered profile changed before clone admission")
+        profile.check(source)
         row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
         clone = replace(row, home=home, clone_of=clone_of)
         rows[rows.index(row)] = clone
         profile_write_started = True
-        _ = models_registry.store_producer(name, *profile)
+        profile.write()
         return clone
 
-    with slot_operation("producer-marker-" + name.casefold(), name):
+    try:
+        return _transaction(edit)
+    except (OSError, StaffRefused, ValueError) as error:
+        if not profile_write_started:
+            if isinstance(error, ValueError):
+                raise StaffRefused(str(error)) from error
+            raise
+        # A write can fail after it makes the row or profile visible.
         try:
-            _ = producer_creation.require_record(name, {})
-            return _transaction(edit)
-        except (OSError, StaffRefused, ValueError) as error:
-            if not profile_write_started:
-                if isinstance(error, ValueError):
-                    raise StaffRefused(str(error)) from error
-                raise
-            # A write can fail after it makes the row or profile visible.
-            try:
-                admitted = _load(initial=True).by_id(native_id(identity))
-            except StaffUnreadable as read_error:
-                raise StaffUnreadable(f"{name}: cannot confirm clone admission after {error}: {read_error}") from read_error
-            if admitted is not None:
-                raise StaffUnreadable(str(error)) from error
-            try:
-                models_registry.remove_failed_clone_profile(name, profile)
-            except (OSError, ValueError) as cleanup_error:
-                raise StaffUnreadable(f"{error}. Cannot confirm removal of the clone profile: {cleanup_error}") from cleanup_error
-            raise StaffRefused(str(error)) from error
+            admitted = _load(initial=True).by_id(native_id(identity))
+        except StaffUnreadable as read_error:
+            raise StaffUnreadable(f"{name}: cannot confirm clone admission after {error}: {read_error}") from read_error
+        if admitted is not None:
+            raise StaffUnreadable(str(error)) from error
+        try:
+            profile.remove()
+        except (OSError, ValueError) as cleanup_error:
+            raise StaffUnreadable(f"{error}. Cannot confirm removal of the clone profile: {cleanup_error}") from cleanup_error
+        raise StaffRefused(str(error)) from error
 
 
 def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
@@ -4498,11 +4490,12 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return create_session(arguments.name, arguments.target,
                               SessionLaunchFolder(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
     if arguments.verb == "create-producer-clone":
-        from scripts.lib import models_registry
-
-        return create_producer_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
-                                     PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)),
-                                     profile=models_registry.parse_producer_profile(arguments.profile))
+        # The clone admission also writes the launch profile, so its code sits above staff.
+        admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome, str], StaffRow],
+                           import_module("scripts.agents.producer_creation").cli_admit_clone)
+        return admit_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
+                           PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)),
+                           arguments.profile)
     if arguments.verb == "ensure-worker":
         assert arguments.parent is not None
         return ensure_worker(native_id(arguments.target), arguments.name, StaffId(arguments.parent),

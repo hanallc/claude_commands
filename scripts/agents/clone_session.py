@@ -211,7 +211,7 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
                 machine = remote.local_machine()
                 if isinstance(source.producer_clone, staff.ProducerClone):
                     assert isinstance(profile, models_registry.ProducerProfile)
-                    row = staff.create_producer_clone(
+                    row = producer_creation.admit_clone(
                         name, native, source.producer_clone, staff.PresentWorktree(machine, prepared.directory),
                         staff.SessionHome(home), profile=profile)
                 else:
@@ -242,7 +242,7 @@ class _AdmissionUnconfirmed(RuntimeError):
 
 def run(reference: str, name: str) -> int:
     staff.validate_name("session", name)
-    producer_lifecycle.check_name(name)
+    producer_creation.check_name(name)
     with producer_creation.operation(name):
         record = staff.initial_snapshot()
         producer_lifecycle.require_free_name(name, record)

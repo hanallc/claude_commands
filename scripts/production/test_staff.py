@@ -27,7 +27,7 @@ from unittest import mock
 from scripts.production import demote_showrunner, production_lifecycle, promote_showrunner, staff
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.accounts import role_map
-from scripts.agents import remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
+from scripts.agents import producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
 from scripts.agents.remote import local_machine
 from scripts.agents.inventory import Inventory
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
@@ -2205,7 +2205,7 @@ class StaffTests(StaffCommandTestCase):
         with (self.machine("mac"),
               mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                           "MODELS_CONFIG_TIER_ONLY": "1"})):
-            clone = staff.create_producer_clone("morty-copy", identity, clone_of, folder, home, profile=profile)
+            clone = producer_creation.admit_clone("morty-copy", identity, clone_of, folder, home, profile=profile)
         self.assertEqual([command[0] for command in self.ssh_commands()], ["create-producer-clone"])
         self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"][clone.name], profile.value())
         expected = staff.StaffRow(identity, "producer", "morty-copy", staff.StaffRoot(),
@@ -2230,7 +2230,7 @@ class StaffTests(StaffCommandTestCase):
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                           "MODELS_CONFIG_TIER_ONLY": "1"}),
               self.assertRaisesRegex(staff.StaffRefused, "another staff row has this name")):
-            _ = staff.create_producer_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
+            _ = producer_creation.admit_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
                                            folder, home, profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
         self.assertEqual(self.staff_state(), before)
         self.assertEqual(registry.read_bytes(), profiles_before)
@@ -2246,7 +2246,7 @@ class StaffTests(StaffCommandTestCase):
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                           "MODELS_CONFIG_TIER_ONLY": "1"}),
               self.assertRaisesRegex(staff.StaffRefused, "registry already has a producer key")):
-            _ = staff.create_producer_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
+            _ = producer_creation.admit_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
                                            folder, home, profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
         self.assertEqual(registry.read_bytes(), profiles_before)
         self.assertEqual(self.staff_state(), staff_before)
@@ -2260,7 +2260,7 @@ class StaffTests(StaffCommandTestCase):
         })))
 
         def admit() -> staff.StaffRow:
-            return staff.create_producer_clone("morty-copy", identity, staff.ProducerClone(source.id),
+            return producer_creation.admit_clone("morty-copy", identity, staff.ProducerClone(source.id),
                 staff.PresentWorktree("natedev", self.root / "launch"), staff.SessionHome(self.root / ".claude4"),
                 profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
 
