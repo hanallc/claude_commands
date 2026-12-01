@@ -820,9 +820,8 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-parent_pid = int(sys.argv[1])
-if os.getppid() != parent_pid:
-    raise SystemExit
+# The launch guardian is the parent. It ends this server when the test ends, and the server stops when it is gone.
+parent_pid = os.getppid()
 close_token = os.environ.pop('STAFF_TEST_OWNER_CLOSE_TOKEN')
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
@@ -947,7 +946,7 @@ class SharedStaffOwner:
         write_text_atomic(script, STAFF_OWNER_SERVER)
         errors = self.lifetime.enter_context((self.root / "fake-staff-owner.log").open("w"))
         process = self.lifetime.enter_context(start_staff_owner(
-            [sys.executable, str(script), str(os.getpid())], cwd=self.root,
+            [sys.executable, str(script)], cwd=self.root,
             env={**os.environ, "TMPDIR": str(self.root), "STAFF_TEST_OWNER_CLOSE_TOKEN": close_token},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True,
         ))

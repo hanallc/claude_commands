@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import override
+from typing import NamedTuple, override
 import unittest
 from unittest import mock
 
@@ -34,6 +34,10 @@ def token_renewal_functions() -> str:
 def token_admission_functions() -> str:
     return shell_functions(VERIFY, "record_token_wait", "buildlog_wait_for_memory")
 
+
+
+class StepMember(NamedTuple):
+    pid: int
 
 
 class LongStepOwnershipTests(VerifyTokenWaitFixture):
@@ -347,7 +351,7 @@ release_token
         survivors = self.live_group_processes(wrapper_pid) + self.live_group_processes(step_group)
         self.assertEqual(survivors, [], f"Live PIDs in the fixture sessions: {survivors}")
 
-    def test_survivor_check_detects_a_step_after_its_wrapper_exits(self) -> None:
+    def test_survivor_check_detects_a_live_step_and_the_wrapper_end_ends_it(self) -> None:
         board = self.root / "board"
         with ExitStack() as cleanup:
             process = self.start_owned_step(self.blocked_step_environment(board))
@@ -357,12 +361,16 @@ release_token
             step_group = self.owned_step_group(board)
             self.started_groups.add(step_group)
             with self.verified_step_cleanup(process.pid, step_group):
-                self.end_group(process.pid)
-                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(self.live_group_processes(process.pid), [])
-                self.assertIn(int((self.root / "cargo-pid").read_text()), self.live_group_processes(step_group))
+                step_members = self.live_group_processes(step_group)
+                self.assertIn(int((self.root / "cargo-pid").read_text()), step_members)
                 with self.assertRaisesRegex(AssertionError, "Live PIDs in the fixture sessions"):
                     self.assert_no_step_survivors(process.pid, step_group)
+                # The step guardian ends the step when its owner in the wrapper group ends.
+                self.end_group(process.pid)
+                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                wait_until(lambda: not self.live_group_processes(step_group), self.root,
+                           processes=[StepMember(pid) for pid in step_members])
+                self.assert_no_step_survivors(process.pid, step_group)
 
 
 class LintInputIdentityTests(VerifyLintCacheFixture):

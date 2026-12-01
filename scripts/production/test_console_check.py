@@ -5,7 +5,7 @@ from base64 import urlsafe_b64decode
 from collections.abc import Callable, Generator, Mapping, Sequence
 import compileall
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import replace
 from html import unescape
 from http.client import HTTPConnection
@@ -39,6 +39,8 @@ from scripts.review_links import accounts_page, change_browser, change_page, con
 from scripts.production.test_console_fixtures import failed_status, first_page
 
 REPOSITORY = Path(__file__).resolve().parents[2]
+# The page status settings start at this line of config/console.conf.
+PAGE_STATUS_START = "# All page status limits use seconds."
 
 
 def browser_available() -> bool:
@@ -86,7 +88,7 @@ class ConsoleCheckTests(unittest.TestCase):
         self.candidate = root / "candidate"
         config = self.candidate / "config"
         config.mkdir(parents=True)
-        for name in ("gate", "review_links", "statusline"):
+        for name in ("build_steps", "gate", "review_links", "statusline", "user_zone"):
             _ = shutil.copyfile(REPOSITORY / f"config/{name}.conf", config / f"{name}.conf")
         _ = shutil.copytree(self.scripts, self.candidate / "scripts", copy_function=os.link)
         module = "scripts.production.test_console_fixtures"
@@ -141,6 +143,11 @@ class ConsoleCheckTests(unittest.TestCase):
         for name in ("console_browser.py", "console_check.py", "console_server.py", "console_settings.py",
                      "console_write_scope.py"):
             (production / name).unlink()
+        # A tree from before the checker has a gate that does not import it.
+        gate = production / "gate.py"
+        source = gate.read_text()
+        self.assertIn("console_check, ", source)
+        self.replace_script(gate, source.replace("console_check, ", "", 1))
         return base
 
     def commit_console_base(self, base: Path) -> None:
@@ -365,7 +372,6 @@ with patch.object(signal, "signal", side_effect=AssertionError("The checker inst
                 _, port = cast(tuple[str, int], listener.getsockname())
                 environment = {**os.environ, "TMPDIR": str(scratch.resolve()), "CONSOLE_TEST_CLEANUP_STAGE": stage,
                                "CONSOLE_TEST_CLEANUP_PORT": str(port)}
-                groups: set[str] = set()
                 with subprocess.Popen(command, cwd=REPOSITORY, env=environment, stdout=log, stderr=log) as checker:
                     try:
                         connection = listener.accept()[0]
@@ -401,11 +407,9 @@ with patch.object(signal, "signal", side_effect=AssertionError("The checker inst
                         _ = log.seek(0)
                         self.fail(f"{error}\n{log.read().decode(errors='replace')}")
                     finally:
+                        # The checker guardians end their groups when the checker ends.
                         if checker.poll() is None:
                             checker.kill()
-                        for group in groups:
-                            with suppress(ProcessLookupError):
-                                os.killpg(int(group), signal.SIGKILL)
 
     def page_function(self, key: str, reference: str, tree: Path) -> None:
         settings = tree / "config/console.conf"
@@ -426,7 +430,7 @@ with patch.object(signal, "signal", side_effect=AssertionError("The checker inst
         _ = (self.candidate / "config/build_folders.conf").write_text("# No slots in this fixture.\n")
         config = self.candidate / "config/console.conf"
         source = (REPOSITORY / "config/console.conf").read_text()
-        page_status = source[source.index("# The shared page status"):]
+        page_status = source[source.index(PAGE_STATUS_START):]
         _ = config.write_text(config.read_text() + page_status)
         self.page_function(key, "python:scripts.disks.disks_page:page_url", self.candidate)
 
@@ -778,7 +782,7 @@ with patch.object(signal, "signal", side_effect=AssertionError("The checker inst
         console_config = self.candidate / "config/console.conf"
         page_status = (REPOSITORY / "config/console.conf").read_text()
         _ = console_config.write_text(console_config.read_text()
-                                      + page_status[page_status.index("# The shared page status"):])
+                                      + page_status[page_status.index(PAGE_STATUS_START):])
         base = self.candidate.with_name("base")
         self.copy_candidate(base)
         folder = self.store / "aws"
@@ -794,7 +798,7 @@ with patch.object(signal, "signal", side_effect=AssertionError("The checker inst
         _ = settings.write_text(defaults.replace("spend_pace_days=7", "spend_pace_days=13"))
         self.git(installed, "init", "-b", "main")
         self.commit_fixture_files(installed, "Set the AWS spend pace in Git")
-        _ = settings.write_text(defaults.replace("spend_pace_days=7\n", ""))
+        _ = settings.write_text(defaults.replace("spend_pace_days=7", "spend_pace_days=invalid"))
         repository = installed.with_name("defaults")
         (repository / "config").mkdir(parents=True)
         _ = (repository / "config/aws_target.conf").write_text(defaults)
@@ -805,8 +809,7 @@ with patch.object(signal, "signal", side_effect=AssertionError("The checker inst
             marker = "    spend = spend_data(read, now, configuration.whole('spend_pace_days'))"
             self.assertIn(marker, code)
             self.replace_script(renderer, code.replace(marker, marker + "\n"
-                + "    assert configuration.whole('spend_pace_days') == 13\n"
-                + "    assert conf.read('aws_target').whole('spend_pace_days') == 7"))
+                + "    assert configuration.whole('spend_pace_days') == 13, configuration.whole('spend_pace_days')"))
         rendered: list[bytes] = []
 
         def visit(browser: Browser, _path: str, _viewport: Viewport, _limit: float,
@@ -876,7 +879,7 @@ with patch.object(signal, "signal", side_effect=AssertionError("The checker inst
         self.page_function("page.second.url", "python:scripts.review_links.accounts_page:page_url", self.candidate)
         settings = self.candidate / "config/console.conf"
         source = (REPOSITORY / "config/console.conf").read_text()
-        _ = settings.write_text(settings.read_text() + source[source.index("# The shared page status"):])
+        _ = settings.write_text(settings.read_text() + source[source.index(PAGE_STATUS_START):])
         (self.store / "console").mkdir()
         _ = (self.store / "console" / change_browser.MANIFEST).write_text('{"token":"fixture","initial":""}')
         installed = self.candidate.with_name("installed")
@@ -1402,6 +1405,7 @@ class _PersistentModelScans:
             "scratch": f"holds_file={root / 'installed-holds.json'}",
             "showrunners": "# range: 0..\nrepeat_minutes=33",
             "statusline": "\n".join(f"{key}={value}" for key, value in raw_rebuilds.items()),
+            "user_zone": "zone=Etc/UTC",
         }.items():
             _ = (installed / f"{stem}.conf").write_text(content + "\n")
         links = installed / "review_links.conf"
@@ -1410,8 +1414,6 @@ class _PersistentModelScans:
         _ = staff.write_text("fixture=installed-staff\n")
         models = root / "models-override.conf"
         _ = models.write_text("[fixture]\nmodel=installed-model\n")
-        zone = root / "zone-override.conf"
-        _ = zone.write_text("zone=Etc/UTC\n")
         expected: dict[str, object] = {
             "accounts": 32, "aws_page": str(Path.cwd() / "installed-aws"), "aws_target": [12, True],
             "build_admission": "installed-ci", "build_folders": {"roots.session": str(root / "installed-sessions")},
@@ -1450,7 +1452,7 @@ class _PersistentModelScans:
             return PageResult(0, ())
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_HOST": "override-host", "STAFF_CONFIG": str(staff), "SCRATCH_HOLDS": "",
-                                     "MODELS_CONFIG_FILE": str(models), "USER_ZONE_CONF": str(zone), "USER_ZONE": ""}),
+                                     "MODELS_CONFIG_FILE": str(models), "USER_ZONE": ""}),
               patch.object(console_settings, "installed_checkout", return_value=checkout),
               self.http_visits(visit), redirect_stdout(StringIO()) as output):
             self.assertEqual(console_check.run_check(self.candidate, base=base), "", output.getvalue())

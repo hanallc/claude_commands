@@ -559,7 +559,7 @@ _VERSION_SCRIPT = r'''(() => {
    if(response.ok){
     const data=await response.json();
     if(started===edit) render(data);
-   }
+   }else await response.body?.cancel();
   }catch(_){}finally{
    reading=false;
    if(refreshPending) void refresh();

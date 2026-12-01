@@ -136,8 +136,8 @@ def adapt_legacy_status() -> None:
     }
     marker = '<p class="page-status" data-page-status data-state="Reading"'
 
-    def title(text: str, page: str, **options: object) -> str:
-        markup = render_title(text, page, **options)
+    def title(text: str, page: str, *arguments: object, **options: object) -> str:
+        markup = render_title(text, page, *arguments, **options)
         key = components.get((text, page))
         if key and markup.count(marker) == 1 and "data-status-component=" not in markup:
             return markup.replace(marker, f'{marker} data-status-component="{key}"', 1)

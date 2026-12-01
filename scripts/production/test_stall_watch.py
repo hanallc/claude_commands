@@ -3205,7 +3205,7 @@ runpy.run_path(str(script), run_name='__main__')
         _ = state.write_text("saved retire state\n")
         _ = self.watch_settings(sender_batch_seconds="0.4", sender_cleanup_seconds="0.4")
         errors = io.StringIO()
-        command = [sys.executable, str(script), str(pid_file)]
+        command = [sys.executable, str(script), str(pid_file), str(lifeline)]
         processes: list[ManagedProcess[str]] = []
         real_start = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
 
@@ -3226,8 +3226,7 @@ runpy.run_path(str(script), run_name='__main__')
             with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
                   mock.patch.object(subprocess, "Popen", side_effect=start),
                   mock.patch.object(stall_watch, "retry_cases")):
-                stall_watch.send_all([stall_watch.Delivery(state, "retire",
-                    [sys.executable, str(script), str(pid_file), str(lifeline)])], START, deadline=deadline)
+                stall_watch.send_all([stall_watch.Delivery(state, "retire", command)], START, deadline=deadline)
             self.assertLessEqual(time.monotonic(), deadline)
             self.assertEqual(errors.getvalue(), "stall-watch: retire: send timeout\n")
             self.assertEqual(state.read_text(), "saved retire state\n")

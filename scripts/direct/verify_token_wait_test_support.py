@@ -315,9 +315,8 @@ esac
                 with fixture_process_cleanup(pids):
                     pass
             except AttributeError:
-                # A direct child keeps its PID until this test reaps it.
-                with suppress(ChildProcessError, ProcessLookupError):
-                    _ = os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                # Without pidfd, signal the group. Its guardian keeps the leader PID until the leader is reaped.
+                with suppress(ProcessLookupError):
                     send_process_group(group, signal.SIGKILL)
             descriptors: list[int] = []
             poll_pids = False

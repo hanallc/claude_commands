@@ -100,7 +100,9 @@ if arguments[:2] == ["nextest", "--version"] and first.exists():
         return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
 
     verify = int(os.environ["BUILDLOG_CALL_ID"].split("-")[1])
-    if parent(verify) != int(os.environ["TEST_VERIFY_PARENT"]) or os.getsid(verify) != verify:
+    # The test launched verify through a guardian, which leads the verify session.
+    guardian = parent(verify)
+    if parent(guardian) != int(os.environ["TEST_VERIFY_PARENT"]) or os.getsid(verify) != guardian:
         raise AssertionError("the test does not own the verify process")
     run_log = Path(os.environ["UNIT_RUN_DIR"]) / "verify_cache" / f"run.{verify}.log"
     readers = Path(os.environ["TEST_RUN_LOG_READERS"])

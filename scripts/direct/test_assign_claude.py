@@ -10,7 +10,7 @@ import select
 import shlex
 import signal
 import socket
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 import subprocess
 import sys
 from pathlib import Path
@@ -125,8 +125,7 @@ def stop_assignment(command: list[str], environment: dict[str, str], number: int
                         assert isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie))
                 return subprocess.CompletedProcess(command, launcher.wait(), output, errors), child
             finally:
-                with suppress(ProcessLookupError):
-                    process_group.send_process_group(launcher.pid, signal.SIGKILL)
+                launcher.send_group_signal(signal.SIGKILL)
                 _ = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
 
 

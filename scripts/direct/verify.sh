@@ -4589,13 +4589,14 @@ if [[ -n "${BOARD_DIR}" && -n "${BOARD_SLOT}" && -f "${BOARD_HELPER}" ]]; then
     supersede_older_waiters
 fi
 
-# The guardian ends the step when the owner pipe closes.
+# The guardian ends the step when the owner pipe closes. The owner forwards a stop signal to the step.
 # The workload records its group leader under the token guard before it starts the command.
 STEP_OWNER_PY='
 import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -4642,6 +4643,9 @@ if sys.argv[1] == "--workload":
 
 with process_supervisor.launch([sys.executable, "-I", "-S", "-c", os.environ["VERIFY_STEP_OWNER_SOURCE"],
                                 "--workload", *sys.argv[1:]]) as workload:
+    # A stop of the step group reaches the workload group, so the command can handle it.
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda signum, _frame: workload.send_group_signal(signum))
     status = workload.wait()
     if wait_group:
         # Wait inside the guardian scope: its cleanup would end the members that still run.

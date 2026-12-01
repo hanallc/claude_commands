@@ -12396,7 +12396,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                     ["/bin/sh", "-c", 'exec 3>&2; exec /bin/sh -c "$@"', "scope-test",
                      scope_script.replace('"/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)"', f'"{scope}"'),
                      str(marker), sys.executable, "-c", guard, str(lock), "caller", "cat", str(sidecar)],
-                    env={**os.environ, "BUILDLOG_DEFER_SCOPE_SIDECAR": "1",
+                    env={**os.environ, "BUILDLOG_DEFER_SCOPE_SIDECAR": "1", "VERIFY_STEP_OWNER_SOURCE": guard,
                          "VERIFY_PROCESS_GROUP_LIB": str(scripts / "lib"), "VERIFY_TOKEN_LOST_FILE": str(lost)},
                     capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
                 )

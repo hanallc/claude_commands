@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import process_supervisor
+from scripts.lib import conf_reads, process_supervisor
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -647,7 +647,9 @@ raise SystemExit(23)
         locales: tuple[dict[str, str], ...] = ({}, {"LC_CTYPE": ""}, {"LC_CTYPE": "C"})
         for locale in locales:
             environment = {"FIXTURE_VALUE": os.fsdecode(b"original\n\xff"), **locale}
-            expected = b"".join(os.fsencode(f"{key}={value}") + b"\0" for key, value in environment.items())
+            # The module runner adds its config shift log to each child environment.
+            passed = {**environment, **conf_reads.shift_child_environment()}
+            expected = b"".join(os.fsencode(f"{key}={value}") + b"\0" for key, value in passed.items())
             with self.subTest(locale=locale), launch(
                 ["/usr/bin/env", "-0"], env=environment, stdout=subprocess.PIPE,
             ) as workload:
