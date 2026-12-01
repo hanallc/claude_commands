@@ -2,7 +2,7 @@
 """PostToolUse hook: read context usage and optionally report it to the agent.
 
 The message is off in config/context_usage.conf. Only message = off disables it.
-The hook reads the switch on each call and always keeps the reading and debug log.
+The hook reads the switch on each call and always keeps the reading.
 
 Reads the live token count from the session transcript and injects a short
 line into the agent's context via `hookSpecificOutput.additionalContext`.
@@ -28,7 +28,10 @@ Env knobs:
                              `always` reports after every tool call from token
                              one, `warn` stays silent until the handoff
                              threshold is crossed.
-  CLAUDE_CONTEXT_HOOK_DEBUG  0 to disable the debug log (default on).
+  CLAUDE_CONTEXT_HOOK_DEBUG  1 to write the debug log (default off). The log is
+                             context-hook-debug.jsonl in the session folder
+                             (scripts/lib/session_folder.py). It stops growing
+                             at DEBUG_LOG_LIMIT_BYTES.
 """
 
 from __future__ import annotations
@@ -61,7 +64,9 @@ from scripts.hooks.context_usage import (
     trigger_tokens,
 )
 
-DEBUG_LOG = Path("/tmp/claude/context-hook-debug.jsonl")
+DEBUG_LOG_NAME = "context-hook-debug.jsonl"
+# The enabled debug log takes no new writes at this size.
+DEBUG_LOG_LIMIT_BYTES = 16 * 1024 * 1024
 
 
 def message_enabled(configuration: conf.ConfigRead) -> bool:
@@ -152,6 +157,18 @@ def showrunner_state(session_id: str) -> Path | None:
     return showrunners.session_state_dir(document_id(doc)) / "showrunner_state.json"
 
 
+def debug_log(payload: HookInput) -> Path | None:
+    """The debug log in the session's folder, or None when the session has no folder."""
+    from scripts.lib import session_folder
+
+    session_id = payload.get("session_id")
+    root = session_folder.session_root()
+    if not session_id or root is None:
+        return None
+    folder = session_folder.folder_for(root, session_id)
+    return None if folder is None else folder / DEBUG_LOG_NAME
+
+
 def log_debug(
     payload: HookInput,
     transcript: Path | None,
@@ -159,7 +176,10 @@ def log_debug(
     window: int | None,
     response: int,
 ) -> None:
-    if os.environ.get("CLAUDE_CONTEXT_HOOK_DEBUG") == "0":
+    if os.environ.get("CLAUDE_CONTEXT_HOOK_DEBUG") != "1":
+        return
+    log = debug_log(payload)
+    if log is None:
         return
     record = {
         "session_id": payload.get("session_id"),
@@ -176,8 +196,9 @@ def log_debug(
         "response_bytes": response,
     }
     try:
-        DEBUG_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with DEBUG_LOG.open("a", encoding="utf-8") as handle:
+        if log.exists() and log.stat().st_size >= DEBUG_LOG_LIMIT_BYTES:
+            return
+        with log.open("a", encoding="utf-8") as handle:
             _ = handle.write(json.dumps(record) + "\n")
     except OSError:
         pass
