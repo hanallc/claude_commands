@@ -180,7 +180,7 @@ On the build page, a cloud row with a module counter draws the local rows' progr
 Small text under the line shows the module count and failed modules.
 The page omits the state `running` and shows any other state first.
 A waiting row shows `cloud` in the # column and its slot wait text.
-Its machine and vCPU cells stay blank.
+Its machine cell stays blank, and the waiting table has no vCPU column.
 When no step waits, the build page's queue summary hover shows `AWS: N of M slots in use`.
 Missing progress and module counts have explicit display states.
 `cloud_gate_stale_pushes=3` sets the update age threshold in `config/build_admission.conf`.
@@ -375,6 +375,7 @@ The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
+The record also keeps the box CPU: the newest `cpu_busy_percent` and the mean of all samples. The feed puts them in `cpu_share` (List 1024).
 The memory column shows the used bar in the same form as a Mac or guest row. Before the first log push, it shows the row's Stage word, or nothing when the stage is unknown.
 The tooltip shows `Runs on`, `Targets`, and Uses, Reading age and In queue cap `no`.
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
@@ -2814,11 +2815,19 @@ Rows without a unit show their plain name and leave the small text and `Step` em
 The small text is empty when the showrunner is the same name as the unit.
 `Step` shows the step only when the feed's `title.unit` names a unit. When the step text is the unit, the feed sends an empty `title.unit`, so `Step` stays empty and the unit does not show twice.
 `queueRowLabels` gives the row start, the small text, and the `Step` and `Verify` cells from one place.
-For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Pid`, `Machine`, `vCPU`, and `Tokens`.
-The waiting table uses `#` and `Waiting`, and omits `Tokens`.
-The headers and values for `Done`, `Dur`, `Pid`, `vCPU`, and `Tokens` align to the right.
+For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Pid`, `Machine`, `vCPU`, `CPU`, and `Tokens`.
+The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (List 1060).
+The headers and values for `Done`, `Dur`, `Pid`, `vCPU`, `CPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
-The waiting `vCPU` cell spans the `Tokens` slot, and the page shifts its value under the running `vCPU` column.
+The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
+A running `Machine` cell is one icon wide, so `vCPU` sits close to `Machine`.
+`CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
+A value under 10 shows one decimal; a larger value shows a whole percent.
+- A natedev step shows the change in its CPU seconds since the previous feed read, over all natedev CPUs.
+  The feed keeps one sample for each step in `StepCpuReadings`, so the first read of a step shows `—`.
+- An AWS row shows the box busy percent of the newest timeline sample, and `avg N%` under it.
+  The mean covers every timeline sample in the pushed box log. `cloud_gate.log_box_use` reads both into the `cpu` field of the remote use record.
+- Mac and Mac Linux rows show `—`. Those machines send no CPU reading yet (List 1043).
 The table has no `Unit` or `Slot` column.
 The Disks page reads its own drive and session data.
 On 2026-11-23, Nate asked again for the Unit column to go because the row start shows the unit.

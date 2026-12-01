@@ -714,8 +714,8 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "Tokens"]),
-            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "CPU", "Tokens"]),
+            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine"]),
         ):
             headers = root.findall(selector)
             self.assertEqual([cell.text for cell in headers[:-1]], labels)
@@ -1819,7 +1819,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") != "row-action"]
                 self.assertEqual([cell.text for cell in headers],
-                                 ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "Tokens"])
+                                 ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "CPU", "Tokens"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
@@ -1827,7 +1827,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                     self.assertEqual(row[0].get("class"), "place")
                     self.assertEqual(row[0].text, expected)
                     self.assertEqual([cell.get("class") for cell in row[-3:]],
-                                     ["vcpus", "tokens", "row-action"])
+                                     ["cpu", "tokens", "row-action"])
                     self.assertIsNone(row.find("td[@class='moved']"))
                 queue_headers = table.findall("./tbody/tr[@class='queue-head']")
                 spacers = root.findall("./div[@class='walk-chart']/div[@class='walk-chart-head queue-head']")
@@ -1836,7 +1836,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 if waiting:
                     columns = [cell for cell in queue_headers[0] if cell.tag == "th" and cell.get("class") != "row-action"]
                     self.assertEqual([cell.text for cell in columns],
-                                     ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU"])
+                                     ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine"])
                     self.assertEqual(queue_headers[0][-1].get("class"), "row-action")
                     self.assertTrue(all(cell.get("scope") == "col" for cell in queue_headers[0]))
                     for index, expected in enumerate(("1", "cloud", "2")):

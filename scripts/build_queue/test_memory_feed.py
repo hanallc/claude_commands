@@ -1871,8 +1871,9 @@ process.stdout.write($("leftover-rows").innerHTML);
             pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
             execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
             placement_candidates=candidates)
-        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now, region="eu-south-2"),
-                            (16, 3.0, 4242, "eu-south-2")),
+        box_cpu = remote_use.BoxCpu(88.4, 63.2)
+        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now, region="eu-south-2",
+                                                 cpu=box_cpu), (16, 3.0, 4242, "eu-south-2")),
                            (remote_use.RemoteUse(remote_use.UnknownVcpus(), remote_use.UnknownUse(),
                                                  remote_use.PidNotReported(), now), (None, None, None, None)),
                            (remote_use.NOT_READ, (None, None, None, None))):
@@ -1892,6 +1893,8 @@ process.stdout.write($("leftover-rows").innerHTML);
                                   pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
                 # The Reading age of an AWS row is the time of its newest box memory reading.
                 self.assertEqual(row.get("read_at"), now if shown[1] is not None else None)
+                # List 1024: the box CPU busy percent now and its mean over the box's samples.
+                self.assertEqual(row.get("cpu_share"), {"now": 88.4, "average": 63.2} if shown[0] is not None else None)
                 self.assertNotIn("machine_runs", row)
         # The user, 11-30 (List 875): a run that lost a machine lists each machine, oldest first.
         spot = remote_use.SpotRetry((remote_use.LostMachine(now - 1440, now - 720, True),
@@ -2268,6 +2271,9 @@ process.stdout.write(JSON.stringify({
             original = row.get("key")
             cast(dict[str, object], cast(object, row))["name"] = "changed owner label"
             self.assertEqual(memory_feed.step_key(row), original)
+        shown_walk = [row for row in cast(list[dict[str, object]], payload["walk"])
+                      if row.get("queued") or row.get("kind") == "cloud"]
+        shown_walk[0]["cpu_share"] = {"now": 88.44, "average": 3.24}
         tips, table = self.render_assignment_table(payload)
         self.assertNotIn('class="unit"', table)
         names = {f"{kind}:{key}": name for kind, key, name in cast(list[tuple[str, str, str]],
@@ -2306,11 +2312,18 @@ process.stdout.write(JSON.stringify({
                         self.assertTrue(machine)
                         self.assertEqual([name for _, name in machine_icons(cell)], [machine])
                     if kind == "wait":
-                        self.assertIn('<td class="vcpus" colspan="2"></td>', cell)
+                        # List 1060: a waiting row has no vCPU cell; its machine cell spans the running columns after it.
+                        self.assertIn('<td class="machine" colspan="4">', cell)
+                        self.assertNotIn('class="vcpus"', cell)
+                        self.assertNotIn('class="cpu"', cell)
                     else:
                         cpus = row.get("vcpus")
                         shown_cpus = str(cpus) if isinstance(cpus, int) else "—"
                         self.assertIn(f'<td class="vcpus">{shown_cpus}</td>', cell)
+                        # List 1024: the share of the machine now, with the run's mean under it.
+                        shown_share = ('88%<span class="cpu-average">avg 3.2%</span>' if row.get("cpu_share")
+                                       else "—")
+                        self.assertIn(f'<td class="cpu">{shown_share}</td>', cell)
                     title = cast(memory_feed.QueueRowTitle, row["title"])
                     # A row with no unit shows the step after ": " in its name.
                     name = str(row["name"])
@@ -2906,6 +2919,30 @@ process.stdout.write(JSON.stringify({
                                       names=read_step_names())
         self.assertEqual((row.get("caller"), row.get("owner_text")), ("mac caller", "mac caller"))
         self.assertEqual(row["name"], "mac caller: nextest")
+
+    def test_step_cpu_share_is_the_change_since_the_last_read_over_the_whole_machine(self) -> None:
+        """List 1024: a step has no share at its first read; a step that left loses its sample."""
+        cpu = memory_feed.StepCpuReadings(cpu_count=4)
+        self.assertEqual(cpu.update({"a": 10.0, "b": 5.0}, 100.0), {})
+        self.assertEqual(cpu.update({"a": 30.0, "c": 1.0}, 110.0), {"a": 50.0})
+        self.assertEqual(cpu.update({"a": 30.0, "b": 9.0}, 120.0), {"a": 0.0})
+        self.assertEqual(cpu.update({"a": 40.0}, 120.0), {})
+
+    def test_a_running_local_step_shows_its_share_of_the_machine_since_the_last_read(self) -> None:
+        """List 1024: the CPU column of a natedev step is its CPU seconds since the last read over all CPUs."""
+        reading = reservation_reading()
+        cpu = memory_feed.StepCpuReadings(cpu_count=4)
+        pages: list[memory_feed.MemoryPage] = []
+        for at, seconds in ((100.0, 10.0), (110.0, 30.0)):
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(memory_feed, "local_cpu_records", return_value=self.root),
+                  mock.patch.object(memory_feed, "step_cpu_use", return_value={"seconds": seconds}),
+                  mock.patch.object(time, "monotonic", return_value=at)):
+                pages.append(memory_feed.reading(step_cpu=cpu))
+        first, second = ([row for row in page["walk"] if "cpu" in row] for page in pages)
+        self.assertTrue(second)
+        self.assertEqual([row.get("cpu_share") for row in first], [None] * len(first))
+        self.assertEqual([row.get("cpu_share") for row in second], [{"now": 50.0}] * len(second))
 
     def test_a_mac_row_shows_cpu_only_from_an_exact_reading(self) -> None:
         """List 661: no CPU line until the Mac reading counts the sccache compiles of the build."""
@@ -7537,7 +7574,7 @@ def machine_icons(row: str) -> list[tuple[str, str]]:
 
     An icon has the state "run" or "dim" and its name as its accessible name. An unknown machine is text, with no state.
     """
-    cell = re.search(r'<td class="machine">(.*?)</td>', row, flags=re.S)
+    cell = re.search(r'<td class="machine"(?: colspan="\d+")?>(.*?)</td>', row, flags=re.S)
     assert cell is not None
     machines = cast(list[tuple[str, str, str]], re.findall(
         r'<span class="machine(?: machine-icon (run|dim))?" data-machine="([^"]+)"(?:[^>]* role="img" aria-label="([^"]+)")?>',

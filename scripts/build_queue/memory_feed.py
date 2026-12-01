@@ -951,6 +951,12 @@ class CpuUse(TypedDict):
     seconds: float
 
 
+class CpuShare(TypedDict):
+    """The percent of its whole machine's CPU that a running row uses now, and the mean over the run when known."""
+    now: float
+    average: NotRequired[float]
+
+
 class MachineRun(TypedDict):
     """One AWS machine of a run: when it started and ended (0 for the current machine or an unknown end)."""
     started_at: float
@@ -963,6 +969,7 @@ class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
     cpu: NotRequired[CpuUse]
+    cpu_share: NotRequired[CpuShare]
     read_at: NotRequired[float]
     machine: NotRequired[str]
     vcpus: NotRequired[int | queue_view.UnknownCpuCount]
@@ -2940,6 +2947,24 @@ class OutsideCpuReadings:
         self.sampled_at = now
 
 
+class StepCpuReadings:
+    """Keep one CPU sample per running local step, so its row shows its share of the machine since the last read."""
+
+    def __init__(self, cpu_count: int | None = None) -> None:
+        self.cpu_count: int = cpu_count or os.cpu_count() or 1
+        self.samples: dict[str, tuple[float, float]] = {}
+
+    def update(self, seconds: Mapping[str, float], now: float) -> dict[str, float]:
+        """Store each step's CPU seconds and return the percent of the machine since its last sample."""
+        shares: dict[str, float] = {}
+        for key, used in seconds.items():
+            previous = self.samples.get(key)
+            if previous is not None and now > previous[1]:
+                shares[key] = max(0.0, (used - previous[0]) * 100 / (now - previous[1]) / self.cpu_count)
+        self.samples = {key: (used, now) for key, used in seconds.items()}
+        return shares
+
+
 def is_codex_agent(command: Sequence[str]) -> bool:
     return bool(command) and (is_codex_process(command) or Path(command[0]).name == "codex-real")
 
@@ -3798,6 +3823,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             ci_history: CIRunnerHistory | None = None,
             outside_cpu: OutsideCpuReadings | None = None,
             outside_sampled_at: float | None = None,
+            step_cpu: StepCpuReadings | None = None,
             limit_source: Callable[[admission_records.QueueRead], limits_view.Background] | None = None,
             mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None) -> MemoryPage:
     started = time.perf_counter()
@@ -3947,6 +3973,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
+    step_seconds: dict[str, float] = {}
+    step_rows: dict[str, RunRow] = {}
     for hold in captured.runs:
         running = by_owner.get(hold.memory.owner)
         if running is None:
@@ -4009,6 +4037,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         if (cpu_records is not None and step is not None and step_host == machine
                 and (cpu := step_cpu_use(step, cpu_records)) is not None):
             walk[-1]["cpu"] = cpu
+            cpu_key = f"{hold.memory.owner}@{step.started_at}"
+            step_seconds[cpu_key] = cpu["seconds"]
+            step_rows[cpu_key] = walk[-1]
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
             if (isinstance(stop_candidate, kill_action.KillCandidate)
@@ -4025,6 +4056,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     if program_memory is not None:
         for index, view in program_memory.views(trace_rows, trace_reservations, explanation.now, host_name()):
             walk[index]["program_memory"] = view
+    if step_cpu is not None:
+        for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
+            step_rows[key]["cpu_share"] = {"now": share}
     groups: dict[str, list[RunRow]] = {}
     # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
     run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
@@ -4113,6 +4147,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["scaler_run"] = scaler
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
                     remote_row["read_at"] = step.remote_use.at
+                if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
+                                                                                  remote_use.BoxCpu):
+                    remote_row["cpu_share"] = {"now": box_cpu.now, "average": box_cpu.average}
                 if placed is None:
                     scaler_only = RunsOn((scaler["target"],))
                     remote_row["runs_on"] = scaler_only.text()
@@ -4567,6 +4604,7 @@ def main(argv: Sequence[str]) -> int:
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
     outside_cpu = OutsideCpuReadings()
+    step_cpu = StepCpuReadings()
     publish_page(configuration)
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
@@ -4619,6 +4657,7 @@ def main(argv: Sequence[str]) -> int:
                 next_tokens_at = time.monotonic() + configuration.token_dump_seconds
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 program_memory=program_memory, ci_history=ci_history, outside_cpu=outside_cpu, outside_sampled_at=now,
+                step_cpu=step_cpu,
                 limit_source=limit_source, mac_source=mac_source)
             last_good = payload
         except (OSError, ValueError, KeyError, RuntimeError) as error:
