@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from statistics import median
 import sys
+from threading import local
 from typing import Final, cast
 
 from scripts.aws_target import config, hana_spend, ledger
@@ -548,6 +549,28 @@ class PlacementRunHistory:
     run_history: GateRunHistory
 
 
+@dataclass(frozen=True)
+class _RunHistoryRead:
+    """One run history and the journal version and outcome rows that it read."""
+    journal: ledger.GateLaunchHistory
+    span: tuple[int, int]
+    home: str
+    history: GateRunHistory
+
+
+class _RunHistoryCache(local):
+    """Keep the last run history of each thread.
+
+    An AWS availability reading repeats each second, and the history changes only when a row enters or leaves the window.
+    """
+
+    def __init__(self) -> None:
+        self.last: _RunHistoryRead | None = None
+
+
+_run_history_cache = _RunHistoryCache()
+
+
 def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
                                policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
     """Select recent rows and match their outcomes to launches from any time."""
@@ -556,7 +579,13 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
     start = end - timedelta(days=policy.whole('run_cost_days'))
     journal = ledger.GateSpendingReader(source).read_launch_history() if isinstance(source, Path) else source
     rows = journal.window(min(cooldown_start, start.timestamp()), max(now, end.timestamp()))
-    history = _gate_history(rows, journal.launches, start, end, home)
+    span = journal.span(start.timestamp(), end.timestamp())
+    saved = _run_history_cache.last
+    if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
+        history = saved.history
+    else:
+        history = _gate_history(rows, journal.launches, start, end, home)
+        _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
     zones = frozenset(
         (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
         for at, row in rows if cooldown_start <= at <= now
