@@ -583,7 +583,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Constraints:** builds 01:17 EST Dec 1: one tip, after the L899 green log and the List 943 rejoin; keep `reportImportCycles` on; weaken no check. nate's rule of 11-19: no type check on merges.
 
-### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: todo
+### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: done
 
 #### Work Order
 
