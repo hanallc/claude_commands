@@ -5,6 +5,7 @@
     "login_sitting_interval_days": 25
   },
   "agent_notes": {
+    "parts.quota.timeout_seconds": 60,
     "parts.vault_save.interval_seconds": 54
   },
   "aws_target": {
