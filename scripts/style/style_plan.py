@@ -4090,7 +4090,7 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
         if isinstance(run, Path):
             for ticket in assigned:
                 restore_ticket_worker(run, row.worktree, plan, ticket["id"], ticket_paths(ledger, ticket, row.worktree))
-        if style_config.refill_selection() == style_config.SelectionSource.RUST:
+        if style_config.refill_selection() == style_config.ReaderSource.RUST:
             return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
                                     resolver.record)
         waiting = tuple(ticket for ticket in opened if ticket["state"] == "checkpointed")
@@ -4766,7 +4766,7 @@ def main(argv: list[str]) -> int:
                     assignment = next((item for item in config.assignments if item.unit == row.unit), None)
                     if assignment is None:
                         continue
-                    if style_config.refill_selection() == style_config.SelectionSource.RUST:
+                    if style_config.refill_selection() == style_config.ReaderSource.RUST:
                         for line in _rust_queue_lines(ledger, row, doc, args.repo, board, staff.snapshot()):
                             print(line)
                         continue

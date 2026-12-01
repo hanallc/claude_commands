@@ -20,31 +20,31 @@ class StyleConfigError(ValueError):
 
 
 class ReaderSource(StrEnum):
-    """The reader that supplies tree inventories and name searches."""
+    """The code that supplies one style refill input: Python or the installed cargo-style."""
 
     PYTHON = "python"
     RUST = "rust"
+
+
+def _configured_source(key: str, override: str) -> ReaderSource:
+    if source := os.environ.get(override):
+        return ReaderSource(source)
+    return ReaderSource(conf.read_or_repository("style_reader").text(key))
 
 
 def refill_reader() -> ReaderSource:
-    """Read the configured reader for the next operation."""
-    if source := os.environ.get("STYLE_TEST_READER_SOURCE"):
-        return ReaderSource(source)
-    return ReaderSource(conf.read_or_repository("style_reader").text("reader"))
+    """Read the source of tree inventories and name searches."""
+    return _configured_source("reader", "STYLE_TEST_READER_SOURCE")
 
 
-class SelectionSource(StrEnum):
-    """The code that selects the next ticket and lists the queue."""
-
-    PYTHON = "python"
-    RUST = "rust"
+def refill_selection() -> ReaderSource:
+    """Read the source that selects the next ticket and lists the queue."""
+    return _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE")
 
 
-def refill_selection() -> SelectionSource:
-    """Read the configured selection source for the next refill."""
-    if source := os.environ.get("STYLE_TEST_SELECTION_SOURCE"):
-        return SelectionSource(source)
-    return SelectionSource(conf.read_or_repository("style_reader").text("selection"))
+def refill_membership() -> ReaderSource:
+    """Read the source of the listed sites that the refill stores for each candidate rule."""
+    return _configured_source("membership", "STYLE_TEST_MEMBERSHIP_SOURCE")
 
 
 def reader_protocol() -> int:

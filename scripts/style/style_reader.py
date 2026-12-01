@@ -276,11 +276,65 @@ def _reply_lines(output: BinaryIO) -> Iterator[dict[str, object]]:
             raise ReaderError(f"the reader returned an invalid JSON line: {error}") from error
 
 
+SITES_SCHEMA = 2
+
+
+@dataclass(frozen=True)
+class ListedRuleSite:
+    """One stored site of a listing rule, as `listed_sites` keeps it."""
+
+    path: str
+    line: int
+    text: str
+
+
+@dataclass(frozen=True)
+class ListedRules:
+    """The `cargo style sites --all` reply: the sites of every listing rule at one commit."""
+
+    tip: str
+    rule_pins: dict[str, str]
+    sites: dict[str, tuple[ListedRuleSite, ...]]
+
+
+def _listed_rules(line: str) -> ListedRules:
+    try:
+        reply = json_object(cast(object, json.loads(line)))
+        if (schema := json_integer(reply["schema"])) != SITES_SCHEMA:
+            raise ReaderError(f"cargo style sites replied with schema {schema}, not {SITES_SCHEMA}")
+        observed = json_object(reply["observed"])
+        if (revision := json_text(observed["ledger_revision"])) != "absent":
+            raise ReaderError(f"cargo style sites observed ledger revision {revision}, not absent")
+        pins = {rule: json_text(pin) for rule, pin in json_object(observed["rule_pins"]).items()}
+        sites = {rule: tuple(ListedRuleSite(json_text(row["file"]), json_integer(row["line"]), json_text(row["text"]))
+                             for row in map(json_object, json_list(rows)))
+                 for rule, rows in json_object(reply["rules"]).items()}
+        return ListedRules(json_text(observed["tip"]), pins, sites)
+    except (KeyError, ValueError) as error:
+        raise ReaderError(f"cargo style sites returned an invalid reply: {error}") from error
+
+
 @dataclass(frozen=True)
 class ReaderClient:
     """Execute one local binary without selecting or building another binary."""
 
     binary: Path
+
+    def read_listed_rules(self, repository: Path, ledger: Path, checkout: Path, commit: str) -> ListedRules:
+        """List the sites of every listing rule at `commit` with `cargo style sites --all`."""
+        try:
+            result = subprocess.run([str(self.binary), "sites", "--repo", str(repository), "--ledger", str(ledger),
+                                     "--checkout", str(checkout), "--tip", commit, "--all"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        except OSError as error:
+            raise ReaderError(f"cannot start the reader at {self.binary}: {error}") from error
+        if result.returncode != 0:
+            detail = result.stderr.strip().splitlines()
+            raise ReaderError(detail[-1] if detail else f"cargo style sites exited {result.returncode}")
+        lines = result.stdout.splitlines()
+        if len(lines) != 1:
+            raise ReaderError(f"cargo style sites printed {len(lines)} reply lines, not 1")
+        return _listed_rules(lines[0])
 
     @contextmanager
     def _request(self, repository: Path, **fields: object) -> Generator[Iterator[dict[str, object]]]:
@@ -558,3 +612,10 @@ def read_module_sites(repository: Path, queries: Sequence[ModuleQuery]
     selected = _client.get()
     client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
     return client.read_module_sites(repository, queries)
+
+
+def read_listed_rules(repository: Path, ledger: Path, checkout: Path, commit: str) -> ListedRules:
+    """List the sites of every listing rule with the selected client."""
+    selected = _client.get()
+    client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
+    return client.read_listed_rules(repository, ledger, checkout, commit)
