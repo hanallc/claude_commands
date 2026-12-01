@@ -460,7 +460,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 1. `review_links/list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
 2. `test_list_page_firefox.py` holds every test that starts the shared Firefox (72 tests, about 164 s natedev wall). `test_list_page_delivery.py` holds the send, delivery, receipt and Not fixed tests (about 159 s). `test_list_page.py` keeps the rest (about 139 s).
 3. The move is mechanical: each test body stays byte for byte. Only the import blocks, the class headers and the Chrome patch target of `test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup` change.
-4. `config/mac_gate_modules.txt` needs two new lines; they go to builds for nate's go and are not committed before it.
+4. `config/mac_gate_modules.txt` needs no lines. nate, 20:36 EST: "we don't run these tests on the mac - we run these tests in linux on the mac". `GATE_MACHINES` in `build_queue/placement.py` is natedev, mac-linux and AWS.
 
 **Files:**
 - `scripts/review_links/test_list_page.py`
@@ -476,6 +476,82 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 **Constraints from prior phases:**
 - builds 14:30 EST: "A with 3 parts". Measure both the module CPU and the whole run's tests-to-end time on the box in the AWS pair.
 - builds 14:41 EST: merge main first; the split goes into the merge line behind each of the 9 open branches that edit test_list_page.py and are in a merge line then. testcut ports the hunks of each branch that merges after the split.
-- builds 15:05 EST: hold the split until nate's go on the two `config/mac_gate_modules.txt` lines. Without them, the Mac gate loses two files.
+- builds 20:46 EST (bob): go on with the split now, with no change to `config/mac_gate_modules.txt`. No gate reads that list since f7be12f8fe (Nov 23).
+- List 929 M2 (AWS full-run pair, Nov 30 19:08–19:18 EST, both c7a.8xlarge us-west-2): base 5f6a22c1ca gate 336.6 s, box 407.5 s; tip 9b2ab35988 gate 322.4 s, box 400.0 s. The gain is 14 s of gate time, not the -95 s estimate. The gate runs at most 32 modules at once, and all 32 places stay full: the module wall sum / 32 (315 s) is the floor. The split parts take 120.9 s, 158.2 s and 118.9 s.
+- The M2 tip was red on two inventory tests that the split breaks: `lib/test_live_state_tests.py` (KEPT_PLACES names the old places of 30 moved tests) and `production/test_staff_accessors.py` (`docs/as-built/staff-accessors.md` lacks the `list_page_test_support.py` import). The fix is one more commit on testcut-p16.
 
 **Acceptance gate:** the same test count and assertion count before and after. `basedpyright` 0/0/0 on the four files. Each module passes through the queue. The Round flow `--affected` run on the tip is green. An AWS pair run by builds shows the module CPU and the box tests-to-end time.
+
+### Phase 17 — List 899: a daily basedpyright run through the queue, and no nightly test run of main  · status: todo
+
+#### Work Order
+
+**Goal:** the nightly run of all test modules on main ends. basedpyright on all of `scripts` runs once a day through the configured queue placement, AWS first by `config/build_targets.conf`.
+
+**Spec:**
+1. `copies.py basedpyright` is one more claude_commands verb. It fetches `origin/<branch>` and runs basedpyright over `NIGHTLY_TYPE_DIRS` under the configured placement. It has no placement rule of its own.
+2. The AWS box runs the type check itself; today the gate runs AWS type checks on natedev after the box result.
+3. Each type error goes to the unit that changed the code; a red goes to sdlc. A red or a failed start sends a message.
+4. The 03:00 `claude-nightly` job calls the verb, not `gate.py --nightly`. That is one prepared `/etc/nixos` hand step for nate: a diff of `modules/linux/claude-nightly.nix`, then `rebuild`. The job keeps its name, because the not-run push reads the next run time from `claude-nightly.timer`.
+5. The first run assigns the open errors.
+6. Order: the tip with the verb keeps `gate.py --nightly` working. nate runs the hand step after that tip is on main. A second small tip then removes `gate.py --nightly` and `nightly_result_modules`. So no 03:00 run calls a removed flag.
+
+**Files:** `scripts/copies/copies.py`, `scripts/production/gate.py`, `scripts/aws_target/gate_box.py`, their tests, `docs/as-built/merge-gate-and-test-speed.md`.
+
+**Workers:** none.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- nate 15:33 EST via builds: List 899. nate 16:14 EST: no placement rule of its own; normal configured queue behavior.
+- Each new or changed config key goes to builds for nate's go before it is written.
+
+**Acceptance gate:** a fixture run of the verb places through the queue and reports type errors per unit. A red and a failed start each send a message. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
+
+### Phase 18 — List 929 step e: a pass of the same tree on AWS is reused, with no second AWS run  · status: todo
+
+#### Work Order
+
+**Goal:** a test run whose code tree already passed on AWS does not start a second AWS box. It reuses the pass.
+
+**Spec:**
+1. Today the passed-trees ledger in `scripts/production/gate.py` reuses only a pass from the same host. Each AWS box is a new host, so an AWS pass is never reused.
+2. An AWS pass record keeps the tree id, the suites, and the set of modules that passed.
+3. A later run reuses that pass only when all of these match: the git tree id, the suites, the target kind (AWS), and each module the run selects is in the passed set. A full pass covers each selection. A red, killed or partial result is never reused.
+4. A reused run starts no box. Its run record and the Builds page show that it reused the pass, and name the attempt and time of that pass.
+5. The exact rule and the Builds page text go to builds with the tip. Main waits until bob brings the rule to nate.
+
+**Code today (read Nov 30 19:30 EST):**
+- Reuse: `gate.py` about line 2214. Only an `AllModules` run that is not `--full` and has no full-required marker calls `PassedTreeLedger.reuse()`. It needs a record of kind `full`, the same tree, `host == host_name()` and the same suites.
+- So an `--affected` run and a merge line subset run (`SelectedModules`) never reuse a pass.
+- Publish: `gate.py` about line 2645. A passed run makes a `PendingTestPass`; a routed gate holds it in `RoutedGateTree.pending_pass`, else it publishes at once. `finalize_gate` (about line 1832) publishes it in the process that ran the suites. On AWS that is the box, so the pass goes to the box's own ledger file and is lost with the box. natedev decodes the box result but writes no pass record. Confirmed: no file in `scripts/aws_target/` writes or reads `passed-trees.jsonl`.
+
+**Measure (Nov 30, from AWS run records):** 71 of 707 runs tested a tree that had a pass before they started. They used 5.2 box h (about 2.4 USD). 54 were merge line subset runs, 14 were affected runs, 3 were full runs. The module-set rule decides how many of the 71 a pass covers.
+
+**Files:** `scripts/production/gate.py`, `scripts/aws_target/cloud_gate.py`, the Builds page source, their tests, `docs/as-built/merge-gate-and-test-speed.md`.
+
+**Workers:** none.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- bob's go 18:45 EST via builds. Start after the List 899 tip, about 22:30 EST.
+- No check is removed or made weaker. No config key without nate's go.
+
+**Acceptance gate:** fixture tests prove each match rule and each refusal. A reused run starts no box and shows the reuse on the Builds page. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
+
+### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: todo
+
+#### Work Order
+
+**Goal:** the old macOS route (`scripts/mac_test/mac_gate.py`, `config/mac_gate_modules.txt` and the parts that only serve them) is gone. Each test run still runs on natedev, Linux on the Mac, or AWS.
+
+**Spec:**
+1. Step 1 (now, read only): send builds the list of each part that goes (code files and functions, the test file list, the tests, the test count change), and the proof that each test run still has its route. Producer bob; ETA Dec 2 18:00 EST.
+2. Step 2: remove nothing before nate's yes, which bob asks for. Design questions go to bob.
+
+**Constraints from prior phases:**
+- builds 20:46 EST Nov 30. nate ordered the route off on Nov 21; no test run uses it since Nov 23.
+- The Phase 16 split adds two lines to `config/mac_gate_modules.txt`; if this phase removes the file, Phase 16 drops those lines.
+
+**Research so far:** 21 files on main name `mac_gate` (list in the session scratch `l943/files.txt`).
