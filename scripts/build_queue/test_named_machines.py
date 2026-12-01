@@ -186,6 +186,14 @@ class NamedMachineServiceTests(unittest.TestCase):
             + "and the caller is a Codex worker. Drop the machine names to use the configured machines, "
             + "or ask your showrunner for this run.")])
 
+    def test_a_mac_queue_run_pin_to_the_mac_is_not_a_named_machine(self) -> None:
+        # The nightly Mac folder sweep runs mac_queue_run.py from a timer, with no Claude session.
+        case = self.service()
+        case.role_for(named_machines.NotShowrunner("no Claude session on its process chain"))
+        request = case.request(names=None, route=target_config.PinnedTarget(target_config.MAC_TARGET))
+        self.assertEqual(named_refusals(case.replies(request)), [])
+        self.assertEqual(case.peers, [])
+
     def test_the_configured_default_and_a_showrunner_pass(self) -> None:
         cases = {
             "configured default": (named_machines.NotShowrunner("the unit verify"), False),

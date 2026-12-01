@@ -98,6 +98,10 @@ class PinnedTarget:
     target: str
 
 
+# The Mac target. mac_queue_run.py pins each Mac command to it.
+MAC_TARGET = "mac"
+
+
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
 StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()

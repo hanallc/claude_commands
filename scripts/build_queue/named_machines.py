@@ -59,7 +59,9 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
         targets = request.identity.gate_targets
         if targets is not None:
             return targets.names if targets.caller_supplied else ()
-    if isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.PinnedTarget):
+    # A pin to the Mac is the Mac route of a Mac-only command, as --mac is, not a choice of machine.
+    if (isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.PinnedTarget)
+            and request.route.target != target_config.MAC_TARGET):
         return (request.route.target,)
     return ()
 

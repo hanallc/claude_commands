@@ -41,6 +41,7 @@ import uuid
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
 from scripts.build_queue import admission_wire as wire
+from scripts.build_targets import target_config
 from scripts.lib import conf, process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import claim_state, eligibility, mac_test
@@ -66,7 +67,7 @@ def placement_arguments(episode: str, since: float, pid: int, worktree: Path, pa
     return ["place-step", "--once", *(("--wait-events",) if wait_events else ()),
         "--episode", episode, "--since", str(since),
         "--pid", str(pid), "--repo-root", str(worktree), "--package", package, "--kind", kind,
-        "--source-key", source_key, "--session-id", session, "--target", "mac",
+        "--source-key", source_key, "--session-id", session, "--target", target_config.MAC_TARGET,
         "--assignment-file", str(assignment_file), "--token", "none", "--", *argv]
 
 
