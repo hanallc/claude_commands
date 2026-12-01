@@ -117,9 +117,8 @@ def director_wait_fixture(*, execution: Literal["direct", "process"] = "direct")
         state_home.mkdir()
         _ = (state_home / "holds.json").write_text("[]", encoding="utf-8")
         config = root / "config"
+        _ = shutil.copytree(HOOKS.parents[1] / "config", config)
         write_holds_config(config)
-        for name in ("idle_update.conf", "send.conf"):
-            _ = shutil.copyfile(HOOKS.parents[1] / "config" / name, config / name)
         _ = resources.enter_context(mock.patch.object(unit_runs, "RUN_ROOT", root / "unit"))
         run = root / "unit" / "run"
         run.mkdir(parents=True)
