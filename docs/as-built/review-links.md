@@ -1879,7 +1879,7 @@ The other filters stay selected.
 The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
-The chip order is All, New, Working, Needs me, Blocked, Paused, Delivered, and Parked (item 941).
+The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
 Tags appear as small filled pills under each item title, below the unit words. Each pill starts with #, for example #proposal.
@@ -1914,17 +1914,18 @@ Each item shows under one Show chip, which follows its state (item 941).
 New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
-Needs me also holds Answered items, because they wait for Nate to read the answer.
-An unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
+Answered holds question items in the Answered state and question items with an unread answer, open or closed.
+They wait for Nate to read the answer, and they do not count under Needs me.
+On any other item, an unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
 A question item with an open follow-up shows under Working, because the producer has the next move.
 Mark read clears the unread mark and applies the chip for the saved state.
 Parked holds items with an active park, no unread answer, and no open Go request.
-An unread answer on a parked item shows under Needs me until Mark read returns it to Parked.
+An unread answer on a parked item shows under Needs me, or Answered for a question item, until Mark read returns it to Parked.
 A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
 It shows under the chip for its state, then under Needs me, and Mark read returns it to Parked.
 The log order decides which came first.
 A question that Nate asks does not change the chip.
-Saved links with the retired Show values still open: `questions` and `answers` select Needs me.
+Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
 `producer-answering`, `waiting-answer`, and `morty-answering` select Working.
 `scheduled` selects New.
 `done` selects Closed.
@@ -1948,7 +1949,7 @@ Words break only at ASCII spaces and marks, so Python and the browser split the 
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
-The “need you” total uses the Needs me chip count.
+The “need you” total adds the Needs me and Answered chip counts.
 A zero-count chip stays visible and dimmed.
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
@@ -2997,11 +2998,11 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 An open follow-up keeps an unparked question item under **Working** until it gets a reply.
 A question item in **Working** that waits for its first reply also stays under **Working**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item with no open follow-up under **Needs me**.
+An unread reply puts a question item with no open follow-up under **Answered**.
 This includes question items in **Closed** or **Needs me**.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
-The **Needs me** filter includes parked question items with an unread reply.
+The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
@@ -3092,7 +3093,7 @@ Publishing a row clears the marker so an initialized folder cannot accept a seco
 Source recovery checks the complete List before it writes the reserved row.
 The writer saves pending exchanges before it writes the List item.
 A new unread Review answer adds one log entry with its words, time, and author in the same save.
-The Studio shows **New answer** under **Needs me** while the reply mark remains.
+The Studio shows **New answer** under **Answered** while the reply mark remains.
 An ordinary item uses **Needs me**.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.

@@ -3382,6 +3382,7 @@ ONLY_FROM_WORKING = "Only a Working item can go to Needs me, Blocked or Paused."
 NEEDS_ME_SENTENCE = "A Needs me item needs one sentence that says what nate does. Set --needs-me-sentence."
 BLOCKED_NUMBERS = "A Blocked item needs the numbers of the items it waits for. Set --blocked-by."
 WORKING_FIELDS = "A Working item needs an owner and an ETA. Set --owner and --eta."
+REPORT_DELIVERED_FROM_WORKING = "Only a Working report goes to Delivered."
 
 
 def _require_model_state(before: ItemState, item: ListItem, fields: Collection[str]) -> None:
@@ -3394,8 +3395,10 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
         raise ListError(NEEDS_ME_SENTENCE)
     if item.state is ItemState.BLOCKED and (moved or "blocked_by" in fields) and not item.blocked_by:
         raise ListError(BLOCKED_NUMBERS)
+    # A Working item can wait for nate, for example on a mockup, so Waiting for nate counts as its ETA.
+    undated = isinstance(item.eta, EtaStatus) and item.eta is not EtaStatus.WAITING_FOR_NATE
     if (item.state is ItemState.WORKING and (moved or "owner" in fields or "eta" in fields)
-            and (item.owner is UnassignedOwner.NOT_RECORDED or isinstance(item.eta, EtaStatus))):
+            and (item.owner is UnassignedOwner.NOT_RECORDED or undated)):
         raise ListError(WORKING_FIELDS)
 
 
@@ -6197,9 +6200,11 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if changed.state is ItemState.SCHEDULED:
             changed = replace(changed, parked_until=NoTimestamp.UNSET)
         if isinstance(item.report, ListReport) and changed.state != item.state:
-            transitions = {ItemState.NEW: ItemState.WORKING, ItemState.WORKING: ItemState.DELIVERED}
-            if changed.state != transitions.get(item.state):
+            # Other moves follow the item model, so a Working report can go to Needs me (item 941).
+            if item.state is ItemState.DELIVERED:
                 raise ListError("Use Works or Not fixed on the List to check a Delivered report.")
+            if changed.state is ItemState.DELIVERED and item.state is not ItemState.WORKING:
+                raise ListError(REPORT_DELIVERED_FROM_WORKING)
             if changed.state == ItemState.DELIVERED:
                 if "next_step" not in changes:
                     raise ListError("Set --next-step to one line on how to try the repair.")
