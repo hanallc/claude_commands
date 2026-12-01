@@ -58,8 +58,8 @@ from scripts.build_queue.admission_records import (
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, copy_owner
 from scripts.lib.build_steps import (
     GATE_SCRIPTS,
-    OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
-    parse_command_program, read_step_names, verify_command,
+    TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
+    parse_command_program, read_step_names, type_check_command, verify_command,
 )
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
@@ -3449,7 +3449,7 @@ class CopyArguments(argparse.Namespace):
     pid: int = 0
     verify_pid: int = 0
     scratch: bool = False
-    branch: str = "main"
+    branch: str = TYPE_CHECK_BRANCH
     production: str = ""
 
 
@@ -3537,10 +3537,6 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     return parser.parse_args(argv, namespace=CopyArguments())
 
 
-# The copy's own gate script, so the queue can place the type check on AWS.
-TYPE_CHECK_COMMAND = ("./scripts/lib/py", "scripts/production/gate.py", "--types-only")
-
-
 def run_type_check(args: CopyArguments) -> int:
     """Fetch origin/<branch> and type check it through the queue. A run with no result tells the owner."""
     from scripts.production import nightly_run
@@ -3555,7 +3551,7 @@ def run_type_check(args: CopyArguments) -> int:
         _ = nightly_run.git(source, "fetch", "origin", f"+refs/heads/{args.branch}:refs/remotes/origin/{args.branch}")
         commit = nightly_run.git(source, "rev-parse", f"refs/remotes/origin/{args.branch}")
         args.owner = args.owner or fallback_owner("nightly")
-        command = [*TYPE_CHECK_COMMAND, "--merge-branch", args.branch, "--production", args.production, "--repo", "{tree}"]
+        command = list(type_check_command(args.branch, args.production))
         status = run_copy(args, command, CommittedSource(commit), NO_MERGE)
     except GateRefused as error:
         tell(nightly_run.not_run_reason(error))

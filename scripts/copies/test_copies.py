@@ -187,8 +187,8 @@ class TypeCheckVerbTests(unittest.TestCase):
             self.assertEqual(self.type_check(), 0)
         args, command, source, merge = cast(
             tuple[copies.CopyArguments, list[str], copies.CommittedSource, copies.NoMerge], run.call_args.args)
-        self.assertEqual(command, [*copies.TYPE_CHECK_COMMAND, "--merge-branch", "main",
-                                         "--production", "sdlc", "--repo", "{tree}"])
+        self.assertEqual(command, ["./scripts/lib/py", "scripts/production/gate.py", "--types-only",
+                                   "--merge-branch", "main", "--production", "sdlc", "--repo", "{tree}"])
         self.assertEqual(source, copies.CommittedSource(self.commit))
         self.assertIs(merge, copies.NO_MERGE)
         self.assertEqual(args.owner, copies.fallback_owner("nightly"))
