@@ -29,7 +29,7 @@ import sys
 import tempfile
 from threading import Lock, local
 import time
-from typing import BinaryIO, Literal, cast, final
+from typing import BinaryIO, Final, Literal, cast, final
 from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
@@ -755,12 +755,28 @@ def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
         return {}
 
 
+@dataclass(frozen=True)
+class InlineCleanup:
+    """The launch cleans due attempts in its own process before it reserves."""
+
+
+@dataclass(frozen=True)
+class ServiceCleanup:
+    """The launch starts the reconcile service for due attempts and does not wait for it (List 781)."""
+
+
+INLINE_CLEANUP: Final = InlineCleanup()
+SERVICE_CLEANUP: Final = ServiceCleanup()
+type LaunchCleanup = InlineCleanup | ServiceCleanup
+
+
 @final
 class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
     def __init__(self, api: AwsCli, book: ledger.CostLedger, settings_path: Path, sidecar: Path, *,
                  clock: Callable[[], float] = time.time, pause: Callable[[float], None] = time.sleep,
-                 dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> None:
+                 dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
+                 launch_cleanup: LaunchCleanup = INLINE_CLEANUP) -> None:
         self.api = api
         self.box_region = api.region
         self.box_zone: str = ''
@@ -771,6 +787,7 @@ class GateWorker:
         self.clock = clock
         self.pause = pause
         self.dispatch = dispatch
+        self.launch_cleanup = launch_cleanup
         self.size_vcpus: int = 0
         self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.kept_modules: int = 0
@@ -968,6 +985,21 @@ class GateWorker:
 
     def cleanup_due(self, reservation: ledger.GateReservation) -> bool:
         return cleanup_due(reservation, int(self.clock()))
+
+    def start_reconcile(self) -> None:
+        """Hand due cleanups to the reconcile service, so a launch does not wait for an old box to end (List 781).
+
+        A failed service start cleans up in this process, as before.
+        """
+        now = int(self.clock())
+        if not any(cleanup_due(row, now) for row in self.book.read_snapshot().gate_reservations):
+            return
+        try:
+            start_reconcile_service(reconcile_command(self.book.directory, start_only=True, account=self.settings_path),
+                                    settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print('The cloud gate reconcile did not start: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
+            self.reconcile()
 
     def reconcile(self) -> None:
         """Clean expired or dead attempts while preserving live workers."""
@@ -1486,7 +1518,10 @@ class GateWorker:
             # Read the wait before any launch, so a bad value costs no box.
             unreachable_wait_s = target_config.unreachable_wait_seconds(conf.read_or_repository('build_targets'))
             with step('reconcile'):
-                self.reconcile()
+                if isinstance(self.launch_cleanup, ServiceCleanup):
+                    self.start_reconcile()
+                else:
+                    self.reconcile()
             with step('read_snapshot'):
                 previous = next((row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
             if previous is not None and isinstance(previous.state, (ledger.GateAbsent, ledger.GateTerminated)):
@@ -2787,7 +2822,8 @@ def main() -> int:
         configuration = conf.read(settings_path)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'), settings().number('api_timeout_s'))
         # The reconcile step publishes no progress, so it has no sidecar.
-        return GateWorker(api, ledger.CostLedger(directory), settings_path, sidecar or Path(os.devnull), dispatch=dispatch)
+        return GateWorker(api, ledger.CostLedger(directory), settings_path, sidecar or Path(os.devnull), dispatch=dispatch,
+                          launch_cleanup=SERVICE_CLEANUP)
 
     if reconcile:
         gate_worker().reconcile()
