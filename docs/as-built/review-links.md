@@ -1888,15 +1888,15 @@ The page uses the order from the latest server response.
 A column button sorts all matching items by its values.
 A second click reverses that order.
 
-By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
-The rows go in this order: Tag, Owner, Type, Show.
+By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show filters.
+The rows go in this order: the Filter line with Owner and Tag, then Type, then Show.
 The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
 The last chip, No type, has no icon and counts the items with no type. It shows only while an item has no type (item 753); a saved No type place then reads as All.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
 Owner and Producer list staff in name order after All and omit every trailing `-unit` from names.
-If the resulting name is empty, the chip shows the original staff ID.
+If the resulting name is empty, the choice shows the original staff ID.
 The address keeps the original staff IDs, including `all` when it identifies a staff member.
 The words box aligns with the right edge of the Top priority band.
 When the box contains text, it uses the same accent as a selected chip.
@@ -1910,13 +1910,13 @@ The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delive
 The List includes a Closed question item while it has an unread answer.
 
 Tags appear as small filled pills under each item title, below the unit words. Each pill starts with #, for example #proposal.
-The Tag row counts open items that match the words and the other filters.
+The Tag pop-up counts open items that match the words and the other filters. The most used tag comes first.
 The server applies the `tag` query before the first paint.
 The server and browser ignore query tags that contain control characters or lone surrogates.
-Select a chip in the Tag row or under a title to filter the items.
+Select a tag in the Tag pop-up or under a title to filter the items.
 Each item must have every selected tag.
-Type the first letters of a tag to find it in the suggestions.
-Select All in the Tag row to clear the tag selection.
+Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
+Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
 
 Opening an item creates its Tags section from a shared template.
 The editor reuses signed List action data when the item has it.
@@ -2767,7 +2767,11 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-The Tag and Owner chips follow the Producer picture tabs.
+One Filter line follows the Producer picture tabs (List 1018). It holds the Owner pill and the Tag pill.
+Each pill shows its name, the selected value and the count of items.
+A click on a pill opens a pop-up with a box to type and each choice with its count.
+A choice closes the pop-up. Escape, a click outside the pop-up and Tab away also close it.
+A selected pill shows an X that clears it. The Studio has no row of owner chips.
 Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.
 Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.
@@ -2776,12 +2780,14 @@ A render failure gives a 503 page with **The Studio page is not available.** and
 
 Each row shows the item type as one icon before the title (item 941).
 `the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
-An item with none of these has no type and shows no icon. There is no default type.
+Only a record from before the type field can have none of these. It shows no icon until type-move gives it a type.
 A failed change is a Bug and a validation is a Task.
 Each new item gets a type. `the_list.py add` requires `--item-type`, and a producer changes it with `update --item-type`.
+`the_list.add` gives a call with no type and no report or question the type word of its title, else `likely_type`.
 A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
 A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
 A change of type only keeps the unread mark of the item, as a tag change does.
+A Closed item takes `update --item-type` and stays Closed. Each other change to a Closed item needs a reopen first.
 morty runs `the_list.py type-move` to give each item with no type its most likely type (item 753).
 It writes nothing without `--write`, and it lists each item under its type.
 `the_list.likely_type` reads the title with rule words, and type-move and the List 753 backfill both use it:

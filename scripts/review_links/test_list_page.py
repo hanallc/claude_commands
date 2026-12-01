@@ -1979,39 +1979,97 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_tag_chips_have_counts_and_match_every_selected_tag(self) -> None:
-        for number, tags in enumerate((("review flow", "keyboard"), ("review flow",), ("keyboard",), ()), 1):
+        for number, tags in enumerate((("review flow", "keyboard"), ("review flow",), ("keyboard",), ("efficiency",),
+                                       ("review flow",), ()), 1):
             item = self.add(f"Item {number}", number=number)
             for name in tags:
                 _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(name), source="morty")
-        self.browser_row_expansion(r'''
- const tagRow=document.querySelector('#list-tag');
+        self.browser_row_expansion(r"""
+ const picker=document.querySelector('[data-picker="tag"]'),tagRow=picker.querySelector('#list-tag');
+ const open=picker.querySelector('[data-picker-open]'),pop=picker.querySelector('[data-picker-pop]');
+ const input=pop.querySelector('#list-tag-search'),clear=picker.querySelector('[data-picker-clear]');
  const all=tagRow.querySelector('[data-tag-all]');
  const tag=name=>[...tagRow.querySelectorAll('[data-tag-filter]')].find(chip=>chip.dataset.listTag===name);
  const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join(',');
  const pressed=node=>node.getAttribute('aria-pressed')==='true';
+ const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
  const first=rows.find(row=>row.dataset.number==='1');
  const title=first.querySelector('[data-label="Item"]');
  const review=title.querySelector('[data-tag-row][data-list-tag="review flow"]');
  // Item 941: the type icon, the title and the tag chips fill the Item cell.
  check(title.querySelector('strong').textContent==='Item 1' && review && title.querySelector('.list-type') &&
        title.children.length===3,'Tag chips are under the title.');
- check(pressed(all) && all.querySelector('b').textContent==='4' &&
-       tag('review flow').querySelector('b').textContent==='2' && tag('keyboard').querySelector('b').textContent==='2',
-       'The Tag row shows All followed by the tags and their counts.');
+ check(pop.hidden && pill()==='All 6' && pressed(all) && all.querySelector('b').textContent==='6' &&
+       tag('review flow').querySelector('b').textContent==='3' && tag('keyboard').querySelector('b').textContent==='2',
+       'The Tag pill shows All and the pop-up has each tag with its count: '+pill());
+ check([...tagRow.querySelectorAll('[data-list-tag]')].map(chip=>chip.dataset.listTag).join()===
+       'All,review flow,keyboard,efficiency','The most used tag comes first.');
  review.click();
- check(visible()==='1,2' && pressed(tag('review flow')) && !pressed(all) && !recordIsOpen(first),
-       'A row chip selects the tag without opening the item.');
- const input=tagRow.querySelector('[data-tag-input]');
+ check(visible()==='1,2,5' && pressed(tag('review flow')) && !pressed(all) && !recordIsOpen(first) &&
+       pill()==='review flow 3' && !clear.hidden,'A row chip selects the tag without opening the item.');
+ open.click();
+ check(!pop.hidden && open.getAttribute('aria-expanded')==='true' && document.activeElement===input,
+       'The Tag pill opens its pop-up with focus in the box.');
  input.value='KEY';
  input.dispatchEvent(new Event('input',{bubbles:true}));
- const choices=[...tagRow.querySelectorAll('[data-tag-choice]')];
- check(choices.length===1 && choices[0].dataset.listTag==='keyboard','The search matches the first letters.');
- choices[0].click();
- check(visible()==='1' && pressed(tag('review flow')) && pressed(tag('keyboard')),
-       'Two selected tags require both tags on each item.');
- all.click();
- check(visible()==='1,2,3,4' && pressed(all),'All clears the Tag selection.');
-''')
+ const shown=[...tagRow.querySelectorAll('[data-tag-all],[data-tag-filter]')].filter(chip=>chip.getClientRects().length);
+ check(shown.length===1 && shown[0].dataset.listTag==='keyboard','The box shows only the tags that contain the words.');
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ await new Promise(resolve=>setTimeout(resolve));
+ check(visible()==='1' && pressed(tag('review flow')) && pressed(tag('keyboard')) && pop.hidden &&
+       document.activeElement===open && pill()==='keyboard, review flow 1',
+       'Enter selects the tag and closes the pop-up. Two selected tags require both tags on each item.');
+ clear.click();
+ check(visible()==='1,2,3,4,5,6' && pressed(all) && clear.hidden && pill()==='All 6','The X clears the Tag selection.');
+ open.click();
+ pop.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ check(pop.hidden && open.getAttribute('aria-expanded')==='false','Escape closes the pop-up.');
+ open.click();
+ document.querySelector('table').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+ check(pop.hidden,'A click outside the pop-up closes it.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_owner_pill_selects_or_types_an_owner(self) -> None:
+        for number, owner in ((1, OWNER.id), (2, OWNER.id), (3, OTHER.id)):
+            _ = self.add(f"Item {number}", number=number, owner=owner)
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        line = page.partition('class="record-filter-row list-filter-line"')[2].partition('data-filter-row="type"')[0]
+        self.assertIn('data-picker="owner"', line)
+        self.assertIn('data-picker="tag"', line)
+        self.assertLess(line.index('data-picker="owner"'), line.index('data-picker="tag"'))
+        self.assertEqual(page.count('data-filter-row="owner"'), 1)
+        self.assertIn('data-filter-row="owner"', line.partition('id="list-owner-picker"')[2])
+        self.browser_row_expansion(r"""
+ const picker=document.querySelector('[data-picker="owner"]'),open=picker.querySelector('[data-picker-open]');
+ const pop=picker.querySelector('[data-picker-pop]'),input=pop.querySelector('#list-owner-type');
+ const clear=picker.querySelector('[data-picker-clear]');
+ const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join(',');
+ const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
+ const other=NAME;
+ check(pop.hidden && clear.hidden && pill()==='All 3','The Owner pill shows All and the count: '+pill());
+ open.click();
+ const owners=[...pop.querySelectorAll('[data-filter-value]')];
+ check(!pop.hidden && owners.length===3 && owners.every(choice=>choice.getClientRects().length),
+       'The pop-up shows All and each owner.');
+ input.value=other.slice(0,3).toUpperCase();
+ input.dispatchEvent(new Event('input',{bubbles:true}));
+ const shown=owners.filter(choice=>choice.getClientRects().length);
+ check(shown.length===1,'The box shows only the owners that contain the words.');
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ await new Promise(resolve=>setTimeout(resolve));
+ check(visible()==='3' && pop.hidden && pill()===other+' 1' && !clear.hidden && picker.hasAttribute('data-picker-selected'),
+       'Enter selects the owner, closes the pop-up and shows the owner on the pill: '+pill());
+ open.click();
+ check(input.value==='' && owners.every(choice=>choice.getClientRects().length),'The pop-up opens with an empty box.');
+ owners[0].click();
+ await new Promise(resolve=>setTimeout(resolve));
+ check(visible()==='1,2,3' && pop.hidden && pill()==='All 3' && clear.hidden,'All in the pop-up clears the owner.');
+ open.click();owners.at(-1).click();
+ await new Promise(resolve=>setTimeout(resolve));
+ clear.click();
+ check(visible()==='1,2,3' && pill()==='All 3','The X clears the owner.');
+""".replace("NAME", json.dumps(OTHER.name)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_tag_counts_follow_the_other_filters(self) -> None:
