@@ -41,7 +41,7 @@ from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, mach
 from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace
+from scripts.build_queue import kill_action, memory_trace, rustc_cpu
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
@@ -2768,6 +2768,44 @@ process.stdout.write(JSON.stringify({
                                       names=read_step_names())
         self.assertEqual((row.get("caller"), row.get("owner_text")), ("mac caller", "mac caller"))
         self.assertEqual(row["name"], "mac caller: nextest")
+
+    def test_a_mac_row_shows_cpu_only_from_an_exact_reading(self) -> None:
+        """List 661: no CPU line until the Mac reading counts the sccache compiles of the build."""
+        build = queue_view.mac_build_from_record(queue_view.mac_build_record(
+            queue_view.MacBuild(90082, "/private/hana", 0, "cargo nextest run", "hana")))
+        older = queue_view.mac_build_record(build)
+        del older["cpu_seconds"]
+        self.assertEqual(queue_view.mac_build_from_record(older), build)
+        for cpu, expected in ((queue_view.MacCpuUnavailable(), None), (1412.4, {"seconds": 1412.4})):
+            with self.subTest(cpu=cpu):
+                shown = replace(build, cpu_seconds=cpu)
+                self.assertEqual(queue_view.mac_build_from_record(queue_view.mac_build_record(shown)), shown)
+                row = memory_feed.mac_work_row(shown, queue_view.MacBuildReading(1, (shown,)),
+                                              unit_labels.UnitLabels("mac caller", "unregistered session"),
+                                              names=read_step_names())
+                self.assertEqual(row.get("cpu"), expected)
+
+    def test_a_running_step_cpu_adds_the_sccache_compiles_of_its_scope(self) -> None:
+        """List 661: the scope cpu.stat plus the compiles that the sccache server ran for the scope."""
+        self.assertIsNone(memory_feed.local_cpu_records())
+        _ = (self.root / ".cargo").mkdir()
+        _ = (self.root / ".cargo/config.toml").write_text(f'[build]\nrustc-wrapper = "{rustc_cpu.WRAPPER}"\n')
+        records = memory_feed.local_cpu_records()
+        self.assertEqual(records, self.root / rustc_cpu.RECORDS_FOLDER)
+        assert records is not None
+        scope = self.root / "cpu-fixture/run-p8102-i7.scope"
+        scope.mkdir(parents=True)
+        step = reservation_reading().view.running[0]
+        memory = step.measured
+        assert isinstance(memory, admission_records.MeasuredMemory)
+        self.assertIsNone(memory_feed.step_cpu_use(step, records))
+        step = replace(step, measured=replace(memory, anonymous_source=admission_records.ScopeSource(scope, frozenset())))
+        self.assertIsNone(memory_feed.step_cpu_use(step, records))
+        _ = (scope / "cpu.stat").write_text("usage_usec 151500000\n")
+        self.assertEqual(memory_feed.step_cpu_use(step, records), {"seconds": 151.5})
+        rustc_cpu.add_record(records, rustc_cpu.scope_record_name(scope), 20.25, time.time())
+        rustc_cpu.add_record(records, rustc_cpu.cargo_record_name(8102), 99.0, time.time())
+        self.assertEqual(memory_feed.step_cpu_use(step, records), {"seconds": 171.75})
 
     def test_mac_work_uses_the_observed_terminal_or_script_name(self) -> None:
         record = queue_view.mac_build_record(queue_view.MacBuild(90082, "/private/hana", 0, "cargo nextest run", "hana"))
