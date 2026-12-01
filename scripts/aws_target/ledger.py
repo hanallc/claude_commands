@@ -1796,6 +1796,14 @@ class SpendGroupCost:
 
 
 @dataclass(frozen=True)
+class OutsideDailyLimitSpend:
+    """The gate runs of one day that nate put outside daily_limit_usd, their compute cost and his words."""
+    runs: int = 0
+    usd: Decimal = Decimal(0)
+    words: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class DailySpend:
     day: str
     source: str
@@ -1804,6 +1812,7 @@ class DailySpend:
     query_usd: Decimal = Decimal(0)
     intervals: tuple[ChargedInterval, ...] = ()
     provisional_bill: bool = False
+    outside_daily_limit: OutsideDailyLimitSpend = OutsideDailyLimitSpend()
 
     @property
     def usd(self) -> Decimal:
@@ -2219,6 +2228,12 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         day_index = start // 86400
         reservations = gate_days.get(day_index, ())
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
+        outside = [row for row in reservations if isinstance(row.state, (GateRunning, GateTerminated))
+                   and isinstance(row.daily_limit, OutsideDailyLimit)]
+        outside_daily_limit = OutsideDailyLimitSpend(len(outside), sum(
+            (_overlap(charge, start, end) for row, charge in compute_days.get(day_index, ())
+             if isinstance(row.daily_limit, OutsideDailyLimit)), Decimal(0)),
+            tuple(dict.fromkeys(row.daily_limit.words for row in outside if isinstance(row.daily_limit, OutsideDailyLimit))))
         if bill is not None:
             kept_remaining = {key: period_cost(charges, start, end) for key, charges in hana_by_region.items()}
             for row in bill.usage_types:
@@ -2270,7 +2285,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                 include(ChargedInterval(reservation.at, reservation.at, allowance.usd,
                                          'gate storage and transfer:' + reservation.attempt + ' (' + allowance.source + ')', 'fixed'))
         days.append(DailySpend(key, source, tuple(SpendGroupCost(group, usd) for group, usd in groups.items()),
-                              runs, query_usd, tuple(intervals), provisional_bill=bill is not None and bill.provisional))
+                              runs, query_usd, tuple(intervals), provisional_bill=bill is not None and bill.provisional,
+                              outside_daily_limit=outside_daily_limit))
     return tuple(days)
 
 

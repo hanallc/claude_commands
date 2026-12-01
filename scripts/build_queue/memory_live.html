@@ -2133,6 +2133,7 @@ function stepTooltip(key, data) {
       return {...field(partsText(parts), group.parts[index][1].text), labelParts:parts};
     }))];
   rows.push(...ownerFields(row), ...detailFields, ...stepFields);
+  if (row.outside_daily_limit) rows.push(field('Outside the daily limit', row.outside_daily_limit));
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
@@ -2330,7 +2331,9 @@ function rowMemory(tip, note = "") {
     `<div class="amounts">${esc(note)}</div></div>`;
 }
 function cloudStatus(row, tip) {
-  const status = row.chart_status ?? row.status;
+  // nate, List 930: a run outside the daily limit says so on its row; the tooltip gives his words.
+  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '']
+    .filter(Boolean).join(' · ');
   return `<div class="row-memory cloud-status" data-tip="${tip}"><div class="track" data-tip="${tip}"></div><div class="amounts">${esc(status)}` +
     (row.stale ? `${status ? " · " : ""}<span class="cap">no update for ${esc(row.late_age)}</span>` : "") + `</div></div>`;
 }

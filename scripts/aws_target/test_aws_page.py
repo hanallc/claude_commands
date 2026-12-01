@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table
+from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf
 from scripts.review_links import page_frame
@@ -249,6 +250,21 @@ class AwsPageLaunchStateTests(PageCostFixture):
         self.assertEqual((settings.whole('spend_pace_days'), settings.whole('run_cost_days'),
                           settings.number('billed_hours_gap_max_ratio')), (3, 5, 0.2))
         self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
+
+
+class AwsPageOutsideDailyLimitTests(unittest.TestCase):
+    def test_spend_day_names_the_runs_outside_the_daily_limit_and_their_words(self) -> None:
+        counted = ledger.DailySpend('2026-11-30', 'estimate', (), 4)
+        outside = replace(counted, outside_daily_limit=ledger.OutsideDailyLimitSpend(
+            2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')))
+        spend = aws_spend.Spend((outside,), Decimal(10), Decimal(400))
+        tile = aws_page.day_tile('Today', '2026-11-30', spend, True)
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 gate runs.'
+                                       + ' 2 outside the daily limit: $1.25.')
+        self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
+        plain = aws_page.day_tile('Today', '2026-11-30', replace(spend, days=(counted,)), True)
+        self.assertNotIn('title', plain)
+        self.assertNotIn('outside', plain['note'])
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):

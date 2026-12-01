@@ -951,6 +951,23 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='day').reserves, Decimal(0))
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').reserves, counted.reserves)
 
+    def test_spend_day_shows_the_runs_outside_the_daily_limit_with_their_words(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '20', 'monthly_limit_usd': '400', 'limit_reserve_usd': '0'})
+        words = 'run the ten box trials'
+        for attempt, scope in (('counted', COUNTED_IN_DAILY_LIMIT), ('outside', OutsideDailyLimit(words)),
+                               ('outside-2', OutsideDailyLimit(words))):
+            booking = ledger.GateReservation(attempt, self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                                             instance_type='m7a.8xlarge', region='us-east-2', daily_limit=scope)
+            self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+            self.book.resolve_gate(attempt, ledger.GateTerminated(self.start + 600, 'i-' + attempt))
+        day = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), self.start + 900)}
+        outside = day['2026-01-15'].outside_daily_limit
+        self.assertEqual((day['2026-01-15'].runs, outside.runs, outside.words), (3, 2, (words,)))
+        self.assertGreater(outside.usd, Decimal(0))
+        self.assertLess(outside.usd, day['2026-01-15'].usd)
+
     def test_reservation_rejects_closed_attempt_ids(self) -> None:
         request = self.allowance_gate()
         for outcome in (ledger.GateAbsent(request.expires), ledger.GateTerminated(request.expires, 'i-allowance')):

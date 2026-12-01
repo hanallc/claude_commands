@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
 from scripts.aws_target import config as aws_config, hana_result, ledger
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
 from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, machine_facts, parse, store
@@ -5035,6 +5036,18 @@ const refresh = createPageRefresh(tick);
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(reading, cloud=rows))),
               mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
             return memory_feed.reading()
+
+    def test_cloud_rows_of_a_run_outside_the_daily_limit_carry_its_words(self) -> None:
+        words = "run the ten box trials"
+        gate = ("python3", "/repo/scripts/copies/copies.py", "run", "--repo=/repo", "--",
+                "python3", "/repo/scripts/production/gate.py", "--affected")
+        for argv, expected in (((*gate, OUTSIDE_DAILY_LIMIT_FLAG, words), words),
+                               ((*gate, f"{OUTSIDE_DAILY_LIMIT_FLAG}={words}"), words), (gate, None)):
+            with self.subTest(argv=argv):
+                page = self.gate_job_page("gate", argv)
+                rows = [*(row for row in page["walk"] if row.get("kind") == "cloud"),
+                        *(row for row in page["waiters"] if row.get("kind") == "cloud")]
+                self.assertEqual([row.get("outside_daily_limit") for row in rows], [expected, expected])
 
     def test_unreadable_gate_rows_strip_the_showrunner_prefix_on_local_and_cloud_rows(self) -> None:
         merge_staff = unit_labels.make_labels("sdlc-merge-gate", unit_labels.UnderShowrunner("sdlc", "sdlc", ""),

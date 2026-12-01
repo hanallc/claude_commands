@@ -1204,6 +1204,24 @@ Missing cost rows contribute zero.
 The configured allowance supplies the cost when no needed bill rows exist or the S3 share has no launch count.
 The spending limits do not change.
 
+### A run outside the daily limit
+
+nate can put a gate run outside `daily_limit_usd` (List 930).
+The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be empty.
+`scripts/aws_target/daily_limit.py` holds the flag, the saved key and the scope types.
+The marked run can start when the day is at its limit.
+The monthly limit still counts the run.
+
+1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
+2. Admission keeps one scaler reading and one spending answer for each scope type.
+3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
+4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
+5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
+
+The Builds page reads the words from the run owner's command line.
+A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
+The AWS page spend day gives the count and cost of marked runs in its note, and its tooltip gives the words.
+
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
 See [AWS Region activation](https://docs.aws.amazon.com/accounts/latest/reference/manage-acct-regions.html).

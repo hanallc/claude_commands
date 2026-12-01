@@ -382,6 +382,7 @@ function drawSpend() {
   const tiles = data.spend.tiles.map(tile => {
     const box = element("div", undefined, "tile");
     box.append(element("div", tile.label, "tile-label"), element("div", tile.usd, "tile-usd"), element("div", tile.note, "tile-note"));
+    if (tile.title) box.title = tile.title;
     return box;
   });
   document.getElementById("spend-tiles").replaceChildren(...tiles);

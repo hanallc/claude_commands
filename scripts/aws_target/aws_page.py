@@ -83,6 +83,8 @@ class SpendTile(TypedDict):
     label: str
     usd: str
     note: str
+    # nate's words for the runs outside the daily limit; absent on a day with none.
+    title: NotRequired[str]
 
 
 class SpendData(TypedDict):
@@ -389,7 +391,13 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, limit: bool) -> Spend
         return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
     source = 'estimate' if found.source != 'AWS bill' else 'provisional bill' if found.provisional_bill else 'bill'
     of_limit = f' of the ${spend.daily_limit:.2f} daily limit' if limit else ''
-    return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    tile: SpendTile = {'label': label, 'usd': f'${found.usd:.2f}',
+                       'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    outside = found.outside_daily_limit
+    if outside.runs:
+        tile['note'] += f' {outside.runs} outside the daily limit: ${outside.usd:.2f}.'
+        tile['title'] = 'Outside the daily limit: ' + '; '.join(outside.words)
+    return tile
 
 
 def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int) -> SpendData:
