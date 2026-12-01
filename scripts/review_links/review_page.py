@@ -32,7 +32,7 @@ from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, page_frame, page_version, record_table
-from scripts.review_links import pasted_image, review_items, review_link
+from scripts.review_links import image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
@@ -444,6 +444,10 @@ def retain_record_assets(item: ReviewItem, status: change_page.DeliveryStatus,
     """Keep the assets and delivery notice for one Review record."""
     assets: dict[str, str] = {}
     retain_asset(item, assets)
+    source = item.source
+    if isinstance(source, review_items.ChangeSource) and (image := source.row.get('Image')):
+        # An image record write replaces a file in the image's own folder.
+        sources.append(change_routing.review_root() / image_store.CHANGE_FOLDER / image)
     retain_question_delivery(item, assets, status, sources)
     return assets
 
@@ -596,7 +600,8 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     sources = ReviewSourceStamps(review_save_bug.file_source_failure)
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
-                    conf.path('user_zone'), root / settings_page.SETTINGS_FILE))
+                    conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
+                    reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
     members = staff.snapshot()
@@ -1084,7 +1089,6 @@ class ReviewSnapshotCache:
             self._thread.join(5)
 
     def _update(self) -> None:
-        checked = time.monotonic()
         last_failure: str | None = None
         while not self._stop.is_set():
             _ = self._wake.wait(self.interval)
@@ -1094,7 +1098,7 @@ class ReviewSnapshotCache:
                 with self._condition:
                     snapshot = self._snapshot
                     generation = self._generation
-                unchanged = (isinstance(snapshot, ReviewSnapshot) and time.monotonic()-checked<30
+                unchanged = (isinstance(snapshot, ReviewSnapshot)
                              and all(source_stamp(path)==stamp for path, stamp in snapshot.source_stamps.items()))
                 with self._condition:
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
@@ -1113,7 +1117,6 @@ class ReviewSnapshotCache:
                         continue
                     self._snapshot = fresh
                     self._condition.notify_all()
-                checked = time.monotonic()
                 last_failure = None
             except Exception as error:
                 failure = ' '.join(str(error).splitlines())

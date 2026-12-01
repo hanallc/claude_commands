@@ -1150,7 +1150,8 @@ The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
 The worker records file timestamps and timestamps for directories it scans before each read.
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
 The background worker checks source timestamps every half second.
-It also checks all stores every thirty seconds.
+Each input of a build has a timestamp, so the worker has no timed full check.
+The inputs include each change image folder, the reply proof folder, the configuration files and each document's `.git` entry.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
