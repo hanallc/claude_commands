@@ -257,6 +257,12 @@ function updateEmptyResult(table,{empty,noun='item',search='',labels=[],clearSea
 '''
 
 
+
+def with_empty_result(source: str) -> str:
+    """Include the shared empty row in a published page."""
+    return source.replace('</head>', EMPTY_RESULT_STYLE + '<script>' + EMPTY_RESULT_SCRIPT + '</script></head>', 1)
+
+
 STYLE = EMPTY_RESULT_STYLE + '''<style>
 [hidden]{display:none!important}body{background:var(--bg);color:var(--ink)}
 main{font-size:15px;line-height:1.5}
@@ -1356,7 +1362,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;

@@ -4996,6 +4996,8 @@ class ReplyPublicationTests(unittest.TestCase):
                 self.assertIn(other, steps)
                 guest, = (row for row in steps if row.assignment_target == "mac-linux")
                 self.assertEqual(guest.assignment_host, "fixture-guest")
+                # List 1010: the guest row names its copies.py run, so Kill can stop that run.
+                self.assertEqual(guest.owner_run, LiveBuildRun(request.run.pid, request.run.start_time, 0.0))
 
     def test_view_request_does_not_run_a_pending_or_stale_pass(self) -> None:
         for reason in ("pending configuration", "stale pass"):

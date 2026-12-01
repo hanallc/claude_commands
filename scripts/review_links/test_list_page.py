@@ -2013,6 +2013,15 @@ window.fetch=()=>new Promise(resolve=>{
 """
         self.browser_row_expansion(probe.replace("OWNER", json.dumps(OWNER.id)))
 
+    def test_type_row_shows_no_type_only_while_an_item_has_no_type(self) -> None:
+        _ = self.add("Working task", number=1)
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=no-type").decode()
+        self.assertNotIn('id="filter-type-no-type"', page)
+        self.assertRegex(page, r'id="filter-type-all" data-filter-value="all" aria-pressed="true"')
+        _ = self.add("Older item", number=2, item_type=the_list.NoItemType.ABSENT)
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=no-type").decode()
+        self.assertRegex(page, r'id="filter-type-no-type" data-filter-value="no-type" aria-pressed="true" data-filter-count="1"')
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_type_row_combines_with_show_and_counts(self) -> None:
         _ = self.add("Working task", number=1)

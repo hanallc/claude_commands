@@ -83,7 +83,7 @@ class ScalerChildTests(unittest.TestCase):
             root = Path(directory)
             settings = root / 'aws_target.conf'
             install_aws_fixture_settings(root)
-            numeric_settings(settings, {'daily_limit_usd': '1', 'limit_reserve_usd': '0'})
+            numeric_settings(settings, {'daily_limit_usd': '1'})
             account = account_fixture_path(root)
             account.parent.mkdir(parents=True)
             _ = account.write_bytes(settings.read_bytes())
@@ -125,7 +125,7 @@ class ScalerChildTests(unittest.TestCase):
             root = Path(directory)
             settings = root / 'aws_target.conf'
             install_aws_fixture_settings(root)
-            numeric_settings(settings, {'daily_limit_usd': '1', 'limit_reserve_usd': '0'})
+            numeric_settings(settings, {'daily_limit_usd': '1'})
             account = account_fixture_path(root)
             account.parent.mkdir(parents=True)
             _ = account.write_bytes(settings.read_bytes())

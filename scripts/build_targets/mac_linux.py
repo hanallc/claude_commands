@@ -386,6 +386,8 @@ class GuestRequest(GuestRunRequest):
     full: bool
     selection: list[str] | Literal['all']
     type_dirs: list[str]
+    # natedev's basedpyright as a pip requirement; the guest installs it, as the AWS box does.
+    type_checker: str
     module_time_limit_s: float
     run_time_limit_seconds: int
     jobs: int
@@ -2996,6 +2998,7 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                                mode=mode.wire, full=full,
                                selection=list(selected.paths) if isinstance(selected, TreeSelection) else 'all',
                                type_dirs=relative_type_dirs,
+                               type_checker=(gate.type_checker_requirement() or '') if relative_type_dirs else '',
                                module_time_limit_s=module_time_limit_s, run_time_limit_seconds=run_time_limit_seconds,
                                jobs=settings.jobs, unit=unit)
         try:
@@ -3613,6 +3616,26 @@ def report_guest_memory(attempt: str, reply: int, reply_lock: Lock) -> Generator
         stopped.set()
 
 
+def install_guest_type_checker(requirement: str) -> None:
+    """Find uv, then install natedev's basedpyright for this run, as the AWS box does.
+
+    The guest image has no basedpyright. A set GATE_BASEDPYRIGHT names the tool, as in gate.py, so nothing is installed.
+    """
+    from scripts.production import gate
+
+    for tool in (os.environ.get('GATE_UV', 'uv'), os.environ.get('GATE_BASEDPYRIGHT')):
+        if tool is not None and shutil.which(tool) is None:
+            raise GuestUnavailable(f'The guest cannot find the type-check tool {tool}.')
+    if 'GATE_BASEDPYRIGHT' in os.environ:
+        return
+    if not requirement:
+        raise GuestUnavailable('The gate request names no basedpyright version, because natedev cannot read its own.')
+    installed = gate.install_type_checker(requirement)
+    if isinstance(installed, str):
+        raise GuestUnavailable(f'The guest cannot install {requirement}: {installed}')
+    os.environ['GATE_BASEDPYRIGHT'] = str(installed)
+
+
 def run_copy(request_path: Path, reply: int) -> None:
     """Send the candidate's progress, report lines, and final result."""
     os.set_inheritable(reply, False)
@@ -3632,10 +3655,7 @@ def run_copy(request_path: Path, reply: int) -> None:
     if any(not path.is_relative_to(repo) for path in type_dirs):
         raise GuestUnavailable('A type-check path leaves the numbered copy.')
     if type_dirs:
-        for key, program in (('GATE_BASEDPYRIGHT', 'basedpyright'), ('GATE_UV', 'uv')):
-            tool = os.environ.get(key, program)
-            if shutil.which(tool) is None:
-                raise GuestUnavailable(f'The guest cannot find the type-check tool {tool}.')
+        install_guest_type_checker(request.get('type_checker', ''))
     descriptors = (int(os.environ[build_folders.NUMBERED_COPY_LOCK_ENV]), RUN_LOCK_FD)
     refs = subprocess.check_output(['git', 'rev-parse', 'HEAD', ORIGIN_MAIN, 'HEAD^{tree}'], cwd=repo,
                                    text=True, pass_fds=descriptors).splitlines()

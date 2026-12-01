@@ -57,7 +57,7 @@ from scripts.build_queue.placement_test_support import PlacementFixture, assignm
 from scripts.buildlog import aws_report, index, store
 from scripts.build_targets import target_config
 from scripts.production import affected_modules
-from scripts.production import change_review, gate
+from scripts.production import change_review, gate, nightly_run
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
 from scripts.direct.wait_for_test_state import wait_until
@@ -2085,7 +2085,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.fake.launches, [arguments])
 
     def test_regional_reservations_share_one_daily_cap(self) -> None:
-        numeric_settings(self.settings, {'daily_limit_usd': '3.5'})
+        numeric_settings(self.settings, {'daily_limit_usd': '.5'})
         first = self.book.reserve_gate(self.settings, ledger.GateReservation(
             'east', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal('.02'), region='us-east-2'))
         second = self.book.reserve_gate(self.settings, ledger.GateReservation(
@@ -3443,6 +3443,33 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(first - started_at, 2)
         self.assertTrue(all(ledger.GATE_ATTEMPT_STARTED_FIELD not in row for row in self.book.launches()))
 
+    def test_launch_rows_name_each_local_step_before_the_box_starts(self) -> None:
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.advance(.5)
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        reconcile = worker.reconcile
+
+        def local_work() -> None:
+            # The cleanup scan takes 3 s.
+            self.advance(3)
+            reconcile()
+
+        with (mock.patch.object(cloud_gate, 'time', SimpleNamespace(monotonic=lambda: self.now)),
+              mock.patch.object(worker, 'reconcile', side_effect=local_work)):
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        steps = [step for batch in reversed(tuple(ledger.offline_gate_aws_cli_calls(self.state))) for step in batch.local_steps]
+        names = [step.name for step in steps]
+        self.assertEqual(names[:2], ['reconcile', 'read_snapshot'])
+        self.assertIn('reserve_gate', names)
+        self.assertIn('launch_access', names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(steps[0].ended_at - steps[0].started_at, 3)
+        self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for row in self.book.launches()))
+        self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for _, row in ledger.gate_launches_newest_first(self.state)))
+
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now
         monotonic = 10.0
@@ -3852,13 +3879,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_combined_rust_cost_refuses_gate_before_launch(self) -> None:
         self.book.observe(ledger.InstanceObservation(int(self.now), 'running', 'fixture'))
-        self.advance(18 * 3600)
+        self.advance(20 * 3600)
         self.request['expires'] = int(self.now) + 1200
         self.assertEqual(self.execute(), {'status': 'fallback', 'reason': 'daily_limit'})
         self.assertEqual(self.fake.launches, [])
 
     def test_parallel_admissions_share_one_cost_reservation_lock(self) -> None:
-        self.costs({'daily_limit_usd': '4', 'limit_reserve_usd': '3'})
+        self.costs({'daily_limit_usd': '1'})
         def reserve(index: int) -> ledger.GateReserved | ledger.GateCapReached | ledger.GateAttemptEnded:
             return self.book.reserve_gate(self.settings, ledger.GateReservation(
                 str(index), int(self.now), int(self.now) + 3600, Decimal('.6'), Decimal(0)))
@@ -3868,7 +3895,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(self.book.read_snapshot().gate_reservations), 1)
 
     def test_future_reservation_checks_the_next_day_and_month(self) -> None:
-        self.costs({'daily_limit_usd': '4', 'monthly_limit_usd': '4', 'limit_reserve_usd': '3'})
+        self.costs({'daily_limit_usd': '1', 'monthly_limit_usd': '1'})
         boundary = instant('2026-01-31T23:59:59+00:00')
         result = self.book.reserve_gate(self.settings, ledger.GateReservation(
             'boundary', boundary, boundary + 3600, Decimal('1.1'), Decimal(0)))
@@ -3876,7 +3903,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
 
     def test_gate_reservation_also_restricts_rust_admission(self) -> None:
-        self.costs({'daily_limit_usd': '4', 'limit_reserve_usd': '3'})
+        self.costs({'daily_limit_usd': '1'})
         _ = self.book.reserve_gate(self.settings, ledger.GateReservation(
             'busy', int(self.now), int(self.now) + 3600, Decimal('.99'), Decimal(0)))
         self.book.observe(ledger.InstanceObservation(int(self.now), 'running', 'fixture'))
@@ -4320,7 +4347,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
         for limit in ('daily_limit_usd', 'monthly_limit_usd'):
             with self.subTest(limit=limit):
-                numeric_settings(self.settings, {'daily_limit_usd': '20', 'monthly_limit_usd': '400', limit: '3.5'})
+                numeric_settings(self.settings, {'daily_limit_usd': '20', 'monthly_limit_usd': '400', limit: '.5'})
                 requests = [{**self.request, 'attempt': limit + str(number)} for number in range(2)]
                 with mock.patch.object(cloud_gate.GateWorker, 'charges'), self.assertRaises(GateRefused):
                     aws_trial.reserve_trial(worker, requests)
@@ -5260,7 +5287,9 @@ print('200', end='')
                         nightly_red = isolated.enter_context(mock.patch.object(gate, 'nightly_red_lock',
                             side_effect=AssertionError('AWS dispatch status must not create a nightly red result')))
                         local = isolated.enter_context(mock.patch.object(gate, 'run_suites'))
-                        notice = isolated.enter_context(mock.patch.object(gate, 'push_nightly_result'))
+                        notice = isolated.enter_context(mock.patch.object(nightly_run, 'tell_not_run'))
+                        reasons = isolated.enter_context(mock.patch.object(nightly_run, 'not_run_reason',
+                                                                           wraps=nightly_run.not_run_reason))
                         reader, writer = os.pipe()
                         os.environ[copies.PREPARED_GATE_FD] = str(reader)
                         try:
@@ -5276,10 +5305,11 @@ print('200', end='')
                     nightly_red.assert_not_called()
                     if command is nightly:
                         notice.assert_called_once()
-                        outcome = cast(object, notice.call_args.args[1])
+                        outcome = cast(object, reasons.call_args.args[0])
                         self.assertIsInstance(outcome, GatePlacementIncomplete)
                         assert isinstance(outcome, GatePlacementIncomplete)
                         self.assertEqual(outcome.status, status)
+                        self.assertEqual(notice.call_args.args[2], nightly_run.not_run_reason(outcome))
                     else:
                         notice.assert_not_called()
                     self.assertEqual(gate.checked_git(repo, 'rev-parse', 'HEAD'), base)
@@ -7632,7 +7662,7 @@ print('200', end='')
         self.assertTrue(self.admission.callers_released())
 
         checkout_account = self.settings.read_text()
-        numeric_settings(self.settings, {'daily_limit_usd': '1'})
+        numeric_settings(self.settings, {'daily_limit_usd': '.01'})
         checkout = self.repo / 'config'
         checkout.mkdir()
         for source in self.root.glob('*.conf'):

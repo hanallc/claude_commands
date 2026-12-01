@@ -79,7 +79,7 @@ from scripts.message import codex_daemon
 from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, receive_frame, reply, write_codex_account
 from scripts.message import roster
 from scripts.message import sessions, session_records
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.user_zone import user_zone
 from scripts.notify.user_action import REFUSED_BEFORE_SENDING, ActionRequired, NoActionRequired
@@ -7145,6 +7145,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertNotIn(unrelated, errors.getvalue())
         self.assertIn("roster problems omitted: 1", errors.getvalue())
         self.assertEqual(self.relayed, [])
+
+    def test_peer_read_supplies_this_machines_staff_document(self) -> None:
+        membership = staff.snapshot()
+        known = role_map.RoleMap.__new__(role_map.RoleMap)
+        with (mock.patch.object(role_map, "read_role_map", return_value=known),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])) as peer):
+            _ = send.matching_recipients("session:absent", send.LocalThenPeer(), roster.Roster([], []),
+                                         membership=membership)
+        _environment, authority = cast(tuple[object, object], peer.call_args.args)
+        # A supplied document spares the peer its own staff and roster reads on each send.
+        assert isinstance(authority, roster.PeerAuthority)
+        self.assertIs(authority.membership, membership)
+        self.assertIs(authority.accounts, known)
 
     def test_failed_lookup_with_only_recipient_problems_has_no_omitted_count(self) -> None:
         own = "missing-person: session record is unreadable"

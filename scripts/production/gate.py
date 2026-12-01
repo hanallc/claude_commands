@@ -3383,11 +3383,7 @@ def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> dict[str
     }
 
 
-def push_nightly_result(args: GateArguments, result: GateRun | Exception, *, tests_due: bool = True) -> None:
-    if isinstance(result, Exception):
-        reason = nightly_run.not_run_reason(result)
-        nightly_run.send_push(args.merge_branch, "nightly.not_run", lambda: nightly_run.not_run_values(reason))
-        return
+def push_nightly_result(args: GateArguments, result: GateRun, *, tests_due: bool = True) -> None:
     nightly_run.send_push(args.merge_branch, "nightly.result", lambda: {
         "branch": args.merge_branch, "time": datetime.now(user_zone()).strftime("%H:%M %Z"),
         **nightly_check_values(result, tests_due=tests_due)})
@@ -4305,9 +4301,11 @@ def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
             record_main_red(clone, run, owner_told=True)
             return 1
     except (Exception, KeyboardInterrupt) as error:
-        if not result_sent and not (isinstance(run, GateRun) and not run.passed):
+        if not result_sent and isinstance(run, GateRun) and run.passed:
+            push_nightly_result(args, run)
+        elif not result_sent and not isinstance(run, GateRun):
             reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
-            push_nightly_result(args, run if isinstance(run, GateRun) else reason)
+            nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
         raise
 
 
@@ -4599,15 +4597,23 @@ class MacLinuxGateRoute(Protocol):
     def new_run_settings(self) -> GuestToolSettings | GuestNotStartedOutcome | str: ...
 
 
+# The Mac SSH hop gives exit status 0 for each command, so the guest prints this word when it finds the tools.
+# The guest installs natedev's basedpyright with uv for each run; a set GATE_BASEDPYRIGHT names the tool to use instead.
+GUEST_TYPE_TOOLS_FOUND = 'type-tools-found'
+GUEST_TYPE_TOOLS_PROBE = ('command -v "${GATE_UV:-uv}" >/dev/null && '
+                          + '{ [ -z "${GATE_BASEDPYRIGHT:-}" ] || command -v "$GATE_BASEDPYRIGHT" >/dev/null; } && '
+                          + f'echo {GUEST_TYPE_TOOLS_FOUND}')
+
+
 def guest_has_type_tools(guest: MacLinuxGateRoute) -> bool:
     try:
         settings = guest.new_run_settings()
         if isinstance(settings, str) or not hasattr(settings, 'command'):
             return False
-        command = cast(GuestToolSettings, settings).command(
-            'command -v "${GATE_BASEDPYRIGHT:-basedpyright}" && command -v "${GATE_UV:-uv}"')
-        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=30, check=False).returncode == 0
+        command = cast(GuestToolSettings, settings).command(GUEST_TYPE_TOOLS_PROBE)
+        found = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, timeout=30, check=False).stdout
+        return GUEST_TYPE_TOOLS_FOUND in found.splitlines()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
 

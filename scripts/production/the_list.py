@@ -2198,6 +2198,57 @@ def title_type(title: str) -> ItemType | NoItemType:
     return next((kind for kind in ItemType if kind.value.casefold() == word.strip().casefold()), NoItemType.ABSENT)
 
 
+# Item 753 (nate, 12-01): each item with no type gets its most likely type from its own words.
+# A lead word before a colon that is not a type word, and what it means.
+_LEAD_TYPES = {"unstable test": ItemType.BUG, "flaky test": ItemType.BUG, "goal": ItemType.ENHANCEMENT,
+               "job": ItemType.TASK}
+# Lead words that a migrated change row carries before its own words.
+_LEADS_TO_SKIP = ("no longer applies:", "this is an addition you did not ask for:")
+_DIRECTIVE = re.compile(r"(?:nate|you)\s+\w+s\b|(?:remove|move|delete|review|check|confirm|measure|run|ask|clean|rename"
+                        + r"|migrate|make|set|test|verify|decide|choose|retire|merge|install)\b")
+# A line that says what a thing now does is an outcome, not a directive, even when it starts with a verb.
+_OUTCOME = re.compile(r"\b(?:now|no longer|is|are|shows?|has|gives|says|accepts|counts|equals?|opens?)\b")
+_QUESTION = re.compile(r"(?:should|how come)\b")
+_INVESTIGATION = re.compile(r"(?:investigate|assess|find (?:the cause|out|why)|why|cause of)\b")
+_PROPOSAL = re.compile(r"(?:a )?(?:mockup|proposal)\b|(?:plan|design)\b|.*\bplan$")
+_REPAIR = re.compile(r"\b(?:no longer|bug|fix(?:e[sd]|ing)?|repair\w*|broken|break\w*|crash\w*|fail\w*|error\w*|wrong|flak\w*"
+                     + r"|unstable|lost|lose[sn]?|stuck|hang\w*|false|overlap\w*|correct\w*|never|keeps?|stays?"
+                     + r"|again|slow\w*|overloaded|missed|leak\w*|race|corrupt\w*)\b")
+# The lead word of a commit subject, as in "fix(list): ...".
+_COMMIT_LEAD = re.compile(r"(\w+)(?:\([^)]*\))?!?:")
+_COMMIT_TYPES = {"fix": ItemType.BUG, "feat": ItemType.ENHANCEMENT, "perf": ItemType.ENHANCEMENT}
+
+
+def likely_type(title: str, commit_subjects: Iterable[str] = ()) -> ItemType:
+    """Give the most likely type of an item from its title (item 753).
+
+    A type word before a colon decides. A question is a Question, a true directive is a Task, a repair is a Bug.
+    When the title has no sign, the lead word of a commit subject ("fix", "feat") decides.
+    All else is a new or better thing: an Enhancement.
+    """
+    if isinstance(named := title_type(title), ItemType):
+        return named
+    words = " ".join(title.split()).casefold()
+    for skip in _LEADS_TO_SKIP:
+        words = words.removeprefix(skip).strip()
+    lead, colon, _ = words.partition(":")
+    if colon and (kind := _LEAD_TYPES.get(lead.strip())) is not None:
+        return kind
+    if words.endswith("?") or _QUESTION.match(words):
+        return ItemType.QUESTION
+    if _INVESTIGATION.match(words):
+        return ItemType.INVESTIGATION
+    if _PROPOSAL.match(words):
+        return ItemType.PROPOSAL
+    if _DIRECTIVE.match(words) and not _OUTCOME.search(words):
+        return ItemType.TASK
+    if _REPAIR.search(words):
+        return ItemType.BUG
+    leads = [kind for subject in commit_subjects
+             if (match := _COMMIT_LEAD.match(subject.strip())) and (kind := _COMMIT_TYPES.get(match.group(1).casefold()))]
+    return leads[0] if leads else ItemType.ENHANCEMENT
+
+
 def _read_item_type(text: str) -> ItemType:
     if text not in ItemType:
         raise ListError(f"item_type must be one of {', '.join(kind.value for kind in ItemType)}")
@@ -3385,6 +3436,13 @@ WORKING_FIELDS = "A Working item needs an owner and an ETA. Set --owner and --et
 REPORT_DELIVERED_FROM_WORKING = "Only a Working report goes to Delivered."
 
 
+def working_without_person(item: ListItem) -> bool:
+    """A Working item needs an owner and an ETA: a date, or Waiting for nate (item 941)."""
+    # A Working item can wait for nate, for example on a mockup, so Waiting for nate counts as its ETA.
+    undated = isinstance(item.eta, EtaStatus) and item.eta is not EtaStatus.WAITING_FOR_NATE
+    return item.owner is UnassignedOwner.NOT_RECORDED or undated
+
+
 def _require_model_state(before: ItemState, item: ListItem, fields: Collection[str]) -> None:
     """Refuse a command write that breaks the item model's state rules."""
     moved = item.state is not before
@@ -3395,10 +3453,8 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
         raise ListError(NEEDS_ME_SENTENCE)
     if item.state is ItemState.BLOCKED and (moved or "blocked_by" in fields) and not item.blocked_by:
         raise ListError(BLOCKED_NUMBERS)
-    # A Working item can wait for nate, for example on a mockup, so Waiting for nate counts as its ETA.
-    undated = isinstance(item.eta, EtaStatus) and item.eta is not EtaStatus.WAITING_FOR_NATE
     if (item.state is ItemState.WORKING and (moved or "owner" in fields or "eta" in fields)
-            and (item.owner is UnassignedOwner.NOT_RECORDED or undated)):
+            and working_without_person(item)):
         raise ListError(WORKING_FIELDS)
 
 
@@ -3486,13 +3542,14 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
     return item
 
 
-def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str:
-    """Create the item and its change review link in one List write."""
+def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                    kind: ItemType = ItemType.TASK) -> str:
+    """Create the item and its change review link in one List write. A new change to check is a Task."""
     route = report_route(owner, staff.authority_snapshot())
     store = _store(route.keeper)
     with _list_allocation(store):
         item = _new_item(store.next_number(), title, owner, route.keeper, source,
-                         {"producer": route.producer, "unit": route.unit, "item_type": ItemType.TASK},
+                         {"producer": route.producer, "unit": route.unit, "item_type": kind},
                          reviews=(review_key,))
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
@@ -7909,7 +7966,7 @@ def order(item: ListItem) -> tuple[bool, bool, float, int]:
 
 EFFICIENCY_TAG = Tag("efficiency")
 _MOVE_NO_SENTENCE = "Needs me without a sentence (item 912 gives them)"
-_MOVE_NO_PERSON = "Working without an owner or a dated ETA (its producer moves it to New, Blocked or Paused)"
+_MOVE_NO_PERSON = "Working without an owner or an ETA (its producer moves it to New, Blocked or Paused)"
 _MOVE_NO_NUMBERS = "Blocked without item numbers"
 _MOVE_EFFICIENCY = "Efficiency without the tag efficiency"
 _MOVE_FREE_TAGS = "Tags that go away"
@@ -7944,8 +8001,7 @@ def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
         free = [tag.text for tag in item.tags if tag != EFFICIENCY_TAG]
         for heading, applies in (
                 (_MOVE_NO_SENTENCE, item.state is ItemState.NEEDS_ME and not item.needs_me_sentence),
-                (_MOVE_NO_PERSON, item.state is ItemState.WORKING and (item.owner is UnassignedOwner.NOT_RECORDED
-                                                                       or isinstance(item.eta, EtaStatus))),
+                (_MOVE_NO_PERSON, item.state is ItemState.WORKING and working_without_person(item)),
                 (_MOVE_NO_NUMBERS, item.state is ItemState.BLOCKED and not item.blocked_by),
                 (_MOVE_EFFICIENCY, isinstance(item.report, ListReport) and item.report.kind is ReportKind.EFFICIENCY
                  and EFFICIENCY_TAG not in item.tags),
@@ -7966,16 +8022,12 @@ TYPE_MOVE_SOURCE = "item type move"
 
 
 def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> str:
-    """Give each item with no type the type that its title starts with (item 941). Write only with write."""
+    """Give each item with no type its most likely type (items 941 and 753). Write only with write."""
     moves: list[tuple[ListItem, ItemType]] = []
-    untyped = 0
     for identity in _item_identities(_store(keeper)):
         item = load(keeper, identity)
-        if not isinstance(item_type(item), NoItemType):
-            continue
-        untyped += 1
-        if isinstance(kind := title_type(item.title), ItemType):
-            moves.append((item, kind))
+        if isinstance(item_type(item), NoItemType):
+            moves.append((item, likely_type(item.title)))
     for item, kind in moves if write else ():
         def pick(current: ListItem, _moment: datetime, kind: ItemType = kind) -> ListItem:
             return replace(current, item_type=kind)
@@ -7988,7 +8040,6 @@ def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: boo
         if entries:
             lines.append(f"{kind.value}: {len(entries)}")
             lines.extend("  " + entry for entry in entries)
-    lines.append(f"No type after the move: {untyped - len(moves)}")
     return "\n".join(lines) + "\n"
 
 
@@ -8346,7 +8397,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
     _ = commands.add_parser("model-move", help="dry run: say what the item model move changes; write nothing")
-    type_move_command = commands.add_parser("type-move", help="give each item with no type the type its title starts with")
+    type_move_command = commands.add_parser("type-move", help="give each item with no type its most likely type")
     _ = type_move_command.add_argument("--write", action="store_true", help="save the types; without it, write nothing")
     withdrawal = commands.add_parser("withdraw-ask", help="withdraw an open List ask")
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")

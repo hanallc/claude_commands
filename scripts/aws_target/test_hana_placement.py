@@ -507,7 +507,7 @@ with hana_command_lock(directory) as access:
             self.assertEqual(len(calls), 1)
             text_setting(self.workload, 'daily_budget_usd', '6')
             self.assertEqual(self.eligibility(), placement.AllowedHost())
-            self.costs({'daily_limit_usd': '0.01', 'limit_reserve_usd': '0'})
+            self.costs({'daily_limit_usd': '0.01'})
             self.assertEqual(self.eligibility(), placement.TemporaryExclusion('daily_limit'))
             self.assertEqual(len(calls), 3)
 
@@ -575,7 +575,7 @@ with hana_command_lock(directory) as access:
         def check(spending: hana_spend.HanaSpending[hana_spend.PermitSettings], now: int, generation: int
                   ) -> hana_spend.StartReserved | hana_spend.PermitRefused:
             self.assertEqual(spending.book.read_snapshot().hana_compute[0].generation, generation)
-            self.costs({'daily_limit_usd': '0.01', 'limit_reserve_usd': '0'})
+            self.costs({'daily_limit_usd': '0.01'})
             result = check_start(spending, now, generation)
             checked.append(result)
             return result
