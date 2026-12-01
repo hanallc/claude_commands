@@ -40,7 +40,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test.claim_state import WHOLE_MAC
-from scripts.production import gate
+from scripts.production import gate, nightly_run
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
 
 
@@ -1148,7 +1148,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, '_sweep_nightly_build_folders'),
                       mock.patch.object(gate, 'gate_state_dir', return_value=repo),
                       mock.patch.object(gate, 'nightly_red_lock', side_effect=AssertionError('unexpected nightly red')),
-                      mock.patch.object(gate, 'push_nightly_result') as publish,
+                      mock.patch.object(nightly_run, 'tell_not_run') as publish,
+                      mock.patch.object(nightly_run, 'not_run_reason', wraps=nightly_run.not_run_reason) as reasons,
                       mock.patch.object(gate, 'run_gate_suites', side_effect=error),
                       redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(gate.main(arguments), status, errors.getvalue())
@@ -1156,9 +1157,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     if failed:
                         self.assertIn(f'fixture {failed} cleanup failed', errors.getvalue())
                     publish.assert_called_once()
-                    published = cast(GateResultUnknown | gate.MacLinuxTookNoRun, publish.call_args.args[1])
+                    published = cast(GateResultUnknown | gate.MacLinuxTookNoRun, reasons.call_args.args[0])
                     self.assertEqual(published.status, status)
                     self.assertIn(str(error), str(published))
+                    self.assertEqual(publish.call_args.args[2], nightly_run.not_run_reason(published))
                     self.assertFalse((repo / 'full-required').exists())
 
     def test_prepared_guest_no_run_ends_with_79_without_replacement(self) -> None:
