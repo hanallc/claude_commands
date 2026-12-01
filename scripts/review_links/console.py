@@ -313,7 +313,8 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
 
 def for_you_payload() -> ForYouPayload:
     """Read the shared action sources without changing their stores."""
-    snapshot = for_you.read()
+    # The badge skips one bad action file and names it; the Review page files its Bug.
+    snapshot = for_you.read(skipped_action=lambda _path, _error: None)
     count = snapshot.open_count
     unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
     if isinstance(count, for_you.UnavailableOpenCount) and not count.known_open:
