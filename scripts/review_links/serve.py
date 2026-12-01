@@ -1003,11 +1003,44 @@ class ResponseFeedbackDeliveryTarget:
 
 
 @dataclass(frozen=True)
+class SavedReviewDelivery:
+    """Locate the delivery of a saved action that Got it cannot retry."""
+
+    source: Path
+    row: str
+
+    def receipt_fields(self) -> dict[str, str]:
+        return {'source': str(self.source), 'row': self.row}
+
+    def native_outcome(self, status: change_page.DeliveryStatus, attempt: str
+                       ) -> change_page.DeliveryOutcome | Literal[ReviewSaveAttemptState.PENDING]:
+        target = change_page.ReviewPage(self.source, self.source.parent, (self.row,), '')
+        with status.locked():
+            page = status.metadata_page(target)
+            if status.owns_live_claim(page, self.row, attempt):
+                return ReviewSaveAttemptState.PENDING
+            if any(intent.attempt == attempt for intent in status.slots(page, self.row).intents()):
+                return (ReviewSaveAttemptState.PENDING if status.startup_recovery_pending.is_set()
+                        else change_page.DeliveryUnconfirmed())
+            failed = status.failed_delivery(page, self.row)
+            if isinstance(failed, change_page.FailedDelivery) and failed.attempt == attempt:
+                return failed
+            closeout = status.closeout_fields(page, self.row)
+            finished = any(dispatch is not None and dispatch['attempt'] == attempt and dispatch['state'] == 'finished'
+                           for dispatch in (closeout.get('review_dispatch'), closeout.get('question_dispatch')))
+            # A Change delivery keeps no dispatch. Its sender clears the intent after the result.
+            if finished or not isinstance(page, (change_page.UserQuestionPage, change_page.ReviewMessagePage)):
+                return change_page.DeliveryConfirmed()
+            return ReviewSaveAttemptState.PENDING
+
+
+@dataclass(frozen=True)
 class SavedReviewAttempt:
     words_saved: bool
     hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
     delivery_id: str | ReviewDeliveryIdAbsent = ReviewDeliveryIdAbsent.NO_MESSAGE
-    response_delivery: ResponseFeedbackDeliveryTarget | ReviewDeliveryRetryAbsent = ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE
+    response_delivery: ResponseFeedbackDeliveryTarget | SavedReviewDelivery | ReviewDeliveryRetryAbsent = (
+        ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE)
     delivery_outcome: ReviewDeliveryFailure | ReviewDeliveryFailureAbsent | ReviewDeliveryInProgress = (
         ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE)
 
@@ -1120,10 +1153,13 @@ class ReviewSaveAttempts:
                 saved = cast(dict[str, object], fields)
                 hold_id = saved.get('hold')
                 delivery_id = saved.get('delivery_id')
-                target: ResponseFeedbackDeliveryTarget | ReviewDeliveryRetryAbsent = ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE
+                target: ResponseFeedbackDeliveryTarget | SavedReviewDelivery | ReviewDeliveryRetryAbsent = (
+                    ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE)
                 match saved.get('response_delivery'):
                     case {'card': str(card), 'source': str(source), 'words': str(words)}:
                         target = ResponseFeedbackDeliveryTarget(card, Path(source), words)
+                    case {'source': str(source), 'row': str(row)}:
+                        target = SavedReviewDelivery(Path(source), row)
                     case _:
                         pass
                 failure: ReviewDeliveryFailure | ReviewDeliveryFailureAbsent = ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE
@@ -1191,7 +1227,7 @@ class ReviewSaveAttempts:
                     fields['hold'] = receipt.hold_id
                 if isinstance(receipt.delivery_id, str):
                     fields['delivery_id'] = receipt.delivery_id
-                if isinstance(target := receipt.response_delivery, ResponseFeedbackDeliveryTarget):
+                if not isinstance(target := receipt.response_delivery, ReviewDeliveryRetryAbsent):
                     fields['response_delivery'] = target.receipt_fields()
                 if isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress):
                     fields['delivery_running'] = receipt.delivery_outcome.failure_attempt
@@ -1384,7 +1420,7 @@ class ReviewSaveAttempts:
                 self._remember(record, ReviewSaveAttemptState.MISSING)
                 return ReviewSaveAttemptState.MISSING
         target, delivery_id = receipt.response_delivery, receipt.delivery_id
-        if not isinstance(target, ResponseFeedbackDeliveryTarget) or not isinstance(delivery_id, str):
+        if isinstance(target, ReviewDeliveryRetryAbsent) or not isinstance(delivery_id, str):
             return ReviewSaveAttemptState.PENDING
         outcome = target.native_outcome(status, delivery_id)
         if outcome is ReviewSaveAttemptState.PENDING:
@@ -3561,6 +3597,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     and delivery.page.saved.get('kind') == 'feedback'):
                 receipt = replace(receipt, response_delivery=ResponseFeedbackDeliveryTarget(
                     key, delivery.page.review_list, fields['feedback'][0]))
+            elif not change_page.studio_review_delivery(delivery.page):
+                receipt = replace(receipt, response_delivery=SavedReviewDelivery(delivery.page.review_list, delivery.row))
             try:
                 server.review_attempts.prepare_delivery(attempt, replace(
                     receipt, delivery_outcome=ReviewDeliveryInProgress(failure_attempt)))

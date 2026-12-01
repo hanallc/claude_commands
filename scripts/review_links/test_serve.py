@@ -10752,6 +10752,47 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(self.review_save_report(form, attempt, 'The retry reply was lost.'), (200, {
             **result, 'bug': self.review_bug_link(latest)}))
 
+    def test_restart_confirms_a_delivery_outside_response_feedback(self) -> None:
+        for outcome in ('works', 'question'):
+            for delivered in (True, False):
+                with self.subTest(outcome=outcome, delivered=delivered):
+                    self.check_saved_delivery_with_lost_completion(outcome, delivered=delivered)
+
+    def check_saved_delivery_with_lost_completion(self, outcome: str, *, delivered: bool) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        key, snapshot = 'page-owner/C1', cache.get()
+        if outcome == 'question':
+            key, _, snapshot = self.answered_review_submission(case, cache)
+        form = case.card_body(snapshot, key, outcome, 'Keep these sent words.')
+        attempt = secrets.token_hex(16)
+        folder = self.server.review_attempts.folder
+        write_atomic = atomic_file.write_text_atomic
+        failed_writes: list[str] = []
+
+        def fail_completion(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if folder in path.parents and '"saved"' in words and 'delivery_running' not in words:
+                failed_writes.append(words)
+                raise OSError('The completed receipt cannot be written.')
+            write_atomic(path, words, new_file_mode=new_file_mode)
+
+        send = Mock(return_value='sent') if delivered else Mock(side_effect=OSError('The owner is offline.'))
+        with (patch.object(atomic_file, 'write_text_atomic', side_effect=fail_completion),
+              patch.object(change_page, 'send_to_staff', send)):
+            self.assertEqual(self.post(review_page.PAGE_PATH, form,
+                                       headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
+            self.assertTrue(self.review_posts.wait_until_none_run())
+        self.assertTrue(failed_writes)
+        bugs = investigation.records(morty.id)
+        self.assertEqual(len(bugs), 0 if delivered else 1)
+        for _ in range(2):
+            reopened = serve.ReviewSaveAttempts(folder)
+            with patch.object(self.server, 'review_attempts', reopened):
+                status, report = self.review_save_report(form, attempt, 'The save reply was lost.')
+            self.assertEqual(status, 200)
+            self.assertEqual((report['outcome'], report['words_saved'], 'retry_delivery' in report), ('saved', True, False))
+            self.assertEqual(report.get('send_failure'), None if delivered else 'Delivery failed: The owner is offline.')
+        self.assertEqual(investigation.records(morty.id), bugs)
+
     def test_response_delivery_survives_post_save_receipt_write_failures(self) -> None:
         self.check_response_delivery_with_lost_receipt(preparation_fails=True)
 
