@@ -111,7 +111,7 @@ const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || qu
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
-const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens'];
+const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','CPU','Tokens'];
 const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU'];
 
 function waitForMoveHandle(evaluate, rowId) {
@@ -3749,7 +3749,7 @@ try {
             })()`);
             assert.deepEqual(tokenColumn.tokens,['6','—']);
             // List 919: no Moved cell sits between Tokens and the row action.
-            assert.deepEqual(tokenColumn.lastColumns, [['vcpus','tokens','row-action'],['vcpus','tokens','row-action']]);
+            assert.deepEqual(tokenColumn.lastColumns, [['cpu','tokens','row-action'],['cpu','tokens','row-action']]);
             assert.deepEqual(tokenColumn.pool,[['Total','31'],['Available','4']]);
             assert.deepEqual(tokenColumn.poolAlignment,['right','right']);
             if(comparisonImages&&theme==='dark'&&width===1400) {

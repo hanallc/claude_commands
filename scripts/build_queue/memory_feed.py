@@ -4057,7 +4057,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         for index, view in program_memory.views(trace_rows, trace_reservations, explanation.now, host_name()):
             walk[index]["program_memory"] = view
     if step_cpu is not None:
-        for key, share in step_cpu.update(step_seconds, time.monotonic()).items():
+        for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
             step_rows[key]["cpu_share"] = {"now": share}
     groups: dict[str, list[RunRow]] = {}
     # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
