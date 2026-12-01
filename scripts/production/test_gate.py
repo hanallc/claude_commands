@@ -397,6 +397,20 @@ class ProportionalMemoryTests(unittest.TestCase):
             self.assertEqual(memory.sample(11.0, {1: 200.0, 3: 60.0}), {1: 100.0, 3: 30.0})
         self.assertEqual(reads, [{1, 2}, {3}, {1, 3}])
 
+    def test_a_read_now_replaces_the_count_between_reads(self) -> None:
+        pss = {1: 100.0}
+
+        def read(roots: set[int]) -> dict[int, float]:
+            return {root: pss[root] for root in roots}
+
+        memory = gate.ProportionalMemory(read_seconds=60.0)
+        with mock.patch.object(gate, "proportional_memory_mib", side_effect=read):
+            _ = memory.sample(0.0, {1: 150.0})
+            self.assertEqual(memory.sample(1.0, {1: 2150.0}), {1: 2100.0})
+            pss[1] = 900.0
+            self.assertEqual(memory.read_now(1, 2150.0), 900.0)
+            self.assertEqual(memory.sample(2.0, {1: 2200.0}), {1: 950.0})
+
 
 class GateBytecodeTests(unittest.TestCase):
     def test_compile_writes_hash_checked_files_beside_the_sources_and_skips_tests(self) -> None:

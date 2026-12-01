@@ -60,6 +60,19 @@ from scripts.message.process_test_support import OwnedTestProcesses
 
 @final
 class MergeGateResourcesTests(GateSuitesFixture):
+    @gate_suites("lib")
+    def test_memory_limit_and_record_count_pss_not_shared_resident_pages(self) -> None:
+        self.configure_gate("merge_gate_governor_gib=2")
+        self.record_module_peaks({"lib/test_first.py": 100.0, "lib/test_second.py": 100.0})
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), self.sampling_module_memory(
+                {"lib/test_first.py": (2560.0,)}, pss_share=0.5) as started, redirect_stdout(output):
+            run = gate.run_suites(self.checkout, max_running_jobs=2)
+        self.assertTrue(run.passed, output.getvalue())
+        self.assertEqual([job for job in started if job.killed_for], [])
+        peaks = gate.read_measures(self.state / "runner/module_peak_mib.json")
+        self.assertEqual(peaks["lib/test_first.py"], 1280.0)
+
     @gate_suites("lib", "hooks")
     def test_memory_limit_stops_only_the_over_limit_module_beside_others(self) -> None:
         self.configure_gate("merge_gate_governor_gib=2")
@@ -85,7 +98,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertEqual(events[-2]["module"], "test_first.py")
         peaks = gate.read_measures(self.state / "runner/module_peak_mib.json")
         self.assertEqual(peaks, {"lib/test_first.py": 64.0, "lib/test_second.py": 2048.0, "hooks/test_first.py": 32.0})
-        self.assertIn("resident memory 2.500 GiB exceeds the memory limit of 2 GiB", output.getvalue())
+        self.assertIn("peak memory 2.500 GiB exceeds the memory limit of 2 GiB", output.getvalue())
         messages = [call for call in self.calls() if call["tool"] == "send.py"]
         self.assertEqual(len(messages), 1)
         self.assertEqual(messages[0]["args"][:2], ["--to", "sdlc"])

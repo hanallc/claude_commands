@@ -72,8 +72,8 @@ MAC_GATE_TEST_SETTINGS = (
 
 
 @contextlib.contextmanager
-def fake_gate_memory(resident: Callable[[set[int]], dict[int, float]]) -> Generator[None]:
-    """Patch the gate memory reads. The PSS of a root equals its fake resident memory in the same sample."""
+def fake_gate_memory(resident: Callable[[set[int]], dict[int, float]], pss_share: float = 1.0) -> Generator[None]:
+    """Patch the gate memory reads. The PSS of a root is pss_share of its fake resident memory in the same sample."""
     latest: dict[int, float] = {}
 
     def read_resident(roots: set[int]) -> dict[int, float]:
@@ -82,7 +82,7 @@ def fake_gate_memory(resident: Callable[[set[int]], dict[int, float]]) -> Genera
         return dict(latest)
 
     def read_proportional(roots: set[int]) -> dict[int, float]:
-        return {root: latest.get(root, 0.0) for root in roots}
+        return {root: latest.get(root, 0.0) * pss_share for root in roots}
 
     with mock.patch.object(gate, "process_memory_mib", side_effect=read_resident), \
             mock.patch.object(gate, "proportional_memory_mib", side_effect=read_proportional):
@@ -521,8 +521,9 @@ class MergeGateFixture(unittest.TestCase):
         gate.save_measures(self.state / "runner" / "module_peak_mib.json", peaks)
 
     @contextlib.contextmanager
-    def sampling_module_memory(self, attempts: dict[str, Sequence[float]]) -> Generator[list[gate.RunningGateJob]]:
-        """Sample real, held modules with private per-attempt memory readings."""
+    def sampling_module_memory(self, attempts: dict[str, Sequence[float]],
+                               pss_share: float = 1.0) -> Generator[list[gate.RunningGateJob]]:
+        """Sample real, held modules with private per-attempt resident readings and PSS as a share of them."""
         self.write(self.state / "sample-module-memory", "held")
         started: list[gate.RunningGateJob] = []
         counts: dict[str, int] = {}
@@ -555,7 +556,7 @@ class MergeGateFixture(unittest.TestCase):
             return result
 
         with mock.patch.object(gate, "start_gate_job", side_effect=start_held), \
-                fake_gate_memory(sample):
+                fake_gate_memory(sample, pss_share):
             yield started
 
     def bind_fixture(self, root: Path) -> None:

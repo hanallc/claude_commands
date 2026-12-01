@@ -856,6 +856,12 @@ class ProportionalMemory:
         return {root: self.read_mib[root] + max(0.0, resident[root] - self.resident_at_read_mib[root])
                 for root in roots}
 
+    def read_now(self, root: int, resident_mib: float) -> float:
+        """Read the PSS of one root now and return it."""
+        self.read_mib[root] = proportional_memory_mib({root}).get(root, 0.0)
+        self.resident_at_read_mib[root] = resident_mib
+        return self.read_mib[root]
+
 
 def slower_than_recorded(seconds: float, recorded: float) -> bool:
     return seconds >= recorded * SLOW_MODULE_FACTOR and seconds - recorded >= SLOW_MODULE_FLOOR_S
@@ -2619,7 +2625,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     pending.clear()
                 if admission is not None and proportional is not None and admission.sample_due(now):
                     maximum_load = max(maximum_load, one_minute_load())
-                    # List 1040: admission and the module record count PSS; the kill check still counts resident memory.
+                    # List 1040: admission, the module record and the memory stop count PSS.
                     resident = process_memory_mib({os.getpid(), *(job.process.pid for job in running)})
                     sample = proportional.sample(now, resident)
                     admission.observe(time.monotonic(), sample.get(os.getpid(), 0.0),
@@ -2628,15 +2634,18 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         reservation.observe(int(admission.peak_mib * (1 << 20)), int(admission.latest_mib * (1 << 20)))
                     for job in running:
                         measured = sample.get(job.process.pid, 0.0)
+                        over_limit = (job.kind is GateJobKind.TEST_MODULE and not job.killed_for
+                                      and measured > admission.governor_mib)
+                        if over_limit:
+                            # A count between reads can pass the real PSS, so a memory stop needs a fresh read.
+                            measured = proportional.read_now(job.process.pid, resident.get(job.process.pid, 0.0))
                         job.peak_memory_mib = max(job.peak_memory_mib, measured)
                         if job.kind is GateJobKind.TEST_MODULE and measured > largest_module_peak_mib:
                             largest_module_peak_mib = measured
                             largest_module = f"{job.suite}/{job.module}"
-                        resident_mib = resident.get(job.process.pid, 0.0)
-                        if (job.kind is GateJobKind.TEST_MODULE and not job.killed_for
-                                and resident_mib > admission.governor_mib):
+                        if over_limit and measured > admission.governor_mib:
                             job.memory_stopped = True
-                            job.killed_for = (f"killed: resident memory {resident_mib / 1024:.3f} GiB "
+                            job.killed_for = (f"killed: peak memory {job.peak_memory_mib / 1024:.3f} GiB "
                                               f"exceeds the memory limit of {governor_gib:g} GiB")
                             print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                             stop_gate_jobs([job])

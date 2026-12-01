@@ -1057,7 +1057,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   `run_suites` reads `merge_gate_governor_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples memory from `/proc` at intervals of at least 0.25 seconds.
   It measures the full job tree and each job's tree separately.
-  Admission, the peak records and the report lines count PSS: `Pss` plus `SwapPss` from `smaps_rollup` (List 1040).
+  Admission, the peak records, the memory stop and the report lines count PSS: `Pss` plus `SwapPss` from `smaps_rollup` (List 1040).
   A sum of resident memory counts a shared page once for each process; Firefox tests measured 1.7 times their PSS.
   A full PSS read runs at most once in `PSS_READ_SECONDS` (1 second); a new job tree gets its own read at once.
   Between reads, a tree counts its PSS at its read plus all resident growth since that read.
@@ -1072,7 +1072,8 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Completed jobs update their peak records; jobs stopped at the time or memory limit do not.
   Samples do not change reservation sizes during the run.
   A test module above this limit stops, whether it runs alone or beside other jobs.
-  This memory stop compares resident and swapped memory for the module and its descendants, not PSS.
+  The stop compares the PSS of the module and its descendants with the governor.
+  A count between reads can pass the real PSS, so the stop acts only on a fresh PSS read of that module.
   The type-check job has no memory stop.
   `memory_stop_reruns` in `config/gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.
