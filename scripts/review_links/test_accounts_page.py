@@ -182,27 +182,41 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
         self.assertNotIn("Earlier moves", board)
 
-    def test_pruning_keeps_unended_batches_and_the_three_newest_end_marks(self) -> None:
+    def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         move = move_progress_fixture()
-        owner = moves.ClaimOwner(21, "gone")
-        unended = moves.TrackedMove(move, owner, AT)
-        moves.write_move_progress(unended)
+        running = moves.TrackedMove(move, moves.ClaimOwner(21, "live"), AT)
+        moves.write_move_progress(running)
         finished = moves.MemberMoved(AT, timedelta(), target="claude2")
+        owner = moves.ClaimOwner(22, "gone")
         for index in range(1, 6):
             at = AT + timedelta(minutes=index)
             earlier = replace(move, batch_id=f"{index:032x}", started=AT - timedelta(days=index),
                               members=(replace(move.members[0], state=finished),))
-            ending = moves.TrackedMove(earlier, owner, at, ended=at)
-            moves.write_move_progress(ending)
-        with patch.object(moves, "_claim_owner_is_live", return_value=False):
-            self.assertEqual(len(moves.read_move_progress()), 6)
+            moves.write_move_progress(moves.TrackedMove(earlier, owner, at, ended=at))
         moves.finish_move_progress(moves.read_tracked_move(f"{5:032x}"))
-        with patch.object(moves, "_claim_owner_is_live", return_value=False):
-            records = moves.read_move_progress()
-        self.assertEqual([item.batch_id for item in records], [move.batch_id, *(f"{index:032x}" for index in (3, 4, 5))])
-        self.assertIsInstance(moves.read_tracked_move(move.batch_id).ended, moves.MoveNotEnded)
+        def live(claim: moves.ClaimOwner) -> bool:
+            return claim.start == "live"
+
+        _ = self.enterContext(patch.object(moves, "_claim_owner_is_live", side_effect=live))
+        self.assertEqual(len(moves.read_move_progress()), 6)
+        self.assertEqual(moves.clear_moves(f"{2:032x}"), 1)
+        self.assertEqual(moves.clear_moves(f"{2:032x}"), 0)
+        with self.assertRaises(moves.ActiveMoveNotCleared):
+            _ = moves.clear_moves(move.batch_id)
+        self.assertEqual(moves.clear_moves(None), 4)
+        self.assertEqual([item.batch_id for item in moves.read_move_progress()], [move.batch_id])
+
+    def test_clear_moves_answers_for_the_page(self) -> None:
+        self.assertEqual(accounts_page.clear_moves("../moves"), accounts_page.Refused("Choose one move or all moves."))
+        with patch.object(moves, "clear_moves", side_effect=moves.ActiveMoveNotCleared("A running move cannot be cleared.")):
+            self.assertEqual(accounts_page.clear_moves("a" * 32), accounts_page.Refused("A running move cannot be cleared."))
+        with patch.object(moves, "clear_moves", side_effect=OSError("fixture")):
+            self.assertEqual(accounts_page.clear_moves("all"), accounts_page.SaveFailed("The move could not be cleared."))
+        with patch.object(moves, "clear_moves", return_value=3) as clear:
+            self.assertEqual(accounts_page.clear_moves("all"), accounts_page.Saved())
+        clear.assert_called_once_with(None)
 
     def test_member_destinations_survive_a_new_target_and_unknown_failures_have_no_retry(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -355,8 +369,14 @@ class MovesBoardTests(unittest.TestCase):
         self.assertNotIn('class="mv-current"', board)
         self.assertNotIn(">Now:", board)
         self.assertNotIn(">Next:", board)
+        self.assertIn('<button type="button" class="mv-clear" data-clear-move="all">Clear all</button>', board)
+        self.assertIn(f'<tr data-move-row="{"b" * 32}">', board)
+        self.assertIn(f'data-clear-move="{"b" * 32}" aria-label="Clear the move of ', board)
+        self.assertIn('id="moves-clear-failure"', board)
         self.assertEqual(accounts_page.moves_board((), AT, zone, 75), "")
-        self.assertIn("No earlier moves.", accounts_page.moves_dialog((), zone, 75))
+        empty = accounts_page.moves_dialog((), zone, 75)
+        self.assertIn("No earlier moves.", empty)
+        self.assertNotIn("Clear all", empty)
 
 
 MENU_SETUP = '''<script>
@@ -1281,13 +1301,13 @@ window.fetch=(url,options)=>options?.method==='POST'
         page = source.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
-    def test_board_draws_the_table_and_problems_without_the_upcoming_list(self) -> None:
+    def test_board_draws_the_table_and_only_hand_steps_without_the_upcoming_list(self) -> None:
         config = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='accounts-board-config-')))
         _ = write_config_fixture(config / "accounts.conf", ACCOUNT_SETTINGS)
         _ = (config / 'statusline.conf').write_text('account.claude1=brown\nrole.unit-director=yellow\nrole.worker=#c0c0c0\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
-        reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>",), (), timezone.utc, AT,
-                                         upcoming_moves=("Upcoming moves:", "units → claude1"))
+        reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>", "* <login>"), (), timezone.utc, AT,
+                                         upcoming_moves=("Upcoming moves:", "units → claude1"), hand_steps=("* <login>",))
         markup = accounts_page.board(reading)
         account_table, roles_table = markup.split('<h2>Roles</h2>')
         self.assertIn('<h2>Accounts</h2>', account_table)
@@ -1304,9 +1324,48 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn(page_frame.icon_svg("minus"), account_table)
         self.assertIn('<span class="inactive">no account</span>', roles_table)
         self.assertIn('<tr data-summary><td class="left"><span class="default bold">total</span>', roles_table)
-        self.assertIn('<h2>Problems</h2><ul class="problems"><li>&lt;stale&gt;</li></ul>', account_table)
+        self.assertIn('<h2>Steps for you</h2><ul class="hand-steps"><li>&lt;login&gt;</li></ul>', account_table)
+        self.assertNotIn('Problems', markup)
+        self.assertNotIn('&lt;stale&gt;', markup)
         self.assertNotIn('Upcoming moves:', markup)
         self.assertNotIn('units → claude1', markup)
+
+    def test_board_has_no_steps_part_when_only_faults_wait(self) -> None:
+        markup = accounts_page.board(accounts.StatusReading((status_row("claude1"),), ("* fixture read warning",),
+                                                            (), timezone.utc, AT))
+        self.assertNotIn("Steps for you", markup)
+        self.assertNotIn("fixture read warning", markup)
+
+    def test_faults_dialog_shows_each_fault_with_its_bug_or_the_time_of_its_bug(self) -> None:
+        from scripts.accounts import account_faults
+
+        zone = timezone.utc
+        filed = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214, 901,
+                                           AT - timedelta(days=2) + timedelta(minutes=10))
+        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, 0,
+                                          AT + timedelta(minutes=5))
+        unread = account_faults.ActiveFault("Mac status read timed out", "Mac", AT, AT, 1, 902, AT)
+
+        def listed(number: int) -> account_faults.ListedBug | None:
+            return account_faults.ListedBug("keeper", "Bug: Pane evidence reads warn", "accounts") if number == 901 else None
+
+        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed)
+        self.assertIn('<dialog id="accounts-faults-dialog"', markup)
+        self.assertIn('<table aria-label="Active faults">', markup)
+        self.assertIn("read warning: &lt;pane&gt;", markup)
+        self.assertIn('<td class="right">214</td>', markup)
+        self.assertIn(f">{(AT - timedelta(days=2)):%a %H:%M}<", markup)
+        self.assertIn('#901 Pane evidence reads warn</a> · accounts', markup)
+        self.assertIn('href="/console/studio.html#item=keeper%2FL901"', markup)
+        self.assertIn(f"No bug yet: a bug at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
+        self.assertIn("<td class=\"left\">#902</td>", markup)
+        self.assertIn("A fault that stays 10 minutes makes one List bug for brain.", markup)
+
+    def test_faults_dialog_without_a_fault_says_so(self) -> None:
+        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None)
+        self.assertIn("<p>No active faults.</p>", markup)
+        self.assertNotIn("<table", markup)
+        self.assertIn("A fault that stays 7 minutes", markup)
 
     def test_account_name_titles_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")
@@ -3572,7 +3631,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     mac.assert_called_with("accounts", "claude_credit_accounts", expected, order=order)
             peer.assert_called_once_with(("status", "--stored", "--json"), machine="mac")
             self.assertEqual(mac.call_count, 4)
-            self.assertEqual(publish.call_count, 5)
+            publish.assert_not_called()
         self.assertEqual(conf.read("accounts").text("codex_credit_accounts"), "codex2")
 
     def test_claude_credit_switch_keeps_all_if_the_peer_inventory_is_unavailable(self) -> None:
@@ -3620,7 +3679,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(console_tune.main(args), 0)
         forward.assert_called_once_with("review_links/console_tune.py", args, label="tune", ssh_program="fixture-ssh")
 
-    def test_tune_publishes_the_staged_credit_list_and_skips_an_unchanged_list(self) -> None:
+    def test_tune_leaves_the_staged_credit_list_to_main_and_skips_an_unchanged_list(self) -> None:
         args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
                                          credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
         with (patch.object(main_publish, "checkout_of", return_value=self.review_root.parent),
@@ -3634,26 +3693,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(tune.change(args), 0)
         self.assertEqual([call.args for call in stage.call_args_list], [("codex1", True)] * 2)
         mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
-        self.assertEqual(publish.call_count, 2)
-        publish.assert_called_with(self.review_root.parent, wait=True)
-
-    def test_unchanged_credit_use_retries_publication(self) -> None:
-        args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
-                                         credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
-        with (patch.object(main_publish, "checkout_of", return_value=self.review_root.parent),
-              patch.object(live_settings, "stage_credit_use",
-                  side_effect=(live_settings.StagedCreditUse("codex1 codex2", 3), live_settings.UnchangedSave())),
-              patch.object(live_settings, "start_readers", return_value=[]) as readers,
-              patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
-              patch.object(live_settings, "publish", side_effect=(OSError("Fixture failure."), [])) as publish,
-              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess.")),
-              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
-            self.assertEqual(tune.change(args), 2)
-            self.assertEqual(tune.change(args), 0)
-        readers.assert_called_once_with("accounts")
-        mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
-        self.assertEqual(publish.call_count, 2)
-        publish.assert_called_with(self.review_root.parent, wait=True)
+        publish.assert_not_called()
 
     def test_credit_use_save_refuses_unnamed_and_other_invalid_accounts(self) -> None:
         with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex2", "~/.codex4"))),

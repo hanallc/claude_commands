@@ -2626,8 +2626,8 @@ const words = dialog.querySelector('textarea');
 const separate = dialog.querySelector('[data-later-draft]');
 const assignees = () => [...route.querySelectorAll('[name="assignee_id"]')];
 const checked = () => assignees().find(input => input.checked);
-const copy = () => route.querySelector('[data-route-copy]').textContent;
 const routeEnd = () => route.querySelector('[data-route-assignee]').textContent;
+const shown = () => route.querySelector('[data-route-producer]').textContent + ' > ' + routeEnd();
 const posts = [];
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 const observe = (test, message) => new Promise((resolve, reject) => {
@@ -2671,23 +2671,23 @@ window.fetch = (path, options) => {
   if (recovering) {
    check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
    check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');
-   check(copy() === 'dwight tracks this bug and assigns it.', 'Recovery must show the saved route.');
+   check(shown() === 'dwight > dwight assigns it', 'Recovery must show the saved route.');
   } else {
    change.click();
    check(!none.closest('fieldset').hidden, 'Change must open the assignee choices.');
    check(none.value === '' && none.labels[0].textContent === 'None',
          'The first assignee chip must offer None.');
    check(checked() === builds && builds.value === 'builds', 'Builds must stay selected at open.');
-   check(copy() === 'dwight tracks this bug and gives it to builds.', 'The route must show the page default.');
+   check(shown() === 'dwight > builds', 'The route must show the page default.');
    if (scenario !== 'default') {
     tests.click();
     none.click();
-    check(checked() === none && copy() === 'dwight tracks this bug and assigns it.' && routeEnd() === 'dwight assigns it',
+    check(checked() === none && shown() === 'dwight > dwight assigns it',
           'None must clear the assignee and show the producer route.');
    }
    if (scenario === 'producer') {
     dialog.querySelector('[name="recipient_id"][value="release"]').click();
-    check(checked() === none && copy() === 'release tracks this bug and assigns it.' && routeEnd() === 'release assigns it',
+    check(checked() === none && shown() === 'release > release assigns it',
           'The new producer must keep None.');
    }
    const include = dialog.querySelector('[name="include_page"]');
@@ -2777,13 +2777,19 @@ window.fetch = (path, options) => {
    dialog.querySelector('[name="recipient_id"][value="dwight"]').click();
    check(!send.disabled && hint.hidden, 'The producer enables Send.');
   } else {
-   check(text('copy') === 'dwight tracks this bug and gives it to spacetime.', 'The page sets the producer and assignee.');
+   check(text('producer') === 'dwight' && text('assignee') === 'spacetime', 'The page sets the producer and assignee.');
+   check(!route.querySelector('p'), 'Where it goes shows no sentence below the route.');
+   const mockup = dialog.querySelector('[data-mockup]'), hint = mockup.querySelector('p');
+   check(!mockup.hidden && dialog.querySelector('[name="mockup"]:checked').value === 'first' &&
+         getComputedStyle(hint).display !== 'none', 'A Bug shows Mockup first and its hint.');
+   dialog.querySelector('[name="mockup"][value="none"]').click();
+   check(getComputedStyle(hint).display === 'none', 'No mockup hides the hint.');
    check(!dialog.querySelector('[data-kind="enhancement"]').hidden, 'The dialog still shows Enhancement.');
    check(dialog.querySelector('[data-assignees]').closest('fieldset').hidden, 'The assignees start collapsed.');
    change.click();
    check(change.getAttribute('aria-expanded') === 'true', 'Change opens the assignee choices.');
    dialog.querySelector('[name="assignee_id"][value="fps"]').click();
-   check(text('copy') === 'dwight tracks this bug and gives it to fps.', 'The new assignee appears in the route.');
+   check(text('assignee') === 'fps', 'The new assignee appears in the route.');
    check(dialog.querySelector('[name="recipient_id"]:checked').value === 'dwight', 'The producer stays selected.');
   }
   const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
@@ -2791,6 +2797,8 @@ window.fetch = (path, options) => {
   await saved;
   check(posts.length === 1 && posts[0].page_recipient === 'producer' && posts[0].recipient_id === 'dwight' &&
         posts[0].assignee_id === (list ? null : 'fps'), 'Send carries the producer and assignee.');
+  check(list ? dialog.querySelector('[data-mockup]').hidden && !('mockup_first' in posts[0])
+             : posts[0].mockup_first === false, 'Send carries the mockup choice of a Bug only.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -3500,10 +3508,11 @@ window.fetch = (path, options = {}) => {
             with self.subTest(width=width), patch.dict(os.environ, fixture.environment()):
                 self.assertEqual(fixture.results, [])
                 post, = fixture.wire_posts
-                self.assertEqual((post["kind"], post["recipient_id"], post["words"]),
-                                 ("enhancement", OTHER_RECIPIENT, "Show the next check in the row."))
+                self.assertEqual((post["kind"], post["recipient_id"], post["words"], post["mockup_first"]),
+                                 ("enhancement", OTHER_RECIPIENT, "Show the next check in the row.", True))
                 record, = investigation.records(OTHER_RECIPIENT)
                 self.assertEqual(record.title, "Enhancement: Show the next check in the row.")
+                self.assertIn(new_item_dialog.MOCKUP_FIRST, record.question)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_row_sends_its_evidence_to_builds_without_the_page(self) -> None:
@@ -3542,7 +3551,8 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
         self.assertEqual(markup.count('type="radio" name="kind"'), 7)
-        self.assertEqual(markup.count('<span data-button-face>'), 7)
+        self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
+        self.assertEqual(markup.count('<span data-button-face>'), 9)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
@@ -3568,7 +3578,7 @@ window.fetch = (path, options = {}) => {
             "request_id": f"r1-{'a' * 32}-bug-{OWNER}", "kind": "bug", "recipient_id": OWNER,
             "words": DISPLAY_WORDS, "evidence": evidence, "images": [],
         })
-        legacy_hash = hashlib.sha256(json.dumps(["bug", DISPLAY_WORDS, evidence, []], sort_keys=True).encode()).hexdigest()
+        legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
             with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
@@ -3580,6 +3590,61 @@ window.fetch = (path, options = {}) => {
             self.assertEqual(review_submissions.submit(request, members=members), saved)
             self.assertEqual(receipt_path.read_bytes(), receipt)
             self.assertEqual([item.id for item in investigation.records(OWNER)], [saved.id])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_enhancement_fits_a_desktop_window_and_keeps_three_lines_in_a_short_one(self) -> None:
+        probe = r"""
+const nativeFetch = window.fetch;
+const dialog = document.querySelector('#review-new-item');
+window.fetch = (path, options) => {
+ if (String(path).startsWith('/send-hold/')) return Promise.resolve(Response.json({}));
+ if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
+ if (!options?.body) return Promise.resolve(Response.json({
+  token:'first', page_owner:'morty', page_assignee:'sdlc',
+  recipients:[{id:'morty',name:'morty'}], assignees:[{id:'sdlc',name:'sdlc'}]}));
+ return new Promise(() => {});
+};
+(async () => {
+ const failures = [];
+ document.querySelector('[data-owner-new]').click();
+ const route = dialog.querySelector('[data-route]');
+ for (let wait = 0; wait < 100 && route.hidden; wait++) await new Promise(resolve => setTimeout(resolve, 50));
+ dialog.querySelector('[data-kind="enhancement"] input').click();
+ await Promise.all(document.getAnimations().map(animation => animation.finished));
+ await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+ const words = dialog.querySelector('textarea'), body = dialog.querySelector('.new-item-body');
+ const box = words.getBoundingClientRect(), view = body.getBoundingClientRect();
+ const style = getComputedStyle(words), line = parseFloat(style.lineHeight);
+ const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top)
+   - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - 2;
+ const short = __SHORT__, overflow = body.scrollHeight - body.clientHeight;
+ if (short && overflow <= 0) failures.push('The window must be short enough to scroll the body.');
+ if (!short && overflow > 0) failures.push('The window scrolls by ' + overflow + ' px at 1440 by 900.');
+ if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
+ if (dialog.querySelector('[data-mockup]').hidden) failures.push('An Enhancement shows the Mockup line.');
+ await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        # The screenshot path makes the probe frame fill the window.
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for height in (900, 520):
+            with self.subTest(height=height):
+                page = bug_fixture_page(script=probe.replace("__SHORT__", json.dumps(height < 900)))
+                self.assertEqual(firefox_probe_results(page, window_size=(1440, height), dark=True,
+                                                       screenshot=folder / f"{height}.png"), [[]])
+
+    def test_bug_and_enhancement_words_carry_the_mockup_choice(self) -> None:
+        fields: dict[str, object] = {"request_id": "r6-" + "a" * 32, "recipient_id": OWNER, "words": "Fix the row.",
+                                     "evidence": {"kind": "none"}, "images": []}
+        cases = (({"kind": "bug"}, "Fix the row.\n\n" + new_item_dialog.MOCKUP_FIRST),
+                 ({"kind": "enhancement", "mockup_first": False}, "Enhancement: Fix the row.\n\n" + new_item_dialog.NO_MOCKUP),
+                 ({"kind": "question", "mockup_first": False}, "Fix the row."))
+        for extra, words in cases:
+            with self.subTest(extra=extra):
+                request = new_item_dialog.read_request({**fields, **extra})
+                self.assertEqual(new_item_dialog.request_words(request, 100), words)
+        with self.assertRaisesRegex(record_store.SubmissionError, "Invalid mockup choice"):
+            _ = new_item_dialog.read_request({**fields, "kind": "bug", "mockup_first": "no"})
 
     def test_page_data_and_capture_size_are_checked(self) -> None:
         fields = {"kind": "page-data", "title": "The List", "rows": [["Item", "State"], ["Console", "Open"]]}
