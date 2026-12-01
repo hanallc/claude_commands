@@ -120,6 +120,7 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument("--repo-root", required=True)
     _ = gpu.add_argument("--package", required=True)
     _ = gpu.add_argument("--result-file", required=True)
+    _ = gpu.add_argument("--kind", default="test")
     _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="")
     _ = gpu.add_argument(REGION_FLAG, dest="region", default="")
     _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
@@ -1918,7 +1919,7 @@ def main() -> int:
             if not isinstance(saved, wire.Assignment) or args.argv[:1] != ["--"]:
                 raise ValueError("The Hana GPU runner requires a remote assignment and a command")
             return hana_placement.run_gpu_assignment(saved.assignment, Path(args.repo_root), args.package,
-                                      tuple(args.argv[1:]), Path(args.result_file),
+                                      tuple(args.argv[1:]), Path(args.result_file), kind=args.kind,
                                       pin=gate_pin(args.box_type, args.region),
                                       daily_limit=daily_limit_scope(args.daily_limit_words))
         if args.command == "assigned-info":

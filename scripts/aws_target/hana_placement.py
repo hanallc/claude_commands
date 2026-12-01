@@ -158,7 +158,7 @@ class _PlacementAdapter(Protocol):
         ...
 
     def run_gpu_assignment(self, assignment: placement.PlacementAssignment, repo: Path, package: str,
-                           command: tuple[str, ...], result_file: Path, *, pin: GatePin,
+                           command: tuple[str, ...], result_file: Path, *, kind: str, pin: GatePin,
                            daily_limit: DailyLimitScope) -> int:
         ...
 
@@ -237,9 +237,10 @@ def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, 
 
 
 def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, package: str,
-                       command: tuple[str, ...], result_file: Path, *, pin: GatePin = NO_PIN,
+                       command: tuple[str, ...], result_file: Path, *, kind: str = "test", pin: GatePin = NO_PIN,
                        daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> int:
-    return _adapter().run_gpu_assignment(assignment, repo, package, command, result_file, pin=pin, daily_limit=daily_limit)
+    return _adapter().run_gpu_assignment(assignment, repo, package, command, result_file, kind=kind, pin=pin,
+                                         daily_limit=daily_limit)
 
 
 def __getattr__(name: str) -> object:
