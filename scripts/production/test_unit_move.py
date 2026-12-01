@@ -1312,6 +1312,26 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
               mock.patch.object(unit_move, "processes_inside", return_value=[])):
             yield
 
+    def test_showrunner_move_checks_workers_against_the_moved_document(self) -> None:
+        # List 921: worker checks after the move read the old document path.
+        worker = fixture_worker("idle-worker", self.showrunner.id)
+        failures: list[str] = []
+
+        def observe(rows: Iterable[staff.StaffRow], record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            for row in rows:
+                try:
+                    _ = shutdown_record.row_folder(row, record)
+                except ValueError as error:
+                    failures.append(str(error))
+            return [row for row in rows if self.live and row.id == self.showrunner.id]
+
+        with self.native_session(), mock.patch.object(restart, "live_members", side_effect=observe):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(failures, [])
+        self.assertFalse(self.doc.exists())
+        self.assertEqual(staff.by_id(worker.id), worker)
+
     def test_showrunner_move_stops_the_session_and_timers_before_git(self) -> None:
         relocate = unit_move.relocate_linked_checkout
 
