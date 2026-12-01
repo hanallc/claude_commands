@@ -37,8 +37,8 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, staff_names,
-                                  studio_page)
+from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, settings_page,
+                                  staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states
@@ -1447,6 +1447,31 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
   !recordDetails(opened()).querySelector('[data-feedback-form]') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
  check(recordIsOpen(source) && !recordIsOpen(leaf) && !recordIsOpen(middle),'The Studio keeps the original row open.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_switch_off_hides_closed_items_and_a_link_still_opens_one(self) -> None:
+        middle = self.add("Check the middle result", number=1)
+        source = self.add("Check the first result", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (middle.number,)}, source="morty")
+        _ = the_list.close(MORTY.id, middle.id, "The middle log is complete.", source="morty")
+        # Item 1009: the Settings switch is off by default.
+        with (patch.object(settings_page, "studio_shows_closed", return_value=False),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const [middle,source]=[row(1),row(2)];
+ check(!document.querySelector('#filter-show-closed'),'The switch off removes the Closed chip.');
+ check(middle.hidden && !source.hidden &&
+  document.querySelector('[data-list-count]').textContent.startsWith('1 of 1 items shown'),
+  'The switch off hides the closed item and does not count it.');
+ source.querySelector('.list-toggle').click();
+ await until(()=>recordDetails(source).querySelector('[data-linked-items] a'));
+ recordDetails(source).querySelector('[data-linked-items] a').click();
+ const opened=()=>dialog.querySelector('[data-list-item]');
+ await until(()=>recordDetails(opened())?.querySelector('.list-log'));
+ check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The middle log is complete.'),
+  'A link in an open item still opens the closed item.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

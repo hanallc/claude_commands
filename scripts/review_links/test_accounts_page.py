@@ -26,7 +26,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, call, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -292,7 +292,10 @@ class MovesBoardTests(unittest.TestCase):
             ("Another move is in progress.", moves.MoveFailureKind.OTHER, "The retry did not start. Try again."),
             ("Another move is in progress.", None, "Another move is in progress. Try again when it ends."),
             ("No saved session was found.", None, "fixture &lt;4&gt; has no saved session."),
-            ("Another operation held this row.", None, "The retry did not start. Try again."),
+            ("Another operation held this row.", None, "Another task held its row. Try again when it ends."),
+            ("Another operation held this row.", moves.MoveFailureKind.OTHER,
+             "Another task held its row. Try again when it ends."),
+            ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row. Try again when it ends."),
             ("No saved session was found.", "fixture future kind", "The retry did not start. Try again."),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -326,6 +329,26 @@ class MovesBoardTests(unittest.TestCase):
         for line, (reason, _, message) in zip(lines, cases):
             self.assertTrue(line.endswith(message), line)
             self.assertNotIn(f"</span> {reason}</p>", line)
+
+    def test_a_held_row_shows_moved_once_its_row_starts_on_the_target(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        held = moves.MemberMoveFailed(AT, timedelta(milliseconds=10), moves.ROW_HELD_REASON, "claude6",
+                                      failure_kind=moves.MoveFailureKind.ROW_HELD)
+        move = replace(move_progress_fixture(), members=tuple(
+            moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
+            for reference in ("started-on-target", "still-elsewhere", "no-home")))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
+        homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
+                      + [Mock(id="no-home", home=staff.HomeUnknown())])
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            saved, = moves.read_move_progress()
+        states = [row.state for row in saved.members]
+        self.assertEqual(states[0], moves.MemberMoved(AT, timedelta(milliseconds=10), target="claude6", later=True))
+        self.assertEqual(states[1:], [held, held])
+        board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
+        self.assertIn("1 of 3 moved", board)
 
     def test_saved_move_uses_plain_labels_for_old_name_and_holder_fallbacks(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
