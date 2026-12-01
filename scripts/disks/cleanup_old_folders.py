@@ -278,6 +278,8 @@ BARE_GIT_NAMES = frozenset(("head", "objects", "refs"))
 GIT_KEEP_REASON = "holds Git work: the owner saves it, then removes the folder by hand"
 UNREGISTERED_GIT = "not a registered linked worktree"
 NO_LOCAL_ORIGIN = "no local source repository"
+SOURCE_LACKS_DATA = "the clone has Git data that its source lacks"
+SHOWN_MISSING_REFS = 3
 NO_CLEANUP_SETTING = removal_guard.Kept("list only: no setting names it")
 GATE_IF_NAMED = removal_guard.Kept("would remove if named")
 GATE_RECOVERY = "gate recovery record"
@@ -1271,6 +1273,29 @@ def history_not_in_origin(path: Path, head: str, refs: str, clone: LocalClone) -
     return int(cleanup_git(path, "rev-list", "--count", *sorted(local_tips), *revisions))
 
 
+def refs_source_lacks(path: Path, refs: str, clone: LocalClone) -> list[str]:
+    """Name each clone ref whose Git data the source lacks and a cleanup save does not keep."""
+    # The save keeps commits of branches, tags, the stash and refs/rescue, but not tag objects or other refs.
+    held = set(source_git(clone, "for-each-ref", "--format=%(objectname)").splitlines())
+    missing: list[str] = []
+    for line in refs.splitlines():
+        oid, _, ref = line.partition(" ")
+        if oid in held or ref == "refs/stash" or ref.startswith(("refs/heads/", "refs/rescue/")):
+            continue
+        kind = cleanup_git(path, "cat-file", "-t", oid).strip()
+        if ref.startswith("refs/tags/") and kind == "commit":
+            continue
+        if kind == "tag" or not source_reaches_commit(clone, oid):
+            missing.append(ref)
+    return missing
+
+
+def kept_for_missing_refs(missing: list[str]) -> removal_guard.Kept:
+    shown = ", ".join(missing[:SHOWN_MISSING_REFS])
+    more = len(missing) - SHOWN_MISSING_REFS
+    return removal_guard.Kept(f"{SOURCE_LACKS_DATA}: {shown}" + (f" and {more} more" if more > 0 else ""))
+
+
 def checkout_for_git_status(checked: CheckedCleanup) -> git_files.Checkout:
     checked.recheck()
     path = checked.path
@@ -1311,6 +1336,8 @@ def review_cleanup_git(checked: CheckedCleanup, tree: CleanupTree, guard: Cleanu
     status = cleanup_git(path, f"--work-tree={path}", "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z")
     head = cleanup_git(path, "rev-parse", "HEAD").strip()
     refs = cleanup_git(path, "for-each-ref", "--format=%(objectname) %(refname)")
+    if isinstance(kind, LocalClone) and (missing := refs_source_lacks(path, refs, kind)):
+        kind = kept_for_missing_refs(missing)
     stash = next((ref.partition(" ")[0] for ref in refs.splitlines() if ref.endswith(" refs/stash")), "")
     stash_reflog = tuple(cleanup_git(path, "reflog", "show", "--format=%H", "refs/stash").splitlines()) if stash else ()
     unpushed = (history_not_in_origin(path, head, refs, kind) if isinstance(kind, LocalClone)

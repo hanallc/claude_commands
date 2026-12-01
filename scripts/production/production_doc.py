@@ -249,32 +249,32 @@ def read_new_production(doc: Path, name: str, *, log: ProductionLog = DefaultSho
             return _read_enrolled(doc, name, lines, log)
         location = _production_merge_git(doc, lines)
         checkout, merge_branch = location.folder, location.branch
-        return ProductionDocument(doc, name, merge_branch, checkout, _log_path(doc, name, checkout, log, lines), user_zone())
+        return ProductionDocument(doc, name, merge_branch, checkout, _log_path(doc, name, checkout, log), user_zone())
     except (OSError, UnicodeError, KeyError, ValueError) as error:
         raise Refusal(f"cannot read production doc: {error}") from error
 
 
-def _log_path(doc: Path, name: str, folder: Path, binding: ProductionLog, lines: list[str]) -> Path:
-    locate = cast(Callable[[Path, LogBinding, Path, list[str], LogBinding], Path],
+def _log_path(doc: Path, name: str, folder: Path, binding: ProductionLog) -> Path:
+    locate = cast(Callable[[Path, LogBinding, Path, LogBinding], Path],
                   import_module("scripts.production.session_staff").showrunner_log)
     default: LogBinding = staff.SHOWRUNNER_LOG_UNFILLED
     if isinstance(binding, DefaultShowrunnerLog):
         default = staff.ShowrunnerLog(doc.with_name(f"{name}-log.md").relative_to(folder))
         binding = staff.SHOWRUNNER_LOG_UNFILLED
-    return locate(doc, binding, folder, lines, default)
+    return locate(doc, binding, folder, default)
 
 
 def _read_enrolled(doc: Path, name: str, lines: list[str], log: ProductionLog) -> ProductionDocument:
     try:
-        return _enrolled_document(doc, name, _enrolled_checkout_identity(doc, lines), log, lines)
+        return _enrolled_document(doc, name, _enrolled_checkout_identity(doc, lines), log)
     except (Refusal, OSError, UnicodeError, RuntimeError, ValueError) as error:
         raise ProductionPathsError(f"{doc}: {error}") from error
 
 
-def _enrolled_document(doc: Path, name: str, enrolled: _EnrolledGitCheckouts, binding: ProductionLog,
-                       lines: list[str]) -> ProductionDocument:
+def _enrolled_document(doc: Path, name: str, enrolled: _EnrolledGitCheckouts,
+                       binding: ProductionLog) -> ProductionDocument:
     main = enrolled.main.toplevel
-    log = _log_path(doc, name, main, binding, lines)
+    log = _log_path(doc, name, main, binding)
     return ProductionDocument(doc, name, enrolled.branch, enrolled.integration.toplevel, log, user_zone(),
                               enrolled_main=main)
 
@@ -363,7 +363,7 @@ def _resolve_enrolled_paths(doc: Path, lines: list[str]) -> EnrolledPaths:
         owner = _bound_owner(doc, main / old, enrolled.integration.toplevel / old)
     else:
         owner = _bound_owner(doc)
-    return _enrolled_paths(_enrolled_document(doc, owner.name, enrolled, owner.showrunner_log, lines), main, owner)
+    return _enrolled_paths(_enrolled_document(doc, owner.name, enrolled, owner.showrunner_log), main, owner)
 
 
 def resolve_production_paths(doc: Path) -> EnrolledPaths | LegacyProduction:
@@ -551,7 +551,7 @@ def _local_protected_checkouts(
                 for identity in (main, integration)
             ) and not _overlaps(doc, removal.path):
                 return ()
-            document = _enrolled_document(doc, row.name, enrolled, row.showrunner_log, lines)
+            document = _enrolled_document(doc, row.name, enrolled, row.showrunner_log)
             return (ProtectedCheckout(main.toplevel, main.common_dir, "main"),
                     ProtectedCheckout(document.checkout, main.common_dir, document.merge_branch))
         return _legacy_checkouts(row)

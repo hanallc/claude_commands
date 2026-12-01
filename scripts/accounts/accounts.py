@@ -96,6 +96,10 @@ def read_account_settings(
     return conf.read("accounts") if isinstance(configured, ReadCurrentAccountSettings) else configured
 
 
+def github_unlock_notice_days() -> int:
+    return read_account_settings().whole("github_unlock_notice_days")
+
+
 # Shared means Claude Code reads the entry as user content or cross-session
 # state. Everything not listed here stays private to one account.
 SHARED = (
@@ -530,6 +534,7 @@ class CommandLine(argparse.Namespace):
     direction: McpDirection = "off"
     counts_lock: int = -1
     claude_stop_request: str = ""
+    codex_stop_request: str = ""
     claude_weekly_logins: Sequence[str] = ()
     move_log: Path = Path()
 
@@ -651,7 +656,7 @@ def accounts_home() -> Path:
     return Path.home()
 
 
-def is_mac_claude_stop_authority() -> bool:
+def is_mac_stop_authority() -> bool:
     """Use the Mac transport only from natedev's installed account state."""
     if remote.local_machine() != role_map.ROLE_MAP_HOST:
         return False
@@ -5628,7 +5633,7 @@ def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_confi
                         colors: dict[str, str]) -> list[BoardRow]:
     weekly = row.weekly_left_percent
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
-    tone: BoardTone = "default" if not known else "error" if weekly < 10 else "warning" if weekly < 25 else "default"
+    tone: BoardTone = "default" if not known else "error" if weekly < 10 else "warning" if weekly < 25 else "success"
     left = f"{round(weekly)}%" if known else "—"
     reset = (compact_account_time(row.resets_at, reading.zone, reading.checked_at)
              if isinstance(row.resets_at, datetime) else "")
@@ -8079,6 +8084,8 @@ def _parser() -> argparse.ArgumentParser:
     _ = commands.add_parser("session-counts-read")
     claude_stop = commands.add_parser("claude-stop-local")
     _ = claude_stop.add_argument("claude_stop_request")
+    codex_stop = commands.add_parser("codex-stop-local")
+    _ = codex_stop.add_argument("codex_stop_request")
     counts_fetch = commands.add_parser("session-counts-fetch")
     _ = counts_fetch.add_argument("--counts-lock", type=int, required=True)
     writer = commands.add_parser("role-map-write")
@@ -8219,6 +8226,15 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(json.dumps(asdict(codex_hard_stop.run_mac_claude_stop(request, sys.stdin.fileno()))))
             except (OSError, ValueError) as error:
                 raise AccountsError(f"accounts: Mac Claude stop: {error}") from error
+            return 0
+        if options.action == "codex-stop-local":
+            from scripts.production import codex_hard_stop
+
+            try:
+                codex_request = codex_hard_stop.MacCodexStopRequest.decode(options.codex_stop_request)
+                print(json.dumps(asdict(codex_hard_stop.run_mac_codex_stop(codex_request, sys.stdin.fileno()))))
+            except (OSError, ValueError) as error:
+                raise AccountsError(f"accounts: Mac Codex stop: {error}") from error
             return 0
         if options.action == "session-counts-read":
             observed = _local_session_counts(include_models=True)
