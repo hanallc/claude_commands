@@ -149,8 +149,11 @@ def verify_requests(findings: Iterable[ReviewFinding]) -> list[BehaviorFinding]:
         elif (day := verified[finding.source].get(finding.quote)) is not None:
             results.append(NateRequest(finding.test, finding.quote, finding.source, day, finding.change))
         else:
+            reason = ("The cited source did not verify the quote."
+                      if not behavior_request.unrecorded_quotes(finding.source, {finding.quote})
+                      else behavior_request.UNRECORDED_QUOTE)
             results.append(NateSpecified(finding.test, finding.quote, finding.source, finding.day, finding.change,
-                                         BehaviorVerdict.UNCLEAR, "The cited source did not verify the quote."))
+                                         BehaviorVerdict.UNCLEAR, reason))
     return results
 
 

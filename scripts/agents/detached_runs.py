@@ -2817,7 +2817,11 @@ def command_start(args: argparse.Namespace) -> int:
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
               + "its result arrives as your next message", flush=True)
     finally:
-        reaped.complete(pane_wait=CompletionPaneWait.READY_NOW)
+        # List 433: old run results are cleanup; their error must not turn a started run into a failed start.
+        try:
+            reaped.complete(pane_wait=CompletionPaneWait.READY_NOW)
+        except OSError as error:
+            print(f"detached_runs: could not finish old run results in {runs}: {error}", file=sys.stderr)
     try:
         _ = prune_finished(runs)
     except (OSError, ValueError, recorder_state.OldRecorderState) as error:

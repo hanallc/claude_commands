@@ -124,11 +124,12 @@ class WaitingRowsTests(unittest.TestCase):
         integration = self.root / "integration"
         self.run_git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, integration, log="live.log")
+        enrolled_document(doc, integration)
         log = self.checkout / "live.log"
         _ = log.write_text("live log\n")
         _ = (self.checkout / ".git/info/exclude").write_text("/live.log\n")
-        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc))
+        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("live.log")))
         _ = (self.peer / "live.log").write_text("incoming log\n")
         self.run_git(self.peer, "add", "live.log")
         self.run_git(self.peer, "commit", "-qm", "Incoming log")
