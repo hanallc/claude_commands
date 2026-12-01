@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import statistics
@@ -18,12 +19,15 @@ import time
 from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
 
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
 
 
 TestStatus = Literal["pass", "fail", "error", "skip", "expected_failure", "unexpected_success"]
 _TEST_STATUSES = frozenset(cast(tuple[str, ...], get_args(TestStatus)))
+# A test with one of these statuses fails its module.
+FAILED_STATUSES: Final[frozenset[TestStatus]] = frozenset(("fail", "error", "unexpected_success"))
 
 
 class TestTime(TypedDict):
@@ -257,6 +261,83 @@ def folder_scan_strings(scans: RecordedFolderScans) -> list[str]:
                   for folder in scans.folders)
 
 
+# A gate run row repeated the folder scans and content reads of each module, so a row grew to about
+# 10.8 MB and the AWS month file to 16 GB. A row now names each set by the sha256 of its JSON text.
+# The set file holds that text in the read-sets folder of the host folder. An older row keeps its
+# lists, and the index reads both forms the same way.
+READ_SETS_FOLDER: Final = "read-sets"
+type ReadSetField = Literal["folder_scans", "content_reads"]
+# Each list field and the field that names its kept set.
+READ_SET_FIELDS: Final[tuple[tuple[ReadSetField, str], ...]] = (("folder_scans", "folder_scans_set"),
+                                                                ("content_reads", "content_reads_set"))
+READ_SET_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
+
+
+def read_set_text(field: ReadSetField, value: object) -> str | None:
+    """Return the canonical JSON text of a read list, or None when the module has no record.
+
+    A value that is not a list of paths raises ValueError.
+    """
+    if field == "folder_scans":
+        folders = module_read_record(None, value, None).folder_scans
+        return json.dumps(folder_scan_strings(folders)) if isinstance(folders, RecordedFolderScans) else None
+    contents = module_read_record(None, None, value).content_reads
+    return json.dumps(sorted(contents.paths)) if isinstance(contents, RecordedContentReads) else None
+
+
+def read_set_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_set_path(host_folder: Path, digest: str) -> Path:
+    return host_folder / READ_SETS_FOLDER / digest[:2] / f"{digest}.json"
+
+
+def kept_read_sets(module: Mapping[str, object], host_folder: Path) -> dict[str, object]:
+    """Move each read list of one module to its set file; a list that cannot be kept stays in the row."""
+    kept = dict(module)
+    for field, set_field in READ_SET_FIELDS:
+        try:
+            text = read_set_text(field, module.get(field))
+        except ValueError:
+            continue
+        if text is None:
+            continue
+        digest = read_set_digest(text)
+        path = read_set_path(host_folder, digest)
+        try:
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_text_atomic(path, text)
+        except OSError:
+            continue
+        del kept[field]
+        kept[set_field] = digest
+    return kept
+
+
+def row_with_kept_read_sets(row: Mapping[str, object], host_folder: Path) -> dict[str, object]:
+    """Return a gate run row whose module read lists name their set files."""
+    modules = row.get("modules")
+    if not isinstance(modules, list):
+        return dict(row)
+    return {**row, "modules": [kept_read_sets(cast(Mapping[str, object], module), host_folder)
+                               if isinstance(module, dict) else module
+                               for module in cast(list[object], modules)]}
+
+
+def kept_read_set_text(host_folder: Path, field: ReadSetField, digest: object) -> str | None:
+    """Read the canonical text of a kept set; None when the name, the file or its text is not valid."""
+    if not isinstance(digest, str) or not READ_SET_DIGEST.fullmatch(digest):
+        return None
+    try:
+        text = read_set_path(host_folder, digest).read_text(encoding="utf-8")
+        canonical = read_set_text(field, cast(object, json.loads(text)))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return text if canonical == text and read_set_digest(text) == digest else None
+
+
 @dataclass(frozen=True)
 class TimingNotApplicable:
     """The type-check job runs no tests and writes no timing file."""
@@ -343,7 +424,7 @@ def kept_tests(times: ModuleTimes, slow_test_s: float) -> list[TestTime]:
     """Keep failures and tests that meet the time threshold."""
     return sorted(
         (test for test in times["tests"]
-         if test["status"] in {"fail", "error", "unexpected_success"} or test["s"] >= slow_test_s),
+         if test["status"] in FAILED_STATUSES or test["s"] >= slow_test_s),
         key=lambda test: test["s"], reverse=True,
     )
 
@@ -435,8 +516,10 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
                                 "id": record.new_id(host, epoch), "host": host, **run,
                                 "tests_run": sum(module["tests_run"] for module in run["modules"])}
         keep_failure_logs(entry["id"], host, epoch, run["modules"], executions)
-        with store.locked_append(store.host_file(host, epoch)) as handle:
-            store.append_locked(handle, entry)
+        path = store.host_file(host, epoch)
+        row = row_with_kept_read_sets(cast(Mapping[str, object], entry), path.parent)
+        with store.locked_append(path) as handle:
+            store.append_locked(handle, row)
             row_written = True
     except Exception as error:
         if row_written:
