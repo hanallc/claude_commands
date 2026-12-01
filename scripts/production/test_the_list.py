@@ -460,6 +460,21 @@ class TheListTests(unittest.TestCase):
             _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("four"), source="nate")
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
+    def test_an_accounts_fault_bug_keeps_its_fault_id_and_an_old_fault_tag_moves_to_it(self) -> None:
+        from scripts.accounts import account_faults
+
+        filed = the_list.add(MORTY.id, "Bug: Accounts fault", owner=MORTY.id, source="accounts fault watch",
+                             changes={"fault_id": "0123456789"})
+        self.assertEqual((the_list.load(MORTY.id, filed.id).fault_id, filed.tags), ("0123456789", ()))
+        old = the_list.add_tag(MORTY.id, self.add().id, the_list.Tag("fault:08b0bd8425"), source="nate")
+        line = f"List item {old.number}: tag fault:08b0bd8425 moves to fault id 08b0bd8425"
+        self.assertEqual(account_faults.move_fault_tags(MORTY.id, write=False), [line])
+        self.assertEqual(the_list.load(MORTY.id, old.id), old)
+        self.assertEqual(account_faults.move_fault_tags(MORTY.id, write=True), [line])
+        moved = the_list.load(MORTY.id, old.id)
+        self.assertEqual((moved.fault_id, moved.tags), ("08b0bd8425", ()))
+        self.assertEqual(account_faults.move_fault_tags(MORTY.id, write=False), ["No List item has a fault tag."])
+
     def test_duplicate_tags_are_refused_in_edits_and_headers(self) -> None:
         item = self.add()
         tags = (the_list.Tag("build"), the_list.Tag("BUILD"))

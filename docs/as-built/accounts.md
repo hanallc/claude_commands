@@ -1279,7 +1279,9 @@ Only natedev runs the fault watch, because the List lives there.
 `~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
 It also holds each fault key with its first time, last time, read count, filed flag and bug number.
 A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
-A fault that stays makes one List bug: owner and producer brain, kept by morty, tag `fault:<10 hex of the key hash>`.
+A fault that stays makes one List bug: owner and producer brain, kept by morty.
+The bug's `fault_id` field holds the first 10 hex digits of the key hash. The watch finds the bug by that field.
+`account_faults.py move-fault-tags` lists each old `fault:<id>` tag; `--write` moves it into the `fault_id` field.
 Its evidence line is `<count> reads, first <time>, last <time>: <note>`. Each later read of the fault rewrites that line.
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
 A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.

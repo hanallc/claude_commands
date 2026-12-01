@@ -1,12 +1,13 @@
 """Hold each Accounts fault; a fault that stays becomes one List bug for brain.
 
 Each notes pass gives every fault a fixed key. A fault must stay for `fault_bug.after_minutes`.
-Then the watch files one List bug with the tag `fault:<key id>`. A repeat rewrites the one evidence line.
+Then the watch files one List bug with the fault id field. A repeat rewrites the one evidence line.
 A closed bug and the same fault again make a new bug, related to the closed one.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -39,8 +40,8 @@ class Fault:
     note: str
 
     @property
-    def tag(self) -> str:
-        return "fault:" + hashlib.sha256(self.key.encode()).hexdigest()[:10]
+    def fault_id(self) -> str:
+        return hashlib.sha256(self.key.encode()).hexdigest()[:10]
 
 
 @dataclass(frozen=True)
@@ -85,12 +86,12 @@ class ClosedBug:
 
 @dataclass(frozen=True)
 class NoBug:
-    """No List item carries the fault tag."""
+    """No List item carries the fault id."""
 
 
 class FaultList(Protocol):
-    def find(self, tag: str) -> OpenBug | ClosedBug | NoBug: ...
-    def add(self, title: str, evidence: str, tag: str, related: ClosedBug | NoBug) -> int: ...
+    def find(self, fault_id: str) -> OpenBug | ClosedBug | NoBug: ...
+    def add(self, title: str, evidence: str, fault_id: str, related: ClosedBug | NoBug) -> int: ...
     def update(self, bug: OpenBug, evidence: str) -> None: ...
 
 
@@ -203,7 +204,7 @@ def watch(found: Iterable[Fault], now: datetime, zone: tzinfo, bugs: FaultList, 
             if now - entry.first < hold:
                 entries[key] = entry
                 continue
-            bug = bugs.find(fault.tag)
+            bug = bugs.find(fault.fault_id)
             if isinstance(bug, OpenBug):
                 # An open bug from an earlier state file also takes this count.
                 entry = Entry(entry.first, now, entry.count, fault.note, True, bug.number)
@@ -215,9 +216,9 @@ def watch(found: Iterable[Fault], now: datetime, zone: tzinfo, bugs: FaultList, 
                 continue
             else:
                 number = bugs.add(title(fault), evidence(Entry(entry.first, now, entry.count, fault.note, True), zone),
-                                  fault.tag, bug)
+                                  fault.fault_id, bug)
                 entry = Entry(entry.first, now, entry.count, fault.note, True, number)
-                lines.append(f"account faults: filed List {number} for {fault.tag}")
+                lines.append(f"account faults: filed List {number} for fault {fault.fault_id}")
             entries[key] = entry
         _write_state(path, now, entries)
     return lines
@@ -236,28 +237,27 @@ def active(hold: timedelta, path: Path | None = None) -> list[ActiveFault]:
 class BrainList:
     """File on the live List: morty keeps it, brain is the owner and producer."""
 
-    def _ids(self) -> tuple[StaffId, StaffId]:
+    def ids(self) -> tuple[StaffId, StaffId]:
         from scripts.production import staff, the_list
 
         members = staff.snapshot()
         return the_list.producer_id(members, "morty"), the_list.producer_id(members, "brain")
 
-    def find(self, tag: str) -> OpenBug | ClosedBug | NoBug:
+    def find(self, fault_id: str) -> OpenBug | ClosedBug | NoBug:
         from scripts.production import the_list
 
-        keeper, _ = self._ids()
-        tagged = the_list.select_by_tags(the_list.records(keeper, include_closed=True), (the_list.Tag(tag),))
-        open_items = [item.number for item in tagged if item.state is not the_list.ItemState.CLOSED]
+        keeper, _ = self.ids()
+        bugs = [item for item in the_list.records(keeper, include_closed=True) if item.fault_id == fault_id]
+        open_items = [item.number for item in bugs if item.state is not the_list.ItemState.CLOSED]
         if open_items:
             return OpenBug(max(open_items))
-        return ClosedBug(max(item.number for item in tagged)) if tagged else NoBug()
+        return ClosedBug(max(item.number for item in bugs)) if bugs else NoBug()
 
-    def add(self, title: str, evidence: str, tag: str, related: ClosedBug | NoBug) -> int:
+    def add(self, title: str, evidence: str, fault_id: str, related: ClosedBug | NoBug) -> int:
         from scripts.production import the_list
 
-        keeper, brain = self._ids()
-        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence,
-                                         "tags": (the_list.Tag(tag),)}
+        keeper, brain = self.ids()
+        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence, "fault_id": fault_id}
         if isinstance(related, ClosedBug):
             changes["related_to"] = (related.number,)
         return the_list.add(keeper, title, owner=brain, source=SOURCE,
@@ -268,7 +268,7 @@ class BrainList:
         from scripts.production import the_list
 
         try:
-            keeper, _ = self._ids()
+            keeper, _ = self.ids()
             item = the_list.load(keeper, f"L{number}")
         except (OSError, ValueError):
             return None
@@ -277,7 +277,7 @@ class BrainList:
     def update(self, bug: OpenBug, evidence: str) -> None:
         from scripts.production import the_list
 
-        keeper, _ = self._ids()
+        keeper, _ = self.ids()
         _ = the_list.update(keeper, f"L{bug.number}", {"evidence": evidence}, source=SOURCE)
 
 
@@ -294,3 +294,37 @@ def mac_off() -> bool:
 def run(notes: Iterable[str], hand_steps: Iterable[str], now: datetime, zone: tzinfo) -> list[str]:
     """Watch the faults of one status reading on the live List."""
     return watch(faults(notes, hand_steps, mac_off=mac_off()), now, zone, BrainList(), hold=hold_time())
+
+
+_OLD_FAULT_TAG = re.compile(r"fault:([0-9a-f]{10})")
+
+
+def move_fault_tags(keeper: StaffId, *, write: bool) -> list[str]:
+    """Move each old `fault:<id>` tag into the fault id field. Without write, only list the moves."""
+    from scripts.production import the_list
+
+    lines: list[str] = []
+    for item in the_list.records(keeper, include_closed=True):
+        for tag in item.tags:
+            if (found := _OLD_FAULT_TAG.fullmatch(tag.text)) is None:
+                continue
+            lines.append(f"List item {item.number}: tag {tag.text} moves to fault id {found[1]}")
+            if write:
+                _ = the_list.update(keeper, item.id, {"fault_id": found[1]}, source=SOURCE)
+                _ = the_list.remove_tag(keeper, item.id, tag, source=SOURCE)
+    return lines or ["No List item has a fault tag."]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    move = commands.add_parser("move-fault-tags", help="move old fault tags into the fault id field")
+    _ = move.add_argument("--write", action="store_true", help="write the moves; without it, only list them")
+    arguments = parser.parse_args(argv)
+    keeper, _ = BrainList().ids()
+    print("\n".join(move_fault_tags(keeper, write=cast(bool, arguments.write))))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

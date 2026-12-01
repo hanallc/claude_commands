@@ -23,13 +23,13 @@ class FixtureList:
     added: list[tuple[str, str, str, ClosedBug | NoBug]] = field(default_factory=list)
     updated: list[tuple[int, str]] = field(default_factory=list)
 
-    def find(self, tag: str) -> OpenBug | ClosedBug | NoBug:
-        return self.bugs.get(tag, NoBug())
+    def find(self, fault_id: str) -> OpenBug | ClosedBug | NoBug:
+        return self.bugs.get(fault_id, NoBug())
 
-    def add(self, title: str, evidence: str, tag: str, related: ClosedBug | NoBug) -> int:
+    def add(self, title: str, evidence: str, fault_id: str, related: ClosedBug | NoBug) -> int:
         number = 900 + len(self.added)
-        self.added.append((title, evidence, tag, related))
-        self.bugs[tag] = OpenBug(number)
+        self.added.append((title, evidence, fault_id, related))
+        self.bugs[fault_id] = OpenBug(number)
         return number
 
     def update(self, bug: OpenBug, evidence: str) -> None:
@@ -77,8 +77,8 @@ class AccountFaultsTest(unittest.TestCase):
             _ = self.watch((WARNING,), minutes)
         self.assertEqual(self.bugs.added, [])
         lines = self.watch((WARNING.replace("13:58", "14:09"),), 10)
-        tag = Fault(account_faults.fault_key(WARNING), "").tag
-        self.assertEqual(lines, [f"account faults: filed List 900 for {tag}"])
+        tag = Fault(account_faults.fault_key(WARNING), "").fault_id
+        self.assertEqual(lines, [f"account faults: filed List 900 for fault {tag}"])
         title, evidence, filed_tag, related = self.bugs.added[0]
         self.assertTrue(title.startswith("Bug: Accounts fault: accounts: read warning"))
         self.assertEqual(evidence, "6 reads, first 11-30 14:00, last 11-30 14:10: "
@@ -91,19 +91,19 @@ class AccountFaultsTest(unittest.TestCase):
                                                      + WARNING.removeprefix("* "))])
 
     def test_a_closed_bug_and_the_fault_again_make_a_new_related_bug_after_the_hold(self) -> None:
-        tag = Fault(account_faults.fault_key(WARNING), "").tag
+        tag = Fault(account_faults.fault_key(WARNING), "").fault_id
         for minutes in (0, 10):
             _ = self.watch((WARNING,), minutes)
         self.bugs.bugs[tag] = ClosedBug(900)
         self.assertEqual(self.watch((WARNING,), 20), [])
         self.assertEqual(self.watch((WARNING,), 25), [])
         self.assertEqual(len(self.bugs.added), 1)
-        self.assertEqual(self.watch((WARNING,), 30), [f"account faults: filed List 901 for {tag}"])
+        self.assertEqual(self.watch((WARNING,), 30), [f"account faults: filed List 901 for fault {tag}"])
         self.assertEqual(self.bugs.added[1][3], ClosedBug(900))
         self.assertTrue(self.bugs.added[1][1].startswith("3 reads, first 11-30 14:20, last 11-30 14:30: "))
 
     def test_an_open_bug_from_an_earlier_file_takes_the_count(self) -> None:
-        tag = Fault(account_faults.fault_key(WARNING), "").tag
+        tag = Fault(account_faults.fault_key(WARNING), "").fault_id
         self.bugs.bugs[tag] = OpenBug(850)
         _ = self.watch((WARNING,), 0)
         self.assertEqual(self.watch((WARNING,), 10), [])
@@ -113,8 +113,8 @@ class AccountFaultsTest(unittest.TestCase):
     def test_an_unreadable_state_file_starts_a_new_hold(self) -> None:
         _ = self.path.write_text("{not json", encoding="utf-8")
         self.assertEqual(self.watch((WARNING,), 0), [])
-        tag = Fault(account_faults.fault_key(WARNING), "").tag
-        self.assertEqual(self.watch((WARNING,), 10), [f"account faults: filed List 900 for {tag}"])
+        tag = Fault(account_faults.fault_key(WARNING), "").fault_id
+        self.assertEqual(self.watch((WARNING,), 10), [f"account faults: filed List 900 for fault {tag}"])
 
     def test_the_view_shows_only_the_faults_of_the_last_pass_with_their_bug_numbers(self) -> None:
         other = "* codex launch identity unread"
