@@ -299,6 +299,19 @@ With `remove`, the sweep applies the published list through `removal_guard.remov
 Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.
 `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap with private `/build` and home folders.
 
+The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
+`finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.
+A worktree is finished when all of these are true:
+
+1. It is not a unit home in staff, and it belongs to the unit.
+2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
+3. No process has its working folder in it.
+4. Its own Git folder (`index`, `HEAD`, `logs/HEAD`) had no change for `removal.finished_worktree_idle_hours` (24). This keeps a worktree that a unit just made.
+
+Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
+The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
+
 Use `build_copies.unused_build_folders` to list free numbered copies.
 The inventory also lists gone unit folders when all their numbered copies are free and the unit folder holds no other file.
 It lists each unit folder after its copies.

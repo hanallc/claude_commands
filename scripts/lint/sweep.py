@@ -6187,6 +6187,7 @@ class FinishedWorktree:
     unit_folder: Path
     path: Path
     snapshot: staff.StaffSnapshot
+    changed_before: float
 
 
 class _FinishedWorktreeRule(Protocol):
@@ -6201,8 +6202,8 @@ def finished_worktree_rule() -> _FinishedWorktreeRule:
     return cast(_FinishedWorktreeRule, cast(object, import_module("scripts.worktree.finished_worktrees")))
 
 
-def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode,
-                           changed_before: float) -> list[FinishedWorktree]:
+def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, settings: conf.ConfigRead,
+                           now: float) -> list[FinishedWorktree]:
     """List the finished worktrees of each unit under the worktree root."""
     from scripts.production import staff as staff_record
     from scripts.worktree import worktree_records
@@ -6220,6 +6221,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
         return []
     units = {row.name for row in snapshot.rows if row.kind == "unit"}
     rows: list[FinishedWorktree] = []
+    changed_before: float | None = None
     for repository in sorted(root.iterdir()):
         if repository.name.startswith(".") or not removal_guard.is_real_directory(repository):
             continue
@@ -6230,6 +6232,8 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
         for unit_folder in sorted(repository.iterdir()):
             if unit_folder.name not in units or not removal_guard.is_real_directory(unit_folder):
                 continue
+            if changed_before is None:
+                changed_before = now - settings.whole("removal.finished_worktree_idle_hours") * 3600
             try:
                 finished = finished_worktrees.finished_unit_worktrees(
                     source, unit_folder, unit_folder.name, snapshot, changed_before=changed_before)
@@ -6237,20 +6241,20 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
             for path in finished:
-                rows.append(FinishedWorktree(source, unit_folder, path, snapshot))
+                rows.append(FinishedWorktree(source, unit_folder, path, snapshot, changed_before))
                 print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
                 if isinstance(plan, removal_guard.RemovalList):
                     _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
     return rows
 
 
-def remove_finished_worktree(row: FinishedWorktree, changed_before: float) -> int:
+def remove_finished_worktree(row: FinishedWorktree) -> int:
     """Check the worktree again, then remove it with git worktree remove, which refuses a changed worktree."""
     from scripts.worktree import worktree_records
 
     try:
         still = finished_worktree_rule().finished_unit_worktrees(
-            row.source, row.unit_folder, row.unit_folder.name, row.snapshot, changed_before=changed_before)
+            row.source, row.unit_folder, row.unit_folder.name, row.snapshot, changed_before=row.changed_before)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
         return 1
@@ -6316,8 +6320,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
     finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else []
-    changed_before = now - settings.whole("removal.finished_worktree_idle_hours") * 3600
-    worktree_rows = finished_worktree_rows(plan, changed_before)
+    worktree_rows = finished_worktree_rows(plan, settings, now)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()
@@ -6328,7 +6331,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest()) if finished else 0
     # A removed worktree makes its build output finished; the next sweep removes that output.
     for row in worktree_rows:
-        status |= remove_finished_worktree(row, changed_before)
+        status |= remove_finished_worktree(row)
     return status
 
 
