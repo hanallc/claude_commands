@@ -25,6 +25,8 @@ from uuid import uuid4
 from typing import Literal, cast, override
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
+                                             OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf
 from scripts.aws_target import hana_result, remote
@@ -216,12 +218,24 @@ class GateReservation:
     root_gib: int = 0
     placement_claim: str = ''
     cleanup: GateCleanupNotStarted | GateCleanupPending = GATE_CLEANUP_NOT_STARTED
+    daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
 
 
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int) -> GateReservation:
     """Use the same booking terms for placement and the worker."""
     return GateReservation(attempt, now, expires, money(str(values.number('spot_max_usd_per_hour'))),
         money(str(values.number('attempt_allowance_usd'))), instance_type=values.words('instance_types')[0])
+
+
+def gate_charge_source(attempt: str) -> str:
+    """Name the charge interval of one gate attempt."""
+    return 'gate:' + attempt
+
+
+def outside_daily_limit_sources(reservations: Sequence[GateReservation]) -> frozenset[str]:
+    """Name the charge intervals of the runs that the daily limit does not count."""
+    return frozenset(gate_charge_source(row.attempt) for row in reservations
+                     if isinstance(row.daily_limit, OutsideDailyLimit))
 
 
 def gate_is_open(reservation: GateReservation) -> bool:
@@ -1167,7 +1181,8 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             str(item.get('mode', '')),
             GateTrialBudget(text(mapping(item['trial']), 'trial_id'), money(text(mapping(item['trial']), 'limit_usd')))
             if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
-            text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup)
+            text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
+            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1259,6 +1274,7 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
              'mode': r.mode, 'root_gib': r.root_gib,
              **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
+             **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {}),
              **({'cleanup': {
                  'region': r.cleanup.targets.region,
                  'instances': [{'id': value} for value in r.cleanup.targets.instances],
@@ -1514,7 +1530,7 @@ def _complete_day_adjustments(complete_days: Sequence[CompleteDayAmount], interv
     open_gates = tuple(row for row in gate_reservations if gate_is_open(row))
     preserved = {'gate storage and transfer:' + row.attempt + ' (' + gate_allowance(row).source + ')'
                  for row in open_gates}
-    preserved.update('gate:' + row.attempt for row in open_gates)
+    preserved.update(gate_charge_source(row.attempt) for row in open_gates)
     usage = tuple(row for row in intervals if row.kind != 'explorer' and row.source not in preserved)
     return tuple((day.start, day.usd - period_cost(usage, day.start, day.end)) for day in covered)
 
@@ -2060,7 +2076,7 @@ def _gate_compute_charges(reservation: GateReservation, now: int, minimum_second
     rate = reservation.rate if reservation.rate.source != 'not priced' else BoxRate(reservation.usd_per_hour, 'spot_max_usd_per_hour')
     rates = dict(reservation.day_rates)
     return day_compute_intervals(reservation.at, end, minimum_seconds, lambda day: rates.get(day, rate),
-                                 source='gate:' + reservation.attempt)
+                                 source=gate_charge_source(reservation.attempt))
 
 
 def hana_compute_counts(state: LedgerEvidence, exposure: HanaComputeExposure) -> bool:
@@ -2392,7 +2408,14 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
         amount = _limit_amount(old_usage, adjustment, reserves, settings.limit_reserve_usd)
         return _GuardAccrual(amount, bounds, adjustments)
 
-    return (for_window(costs.daily.usd, daily_fixed, period_bounds(day, zone)),
+    # The daily count leaves out the runs outside the daily limit; the monthly count keeps them.
+    day_bounds = period_bounds(day, zone)
+    outside = outside_daily_limit_sources(state.gate_reservations)
+    outside_usage = sum((_overlap(charge, *day_bounds) for charge in costs.intervals if charge.source in outside),
+                        Decimal(0))
+    outside_future, _month = gate_future_costs(replace(state, gate_reservations=[
+        row for row in state.gate_reservations if isinstance(row.daily_limit, OutsideDailyLimit)]), settings, now)
+    return (for_window(costs.daily.usd - outside_usage, daily_fixed - outside_future, day_bounds),
             for_window(costs.monthly.usd, monthly_fixed, _month_bounds(day, zone)))
 
 
@@ -2798,7 +2821,7 @@ class CostLedger:
     def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation) -> str:
         costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
         state.gate_reservations.append(request)
-        reason = self.reservation_cap(state, settings, request.at, costs)
+        reason = self.reservation_cap(state, settings, request.at, costs, daily_limit=request.daily_limit)
         if reason:
             _ = state.gate_reservations.pop()
         return reason
@@ -2812,7 +2835,7 @@ class CostLedger:
             settings = read_settings(settings_path)
             prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
             costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
-            return self.reservation_cap(state, settings, now, costs)
+            return self.reservation_cap(state, settings, now, costs, daily_limit=booking.daily_limit)
 
     @contextmanager
     def locked_snapshot(self) -> Generator[LedgerEvidence]:
@@ -2857,27 +2880,36 @@ class CostLedger:
         """Project spending for placement with one read of the pricing inputs."""
         return self._decide(state, settings_path, 'start', now, placement_preview=True)
 
-    def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate) -> str:
+    def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
+                        daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> str:
         """Refresh prices and apply the account bill cap to the proposed reservations."""
         readings = self.read_bills()
         self.price_gates(state, readings, now)
         complete_days = self.read_complete_day_amounts(settings, now)
         return self.priced_reservation_cap(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
-                                readings, complete_days)
+                                readings, complete_days, daily_limit=daily_limit)
 
     @staticmethod
     def priced_reservation_cap(state: LedgerEvidence, settings: SpendingSettings, now: int,
                                fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
-                               complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None) -> str:
-        """Apply the account bill cap to the priced resource reservations."""
+                               complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
+                               daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> str:
+        """Apply the account bill cap to the priced resource reservations.
+
+        daily_limit is the scope of the booking under check: a booking outside the daily limit meets only the
+        monthly limit. The daily count of every booking leaves out the runs outside the daily limit.
+        """
         days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory)
         fixed_daily, fixed_monthly = fixed
         today = datetime.fromtimestamp(now, settings.accounting_zone).date().isoformat()
         intervals = tuple(charge for day in days for charge in day.intervals)
         zone = settings.accounting_zone
         daily, monthly = spending_periods(intervals, zone)
+        outside = outside_daily_limit_sources(state.gate_reservations)
+        counted, _months = spending_periods(tuple(charge for charge in intervals if charge.source not in outside), zone)
         reason = ''
-        for day, amount in daily.items():
+        for day in daily if isinstance(daily_limit, CountedInDailyLimit) else ():
+            amount = counted.get(day, Decimal(0))
             if day >= today:
                 bounds = period_bounds(date.fromisoformat(day), zone)
                 adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
@@ -3703,7 +3735,8 @@ class GateSpendingReader:
         self._book.price_gates(state, readings, now, launch_index=index, memory=pricing)
         complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
                          for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))
-        reason = self._book.priced_reservation_cap(state, settings, now, fixed, readings, complete, pricing)
+        reason = self._book.priced_reservation_cap(state, settings, now, fixed, readings, complete, pricing,
+                                                   daily_limit=request.daily_limit)
         self._require_current_inputs(snapshot)
         if reason:
             _ = state.gate_reservations.pop()

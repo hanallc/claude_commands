@@ -37,6 +37,8 @@ from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, fetch_account_charges
 from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
     gate_regions, read_settings)
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
+                                           daily_limit_scope)
 from scripts.aws_target.run_cost import GateLaunchVariant as GateLaunchVariant
 from scripts.build_queue import (admission_client, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile,
     queue_place, remote_use, snapshot_codec)
@@ -101,6 +103,7 @@ class CloudAttempt:
     interruptions: int = 0
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE
+    daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
 
 
 @dataclass(frozen=True)
@@ -201,8 +204,11 @@ class _AvailabilitySpending(local):
 _availability_spending = _AvailabilitySpending()
 
 
-def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable | placement.EvidenceNeeded:
+def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
+                 ) -> Available | Unavailable | placement.EvidenceNeeded:
     """Check local deployment, capacity and spending evidence without reserving resources.
+
+    A run outside the daily limit gets the spending answer of its own booking.
 
     A cost file that changes during the spending check gives no answer, so the next reading reads the files again.
     """
@@ -245,7 +251,8 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         zones = history.cooling_zones
         if all((variant.region, variant.instance_type, variant.zone) in zones for variant in ready):
             return Unavailable('All gate variants with Spot quota room are in a zone refusal cooldown')
-        proposed = ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60)
+        proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
+                           daily_limit=daily_limit)
         try:
             reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
         except ledger.SpendingInputsChanged:
@@ -1438,7 +1445,9 @@ class GateWorker:
                 if request.get('task') != 'paired':
                     self.charges()
                 offered = ledger.gate_booking(settings(), attempt, int(self.clock()), ledger.instant(request, 'expires'))
-                reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or '')))
+                reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or ''),
+                    daily_limit=daily_limit_scope(ledger.text(request, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in request
+                    else COUNTED_IN_DAILY_LIMIT))
                 if isinstance(reservation, (ledger.GateCapReached, ledger.GateAttemptEnded)):
                     return {'status': 'fallback', 'reason': reservation.reason}
             identity = process_start(os.getpid())
@@ -2229,11 +2238,12 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
         gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
         service: Callable[[Sequence[str]], int] = run_user_service,
-        dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> CloudDeclined | CloudCompleted:
+        dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
+        daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> CloudDeclined | CloudCompleted:
     # Record the final failure here so worker replies and service errors produce one row.
     directory = (dispatch.binding.directory if isinstance(dispatch, AssignedCloudGate)
                  else target_config.ssh_target_state_directory('aws'))
-    attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch)
+    attempt = CloudAttempt(directory, mode, gate_job=gate_job, dispatch=dispatch, daily_limit=daily_limit)
     try:
         outcome = run_cloud(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                             selected=selected, service=service, attempt=attempt)
@@ -2474,6 +2484,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         request['retry_launch'] = retry_launch
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id
+                    if isinstance(attempt.daily_limit, OutsideDailyLimit):
+                        request[OUTSIDE_DAILY_LIMIT] = attempt.daily_limit.words
                     publish_first_counter(reservation.sidecar, request)
                     save(folder / 'request.json', request)
                     save(saved_deployment, attempt_deployment)
@@ -2765,7 +2777,8 @@ def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch:
 
 def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                    assignment: placement.PlacementAssignment, selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
-                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED) -> gate.GateRun:
+                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
+                   daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> gate.GateRun:
     """Use the assignment once and report its verdict or its lack of a verdict."""
     dispatch = begin_assigned_gate(assignment)
     settlement = None
@@ -2778,7 +2791,7 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
                 report = False
                 raise
             outcome = run(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                          selected=selected, gate_job=gate_job, dispatch=dispatch)
+                          selected=selected, gate_job=gate_job, dispatch=dispatch, daily_limit=daily_limit)
             # Enter the mask inside the try so a signal during entry still reports.
             settlement_signals.enter_context(cancellation.defer_cleanup_signals())
             if not isinstance(dispatch.outcome, CloudCompleted):

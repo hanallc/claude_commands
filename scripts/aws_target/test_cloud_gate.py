@@ -41,6 +41,7 @@ from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import read_settings
 from scripts.aws_target.controller_lock import control_lock
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
     CostFixture, account_fixture_path, account_reply, install_aws_fixture_settings, install_cost_settings, instant,
     numeric_settings, override_fixture_settings, text_setting,
@@ -662,8 +663,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             cloud_gate.save(quotas, {'regions': [row]})
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             self.assertIn('daily_limit', self.unavailable_reason())
+            outside = OutsideDailyLimit('run the ten box trials')
+            self.assertIsInstance(cloud_gate.availability(daily_limit=outside), cloud_gate.Available)
             numeric_settings(self.settings, {'daily_limit_usd': '100', 'monthly_limit_usd': '0.01'})
             self.assertIn('monthly_limit', self.unavailable_reason())
+            outside_monthly = cloud_gate.availability(daily_limit=outside)
+            assert isinstance(outside_monthly, cloud_gate.Unavailable)
+            self.assertIn('monthly_limit', outside_monthly.reason)
             numeric_settings(self.settings, {'monthly_limit_usd': '500'})
             with self.book.transaction() as state:
                 state.observations.clear()
@@ -976,6 +982,26 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(self.execute()['status'], 'complete')
         self.assertEqual(len(self.fake.launches), 1)
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['gate_time_limit_s'], 0)
+
+    def worker_at_the_daily_limit(self, words: str | None) -> dict[str, object]:
+        """Run the worker at a reached daily limit, with nate's words in the request or none."""
+        numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
+        if words is not None:
+            self.request[OUTSIDE_DAILY_LIMIT] = words
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.NoGateTimeLimit('fixture')),
+              redirect_stdout(StringIO())):
+            return self.execute()
+
+    def test_worker_refuses_a_counted_run_at_the_daily_limit(self) -> None:
+        self.assertEqual(self.worker_at_the_daily_limit(None), {'status': 'fallback', 'reason': 'daily_limit'})
+        self.assertEqual(self.fake.launches, [])
+
+    def test_worker_books_a_run_outside_the_daily_limit_with_its_words(self) -> None:
+        self.assertEqual(self.worker_at_the_daily_limit('run the ten box trials')['status'], 'complete')
+        self.assertEqual(len(self.fake.launches), 1)
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(booking.daily_limit, OutsideDailyLimit('run the ten box trials'))
 
     def test_gate_with_no_startup_measurement_reserves_run_time_and_margins(self) -> None:
         margin = cloud_gate.settings().number('result_margin_s')

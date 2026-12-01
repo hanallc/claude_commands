@@ -26,6 +26,7 @@ from typing import TextIO, cast, override
 from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.aws_target import cloud_gate, gate_dispatch, hana_placement as hana, ledger as aws_ledger
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope
 from scripts.aws_target.ledger_test_support import account_fixture_path
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
@@ -425,8 +426,9 @@ class ManualSpendingReader(service.InProcessScalerReader):
         self.checks: list[tuple[tuple[gate_dispatch.GateDispatchBinding, ...], Future[service.ScalerEligibility]]] = []
 
     @override
-    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[service.ScalerEligibility]:
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[service.ScalerEligibility]:
+        _ = daily_limit
         check: Future[service.ScalerEligibility] = Future()
         check.add_done_callback(lambda _done: wake())
         self.checks.append((bindings, check))
@@ -473,6 +475,25 @@ class AwsGatePlacementTests(unittest.TestCase):
                 check.set_result(ALLOWED_HOST)
                 _ = fixture.run_pass()
                 self.assertIn(second.episode, fixture.server.current_assignments)
+
+    def test_a_run_outside_the_daily_limit_starts_when_the_day_is_full(self) -> None:
+        """A full day holds a counted AWS run; nate's words give a run its own spending answer, and it starts."""
+        with PlacementFixture() as fixture:
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+                fixture.configure(cloud_gate_slots=2)
+                counted = aws_gate_request(fixture, daily_room=False)
+                second = aws_gate_request(fixture)
+                outside = replace(second, constraints=replace(second.constraints, command=(
+                    *second.constraints.command, OUTSIDE_DAILY_LIMIT_FLAG, "run the ten box trials")))
+                for request in (counted, outside):
+                    _ = read_aws_gate_evidence(fixture, request)
+                    _ = fixture.server.handle_request(request)
+                _ = fixture.run_pass()
+                self.assertIn(outside.episode, fixture.server.current_assignments)
+                self.assertNotIn(counted.episode, fixture.server.current_assignments)
+                held, = fixture.server.placement_eligibility[counted.episode]
+                assert isinstance(held.eligibility, placement.TemporaryExclusion), held
+                self.assertIn("daily_limit", held.eligibility.reason)
 
     def test_natedev_waits_for_the_first_aws_answer_up_to_the_aws_call_limit(self) -> None:
         """claude-aws comes before natedev, so a free natedev waits while the AWS reading or spending answer is due."""

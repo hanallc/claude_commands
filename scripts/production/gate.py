@@ -80,6 +80,8 @@ import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
 
 from scripts.agents import remote
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
+                                           daily_limit_scope)
 from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
@@ -202,6 +204,8 @@ class GateArguments(argparse.Namespace):
     legacy_direct_main: bool = False
     command: tuple[str, ...] = ()
     prepared_copy: bool = False
+    # nate's words for a run outside daily_limit_usd; empty for a run that the daily limit counts.
+    daily_limit_words: str = ""
 
 
 class NightlyRunState(Enum):
@@ -3084,7 +3088,8 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         try:
             with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
                 suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
-                                         source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned)
+                                         source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned,
+                                         daily_limit=daily_limit_scope(args.daily_limit_words))
         finally:
             if previous_unit is None:
                 _ = os.environ.pop(admission_records.BUILDLOG_UNIT, None)
@@ -4096,7 +4101,8 @@ def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
             try:
                 with gate_suite_target(args, clone, target) as assigned:
                     run = run_gate_suites(clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
-                                          full=True, gate_job=args.gate_job, target=assigned, nightly_types=True)
+                                          full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
+                                          daily_limit=daily_limit_scope(args.daily_limit_words))
             except GatePlacementIncomplete:
                 raise
             except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
@@ -4426,7 +4432,7 @@ class AssignedCloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool,
               module_time_limit_s: float, selected: AllModules | TreeSelection,
               gate_job: StepJob | GateJobNotRecorded,
-              assignment: placement.PlacementAssignment) -> GateRun | str: ...
+              assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> GateRun | str: ...
 
 
 class MacLinuxGateRoute(Protocol):
@@ -4466,7 +4472,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                     source: Literal["tests-only", "checkpoint"] = "tests-only", full: bool = False,
                     mode: SuiteMode = SuiteMode.GATE,
                     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
-                    target: GateTarget, nightly_types: bool = False, named: Sequence[str] = ()) -> GateRun:
+                    target: GateTarget, nightly_types: bool = False, named: Sequence[str] = (),
+                    daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> GateRun:
     """Run the test selection on the assigned target."""
     def run_local(types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full, mode=mode)
@@ -4486,7 +4493,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
     def run_cloud(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection) -> GateRun:
         try:
             outcome = cloud.route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                                  selected=selection, gate_job=gate_job, assignment=assignment)
+                                  selected=selection, gate_job=gate_job, assignment=assignment, daily_limit=daily_limit)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
             try:
@@ -4690,7 +4697,8 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
             _ = cleanup.enter_context(admission_records.default_owner(
                 owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
             result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
-                                     mode=mode, gate_job=args.gate_job, target=target, named=args.modules)
+                                     mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
+                                     daily_limit=daily_limit_scope(args.daily_limit_words))
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
             record_main_red(repo, result)
@@ -4769,6 +4777,8 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument("--nightly", action="store_true", help="fetch and fully test origin/<merge-branch> in a shared clone")
     _ = parser.add_argument("--promote-only", action="store_true",
                             help="promote origin/<merge-branch> to main and the Mac with a collected CI verdict")
+    _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
+                            help="nate's words that put this run outside daily_limit_usd; monthly_limit_usd still counts it")
     args = parser.parse_args(arguments, namespace=GateArguments(repo=repo_default))
     if args.affected and (args.tests_only or args.nightly or args.promote_only or args.promote):
         parser.error("--affected cannot be combined with --tests-only, --nightly or promotion")

@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 
+from scripts.aws_target.daily_limit import DailyLimitScope
 from scripts.build_queue import placement
 from scripts.build_queue.scaler_reading import UNAVAILABLE_PROVIDER, ScalerChild, ScalerReadingFailed
 from scripts.production.gate_routes import SuiteMode
@@ -22,8 +23,9 @@ VIEW_ANSWER_SECONDS = 0.5
 LIVE_SWITCH_INTERVAL = 0.05
 
 
-def availability(*, mode: SuiteMode) -> placement.Available | placement.Unavailable:
+def availability(*, mode: SuiteMode, daily_limit: DailyLimitScope) -> placement.Available | placement.Unavailable:
     """Use CPU time without a pause, as the ledger reading of the real provider does."""
+    _ = daily_limit
     if mode is SuiteMode.TARGETED:
         return placement.Unavailable(TARGETED_FULL)
     end = time.process_time() + READING_CPU_SECONDS
