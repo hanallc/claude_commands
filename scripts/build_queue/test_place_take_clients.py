@@ -175,7 +175,7 @@ class PlaceTakePageTests(unittest.TestCase):
         return memory_feed.reading()
 
     def held_page(self, *places: records.HeldPlace) -> memory_feed.MemoryPage:
-        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading(), ())
+        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading())
         return self.page(replace(reading, held_places=places))
 
     def test_a_held_place_shows_one_row_in_arrival_order_with_no_machine_and_no_memory(self) -> None:
@@ -202,7 +202,7 @@ class PlaceTakePageTests(unittest.TestCase):
         self.assertEqual(row["kept_until"], "17:10 UTC")
 
     def test_a_run_that_took_a_place_shows_its_order_note(self) -> None:
-        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading(), ())
+        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading())
         waiting = reading.view.waiting
         took = (replace(waiting[0], took_place="failed"), replace(waiting[1], took_place="waiting"), *waiting[2:])
         reading = replace(reading, view=replace(reading.view, waiting=took))

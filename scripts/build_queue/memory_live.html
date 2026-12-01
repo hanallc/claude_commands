@@ -339,7 +339,7 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .swaprows .row .v { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
 .error { color: var(--cap); font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
-.bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
+.move-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
 .walk-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
 .walk-tokens { margin-left: auto; display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
 .walk-tokens dl { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 6px; margin: 0; }
@@ -790,7 +790,7 @@ small .aws-point { cursor: help; }
   <section class="card">
     <div id="kill-results" role="status" aria-live="polite"></div>
     <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
-    <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
+    <div class="move-notices wait-note" id="move-notices" role="status" hidden></div>
     <div class="walk-scroll"><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
       <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
@@ -850,9 +850,10 @@ function field(label, value, kind = 'field', group = false) {
 function staffField(label, names, labelRole) {
   return {...field(label, names.join(', ')), valueStaffNames: names, labelRole};
 }
-// Each bump line names the unit or the one run, the actor that asked, and the user's words.
-function priorityFields(entries, lines) {
-  return [staffField('Priority', entries.map(entry => entry.unit)), ...(lines || []).map(line => field('Bump', line))];
+// An approved move names who moved the run, from which place, and nate's words (List 408).
+function approvedMoveFields(move) {
+  return [field('Moved', `to place 1 from place ${move.from_place} at ${move.at}`),
+    field(move.grant ? 'Moved by' : 'Asked by', move.by), field(move.grant ? 'Grant' : 'Approval', move.words)];
 }
 function staffTitle(name, value, suffix = '') {
   return {...field(name + suffix, value, 'title'), labelStaffName: name, labelSuffix: suffix};
@@ -1840,9 +1841,7 @@ const TIPS = {
   progress: () => [field('Build progress', '', 'title'), field('Blue', 'building'), field('Pink', 'testing')],
   walkhead: () => [field('Running, in start order', '', 'title'), field('Blue', 'in use now'), field('Hatching', 'reserved'),
     field('Dashed outline', 'waiting step'), field('Red line', 'queue cap')],
-  queuehead: d => [field('Queued', d.waiters.length, 'title'),
-    ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
-    field('Order', 'submission order')],
+  queuehead: d => [field('Queued', d.waiters.length, 'title'), field('Order', 'submission order')],
   taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
     ...breakdownRows(d.memory.taken),
     ...(d.overCapBytes > 0 ? [field('Queue cap', d.memory.cap.text), field('Over cap', d.memory.overCap.text)] : [])],
@@ -2160,7 +2159,7 @@ function stepTooltip(key, data) {
     }))];
   rows.push(...ownerFields(row), ...detailFields, ...stepFields);
   if (row.outside_daily_limit) rows.push(field('Outside the daily limit', row.outside_daily_limit));
-  if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
+  if (row.approved_move) rows.push(...approvedMoveFields(row.approved_move));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
     rows.push(field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn'), ...routeFields(row));
@@ -2237,16 +2236,13 @@ function tooltipRows(key, rawData) {
       aboutUnit('caption', 'Kept for the next run of unit '),
       {...staffField('Unit', [unit], 'unit'), group:true}, field('Failed run', row.failed_run),
       field('Failed step', row.failed_step || '—'), field(row.ended === 'no_result' ? 'Ended at' : 'Failed at', row.failed_at),
-      field('Kept until', row.kept_until),
+      field('Kept until', row.kept_until), ...(row.approved_move ? approvedMoveFields(row.approved_move) : []),
       aboutUnit('long', 'If the next run of unit ', `${match} arrives before ${row.kept_until}, ` +
         `it starts from place ${row.position}. Runs behind place ${row.position} do not wait for it.`)];
   }
   if (kind === 'swap' && index !== undefined) return swapTip(data.swap_by[+index], data.swapDisplay);
   if (kind === 'swap-pool') return poolTip(index, data);
-  const rows = TIPS[key](data);
-  if (key === 'walkhead' && data.unmatched_priority_entries?.length)
-    rows.push(...priorityFields(data.unmatched_priority_entries, data.unmatched_priority_lines));
-  return rows;
+  return TIPS[key](data);
 }
 function tooltipHtml(key, data) {
   const rows = tooltipRows(key, data);
@@ -3884,20 +3880,15 @@ function renderWalk(d) {
   const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "row-action"];
   tableRows.push(`<tr class="room" data-tip="room">${columnClasses.map(column => `<td class="${column}"></td>`).join("")}</tr>`);
   rows.push(`<div class="wrow room">${rowLabel({name: "Free"})}` + rowMemory("room") + `</div>`);
-  const notices = $("bump-notices");
-  const bumpLines = d.bump_notices || [];
-  notices.innerHTML = bumpLines.map(({unit, detail}) =>
-    `<div>${unit ? `Bump for ${unitName(unit)}` : "Bumps"} ${esc(detail)}</div>`).join("");
-  notices.hidden = !bumpLines.length;
+  const notices = $("move-notices");
+  const moveLines = d.move_notices || [];
+  notices.innerHTML = moveLines.map(({unit, detail}) =>
+    `<div>${unit ? `${unitName(unit)}: ` : ""}${esc(detail)}</div>`).join("");
+  notices.hidden = !moveLines.length;
   const waitingCount = d.waiters.length, heldCount = held.length;
   if (waitingCount || heldCount) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
-  const units = waitingCount || heldCount ? d.queued_priority_units || [] : [];
-  const title = d.move_revision ? "Waiting, in queue order"
-    : !units.length ? "Queued, in order of submission"
-    : units.length === 1 ? `Queued, ${units[0]} first, then in submission order`
-    : `Queued, ${units.join(" followed by ")} and then in submission order`;
-  const titleHtml = d.move_revision || !units.length ? esc(title) : units.length === 1 ? `Queued, ${roleName(units[0])} first, then in submission order`
-    : `Queued, ${units.map(unit=>roleName(unit)).join(' followed by ')} and then in submission order`;
+  const title = d.move_revision ? "Waiting, in queue order" : "Queued, in order of submission";
+  const titleHtml = esc(title);
   rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${waitingCount + heldCount})</span></span></div>`);
   let localPosition = 0;
   queueRows(d.waiters, held).forEach((w, i) => {
@@ -3911,7 +3902,8 @@ function renderWalk(d) {
       const deadline = w.kept_until.split(" ", 1)[0];
       cells(String(w.position), {step:w.step, verify:w.verify}, `until ${deadline}`, null, target, null, tip, rowClass);
       const labels = {unit, name: "", nameSuffix: ": kept place",
-        failureNote: w.failed_step ? `last run failed in ${w.failed_step}` : ""};
+        failureNote: w.approved_move ? `moved to place 1 from place ${w.approved_move.from_place}`
+          : w.failed_step ? `last run failed in ${w.failed_step}` : ""};
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
@@ -3924,7 +3916,7 @@ function renderWalk(d) {
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : []);
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.name);
-    const reason = w.order_note
+    const reason = (w.approved_move ? `moved to place 1 from place ${w.approved_move.from_place}` : "") || w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +

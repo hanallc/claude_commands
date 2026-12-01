@@ -175,21 +175,12 @@ def captured_reading(*, running: tuple[admission_records.RunningStep, ...] = (),
     return gate.queue_read_from(inputs, admission_policy_fixture())
 
 
-def with_queue_priority(reading: admission_records.QueueRead, units: tuple[str, ...] = ("research",)
-                        ) -> admission_records.QueueRead:
-    """Add a private user priority to the reading."""
-    priority = admission_records.QueuePriority(tuple({"kind": "UnitPriorityEntry", "unit": unit, "why": "the user's bump",
-        "set_at": reading.explanation.now, "set_by": "fixture-user"} for unit in units))
-    return replace(reading, explanation=replace(reading.explanation, priority=priority))
-
-
-def queued_reading(reading: admission_records.QueueRead, units: tuple[str, ...]) -> admission_records.QueueRead:
-    """Supply an ordered queue with repeated units and an older normal step."""
+def queued_reading(reading: admission_records.QueueRead) -> admission_records.QueueRead:
+    """Supply an ordered queue with repeated units and an older step."""
     waiting = tuple(admission_records.WaitingStep(200 + index, f"wait-{index}", unit, "nextest",
         f"/fixture/{unit}", 100 - index * 10, admission_records.GIB, admission_records.NeedsMemory(), unit=unit)
         for index, unit in enumerate(("research", "research", "cables", "normal")))
-    current = replace(reading, view=replace(reading.view, waiting=waiting))
-    return with_queue_priority(current, units) if units else current
+    return replace(reading, view=replace(reading.view, waiting=waiting))
 
 
 def report_fixture(*, empty: bool = False) -> charts.PageData:
@@ -525,7 +516,7 @@ class MemoryFeedTests(unittest.TestCase):
         write_scope(scope, members=original_members)
         reading = captured_reading()
         waiter: admission_records.Waiter = {"pid": 8105, "start_time": "8105", "need": 1, "since": 100}
-        ranked = gate.rank_waiter(waiter, admission_records.NormalOrder())
+        ranked = gate.rank_waiter(waiter)
         waiting = replace(reading, ordered=[(Path("/fixture-wait"), ranked)])
         reservation = fixture_reservation(8105, admission_records.GIB)
         occupancy = admission_records.LocalAdmissionOccupancy((reservation,), {})
@@ -1645,7 +1636,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                             self.assertIn('<td class="place">—</td><td class="done">—</td>', table)
 
     def test_kept_place_feed_keeps_its_number_and_formats_times_in_the_user_zone(self) -> None:
-        reading = queued_reading(reservation_reading(), ())
+        reading = queued_reading(reservation_reading())
         waiting = reading.view.waiting
         reading = replace(reading, view=replace(reading.view, waiting=(replace(waiting[0], took_place="failed"), *waiting[1:])))
         failed_at = datetime(2026, 11, 24, 6, 7, tzinfo=UTC).timestamp()
@@ -4511,7 +4502,7 @@ const refresh = createPageRefresh(tick);
                         self.assertTrue(row["name"].strip())
                         self.assertNotIn(row["name"], {"run", "Build step", "Between steps", "Unknown program"})
 
-    def bump_fixture(self) -> AdmissionFixture:
+    def move_fixture(self) -> AdmissionFixture:
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
         fixture.free(0)
         fixture.hold_starts()
@@ -4521,30 +4512,34 @@ const refresh = createPageRefresh(tick);
         _ = self.enterContext(mock.patch.object(unit_labels, "unit_labels_for",
             return_value={request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report")}))
         _ = fixture.server.handle_request(request)
-        person_actions.save_bump(fixture.state_dir, person_actions.Bump("gone",
-            person_actions.SetBump("departed-step"), "queue", "user", fixture.clock.now(), "urgent"))
+        person_actions.save_action(fixture.state_dir, person_actions.PersonAction("gone",
+            person_actions.MoveRun("departed-step", 3, person_actions.WordsApproval()), "queue",
+            admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
         _ = fixture.server.run_pass()
         step_key = fixture.server.waiters[request.episode].row.get("move_id", "")
         assert step_key
-        person_actions.save_bump(fixture.state_dir, person_actions.Bump("waiting",
-            person_actions.SetBump(step_key), "report", "user", fixture.clock.now(), "urgent"))
+        person_actions.save_action(fixture.state_dir, person_actions.PersonAction("waiting",
+            person_actions.MoveRun(step_key, 1, person_actions.WordsApproval()), "report",
+            admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
         return fixture
 
-    def test_bump_notices_show_saved_time_and_refusal_until_the_pass(self) -> None:
-        fixture = self.bump_fixture()
+    def test_move_notices_show_saved_time_and_refusal_until_the_pass(self) -> None:
+        fixture = self.move_fixture()
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
-            waiting = memory_feed.reading()["bump_notices"]
+            waiting = memory_feed.reading()["move_notices"]
             self.assertEqual(waiting, [
-                {"unit": "queue", "detail": "not applied: the step left the queue"},
-                {"unit": "report", "detail": "saved at 08:30 PST, waiting for the queue"},
+                {"unit": "queue", "detail": "Not applied: the run left the queue"},
+                {"unit": "report", "detail": "Move saved at 08:30 PST, waiting for the queue"},
             ])
         _ = fixture.server.run_pass()
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
             applied = memory_feed.reading()
-        self.assertEqual(applied["bump_notices"], waiting[:1])
-        self.assertEqual(applied["queued_priority_units"], ["report"])
+        self.assertEqual(applied["move_notices"], waiting[:1])
+        first = applied["waiters"][0]
+        self.assertEqual(first.get("approved_move"), {"from_place": 1, "at": "08:30 PST", "by": "nate in a plain shell",
+                                                      "words": "urgent", "grant": False})
 
-    def test_applied_bump_orders_the_rows_after_restart_and_the_rows_carry_no_move(self) -> None:
+    def test_an_approved_move_orders_the_rows_after_restart_and_the_rows_carry_no_last_move(self) -> None:
         # nate, 11-30 (List 919): the Moved column is removed, so no row carries last_move.
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
         fixture.free(0)
@@ -4564,23 +4559,19 @@ const refresh = createPageRefresh(tick);
         assert key
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         nate = fixture_member("showrunner", name="nate")
-        _ = fixture_member("unit", name="nate", parent=nate.id)
-        person_actions.save_bump(fixture.state_dir, person_actions.Bump("move-201",
-            person_actions.SetBump(key, 2), "report", str(nate.id), fixture.clock.now(), "urgent"))
+        person_actions.save_action(fixture.state_dir, person_actions.PersonAction("move-201",
+            person_actions.MoveRun(key, 2, person_actions.WordsApproval()), "report", str(nate.id), str(nate.id),
+            fixture.clock.now(), "urgent"))
         _ = fixture.server.run_pass()
         fixture.restart()
         _ = fixture.server.handle_request(plain)
         _ = fixture.server.handle_request(request)
         _ = fixture.server.run_pass()
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
-            page = memory_feed.reading()
-            waiting = page["waiters"]
-            registry = page.get("staff_names", {})
-            self.assertNotIn("nate", registry)
-            self.assertIn('data-color-text="role.showrunner"', registry.get(nate.id, ""))
-            self.assertEqual(page["priority_text"], 'queue priority: report (nate: "urgent")')
-            self.assertEqual(waiting[0].get("priority_lines"), ['report (nate: "urgent")'])
+            waiting = memory_feed.reading()["waiters"]
             self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
+            self.assertEqual(waiting[0].get("approved_move"), {"from_place": 2, "at": "12:22 PST", "by": "nate",
+                                                               "words": "urgent", "grant": False})
         fixture.free(60 * admission_records.GIB)
         write_pressure_reading(fixture.root / "pressure")
         _ = fixture.server.handle_request(request)
@@ -4589,66 +4580,6 @@ const refresh = createPageRefresh(tick);
             running = memory_feed.reading()["walk"]
             moved, = [row for row in running if row["pid"] == 201]
             self.assertNotIn("last_move", moved)
-
-    def test_queue_priority_reaches_the_feed_and_clears_when_removed(self) -> None:
-        base = captured_reading()
-        first = with_queue_priority(base)
-        priority = first.explanation.priority
-        assert isinstance(priority, admission_records.QueuePriority)
-        two = replace(first, explanation=replace(first.explanation, priority=admission_records.QueuePriority(
-            (*priority.entries, {"kind": "UnitPriorityEntry", "unit": "cables", "why": "urgent", "set_at": first.explanation.now,
-                                 "set_by": "actor"}))))
-        cases = ((first, "queue priority: research (the user's bump)"),
-                 (two, "queue priority: research (the user's bump), cables (urgent)"), (base, ""))
-        for reading, expected in cases:
-            with self.subTest(expected=expected):
-                with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
-                    payload = memory_feed.reading()
-                self.assertEqual(payload["priority_text"], expected)
-                entries = reading.explanation.priority
-                self.assertEqual(payload["unmatched_priority_entries"],
-                    list(entries.entries) if isinstance(entries, admission_records.QueuePriority) else [])
-
-    def test_queued_priorities_follow_the_captured_order_and_clear_when_removed(self) -> None:
-        base = reservation_reading()
-        for units, expected in (((), []), (("research",), ["research"]),
-                                (("research", "cables"), ["research", "cables"]),
-                                (("cables", "research", "absent"), ["research", "cables"]),
-                                (("absent",), [])):
-            with self.subTest(priority=units):
-                reading = queued_reading(base, units)
-                labels = {step.session_id: unit_labels.UnitLabels(step.unit, "fixture-runner", step.unit)
-                          for step in reading.view.waiting}
-                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
-                      mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
-                    payload = memory_feed.reading()
-                self.assertEqual(payload["queued_priority_units"], expected)
-                self.assertEqual([row["pid"] for row in payload["waiters"]], [200, 201, 202, 203])
-                self.assertEqual([row["since"] for row in payload["waiters"]], [100, 90, 80, 70])
-                decoded = cast(dict[str, object], json.loads(memory_feed.page_json(payload)))
-                self.assertEqual(decoded["queued_priority_units"], expected)
-
-    def test_queue_notes_follow_the_head_and_the_priority_unit(self) -> None:
-        reading = cloud_reading(with_queue_priority(with_wait_reason(
-            reservation_reading(), admission_records.StartSpacingWait(110))))
-        for priority, unit in ((True, "research"), (False, "research"), (True, "other")):
-            with self.subTest(priority=priority, unit=unit):
-                labels = {step.session_id: unit_labels.UnitLabels("fixture", "fixture-production", unit)
-                          for step in (*reading.view.running, *reading.view.waiting)}
-                current = reading if priority else replace(reading, explanation=replace(
-                    reading.explanation, priority=admission_records.NoQueuePriority()))
-                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)),
-                      mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
-                    page = memory_feed.reading()
-                for row in (*page["walk"], *page["waiters"]):
-                    expected = ["research (the user's bump)"] if priority and row["unit"] == "research" else []
-                    self.assertEqual(row.get("priority_lines", []), expected)
-                    self.assertEqual([entry["unit"] for entry in row.get("priority_entries", [])],
-                                     ["research"] if expected else [])
-                self.assertEqual(page["unmatched_priority_lines"],
-                    ["research (the user's bump)"] if priority and unit == "other" else [])
-                self.assertEqual([row for row in page["waiters"] if "head_room" in row], [])
-                self.assertNotIn("head_text", page)
 
     def test_can_run_on_names_the_mac_only_when_its_routes_allow_the_step(self) -> None:
         for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or Mac"),
@@ -4730,7 +4661,7 @@ const refresh = createPageRefresh(tick);
         from scripts.mac_test import claim_state, eligibility, mac_test
 
         reading = queued_reading(captured_reading(host=admission_records.HostMemory(
-            0, 60 * admission_records.GIB)), ("build", "mend", "direct"))
+            0, 60 * admission_records.GIB)))
         routes = (target_config.ANY_ELIGIBLE_TARGET, target_config.WRITES_TREE,
                   target_config.LocalRequired(local_reason) if local_reason else admission_records.DIRECT_CARGO)
         rows = tuple(replace(row, pid=8100 + index, step=step, route=route,
@@ -4954,7 +4885,7 @@ const refresh = createPageRefresh(tick);
         current: admission_records.RankedWaiter = {
             "pid": waiter.pid, "start_time": "waiter", "need": waiter.need, "since": waiter.since,
             "session_id": waiter.session_id, "session_name": waiter.session_name,
-            "step": waiter.step, "folder": waiter.folder, "order": admission_records.NormalOrder(),
+            "step": waiter.step, "folder": waiter.folder,
         }
         reading = replace(base, ordered=((Path("fixture.waiting"), current),))
         proc = self.root / "proc"
@@ -5050,7 +4981,7 @@ const refresh = createPageRefresh(tick);
             with self.subTest(state=state):
                 head = admission_records.HeadExplanation(reading.view.waiting[0], admission_records.NeedSourceNotRecorded(),
                     admission_records.AdmissionDecision(state, 0, 0, 0, 0), room,
-                    admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True), False,
+                    admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True),
                     cause=cause)
                 current = replace(reading, explanation=replace(reading.explanation, head=head))
                 with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)):
@@ -5068,7 +4999,7 @@ const refresh = createPageRefresh(tick);
         last = reading.view.waiting[-1]
         head = admission_records.HeadExplanation(last, admission_records.NeedSourceNotRecorded(),
             admission_records.AdmissionDecision("hold", 0, 0, 0, 0), room,
-            admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True), False, cause=admission_records.NeedsMemory())
+            admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True), cause=admission_records.NeedsMemory())
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(reading, explanation=replace(reading.explanation, head=head)))):
             page = memory_feed.reading()
         last_pid = last.run.pid if isinstance(last.run, LiveBuildRun) else last.pid
@@ -5142,7 +5073,7 @@ const refresh = createPageRefresh(tick);
         from scripts.mac_test import eligibility
 
         _ = write_idle_config(self.root)
-        reading = queued_reading(captured_reading(), ())
+        reading = queued_reading(captured_reading())
         reading = replace(reading, view=replace(reading.view, waiting=tuple(
             replace(row, route=target_config.ANY_ELIGIBLE_TARGET) for row in reading.view.waiting)))
         now = reading.explanation.now
@@ -5179,7 +5110,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
 
     def test_feed_carries_saved_machine_facts_into_build_limits(self) -> None:
-        reading = queued_reading(captured_reading(), ())
+        reading = queued_reading(captured_reading())
         now = reading.explanation.now
         background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
         saved: machine_facts.SavedFacts = {"version": machine_facts.VERSION, "written": now, "machines": {
@@ -5702,7 +5633,6 @@ const refresh = createPageRefresh(tick);
                           step="build", folder=str(folder), project="hana")
         ordered: admission_records.RankedWaiter = {
             "pid": pid, "start_time": str(pid), "need": waiting.need, "since": waiting.since,
-            "order": admission_records.NormalOrder(),
         }
         reading = replace(base, view=replace(base.view, waiting=(waiting,)), ordered=[(folder, ordered)])
         runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
@@ -6235,7 +6165,7 @@ const refresh = createPageRefresh(tick);
 
     def tool_split(self, *waiting: int) -> memory_feed.BuildToolRam:
         waiters: list[admission_records.RankedWaiter] = [
-            {"pid": pid, "start_time": str(pid), "need": 1024, "since": 0, "order": admission_records.NormalOrder()}
+            {"pid": pid, "start_time": str(pid), "need": 1024, "since": 0}
             for pid in waiting]
         with (mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root / "runtime")}),
               mock.patch.object(memory_feed, "PROC", self.root / "proc"),
@@ -6828,7 +6758,7 @@ const refresh = createPageRefresh(tick);
         member = admission_records.QueueMoveMember("fixture-wait")
         line = admission_records.QueueMoveLine("fixture-revision", (member,))
         row = gate.rank_waiter({"pid": step.pid, "since": step.since, "start_time": "wait-start",
-                               "need": step.need, "move_id": member.row_id}, admission_records.NormalOrder())
+                               "need": step.need, "move_id": member.row_id})
         reading = replace(base, view=replace(base.view, waiting=(step,), move_line=line),
                           ordered=[(self.root / "fixture", row)])
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
@@ -6841,7 +6771,7 @@ const refresh = createPageRefresh(tick);
         unnamed = replace(step, pid=201, step="", folder="", project="", run=NoLiveBuildRun())
         unnamed_member = admission_records.QueueMoveMember("unnamed-wait")
         unnamed_row = gate.rank_waiter({"pid": 201, "since": unnamed.since, "start_time": "unnamed-start",
-            "need": unnamed.need, "move_id": unnamed_member.row_id}, admission_records.NormalOrder())
+            "need": unnamed.need, "move_id": unnamed_member.row_id})
         complete = replace(line, members=(unnamed_member, *line.members))
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(reading,
                                view=replace(reading.view, waiting=(unnamed, step), move_line=complete),
@@ -7469,7 +7399,7 @@ def write_browser_fixture(folder: Path) -> None:
                                                basis=admission_records.DoesNotFit())
             head = admission_records.HeadExplanation(held.view.waiting[0], admission_records.NeedSourceNotRecorded(),
                 admission_records.AdmissionDecision("hold", 0, 0, 0, 0), check,
-                admission_records.FreeCheck(held_room.available, check.need, 0, 0, 0, False), False,
+                admission_records.FreeCheck(held_room.available, check.need, 0, 0, 0, False),
                 cause=admission_records.NeedsMemory())
             readings[name] = replace(held, explanation=replace(held.explanation, head=head))
         for name, reason in (
@@ -7579,17 +7509,9 @@ def write_browser_fixture(folder: Path) -> None:
         for name, reading in readings.items():
             with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
                 pages[name] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
-        for name, units in (("queued_none", ()), ("queued_one", ("research",)),
-                            ("queued_two", ("research", "cables"))):
-            with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queued_reading(base, units))):
+        for name in ("queued_none", "queued_two"):
+            with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queued_reading(base))):
                 pages[name] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
-        readings["priority"] = with_queue_priority(base)
-        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(readings["priority"])):
-            pages["priority_unmatched"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
-        labels = {base.view.running[0].session_id: unit_labels.UnitLabels("fixture", "fixture-production", "research")}
-        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(readings["priority"])),
-              mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
-            pages["priority"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
         _ = write_idle_config(fixture.root)
         _ = write_idle_alert(fixture.root / "mac-idle", base.explanation.now)
         live = write_live_mac_state(fixture.root / "mac-state", block=True)

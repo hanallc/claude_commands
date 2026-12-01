@@ -1,5 +1,7 @@
 # Build folders
 
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 Status: implementation plan. Phase bf1 has landed. The devtools part of Phase 2 (bf2d, bf2p, bf9r) is merged into sdlc.
 The build disk is in: `/build` (3.6 TiB) has its file system since 2026-11-14 18:43 EST.
 Next: measure the slot values again on `/build` and send them to the user. Then the queue part of Phase 2 (rescue), then Phase 3.

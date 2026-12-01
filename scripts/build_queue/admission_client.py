@@ -1604,7 +1604,7 @@ def _silence_notice(last_valid: float) -> None:
     print(f"admission service not answering since {since}", file=sys.stderr)
 
 
-def _mutation(request: wire.ReleaseRequest | wire.WidthRequest | wire.PrioritySetRequest | wire.PriorityClearRequest | wire.TokenWaitRequest,
+def _mutation(request: wire.ReleaseRequest | wire.WidthRequest | wire.TokenWaitRequest,
               configuration: records.MemoryConfig | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE) -> wire.Ok | wire.Refused:
     return cast(wire.Ok | wire.Refused, _call(request, lambda waiting: None, configuration=configuration))
 
@@ -1642,15 +1642,6 @@ def move_queue(request: wire.QueueMoveRequest | wire.QueueUndoRequest, timeout: 
     if isinstance(reply, (wire.QueueMoved, wire.QueueMoveConflict, wire.Refused)):
         return reply
     raise CheckerFailure("invalid queue move answer")
-
-
-def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
-    return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
-
-
-def priority_clear(actor: str, unit: str = "",
-                   why: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN) -> wire.Ok | wire.Refused:
-    return _mutation(wire.PriorityClearRequest(uuid.uuid4().hex, actor, unit, why))
 
 
 def token_wait(reservation: str, configuration: records.MemoryConfig | wire.CleanupTiming) -> wire.Ok | wire.Refused:
@@ -2089,8 +2080,6 @@ class ClientArguments(argparse.Namespace):
     session_id: str = ""
     reservation: str = ""
     value: int = 0
-    words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
-    unit: str = ""
     pid: int = 0
     since: float = 0.0
     sidecar: str = ""
@@ -2416,11 +2405,6 @@ def main(argv: list[str] | None = None) -> int:
         _ = mutation.add_argument("reservation")
         if name != "token-wait":
             _ = mutation.add_argument("value", type=int)
-    priority_parser = subcommands.add_parser("priority-set")
-    _ = priority_parser.add_argument("unit")
-    clear_parser = subcommands.add_parser("priority-clear")
-    for words_parser in (priority_parser, clear_parser):
-        _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
@@ -2469,15 +2453,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command in ("place-step", "cancel-placement"):
             return _place_step(args, output)
-        def command_actor() -> str:
-            from scripts.build_queue import admission_records as records
-            return records.queue_command_actor()
-
         result = (view() if args.command == "view" else explain() if args.command == "explain" else
                   mine(args.session_id) if args.command == "mine" else width(args.reservation, args.value)
-                  if args.command == "width" else token_wait(args.reservation, saved_cleanup_timing()) if args.command == "token-wait" else
-                  priority_set(args.unit, args.words, command_actor()) if args.command == "priority-set" else
-                  priority_clear(command_actor(), why=args.words))
+                  if args.command == "width" else token_wait(args.reservation, saved_cleanup_timing()))
         if isinstance(result, wire.Refused):
             return 2
         print(wire.encode_record(result))

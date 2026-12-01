@@ -11,7 +11,7 @@ from unittest import mock
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.direct import step_record
-from scripts.build_queue import admission_protocol as wire, admission_records as records, placement
+from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, consume_permission, placement_request, publish_candidate,
 )
@@ -118,7 +118,7 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 fixture.free(0)
                 fixture.hold_starts()
                 request = placement_request(fixture)
-                _ = fixture.enter_context(mock.patch.object(memory_admit, "priority_labels", return_value={
+                _ = fixture.enter_context(mock.patch.object(memory_admit, "session_units", return_value={
                     request.identity.session_id: UnitLabels("fixture", unit="fixture")}))
                 mac = request.constraints.candidates[0]
                 local = placement.PlacementCandidate(placement.PlacementDestination(
@@ -135,15 +135,12 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                     fixture.server.publish_host_evidence(evidence)
                 request = replace(request, constraints=replace(request.constraints, candidates=candidates))
                 _ = publish_candidate(fixture, request, placement.TemporaryExclusion("disk"))
-                fixture.server.priority = records.QueuePriority(({"unit": "fixture", "why": "disk recovery",
-                                           "set_at": fixture.clock.now(), "set_by": "fixture-director"},))
                 reply, = fixture.connect(request).replies()
                 self.assertIsInstance(reply, wire.PlacementWait)
                 self.assertEqual(set(fixture.server.placement_requests), {request.episode})
                 self.assertEqual(fixture.caller_reservations(), {})
                 original_place = dict(fixture.server.run_places)
                 self.assertTrue(original_place)
-                original_priority = fixture.server.priority
                 remote_commands = fixture.root / "remote-commands"
                 for reason in ("disk", "busy", "unreachable", "blocked", "spending"):
                     _ = publish_candidate(fixture, request, placement.TemporaryExclusion(reason))
@@ -162,7 +159,6 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 self.assertEqual(assignment.destination, mac.destination)
                 self.assertEqual((assignment.episode, assignment.since), (request.episode, request.since))
                 self.assertEqual(fixture.server.run_places, original_place)
-                self.assertEqual(fixture.server.priority, original_priority)
                 self.assertEqual(fixture.server.placement_requests[request.episode], request)
                 claim = adopt_assignment(fixture, request, assignment)
                 consume = consume_permission("disk-ready", assignment, claim)

@@ -1,3 +1,5 @@
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 > Phase 10b supersedes the separate build-why instructions below.
 > Use `/build:page` for the queue and its evidence.
 > The old command has no alias.

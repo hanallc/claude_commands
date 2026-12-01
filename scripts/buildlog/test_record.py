@@ -24,7 +24,7 @@ import unittest
 from unittest import mock
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import BinaryIO, ClassVar, cast, override
+from typing import ClassVar, cast, override
 
 
 from scripts.lib.socket_test_support import short_socket_directory
@@ -701,59 +701,6 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
              "takeable_bytes": 0, "reason": "links outside the target"},
         ])
         self.assertEqual(row["shortfall"], 3 << 30)
-
-    def test_queue_priority_events_keep_action_and_user_scope_in_the_build_log(self) -> None:
-        at = float(START)
-        for offset, action in enumerate(("set", "set", "clear")):
-            recorder.queue_priority(action, "resources", "finish the queue", "showrunner-id", at + offset)
-        rows = self.records()
-        self.assertEqual(len(rows), 3)
-        self.assertEqual([row["action"] for row in rows], ["set", "set", "clear"])
-        for offset, row in enumerate(rows):
-            self.assertEqual((row["kind"], row["v"], row["host"], row["at"]),
-                ("queue_priority", recorder.RECORD_VERSION, store.host_name(), store.utc_iso(at + offset)))
-            self.assertEqual((row["unit"], row["why"], row["set_by"]),
-                ("resources", "finish the queue", "showrunner-id"))
-            self.assertNotIn("until", row)
-            self.assertIsInstance(row["id"], str)
-        self.assertEqual(len({row["id"] for row in rows}), 3)
-
-    def test_retried_priority_event_keeps_its_transition_id_and_one_row(self) -> None:
-        for action in ("set", "clear"):
-            for attempt in range(2):
-                recorder.queue_priority(action, "resources", "retry", "showrunner-id",
-                    START + attempt, transition_id=f"priority-{action}")
-        rows = self.records()
-        self.assertEqual([row["action"] for row in rows], ["set", "clear"])
-        self.assertEqual([row["id"] for row in rows], ["priority-set", "priority-clear"])
-        self.assertTrue(all(row["at"] == store.utc_iso(START) for row in rows))
-
-    def test_priority_append_retries_from_its_saved_offset_without_reading_the_old_log(self) -> None:
-        path = store.host_file(store.host_name(), START)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        prefix = b"old month content is not JSON\n" * 128
-        _ = path.write_bytes(prefix)
-        append = store.append_locked
-
-        def stop_after_append(handle: BinaryIO, row: object) -> None:
-            append(handle, row)
-            raise OSError("fixture stopped after priority append")
-
-        with mock.patch.object(json, "loads", wraps=json.loads) as decoded:
-            with mock.patch.object(store, "append_locked", side_effect=stop_after_append), \
-                 self.assertRaises(OSError):
-                recorder.queue_priority("set", "resources", "finish work", "showrunner-id", START,
-                    transition_id="bounded-priority", start=len(prefix))
-            for attempt in range(2):
-                recorder.queue_priority("set", "resources", "finish work", "showrunner-id", START + attempt + 1,
-                    transition_id="bounded-priority", start=len(prefix))
-            self.assertNotIn(mock.call(prefix.splitlines(keepends=True)[0]), decoded.call_args_list)
-            self.assertNotIn(mock.call(prefix.splitlines(keepends=True)[0].decode()), decoded.call_args_list)
-        contents = path.read_bytes()
-        self.assertEqual(contents[:len(prefix)], prefix)
-        row, = [cast(Record, json.loads(line)) for line in contents[len(prefix):].splitlines()]
-        self.assertEqual((row["id"], row["action"], row["unit"], row["at"]),
-                         ("bounded-priority", "set", "resources", store.utc_iso(START)))
 
     def handoff(self) -> Path:
         path = self.base / "handoff.log"

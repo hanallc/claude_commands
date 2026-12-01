@@ -1,5 +1,7 @@
 # builds-report
 
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 > **Status: IMPLEMENTATION PLAN — phased, direct-ready.** The build report shows build rates per day before and after each build moment: the new build rules (Moment 1, Moment 2), the natedev build events and the power profile changes, from one list of moments.
 
 > **As-built disposition: amend** — `docs/as-built/buildlog-memory-stalls.md` (report sections); `docs/as-built/build-followups.md` (rebuild bins and the clone-rebuild count)

@@ -158,7 +158,7 @@ A completed AWS run with open settlement keeps its verdict and prints one warnin
 A direct gate or `copies.py gate-step` uses one placement.
 `copies.py run` and `copies.py gate-step` preserve status 79 or 80 if cleanup fails.
 They report the cleanup error on standard error.
-Checkpoint and bump treat these statuses as blocked.
+Checkpoint treats these statuses as blocked.
 A nightly gate reports the refusal to its production owner and records no red test result.
 When `copies.py run` owns placement, it reports the claim failure to the queue on status 79.
 The queue checks that the gate process ended before accepting a no-run report after launch permission was used.
@@ -180,7 +180,7 @@ The command uses `{tree}` for its checkout or repository argument.
 A base check uses the prepared base commit.
 A copy setup failure blocks the checkpoint and reports the test log path.
 The checkpoint skips the rerun and the base check after a copy setup failure.
-Bump gates use `copies.py gate-step` when they have placement targets.
+Batch module probes use `copies.py gate-step` when they have placement targets.
 The checkpoint passes no target names to `gate-step`; `gate-step` selects the configured targets (List 845).
 A claude gate uses the configured targets that its placement rules permit when the caller gives no targets.
 See [Gate placement](build-targets.md#gate-placement).
@@ -1177,7 +1177,7 @@ The units board reads the line to show `<Nth> in line` for a checkpoint that wai
 `merge_checkpoint.py --production <name> --batch <file>` lands queued checkpoints in file order.
 Each nonempty line holds the single command's item arguments as shell words.
 The shared parser requires each item's unit, phase, hash, start time, and applicable flags.
-Batch lines refuse `--bump`, `--from-child`, and `--checkpoint` before any merge.
+Batch lines refuse `--from-child` and `--checkpoint` before any merge.
 The outer command refuses positional item arguments.
 A batch can contain one item.
 

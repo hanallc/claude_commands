@@ -240,7 +240,7 @@ The queue survives a unit rename because its key is the fixed staff id.
 - `--review-trial "<line>"` and `--delivers "<line>"`.
 - `--shrink` or `--as-built`.
 - `--trailer <line>` (repeatable), `--regime after|trial`, `--holds K`, and `--merge-defects D`.
-- `--excluded "<why>"`, `--cancel-prior`, `--bump`, and `--scratch <dir>`.
+- `--excluded "<why>"`, `--cancel-prior`, and `--scratch <dir>`.
 
 `produce.md` `<MergeCheckpoint/>` sends the command to a merge unit when one serves the production.
 Otherwise, the showrunner starts single and batch merges with `detached_runs.py start --session-dir "<STATE_DIR>"`.
@@ -279,27 +279,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   [Review regime records](review-regime-trial.md) define the line.
   `--cancel-prior` is refused with `Push: git`.
   `MergeRequest.delivers` and `excluded` use `str`, with `""` for an absent value.
-- **User bump.** `--bump` accepts only code checkpoints.
-  It refuses `--shrink`, `--as-built`, and `--from-child` before merging.
-  The normal path checks still apply.
-  Tests wait until after the push, including on a retry between merge and push.
-  `start_gate` starts `bump_gate.py --record <step record>` before promotion.
-  The checkpoint does not wait for its result.
-  `copies.standing` supplies a checkout of the recorded pushed tip.
-  `checkpoint_gate.run_checkpoint_test_steps` supplies the shared test, flake, and retry rules.
-  The production checkout retains flake notes, and `bump-gate.log` retains output.
-  The record holds the test plan, tip, runner pid and start, result, detail, and successful recipients.
-  A live runner prevents another launch; unknown liveness holds the gate.
-  A dead runner without a result permits another launch.
-  Completion and delivery compare the current tip, pid, and process start under `checkpoint_gate.record_lock`.
-  A replaced runner cannot publish a result or deliver a notice.
-  Red results reach the unit and showrunner; green results reach the showrunner.
-  Delivery resolves current sessions from the recorded fixed owner and unit ids.
-  Each successful recipient is saved, and a failed send gets one retry.
-  `MERGE_CHECKPOINT_SEND` selects the sender for tests.
-
 - **Publication locks.** `scripts/lib/main_push_lock.py` supplies the shared helper.
-  The gate-record lock precedes `main_push_lock`.
   Nested calls in one process share the hold for the same repository.
   Only a child with an explicit `held_environment` shares that hold through `MAIN_PUSH_LOCK_HELD`.
   `push_validate` passes this environment to the validation shell.

@@ -2113,7 +2113,7 @@ class PlacementTests(unittest.TestCase):
                     candidates=(local_candidate(fixture),)))
                 labels = {fixed.identity.session_id: UnitLabels("older", unit="older"),
                           movable.identity.session_id: UnitLabels("movable", unit="movable")}
-                with mock.patch.object(gate, "priority_labels", return_value=labels):
+                with mock.patch.object(gate, "session_units", return_value=labels):
                     self.assertIsInstance(fixture.connect(fixed).replies()[-1], wire.Wait)
                     self.assertIsInstance(fixture.connect(movable).replies()[-1], wire.PlacementWait)
                     view, = fixture.connect(wire.ViewRequest()).replies()
@@ -2123,8 +2123,8 @@ class PlacementTests(unittest.TestCase):
                                      [fixed.owner.pid, movable.owner.pid])
                     places = dict(fixture.server.run_places)
                     if prioritize_movable:
-                        self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                            "movable-first", "movable", "the user", "fixture-director")), [wire.Ok()])
+                        moves = fixture.approve_move(movable.owner.pid, words="the user", unit="movable")
+                        self.assertEqual(len(moves.moves), 1)
                     view, = fixture.connect(wire.ViewRequest()).replies()
                     assert isinstance(view, wire.ViewReply)
                     expected = ([movable.owner.pid, fixed.owner.pid] if prioritize_movable

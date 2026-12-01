@@ -1,5 +1,7 @@
 # builds-resources
 
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 > **Status: IMPLEMENTATION PLAN — phased, delegate-ready.** Tests fake every memory reading the memory gate makes, and a tripwire fails a test that reads live machine memory.
 
 

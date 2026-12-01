@@ -1159,7 +1159,7 @@ try {
             name:'research nextest',unit:'research',kill_ref:researchRef,started_at:fixtureTime - 1200};
           servedReading = {...(killBothShot ? readings.outside_queue : base),
             psi:{some:0,full:0}, pressure:'none',
-            walk:[other,local], waiters:[], queued_priority_units:[], outside_queue:killShot ? [] : outsideRows};
+            walk:[other,local], waiters:[], outside_queue:killShot ? [] : outsideRows};
           await call('Page.addScriptToEvaluateOnNewDocument', {source:`(() => {
             const add = EventTarget.prototype.addEventListener;
             window.killReplies = [];
@@ -1927,12 +1927,10 @@ try {
           });
           const clock = seconds => pacificTime.format(seconds * 1000);
           const runStart = reading.read_at - runAgeMinutes * 60;
-          const bumpTime = clock(runStart - 3 * 60);
           const keptUntil = clock(reading.read_at + 12 * 60);
           if (!shootBefore) {
             reading.move_revision = 'shot-queue';
             rust.started_at = runStart;
-            rust.last_move = {kind:'bump', who:'nate', from_place:31, to_place:1, at:bumpTime};
             waiting.place = 2;
             waiting.move = {row_id:'shot-admin-console', movable:true, kept_before:1};
             reading.held_places = [{kind:'held', key:'proof-kept', unit:'admin-console',
@@ -1940,7 +1938,6 @@ try {
               targets:['natedev','hana-aws']}];
             reading.move_line = {revision:reading.move_revision, members:[waiting.move], kept_runs:['proof-kept']};
           }
-          reading.queued_priority_units = [];
           if (guestTipProof) {
             guest.started_at = reading.read_at - 4 * 60;
             reading.walk[2] = {...mac, started_at:reading.read_at - 3 * 60, read_at:reading.read_at};
@@ -2115,14 +2112,13 @@ try {
               const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:rows.clip});
               await writeFile(output, Buffer.from(shot.data,'base64'));
               if (!shootBefore && width === 1440) {
-                // A row with a saved move shows no Moved cell, no bump mark and no bump key.
+                // A row with an approved move shows no Moved cell, no move mark and no bump key (List 408).
                 const bump = await evaluate(`(() => {
                   const card = document.querySelector('#walk').closest('.card');
                   return {moved:card.querySelectorAll('.moved, .move-mark, [data-tip^="moved:"]').length,
-                    key:document.querySelector('#bump-key') !== null, text:card.innerText};
+                    key:document.querySelector('#bump-key') !== null};
                 })()`);
                 assert.deepEqual([bump.moved, bump.key], [0, false], 'The Moved column or the bump mark is back.');
-                assert.ok(!bump.text.includes(bumpTime), 'The page shows the saved move time.');
               }
             }
           }
@@ -2258,7 +2254,7 @@ try {
         if (standingProof || !focusedProof) {
           const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
           servedReading = {...structuredClone(readings.good), staff_names:real.staff_names, walk:real.walk, waiters:real.waiters,
-            queued_priority_units:real.queued_priority_units, move_revision:real.move_revision};
+            move_revision:real.move_revision};
           servedReading.ram = {...servedReading.ram, build_tools_bytes:real.build_tools_bytes};
           // The queue-move stub gives the page a token, so the reorder handles draw.
           queueFixture = servedReading;
@@ -2884,14 +2880,12 @@ try {
           queued:'Queued, in order of submission (4)',tools:'',free:'Free'});
         if (headcountComparison) await captureHeadings('after');
         await evaluate('window.render = window.renderReading');
-        const longUnit = 'research-with-a-long-unit-name'.repeat(8);
-        for (const [units, walk, count, queued] of [
-          [['research'], [local, aws, macStatus], 2, 'Queued, research first, then in submission order (2)'],
-          [[longUnit], [local, aws, macStatus], 2, `Queued, ${longUnit} first, then in submission order (2)`],
-          [['research', 'cables'], [local], 1, 'Queued, research followed by cables and then in submission order (1)'],
-          [['research'], [macStatus], 0, 'Queued, in order of submission (0)'],
+        for (const [walk, count, queued] of [
+          [[local, aws, macStatus], 2, 'Queued, in order of submission (2)'],
+          [[local], 1, 'Queued, in order of submission (1)'],
+          [[macStatus], 0, 'Queued, in order of submission (0)'],
         ]) {
-          servedReading = {...headingReading, walk, waiters:headingReading.waiters.slice(0,count), queued_priority_units:units};
+          servedReading = {...headingReading, walk, waiters:headingReading.waiters.slice(0,count)};
           await evaluate('pageRefresh.refresh(true)');
           assert.deepEqual(await evaluate(headerState), {
             running:`Running, in start order (${walk.filter(row=>row.kind!=='mac-unavailable').length})`,
@@ -2900,13 +2894,6 @@ try {
             document.querySelectorAll('#walk .wrow.wait').length,
             document.querySelectorAll('#walk tr.wait').length
           ]`), [count, count]);
-          if (units.includes(longUnit)) {
-            assert.deepEqual(await evaluate(`(() => {
-              const heading = document.querySelector('#walk .queue-title');
-              const [label, count] = heading.children;
-              return {ellipsis: getComputedStyle(label).textOverflow === 'ellipsis', count: count.textContent.trim()};
-            })()`), {ellipsis:true, count:'(2)'});
-          }
         }
       }
 
@@ -4108,50 +4095,20 @@ try {
               await saveScreenshot(`${theme}-${width}-bar-cap`,{captureBeyondViewport:true,clip:{...barMark.card,scale:1}});
             }
             proof.barMark=barMark;
-            for(const [name,expected] of [['priority',"queue priority: research (the user's bump)"],
-              ['priority_unmatched',''],['good','']]) {
-              await show(readings[name]);
-              const priority=await evaluate(`(() => {
-                const index=latest.walk.findIndex(row=>row.queued);
-                return tipText(proofTip('row',index),latest).join(' ');
-              })()`);
-              assert.equal(priority.includes("Priority  "),!!expected);
-              if(expected) assert.ok(priority.includes("Priority  research"));
-              const heading=await evaluate("tipText('walkhead',latest).join(' ')");
-              const unmatched=name==='priority_unmatched';
-              assert.equal(heading.includes("Priority  "),unmatched);
-              if(unmatched) assert.equal(heading.split("Priority  research").length-1,1);
-              if(unmatched && theme==='dark' && width===1400) {
-                const clip=await evaluate(`(() => {
-                  const heading=document.querySelector('[data-tip="walkhead"]');
-                  heading.scrollIntoView({block:'start'});
-                  const h=heading.getBoundingClientRect();
-                  heading.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:h.left+10,clientY:h.bottom}));
-                  const tip=document.querySelector('#tip');
-                  if(!tip.classList.contains('on') || !tip.textContent.includes('research'))
-                    throw new Error('The heading click loses the unmatched priority.');
-                  if (!${comparisonImages}) return;
-                  const r=heading.closest('.card').getBoundingClientRect();
-                  return {x:0,y:r.top+scrollY,width:document.documentElement.clientWidth,height:r.height,scale:1};
-                })()`);
-                await saveScreenshot('unmatched-priority-1400',{captureBeyondViewport:true,clip});
-                await evaluate("hideTip();window.scrollTo(0,0)");
-              }
-            }
             // Use the pending and refused notices from the memory feed test.
-            await show({...base, bump_notices:[
-              {unit:'queue', detail:'not applied: the step left the queue'},
-              {unit:'report', detail:'saved at 08:30 PST, waiting for the queue'},
+            await show({...base, move_notices:[
+              {unit:'queue', detail:'Not applied: the step left the queue'},
+              {unit:'report', detail:'Move saved at 08:30 PST, waiting for the queue'},
             ]});
             const notices = await evaluate(`(() => {
-              const panel = document.querySelector('#bump-notices');
+              const panel = document.querySelector('#move-notices');
               return {visible:!!panel?.getClientRects().length,
                 lines:[...(panel?.children ?? [])].map(row => row.textContent)};
             })()`);
             assert.deepEqual(notices, {visible:true, lines:[
-              'Bump for queue not applied: the step left the queue',
-              'Bump for report saved at 08:30 PST, waiting for the queue',
-            ]}, 'The page must show the pending and refused bump notices.');
+              'queue: Not applied: the step left the queue',
+              'report: Move saved at 08:30 PST, waiting for the queue',
+            ]}, 'The page must show the pending and refused move notices.');
             await show(base);
 
             for (const state of ['idle','waiting','unmatched','busy']) {
@@ -4368,7 +4325,7 @@ try {
 
             for (const [name, expected] of [['pressure','memory'],['spacing','its turn'],['head','its turn']]) {
               await show(readings[name]);
-              const state=await evaluate(`({list:document.querySelector('#priority-line,#head-line,#wait-reasons'),
+              const state=await evaluate(`({list:document.querySelector('#head-line,#wait-reasons'),
                 hover:tipText(proofTip('wait', 0),latest)[1], rows:document.querySelectorAll('.wrow[data-run]').length})`);
               assert.equal(state.list,null,'The removed list remains.');
               assert.ok(state.hover.includes(expected), name+' has no hover reason.');
@@ -4842,12 +4799,7 @@ try {
           assert.ok(beforePage, 'The queued comparison needs the previous page.');
           const cases = [
             ['queued_none','Queued, in order of submission'],
-            ['queued_one','Queued, research first, then in submission order'],
-            ['queued_two','Queued, research followed by cables and then in submission order'],
           ];
-          readings.queued_long = structuredClone(readings.queued_two);
-          readings.queued_long.queued_priority_units = ['research-with-a-long-unit-name'.repeat(4),'cables'.repeat(8)];
-          cases.push(['queued_long',`Queued, ${readings.queued_long.queued_priority_units.join(' followed by ')} and then in submission order`]);
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const width of [1400,900,390]) {
@@ -5028,7 +4980,6 @@ try {
           await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1200,deviceScaleFactor:1,mobile:false});
           const owner={name:'hana nextest',showrunner:'hana',unit:'research',runner:'unit director',worker:'',detail:'research',
             pid:4242,need:16.3,since:fixtureTime-16*60,reason:'free memory',fits:false};
-          const priority="queue priority: research (the user's bump)";
           const note='Other programs have 9.8 GiB of memory in swap. It comes back into RAM when they run, so the queue holds RAM for it.';
           const oldRoom={rows:[{label:'free RAM',gib:28.4},{label:'− safety net',gib:3.0},
             {label:'− swap coming back',gib:9.8},{label:'− build reserved',gib:8.5},
@@ -5043,8 +4994,8 @@ try {
           const cloud=structuredClone(readings.cloud.waiters.find(row=>row.kind==='cloud')||readings.step_owners.waiters.find(row=>row.kind==='cloud'));
           Object.assign(cloud,{since:fixtureTime-3*60,name:'claude gate',unit:'builds',reason:'waits for a cloud slot: 9 of 9 in use',
             runs_on:'AWS (natedev only when AWS cannot start the gate)'});
-          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:oldRoom},behind,cloud]],
-            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:room},second,cloud]]];
+          const cases=[['before','before.html',[{...owner,runs_on:'natedev only',head_room:oldRoom},behind,cloud]],
+            ['after','memory_live.html',[{...head,runs_on:'natedev only',head_room:room},second,cloud]]];
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const [version,path,waiters] of cases) {
@@ -5126,7 +5077,6 @@ try {
         }
         if (beforePage && !queuedComparison && !consoleComparison && !ownersComparison && !blocksComparison && !identityComparison && !waitTipComparison && !macrouteComparison && !rowAskComparison) {
           const review = structuredClone(readings.spacing);
-          review.priority_text = "queue priority: port (the user's bump)";
           review.head_text = 'Head: need 1.9 GiB > room 0.0 GiB (free 8.5 GiB − safety 3.0 GiB − 6.0 GiB swapped outside builds) · cloud 2 of 9 slots';
           const local = review.walk.find(row => row.queued);
           local.machine = 'natedev';
@@ -5142,7 +5092,7 @@ try {
           review.waiters = [{...review.waiters[0],name:'CI doctests',unit:'',showrunner:'',
             ci_label:'hana CI · fixture-runner · doctests',detail:'',reason:'free memory',place:1,
             why:'only 0.0 GiB is free for builds. It starts when 1.9 GiB is free.',
-            head_text:review.head_text,priority_text:review.priority_text,first_in_line:true,
+            head_text:review.head_text,first_in_line:true,
             head_room:{unavailable:'',
               rows:[{label:'Queue cap',gib:0.0},{label:'− Builds',gib:0.0},{label:'− Build reserved',gib:0.0},
               {label:'= Free for builds',gib:0.0}],note:''}}];
@@ -5217,14 +5167,14 @@ try {
                   const layout = await evaluate(`(() => {
                     const walk=document.querySelector('#walk'),card=walk.closest('.card');
                     return {tables:walk.querySelectorAll('table').length,
-                      lists:card.querySelectorAll('#priority-line,#head-line,#wait-reasons').length,
+                      lists:card.querySelectorAll('#head-line,#wait-reasons').length,
                       layout:walk.classList.contains('beside')?'beside':'stacked',
                       head:tipText(proofTip('wait', 0),latest).join(' ')};
                   })()`);
                   assert.equal(layout.tables,1);
                   assert.equal(layout.lists,0);
                   assert.equal(layout.layout,'beside');
-                  for(const value of ['= Free for builds',review.priority_text,'Why it waits: '])
+                  for(const value of ['= Free for builds','Why it waits: '])
                     assert.equal(layout.head.split(value).length-1,1);
                   responsive.push({width,...layout});
                 }
@@ -5306,7 +5256,6 @@ try {
                 queued_builds_bytes:1.04*GIB,ci_bytes:1.04*GIB,
                 swap_covered_bytes:GIB,swap_target_bytes:2*GIB,swap_missing_bytes:GIB,build_covered_bytes:1.04*GIB,room_bytes:1.04*GIB},
                 swap:{...latest.swap,window_seconds:0},
-                unmatched_priority_entries:[{unit:'research'},{unit:'cables'}],
                 walk:[{key:'fractional-run',name:'Codex servers',group:'codex',used:0.4,parts:[
                   {who:'codex',pid:123,started_at:100,gib:0.2},{who:'codex',pid:456,started_at:100,gib:0.2}]}],
                 waiters:[{key:'fractional-wait',name:'fractional',first_in_line:true,need:1.06,free:1.04,head_room:{rows:[
@@ -5338,7 +5287,6 @@ try {
             const swap=amounts(review['swap-pool:outside']);
             assert.equal(swap['Swap coming back'],'1.0 GiB');
             assert.equal(swap.Target,'2.0 GiB');
-            assert.equal(amounts(review.walkhead).Priority,'research, cables');
             assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 123 · 2m'));
             assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 456 · 2m'));
             const reserveProof = await evaluate(`(() => {

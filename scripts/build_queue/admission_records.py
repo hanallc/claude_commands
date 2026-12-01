@@ -12,7 +12,7 @@ import math
 import os
 import re
 from types import MappingProxyType
-from typing import Callable, Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, assert_never, cast, override
+from typing import Callable, Literal, NamedTuple, NotRequired, TypedDict, assert_never, cast, override
 from zoneinfo import ZoneInfo
 
 import sys
@@ -748,7 +748,6 @@ class Waiter(TypedDict):
     folder: NotRequired[str]
     token_left_at: NotRequired[float]
     token_back_at: NotRequired[float]
-    priority_since: NotRequired[float]
     estimated_at: NotRequired[float]
     build_history_current: NotRequired[bool]
     fresh_test: NotRequired[bool]
@@ -772,24 +771,8 @@ class Waiter(TypedDict):
     what: NotRequired[str]
 
 
-@dataclass(frozen=True)
-class PriorityUnit:
-    """The unit holds this position in the priority order."""
-    unit: str
-    position: int = 0
-
-
-class NormalOrder(_FieldlessTag):
-    """The waiter follows the normal queue order."""
-
-
 class RankedWaiter(Waiter):
-    order: PriorityUnit | NormalOrder
-
-
-def waiter_priority(row: Waiter) -> PriorityUnit | NormalOrder:
-    order = cast(Mapping[str, object], row).get("order")
-    return order if isinstance(order, (PriorityUnit, NormalOrder)) else NormalOrder()
+    """A waiter in the one published queue order (List 408)."""
 
 
 @dataclass(frozen=True)
@@ -798,126 +781,9 @@ class TokenWaitingWaiter:
     left_at: float
 
 
-class SettledPriority(_FieldlessTag):
-    """The queue priority has no pending change."""
-
-
-@dataclass(frozen=True)
-class PendingPriorityTransition:
-    """The pending priority change holds its action, time, unit, and actor."""
-    id: str
-    action: Literal["set", "clear"]
-    at: float
-    month_row_end: int = 0
-    unit: str = ""
-    why: str = ""
-    set_by: str = ""
-
-
 # A command from a plain shell has no session; nate typed it.
 PLAIN_SHELL_ACTOR = "user"
 PLAIN_SHELL_WORDS = "typed by nate in a plain shell"
-
-
-@dataclass(frozen=True)
-class StaffAsker:
-    """A staff row names the session that asked."""
-    name: str
-
-
-@dataclass(frozen=True)
-class UnstaffedSession:
-    """A session asked, and no staff row names it."""
-    session_id: str
-
-
-class PlainShellAsker(_FieldlessTag):
-    """nate asked from a plain shell with no session."""
-
-
-class AskerNotRecorded(_FieldlessTag):
-    """The entry was saved before entries named the actor that asked."""
-
-
-Asker = StaffAsker | UnstaffedSession | PlainShellAsker
-
-
-class UnitPriorityEntry(TypedDict):
-    """The entry raises every step of the unit."""
-    unit: str
-    why: str
-    set_at: float
-    set_by: str
-    kind: NotRequired[Literal["UnitPriorityEntry"]]
-    asker: NotRequired[Asker]
-
-
-class RunPriorityEntry(TypedDict):
-    """The entry raises only the steps of one run; the unit and step name it on the page."""
-    kind: Literal["RunPriorityEntry"]
-    run: execution_identity.RunIdentity
-    unit: str
-    step: str
-    why: str
-    set_at: float
-    set_by: str
-    asker: Asker
-
-
-# The run entry comes first: a unit entry has no tag in older saved state.
-PriorityEntry = RunPriorityEntry | UnitPriorityEntry
-
-
-def is_run_entry(entry: PriorityEntry) -> TypeGuard[RunPriorityEntry]:
-    return entry.get("kind") == "RunPriorityEntry"
-
-
-def entry_asker(entry: PriorityEntry) -> Asker | AskerNotRecorded:
-    return entry.get("asker", AskerNotRecorded())
-
-
-def entry_covers(entry: PriorityEntry, unit: str, run: LiveBuildRun | NoLiveBuildRun) -> bool:
-    """A run entry covers the steps of its run; a unit entry covers the steps of its unit."""
-    if is_run_entry(entry):
-        return isinstance(run, LiveBuildRun) and execution_identity.RunIdentity(run.pid, run.start_time) == entry["run"]
-    return entry["unit"] == unit
-
-
-def actor_asker(actor: str, members: QueueStaff) -> Asker:
-    """Name the actor by its staff row, as a plain shell, or by its session id."""
-    if actor == PLAIN_SHELL_ACTOR:
-        return PlainShellAsker()
-    if isinstance(members, staff.StaffSnapshot) and (member := members.by_member_reference(actor)):
-        return StaffAsker(member.name)
-    return UnstaffedSession(actor)
-
-
-@dataclass(frozen=True)
-class QueuePriority:
-    """The queue priority holds ordered entries and any pending change."""
-    entries: tuple[PriorityEntry, ...]
-    transition: SettledPriority | PendingPriorityTransition = SettledPriority()
-
-
-def upgrade_queue_priority(value: dict[str, object]) -> dict[str, object]:
-    """Read an older priority without changing its stored record."""
-    if "entries" in value or not all(key in value for key in ("unit", "why", "set_at", "set_by")):
-        return value
-    entry = {key: value[key] for key in ("unit", "why", "set_at", "set_by")}
-    transition = value.get("transition", {"kind": "SettledPriority"})
-    clearing = False
-    if isinstance(transition, dict):
-        old = cast(dict[str, object], transition)
-        clearing = old.get("action") == "clear"
-        if old.get("kind") == "PendingPriorityTransition":
-            transition = {**old, "unit": entry["unit"], "why": entry["why"], "set_by": entry["set_by"]}
-    return {"kind": "QueuePriority", "entries": [] if clearing else [entry], "transition": transition}
-
-
-class NoQueuePriority(_FieldlessTag):
-    """The queue has no unit priority."""
-
-NO_QUEUE_PRIORITY = NoQueuePriority()
 
 
 def queue_command_actor() -> str:
@@ -1596,13 +1462,12 @@ class FreeCheck:
 
 @dataclass(frozen=True)
 class HeadExplanation:
-    """The queue head explanation holds its estimate, admission checks, priority, and cause."""
+    """The queue head explanation holds its estimate, admission checks, and cause."""
     waiter: WaitingStep
     need_source: RecordedNeed | NeedSourceNotRecorded
     decision: AdmissionDecision
     room: RoomCheck
     free: FreeCheck
-    has_priority: bool
     cause: HeadCause = field(kw_only=True)
 
 
@@ -1669,7 +1534,6 @@ class QueueExplanation:
     ordered: tuple[RankedWaiter, ...] = ()
     reservations: tuple[Reservation, ...] = ()
     spacing: StartSpacing = ReadyToStart()
-    priority: QueuePriority | NoQueuePriority = NO_QUEUE_PRIORITY
     room: MemoryRoom | ReadingUnavailable = ReadingUnavailable()
     local_occupancy: LocalAdmissionOccupancy | None = field(
         default=None, kw_only=True, metadata={"acquisition_unused": True})
@@ -1685,9 +1549,7 @@ class QueueInputs:
     pressure: Pressure
     spacing: StartSpacing
     now: float
-    priority: QueuePriority | NoQueuePriority = NO_QUEUE_PRIORITY
     blockers_for: frozenset[str] = frozenset()
-    waiter_orders: dict[str, PriorityUnit | NormalOrder] = field(default_factory=dict, kw_only=True)
     order_captured: bool = field(default=False, kw_only=True)
     slots: tuple[RunSlot, ...] = field(default=(), kw_only=True)
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
@@ -1703,11 +1565,11 @@ class QueueInputs:
         default_factory=dict[str, tuple[placement.CandidateEligibility, ...]], kw_only=True)
 
     def __post_init__(self) -> None:
-        orders = {waiter_owner(row): (waiter_priority(row) if isinstance(row.get("order"), (PriorityUnit, NormalOrder))
-                                     else self.waiter_orders.get(waiter_owner(row), NormalOrder()))
-                  for _, row in self.ordered}
-        object.__setattr__(self, "waiter_orders", orders)
         object.__setattr__(self, "ordered", [(path, stored_waiter(row)) for path, row in self.ordered])
+
+    def ordered_owners(self) -> frozenset[str]:
+        """Name the owner of each waiter in the queue order."""
+        return frozenset(waiter_owner(row) for _, row in self.ordered)
 
 
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
@@ -1765,17 +1627,13 @@ def kept_id(place: HeldPlace) -> str:
 
 
 def kept_place_order(held: tuple[HeldPlace, ...], rows: Iterable[Waiter],
-                     order: Callable[[Waiter], tuple[int, float, float, int]],
-                     priority: QueuePriority | NoQueuePriority = NO_QUEUE_PRIORITY,
+                     order: Callable[[Waiter], tuple[float, float, int]],
                      ) -> tuple[list[HeldPlace], Iterator[int]]:
     """Return the kept places and the count that ranks before each waiter."""
     if not held:
         return [], (0 for _ in rows)
-    entries = priority.entries if isinstance(priority, QueuePriority) else ()
-    ranks = {entry["unit"]: PriorityUnit(entry["unit"], index) for index, entry in enumerate(entries)}
-    # At the same priority and time, a kept place precedes a waiter.
-    ranked = sorted(((order(RankedWaiter(pid=0, start_time="", need=0, since=place.since,
-                                        order=ranks.get(place.unit, NormalOrder()))), place)
+    # At the same time, a kept place precedes a waiter.
+    ranked = sorted(((order(RankedWaiter(pid=0, start_time="", need=0, since=place.since)), place)
                      for place in held), key=lambda pair: pair[0])
     keys = [key for key, _ in ranked]
     kept = [place for _, place in ranked]
@@ -1798,8 +1656,7 @@ class QueueRead:
             yield step, order_times.get((step.pid, step.since), job_order_since(step.since, step.ci_job_start))
 
     def number_held_places(self, held: tuple[HeldPlace, ...],
-                           order: Callable[[Waiter], tuple[int, float, float, int]],
-                           priority: QueuePriority | NoQueuePriority = NO_QUEUE_PRIORITY) -> tuple[HeldPlace, ...]:
+                           order: Callable[[Waiter], tuple[float, float, int]]) -> tuple[HeldPlace, ...]:
         """Insert kept places by queue rank in the published order."""
         if not held:
             return ()
@@ -1809,7 +1666,7 @@ class QueueRead:
             row = by_owner.get((step.pid, step.since), Waiter(
                 pid=step.pid, start_time="", need=step.need, since=step.since))
             rows.append({**row, "order_since": since})
-        kept, counts = kept_place_order(held, rows, order, priority)
+        kept, counts = kept_place_order(held, rows, order)
         numbered: list[HeldPlace] = []
         # The final count inserts the kept places after the last waiter.
         for preceding, count in enumerate((*counts, len(kept))):
@@ -1817,7 +1674,7 @@ class QueueRead:
                 numbered.append(replace(kept[len(numbered)], position=preceding + len(numbered) + 1))
         return tuple(numbered)
 
-    def numbered_held_places(self, order: Callable[[Waiter], tuple[int, float, float, int]]) -> tuple[HeldPlace, ...]:
+    def numbered_held_places(self, order: Callable[[Waiter], tuple[float, float, int]]) -> tuple[HeldPlace, ...]:
         """Number kept places from a view that predates published positions."""
         if any(not place.position for place in self.held_places):
             return self.number_held_places(self.held_places, order)
@@ -2175,7 +2032,7 @@ def queue_staff() -> QueueStaff:
 
 def queue_caller(session_id: str, staff_id: str, exported_name: str, session_folder: str,
                  *, members: QueueStaff = NO_STAFF_LOOKUP, unit: str = "") -> QueueCaller:
-    """Resolve the caller name and its unit for queue priority."""
+    """Resolve the caller name and its unit for the queue rows."""
     reference = session_id or staff_id
     staff_name = ""
     if isinstance(members, staff.StaffSnapshot) and reference and (member := members.by_member_reference(reference)):

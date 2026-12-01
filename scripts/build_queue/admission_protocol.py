@@ -66,8 +66,6 @@ from scripts.build_queue.admission_wire import (
     QueueUndoRequest as QueueUndoRequest,
     QueueMoved as QueueMoved,
     QueueMoveConflict as QueueMoveConflict,
-    PrioritySetRequest as PrioritySetRequest,
-    PriorityClearRequest as PriorityClearRequest,
     WordsNotGiven as WordsNotGiven,
     WORDS_NOT_GIVEN as WORDS_NOT_GIVEN,
     TokenWaitRequest as TokenWaitRequest,

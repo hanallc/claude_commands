@@ -1,5 +1,7 @@
 # Phase 10g: the queue owns placement
 
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 Settled design for Phases 10g, 44, 45 and 46 of `docs/plans/builds-queue.md`. Baseline `e6a76d2fc`. Reviewed by Astra on 2026-11-09. Offload references use function names.
 
 ## 1. Placement contract: durable assignments and single-use dispatch

@@ -164,7 +164,6 @@ TEST_CONFIG_DEFAULTS = {
         "prefixes.fast-track-promote=fast-track-promote-\n"
         "prefixes.fast-track=fast-track-\n"
         "prefixes.production-scratch=production-scratch-\n"
-        "prefixes.bump-gate=bump-gate-\n"
         "prefixes.ci-point=ci-point-\n"
         "prefixes.bulk-rule-test=bulk-rule-test-\n"
         "prefixes.style-sync-lint=style-sync-lint-\n"

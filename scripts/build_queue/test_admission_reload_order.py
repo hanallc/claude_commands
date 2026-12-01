@@ -14,16 +14,14 @@ import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records as records
-from scripts.build_queue import admission_service as service, placement
+from scripts.build_queue import admission_service as service, person_actions, placement
 from scripts.build_queue.placement_test_support import (
     ManualEvidenceWorker, PlacementFixture, assignment_for, authorize_mac, local_cargo_request, mac_outage_report,
     placement_request, publish_candidate,
 )
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
-from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
-from scripts.message.roster import UnitLabels
 from scripts.message.session_send_test_support import forbid_real_sender
 
 
@@ -166,8 +164,8 @@ class AdmissionReloadOrderTests(unittest.TestCase):
         # Use the first admission command that this checkout's Verify uses.
         verify = (CHECKOUT / "scripts/direct/verify.sh").read_text()
         preflight = "verify-run-slot --pid" in verify
-        for bump in (False, True):
-            with self.subTest(natemerge_bump=bump), PlacementFixture() as fixture:
+        for moved in (False, True):
+            with self.subTest(moved=moved), PlacementFixture() as fixture:
                 fixture.configure()
                 settings = fixture.root / "build_admission.conf"
                 _ = settings.write_text(settings.read_text()
@@ -180,7 +178,7 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                 holder = VerifyRun("holder", fixture.run_owner(), fixture.clock.now())
                 with fixture.serving():
                     self.assert_client_call(checkout, holder.unit, holder.admission_command(checkout, preflight=preflight),
-                                            0, real=not bump)
+                                            0, real=not moved)
                     if not preflight:
                         self.assert_client_call(checkout, holder.unit, ["finish-step", "--assignment-file",
                                                 str(holder.assignment_file(checkout)), "--status", "0"], 0, real=False)
@@ -191,19 +189,21 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                 older = VerifyRun("older", fixture.run_owner(), now - 2)
                 younger = VerifyRun("younger", fixture.run_owner(), now - 1)
                 waiters = (older, younger)
-                preferred = (younger, older) if bump else waiters
+                preferred = (younger, older) if moved else waiters
                 arrived = {run.unit: run.since for run in waiters}
                 with ExitStack() as callers:
                     with fixture.serving():
                         for run in waiters:
                             self.submit_waiter(callers, checkout, run, reason, preflight=preflight,
-                                               real=not bump and run is older)
+                                               real=not moved and run is older)
                         first = self.repository_queue(reason, waiters)
-                        if bump:
-                            labels = {"younger-session": UnitLabels("younger", unit=younger.unit)}
-                            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                                self.assertEqual(client.priority_set(younger.unit, "reload order fixture", "natemerge"),
-                                                 wire.Ok())
+                        if moved:
+                            # List 408: an approved move of the younger run puts the younger run first.
+                            key = next(waiting.row.get("move_id", "") for waiting in fixture.server.waiters.values()
+                                       if waiting.row["pid"] == younger.owner.pid)
+                            person_actions.save_action(fixture.state_dir, person_actions.PersonAction(
+                                "reload-move", person_actions.MoveRun(key, 2, person_actions.WordsApproval()),
+                                younger.unit, "natemerge", "", fixture.clock.now(), "reload order fixture"))
                             _ = fixture.run_pass()
                         before = list(self.repository_queue(reason, waiters))
                     fixture.server.close()
@@ -223,7 +223,7 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                 self.assertEqual({
                     "preserved the client arrival": first == arrived,
                     "preserved the arrival across restart": after == first,
-                    "order before bump": list(first),
+                    "order before move": list(first),
                     "order before restart": before,
                     "order after reverse reconnect": list(after),
                     "winner after holder exits": winner,
@@ -231,7 +231,7 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                 }, {
                     "preserved the client arrival": True,
                     "preserved the arrival across restart": True,
-                    "order before bump": list(arrived),
+                    "order before move": list(arrived),
                     "order before restart": order,
                     "order after reverse reconnect": order,
                     "winner after holder exits": order[:1],

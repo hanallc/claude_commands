@@ -1,5 +1,7 @@
 # Phase 86: test streamlining, report A
 
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 Director note, 2026-11-09: a hierarchies phase deleted the retired module. Its per-test section is removed. The totals below still count its 736 tests.
 
 Director check, 2026-11-07: ten Table groups, sampled evenly. All ten test names exist. Nine groups have one body shape after the literals change. G062 has two body shapes; check it again before a table merge.

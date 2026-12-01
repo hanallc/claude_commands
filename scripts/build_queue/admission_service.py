@@ -91,8 +91,6 @@ if TYPE_CHECKING:
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
 
 
-
-
 @dataclass
 class ProviderConfiguration:
     """Reuse provider settings during one admission pass."""
@@ -873,11 +871,6 @@ class SystemProc:
 
 
 @dataclass(frozen=True)
-class OrderNotStarted:
-    pass
-
-
-@dataclass(frozen=True)
 class NoLostLaunch:
     """The queue has no lost launch for this episode."""
 
@@ -899,7 +892,6 @@ class WaiterPlace:
     owner: wire.Owner
     since: float
     episode: str
-    priority_since: float | OrderNotStarted = OrderNotStarted()
     token_left_at: float | TokenNotLeft = TokenNotLeft()
     queue_identity: records.QueueLifeIdentity = field(kw_only=True)
     move_id: str = field(default="", kw_only=True)
@@ -914,7 +906,7 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
                  ) -> WaiterPlace:
     """Keep a logical identity with every active place."""
     return WaiterPlace(wire.Owner(row["pid"], row["start_time"]), row["since"], episode,
-        row.get("priority_since", OrderNotStarted()), row.get("token_left_at", TokenNotLeft()),
+        row.get("token_left_at", TokenNotLeft()),
         queue_identity=gate.queue_life_identity(row), move_id=row.get("move_id", ""),
         ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row))
 
@@ -1198,7 +1190,7 @@ class PendingCloudGroup:
     session_id: str = ""
 
 
-CloudQueueOrder = tuple[int, float, int, str]
+CloudQueueOrder = tuple[float, int, str]
 
 
 @dataclass(frozen=True)
@@ -1372,7 +1364,6 @@ class ServiceState:
     places: dict[str, WaiterPlace]
     ledger: dict[str, ClientReplayEntry | ReplayEntry]
     spacing: records.StartSpacing
-    priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
     build_history_generation: int = 0
 
     run_places: dict[str, wire.RunPlace] = field(default_factory=dict)
@@ -1383,7 +1374,7 @@ class ServiceState:
     current_assignments: dict[str, str] = field(default_factory=dict)
     pending_cloud_groups: dict[str, PendingCloudGroup] = field(default_factory=dict)
     queue_pins: QueuePins = ()
-    bumps: person_actions.BumpProgress = field(default_factory=person_actions.BumpProgress)
+    moves: person_actions.MoveProgress = field(default_factory=person_actions.MoveProgress)
     verify_run_slots: dict[str, VerifyRunSlot] = field(default_factory=dict, kw_only=True)
     held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
     placement_replacements: dict[str, ReplayEntry] = field(default_factory=dict, kw_only=True)
@@ -2364,67 +2355,6 @@ class AdmissionPassInputs:
     ranked_waiters: list[tuple[Path, records.RankedWaiter]]
 
 
-QueueChange = wire.PrioritySetRequest | wire.PriorityClearRequest
-
-
-@dataclass
-class OrderedQueueChange:
-    request: QueueChange
-    connections: list[Connection]
-
-
-@dataclass(frozen=True)
-class NoPendingPriorityRoster:
-    """No priority change waits for a roster read."""
-
-
-@dataclass(frozen=True)
-class PriorityRosterRead:
-    """The unit labels of the roster and the actor that asked."""
-    labels: Mapping[str, gate.UnitMembership]
-    asker: records.Asker
-
-
-@dataclass(frozen=True)
-class PendingPriorityRoster:
-    change: OrderedQueueChange
-    why: str
-    result: Future[PriorityRosterRead]
-    thread: threading.Thread
-
-
-@dataclass(frozen=True)
-class PriorityRosterNotRead:
-    """A clear needs no roster; only a set reads it."""
-
-
-PRIORITY_ROSTER_NOT_READ = PriorityRosterNotRead()
-
-
-@dataclass(frozen=True)
-class PriorityHistoryReadable:
-    """The last priority history read or write worked."""
-
-
-@dataclass(frozen=True)
-class PriorityHistoryUnreadable:
-    """A priority history read or write failed with this text; the change waits until a write works."""
-    error: str
-
-
-def read_priority_roster(result: Future[PriorityRosterRead], actor: str, wake: int) -> None:
-    """Read the roster and the actor that asked without changing service state."""
-    try:
-        try:
-            result.set_result(PriorityRosterRead(gate.priority_labels(gate.RosterUnits()),
-                                                 records.actor_asker(actor, records.queue_staff())))
-        except Exception as error:
-            result.set_exception(error)
-        os.eventfd_write(wake, 1)
-    finally:
-        os.close(wake)
-
-
 @dataclass(frozen=True)
 class NoContinuationClaim:
     """This waiter has not claimed a continuation slot."""
@@ -2542,9 +2472,10 @@ def with_guest_claim_returns(inputs: records.QueueInputs, ordered: list[tuple[Pa
     """Use only earlier local contenders to return claims from guest waits."""
     if not deferred or not inputs.ordered:
         return inputs, frozenset()
+    ordered_owners = inputs.ordered_owners()
     claims = {slot.owner: slot.slot.reservation for slot in inputs.slots
               if isinstance(slot, records.ContinuationSlot) and slot.owner in deferred
-              and slot.owner not in inputs.waiter_orders}
+              and slot.owner not in ordered_owners}
     if not claims:
         return inputs, frozenset()
 
@@ -2563,7 +2494,7 @@ def with_guest_claim_returns(inputs: records.QueueInputs, ordered: list[tuple[Pa
             head = records.waiter_owner(hold.waiter)
             owner = records.waiter_owner(entry.waiter)
             # Use the original order to check that the local contender is earlier than the guest wait.
-            if head in inputs.waiter_orders and positions[head] < positions[owner]:
+            if head in ordered_owners and positions[head] < positions[owner]:
                 returned.add(claims[owner])
     if returned:
         inputs = replace(inputs, slots=tuple(slot for slot in inputs.slots
@@ -2742,7 +2673,7 @@ class StateIntents:
 
 @dataclass(frozen=True)
 class ServiceEstimatedAdmission(wire.AdmitRequest):
-    """Keep the runner separate from the unit used for priority."""
+    """Keep the runner separate from the unit of the run."""
     runner: str = field(kw_only=True)
     job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
 
@@ -2915,11 +2846,7 @@ class AdmissionServer:
         self.host: str = store.host_name()
         self.pass_stale: bool = False
         self.pending_configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration | NoPass = NoPass()
-        self.priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
-        self.bumps: person_actions.BumpProgress = person_actions.BumpProgress()
-        self.pending_priority: PendingPriorityRoster | NoPendingPriorityRoster = NoPendingPriorityRoster()
-        self.queue_changes: deque[OrderedQueueChange] = deque()
-        self.priority_history: PriorityHistoryReadable | PriorityHistoryUnreadable = PriorityHistoryReadable()
+        self.moves: person_actions.MoveProgress = person_actions.MoveProgress()
         self.last_diagnostics: tuple[records.ConfigurationDiagnostic, ...] = ()
         self._pending_replies: dict[str, list[wire.Reply]] = {}
         self._persisted: str = ""
@@ -2938,8 +2865,8 @@ class AdmissionServer:
         self.connections: dict[int, Connection] = {}
         self.watchers: dict[int, OwnerWatch | ScopeWatch] = {}
         self.epoll: select.epoll = select.epoll()
-        self.priority_events: int = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
-        self.epoll.register(self.priority_events, select.EPOLLIN)
+        self.alert_events: int = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        self.epoll.register(self.alert_events, select.EPOLLIN)
         self.reading_events: int = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
         self.epoll.register(self.reading_events, select.EPOLLIN)
         self.listener: socket.socket | NoConnection = NoConnection()
@@ -2973,29 +2900,6 @@ class AdmissionServer:
         self._restore()
         _ = self.run_pass()
 
-    def _settle_priority(self) -> bool:
-        """Write the history row of a pending priority change; False while the write fails."""
-        priority = self.priority
-        if isinstance(priority, records.NoQueuePriority) or isinstance(priority.transition, records.SettledPriority):
-            return True
-        self.writes.require(store.root())
-        try:
-            gate.finish_priority_transition(priority)
-        except (OSError, ValueError) as error:
-            self._report_history_error("a priority change waits for its history row", error)
-            return False
-        self.priority_history = PriorityHistoryReadable()
-        self.priority = records.QueuePriority(priority.entries) if priority.entries else records.NO_QUEUE_PRIORITY
-        self.persist()
-        return True
-
-    def _report_history_error(self, waits: str, error: OSError | ValueError) -> None:
-        """Print each distinct history error once."""
-        unreadable = PriorityHistoryUnreadable(str(error))
-        if self.priority_history != unreadable:
-            print(f"memory admission: {waits}: {error}", file=sys.stderr)
-        self.priority_history = unreadable
-
     def _restore(self) -> None:
         path = self.state_dir / "state.json"
         if path.exists():
@@ -3027,8 +2931,9 @@ class AdmissionServer:
                 else:
                     self.ledger[key] = entry
             self.placement_replacements = ReplayLedger(state.placement_replacements)
-            self.spacing, self.priority = state.spacing, state.priority
-            self.bumps = state.bumps
+            self.spacing = state.spacing
+            self.moves = state.moves
+            person_actions.archive_bump_journal(self.state_dir)
             self.build_history_generation = state.build_history_generation
             self.run_places = state.run_places
             self.held_places = state.held_places
@@ -3057,7 +2962,6 @@ class AdmissionServer:
                 self._watch_owner(record.owner)
                 self._watch_scope(lifetime, episode)
         self._prune_places()
-        _ = self._settle_priority()
         for request in self.placement_requests.values():
             self.prerequisites[request.episode] = (placement.TokenNotRequired()
                 if isinstance(request.prerequisite, placement.TokenNotRequired) else placement.TokenRequired())
@@ -3174,16 +3078,11 @@ class AdmissionServer:
             self.ledger.expire(replay_cutoff, protected_keys, live_reservations)
             self.placement_replacements.expire(replay_cutoff, set(), set())
             self._prune_ended_placements(now - self.last_usable_configuration.ended_placement_seconds)
-        if self.bumps.moves:
-            active = self.reservations.keys() | self.placement_requests.keys() | {place.episode for place in self.places.values()}
-            if not self.bumps.moves.keys() <= active:
-                self.bumps = replace(self.bumps, moves={episode: move for episode, move in self.bumps.moves.items()
-                                                       if episode in active})
-        state = ServiceState(self.reservations, self.places, self.ledger, self.spacing, self.priority,
+        state = ServiceState(self.reservations, self.places, self.ledger, self.spacing,
             self.build_history_generation, self.run_places, self.caller_versions,
             (*self.lifecycle_outbox, *(job.entry for job in self.source_alert_jobs)),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
-            queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
+            queue_pins=self.queue_pins, moves=self.moves, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
             mac_outages=self.mac_outages)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
@@ -3247,7 +3146,7 @@ class AdmissionServer:
 
     def _wake_for_source_alert(self, job: Future[bool]) -> None:
         if job.exception() is None and job.result():
-            self.alerts.wake(self.priority_events)
+            self.alerts.wake(self.alert_events)
 
     def _unwatch(self, descriptor: int) -> None:
         _ = self.watchers.pop(descriptor, None)
@@ -3361,21 +3260,17 @@ class AdmissionServer:
         for waiting in self.waiters.values():
             if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace):
                 continue
-            row = gate.rank_waiter(waiting.row, records.NormalOrder())
+            row = gate.rank_waiter(waiting.row)
             run = waiting.request.run if isinstance(waiting.request, wire.AdmitRequest) else wire.NO_RUN
             row["order_since"] = self._order_since(row["since"], run, records.waiter_job_start(row))
             rows.append((self.state_dir / records.waiter_owner(row), row))
         for request in self.placement_requests.values():
             if request.episode in self.waiters or not self._placement_waiting(request):
                 continue
-            row = gate.rank_waiter(self._placement_row(request), records.NormalOrder())
+            row = gate.rank_waiter(self._placement_row(request))
             row["order_since"] = self._order_since(row["since"], request.run, records.waiter_job_start(row))
             rows.append((self.state_dir / records.waiter_owner(row), row))
         return rows
-
-    @staticmethod
-    def _priority_name(row: records.Waiter) -> str:
-        return row.get("ci_runner") or row.get("unit", "")
 
     def _queue_order(self) -> list[tuple[Path, records.RankedWaiter]]:
         return self._visible_queue_order(self._full_queue_order(self._ranked_waiters()))
@@ -3391,11 +3286,9 @@ class AdmissionServer:
                 if isinstance(place.ci_job_start, records.JobStart):
                     row = {**row, "ci_job_start": place.ci_job_start}
                 ranked = gate.rank_waiter({**row, "move_id": place.move_id,
-                    "order_since": self._order_since(place.since, place.run, place.ci_job_start)}, records.NormalOrder())
+                    "order_since": self._order_since(place.since, place.run, place.ci_job_start)})
                 key = records.waiter_owner(row) if grant is not None else place.move_id
                 rows.append((self.state_dir / key, ranked))
-        if isinstance(self.priority, records.QueuePriority):
-            rows = self._rank_priority_waiters(rows, self.priority)
         return sorted(rows, key=lambda item: self._waiter_order(item[1]))
 
     def _waiter_run_place(self, row: records.Waiter) -> wire.RunPlace | None:
@@ -3404,13 +3297,13 @@ class AdmissionServer:
             return self.run_places.get(records.run_owner(place.run.pid, place.run.start_time))
         return None
 
-    def _waiter_order(self, row: records.RankedWaiter) -> tuple[int, float, float, int, float, int]:
-        priority, order_since, since, pid = gate.waiter_order(row)
+    def _waiter_order(self, row: records.RankedWaiter) -> tuple[float, float, int, float, int]:
+        order_since, since, pid = gate.waiter_order(row)
         place = self._waiter_run_place(row)
         if place is not None and order_since == place.since:
             # Keep the run rank. Sort its steps by arrival time.
-            return priority, order_since, place.since, place.first_owner.pid, since, pid
-        return priority, order_since, since, pid, since, pid
+            return order_since, place.since, place.first_owner.pid, since, pid
+        return order_since, since, pid, since, pid
 
     def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3429,7 +3322,7 @@ class AdmissionServer:
     def _queue_ids(self, rows: Mapping[str, tuple[Path, records.RankedWaiter]]) -> list[str]:
         """Order the waiting ids and the kept place ids by rank, then apply the move pins (List 835)."""
         kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows.values()),
-                                                gate.waiter_order, self.priority)
+                                                gate.waiter_order)
         kept_ids = [records.kept_id(place) for place in kept]
         order: list[str] = []
         placed = 0
@@ -3459,23 +3352,6 @@ class AdmissionServer:
             if place is not None and place.episode == request.episode:
                 visible.add(place.move_id)
         return [(path, row) for path, row in ordered if row.get("move_id") in visible]
-
-    @staticmethod
-    def _priority_context(priority: records.QueuePriority | records.NoQueuePriority,
-                          callers: Iterable[tuple[str, str]]) -> gate.QueueOrderContext:
-        if not isinstance(priority, records.QueuePriority) or not priority.entries:
-            return gate.QueueOrderContext(priority, {})
-        sessions = list(dict.fromkeys(session for unit, session in callers if not unit and session))
-        labels: Mapping[str, gate.UnitMembership] = gate.priority_labels(sessions) if sessions else {}
-        return gate.QueueOrderContext(priority, labels)
-
-    def _rank_priority_waiters(self, rows: list[tuple[Path, records.RankedWaiter]], priority: records.QueuePriority
-                               ) -> list[tuple[Path, records.RankedWaiter]]:
-        context = self._priority_context(priority,
-            ((self._priority_name(row), row.get("session_id", "")) for _, row in rows))
-        # Rank CI steps by runner. Publish the current step's unit.
-        return [(path, gate.rank_waiter(
-            row, gate.unit_order(self._priority_name(row), row.get("session_id", ""), context))) for path, row in rows]
 
     def _current_move_line(self, rows: list[tuple[Path, records.RankedWaiter]],
                            movable: set[str]) -> records.QueueMoveLine:
@@ -3644,10 +3520,11 @@ class AdmissionServer:
     def _verify_slot_requests(self, inputs: records.QueueInputs, limits: records.RepositoryRunLimits
                               ) -> dict[str, VerifyRunSlot]:
         slots: dict[str, VerifyRunSlot] = {}
+        ordered_owners = inputs.ordered_owners()
         for waiting in self.waiters.values():
             row, request = waiting.row, waiting.request
             owner = records.waiter_owner(row)
-            if (owner not in inputs.waiter_orders or not isinstance(request, wire.AdmitRequest)
+            if (owner not in ordered_owners or not isinstance(request, wire.AdmitRequest)
                     or not isinstance(request.place, wire.LocalPlace) or "verify" not in row
                     or request.profile.step == "doc"):
                 continue
@@ -4044,8 +3921,6 @@ class AdmissionServer:
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
                 row["ci_job_start"] = request.job_start
-        if isinstance(place, WaiterPlace) and not isinstance(place.priority_since, OrderNotStarted):
-            row["priority_since"] = place.priority_since
         if isinstance(place, WaiterPlace) and not isinstance(place.token_left_at, TokenNotLeft):
             row["token_left_at"] = place.token_left_at
             if isinstance(request, wire.AdmitRequest) and request.token_back_at:
@@ -4178,11 +4053,11 @@ class AdmissionServer:
             if not row.get("unit") and (session := row.get("session_id", ""))
             and ("verify" in row or isinstance(limits.for_step(
                 self.host, row.get("repository_name", ""), row.get("step", "")), records.RepositoryRunLimit))))
-        labels: Mapping[str, gate.UnitMembership] = gate.priority_labels(sessions) if sessions else {}
+        labels: Mapping[str, gate.UnitMembership] = gate.session_units(sessions) if sessions else {}
         exempt = frozenset(records.waiter_owner(row) for _, row in local_rows
             if (session := row.get("session_id", "")) in labels
             and gate.queue_unit(row.get("unit", ""), session, labels) == limits.exempt_unit)
-        inputs = gate.build_queue_inputs(local_rows, memories, readings, now, self.priority, unowned)
+        inputs = gate.build_queue_inputs(local_rows, memories, readings, now, unowned)
         inputs = replace(inputs, pending_remote_starts=pending_remote_starts & local_owners, local_waits=local_waits,
                          local_machine=self.host, run_limit_exempt_owners=exempt)
         represented = {(step.run.pid, step.run.start_time) for step in inputs.running
@@ -4446,7 +4321,7 @@ class AdmissionServer:
     def _pass(self, configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration
               ) -> gate.PassResult | gate.UnusableAdmissionConfiguration:
         self.last_pass_started = self.clock.monotonic()
-        self._apply_bumps()
+        self._apply_moves()
         self._prune_runs()
         self._prune_verify_run_slots()
         self.configuration = configuration
@@ -4590,7 +4465,7 @@ class AdmissionServer:
         if starts or cloud_started:
             self.next_pass = self.clock.monotonic()
         remaining = {owner for owner, episode in by_owner.items() if episode in self.waiters}
-        snapshot_owners = (inputs.waiter_orders.keys() | held_owners) & remaining
+        snapshot_owners = (inputs.ordered_owners() | held_owners) & remaining
         ordered = [(path, row) for path, row in visible_order if records.waiter_owner(row) in snapshot_owners]
         try:
             queue_snapshot.write_queue_snapshot(self.state_dir,
@@ -4621,7 +4496,7 @@ class AdmissionServer:
         session = previous.session_id if previous is not None and previous.session_id else identity.session_id
         unit = identity.unit if session == identity.session_id else ""
         if not unit and session:
-            unit = gate.queue_unit(unit, session, gate.priority_labels([session]))
+            unit = gate.queue_unit(unit, session, gate.session_units([session]))
         pending = PendingCloudGroup(place.target, group, unit, session)
         if pending == previous:
             return None
@@ -4632,21 +4507,12 @@ class AdmissionServer:
         return None
 
     def _cloud_waiters(self) -> tuple[list[tuple[CloudQueueOrder, WaitingAdmission]], dict[str, CloudQueueOrder]]:
-        """Rank the connected waits and the saved groups with the same priority."""
+        """Rank the connected waits and the saved groups by their times."""
         waiting_cloud = [waiting for waiting in self.waiters.values()
             if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace)]
-        context = self._priority_context(self.priority, [
-            *((self._priority_name(waiting.row), waiting.row.get("session_id", "")) for waiting in waiting_cloud),
-            *((pending.unit, pending.session_id) for pending in self.pending_cloud_groups.values()),
-        ])
-        group_orders: dict[str, CloudQueueOrder] = {}
-        for key, pending in self.pending_cloud_groups.items():
-            unit = gate.queue_unit(pending.unit, pending.session_id, context.labels)
-            if unit != pending.unit:
-                self.pending_cloud_groups[key] = replace(pending, unit=unit)
-            rank = gate.priority_rank(gate.unit_order(unit, "", context))
-            group_orders[key] = (rank,
-                *status_wire.cloud_queue_time(wire.CloudPlace(pending.target, pending.group), pending.group.started_at))
+        group_orders: dict[str, CloudQueueOrder] = {
+            key: status_wire.cloud_queue_time(wire.CloudPlace(pending.target, pending.group), pending.group.started_at)
+            for key, pending in self.pending_cloud_groups.items()}
         ordered: list[tuple[CloudQueueOrder, WaitingAdmission]] = []
         for waiting in waiting_cloud:
             request = waiting.request
@@ -4655,8 +4521,7 @@ class AdmissionServer:
             if isinstance(group, status_wire.CloudGroup):
                 order = group_orders[group.key]
             else:
-                unit = gate.unit_order(self._priority_name(waiting.row), waiting.row.get("session_id", ""), context)
-                order = (gate.priority_rank(unit), *status_wire.cloud_queue_time(request.place, waiting.row["since"]))
+                order = status_wire.cloud_queue_time(request.place, waiting.row["since"])
             ordered.append((order, waiting))
         return sorted(ordered, key=lambda entry: entry[0]), group_orders
 
@@ -4919,8 +4784,7 @@ class AdmissionServer:
                 job=identity.job if guest or identity.gate_targets is not None else GATE_JOB_NOT_RECORDED,
                 gate_targets=identity.gate_targets,
                 mac_placement=f"{assignment.episode}/{assignment.attempt}"
-                    if (assignment.destination.provider == "mac" or confirmed is not None
-                        or guest and consumed and assignment.episode in self.bumps.moves) else "",
+                    if assignment.destination.provider == "mac" or confirmed is not None else "",
                 what=identity.what))
         if not remote:
             return reading
@@ -7470,7 +7334,7 @@ done
                         holds[(hold.episode, hold.destination)] = start
         self.placement_holds = holds
         self.placement_hold_answers = answers
-        local_order = (preview_inputs.waiter_orders.keys() | pending_remote_starts) - removed
+        local_order = (preview_inputs.ordered_owners() | pending_remote_starts) - removed
         named = {owner: candidates for owner, request in owners.items()
                  if self._placement_waiting(request) and (candidates := self._placement_candidate_reading(request))}
         return replace(inputs, ordered=[(path, row) for path, row in ordered
@@ -8508,8 +8372,6 @@ done
             return ""
         if uid == os.getuid():
             return ""
-        if isinstance(request, (wire.PrioritySetRequest, wire.PriorityClearRequest)):
-            return "queue priority and head admission require the service account"
         if isinstance(request, (wire.QueueMoveRequest, wire.QueueUndoRequest)):
             return "queue moves require the service account"
         if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
@@ -8785,8 +8647,6 @@ done
         replay = self.ledger.get(key)
         if replay is not None:
             return [replay.reply]
-        if isinstance(request, (wire.PrioritySetRequest, wire.PriorityClearRequest)):
-            return self._submit_queue_change(request, connection)
         configuration = (self.configuration if isinstance(request, (wire.ReleaseRequest, wire.TokenWaitRequest))
                          else self._take_configuration())
         if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)):
@@ -8991,202 +8851,87 @@ done
         anchor = next((item for item in reversed(above) if item in remaining), None)
         return QueueHeadAnchor() if anchor is None else wire.QueueDrop(anchor, "after")
 
-    def _submit_queue_change(self, request: QueueChange,
-                             connection: Connection | NoConnection) -> list[wire.Reply]:
-        connections = [connection] if isinstance(connection, Connection) else []
-        if isinstance(self.pending_priority, PendingPriorityRoster):
-            for change in (self.pending_priority.change, *self.queue_changes):
-                if change.request.request_id == request.request_id:
-                    for client in connections:
-                        if all(client is not previous for previous in change.connections):
-                            change.connections.append(client)
-                    return []
-            self.queue_changes.append(OrderedQueueChange(request, connections))
-            return []
-        why = person_actions.asked_words(request.why, request.actor)
-        if isinstance(why, wire.Refused):
-            return self._mutation_reply(request.request_id, why)
-        if isinstance(request, wire.PrioritySetRequest) and request.unit.strip():
-            result: Future[PriorityRosterRead] = Future()
-            wake = os.dup(self.priority_events)
-            thread = threading.Thread(target=read_priority_roster, args=(result, request.actor, wake),
-                                      daemon=True, name="priority-roster")
-            try:
-                thread.start()
-            except RuntimeError:
-                os.close(wake)
-                raise
-            self.pending_priority = PendingPriorityRoster(
-                OrderedQueueChange(request, connections), why, result, thread)
-            return []
-        return self._apply_queue_change(request, why, PRIORITY_ROSTER_NOT_READ)
-
-    def _finish_priority_roster(self) -> None:
-        pending = self.pending_priority
-        if self.stopped or not isinstance(pending, PendingPriorityRoster) or not pending.result.done():
-            return
-        self.pending_priority = NoPendingPriorityRoster()
-        self._complete_queue_change(pending.change,
-            lambda: self._apply_queue_change(pending.change.request, pending.why, pending.result.result()))
-        self._continue_queue_changes()
-
-    def _continue_queue_changes(self) -> None:
-        while not self.stopped and self.queue_changes and isinstance(self.pending_priority, NoPendingPriorityRoster):
-            change = self.queue_changes.popleft()
-            self._complete_queue_change(change,
-                lambda: self._submit_queue_change(change.request, NO_CONNECTION))
-            if isinstance(self.pending_priority, PendingPriorityRoster):
-                self.pending_priority.change.connections.extend(change.connections)
-
-    def _complete_queue_change(self, change: OrderedQueueChange,
-                               apply: Callable[[], list[wire.Reply]]) -> None:
-        try:
-            replies = apply()
-        except (ValueError, TypeError) as error:
-            for connection in change.connections:
-                if connection.socket.fileno() >= 0:
-                    self._refuse_connection(connection, str(error))
-        else:
-            if self.stopped:
-                return
-            self._reply_to_queue_change(change, replies)
-
-    def _reply_to_queue_change(self, change: OrderedQueueChange, replies: list[wire.Reply]) -> None:
-        for connection in change.connections:
-            if connection.socket.fileno() >= 0:
-                for reply in replies:
-                    self._send(connection, reply)
-
-    def _apply_queue_change(self, request: QueueChange, why: str,
-                            roster: PriorityRosterRead | PriorityRosterNotRead) -> list[wire.Reply]:
-        key = request.request_id
-        if not self._settle_priority():
-            return [wire.Refused("the last priority change waits for its history row; the queue priority did not change")]
-        configuration = self._take_configuration()
-        entries = self._priority_entries()
-        asker = None
-        if isinstance(request, wire.PrioritySetRequest):
-            if not request.unit.strip() or isinstance(roster, PriorityRosterNotRead):
-                return self._mutation_reply(key, wire.Refused("unit is required"))
-            if any(not records.is_run_entry(entry) and entry["unit"] == request.unit for entry in entries):
-                return self._mutation_reply(key, wire.Ok())
-            rows = [waiting.row for waiting in self.waiters.values()]
-            rows.extend(record.queue_waiter for record in self.reservations.values())
-            recorded_names = [(row.get("session_id", ""), name) for row in rows if (name := self._priority_name(row))]
-            recorded_sessions = {session for session, _ in recorded_names}
-            known_names = {label.unit for session, label in roster.labels.items() if session not in recorded_sessions}
-            known_names.update(name for _, name in recorded_names)
-            if request.unit == "—" or request.unit not in known_names:
-                return self._mutation_reply(key, wire.Refused(
-                    f"unknown unit {request.unit}; the queue priority did not change"))
-            action = "set"
-            asker = roster.asker
-        else:
-            if not request.unit and not entries:
-                _ = self._priority_history_end(self.clock.now())
-                return self._mutation_reply(key, wire.Ok())
-            action = "clear"
-        if refusal := self._change_priority(action, request.unit, why, request.actor, key, self.clock.now(), asker=asker):
-            return self._mutation_reply(key, wire.Refused(refusal))
-        self.ledger[key] = ReplayEntry(wire.Ok(), self.clock.now())
-        self.persist()
-        _ = self._settle_priority()
-        _ = self._run_pass(configuration)
-        return [self.ledger[key].reply]
-
-    def _priority_entries(self) -> tuple[records.PriorityEntry, ...]:
-        return self.priority.entries if isinstance(self.priority, records.QueuePriority) else ()
-
-    def _priority_history_end(self, at: float) -> int:
-        return store.read_last_whole_row_end(store.host_file(self.host, at))
-
-    def _change_priority(self, action: Literal["set", "clear"], unit: str, why: str, actor: str,
-                         key: str, written_at: float, *, asker: records.Asker | None = None) -> str:
-        entries = self._priority_entries()
-        if action == "set":
-            if any(not records.is_run_entry(entry) and entry["unit"] == unit for entry in entries):
-                return ""
-            if asker is None:
-                asker = records.actor_asker(actor, records.queue_staff())
-            entry: records.UnitPriorityEntry = {"kind": "UnitPriorityEntry", "unit": unit, "why": why,
-                "set_at": written_at, "set_by": actor, "asker": asker}
-            entries = (*entries, entry)
-        else:
-            kept = tuple(entry for entry in entries if unit and entry["unit"] != unit)
-            if kept == entries:
-                return f"unknown unit {unit}; the queue priority did not change" if unit else ""
-            unit = unit or ", ".join(dict.fromkeys(entry["unit"] for entry in entries))
-            entries = kept
-        at = self.clock.now()
-        month_row_end = self._priority_history_end(at)
-        transition = records.PendingPriorityTransition(key, action, at, month_row_end, unit, why, actor)
-        self.input_event_count += 1
-        self.priority = records.QueuePriority(entries, transition)
-        return ""
-
-    def _bump_place(self, step_key: str, unit: str) -> WaiterPlace | records.HeldPlace | str:
-        # A kept place takes a bump for its unit, as a waiting step does (List 835).
+    def _move_place(self, step_key: str) -> tuple[str, int] | str:
+        """Confirm the exact waiting run or kept place of a move; return its unit and its place (List 408)."""
+        full_order = self._full_queue_ids()
+        if step_key not in full_order:
+            return "the run left the queue"
+        place_number = full_order.index(step_key) + 1
         for held in self.held_places:
             if records.kept_id(held) == step_key:
-                return held if held.unit == unit else "the step no longer belongs to this unit"
+                return held.unit, place_number
         # The saved place keeps the same key while a live waiter reconnects.
         for place in self.places.values():
-            if not place.move_id or place.move_id != step_key:
+            if place.move_id != step_key:
                 continue
             request = self.placement_requests.get(place.episode)
-            live = self._placement_owner_live(request.owner) if request is not None else self._live(place.owner)
-            if not live:
+            if not (self._placement_owner_live(request.owner) if request is not None else self._live(place.owner)):
                 break
             identity = place.queue_identity
-            recorded_unit = identity.get("unit", "")
+            unit = identity.get("unit", "")
             session = identity["session_id"]
-            if not recorded_unit and session:
-                recorded_unit = gate.queue_unit(recorded_unit, session, gate.priority_labels([session]))
-            if recorded_unit in (OWNER_NOT_RECORDED, "—"):
-                recorded_unit = ""
-            return place if recorded_unit == unit else "the step no longer belongs to this unit"
-        return "the step left the queue"
+            if not unit and session:
+                unit = gate.queue_unit(unit, session, gate.session_units([session]))
+            return ("" if unit in (OWNER_NOT_RECORDED, "—") else unit), place_number
+        return "the run left the queue"
 
-    def _apply_bumps(self) -> None:
-        if not self._settle_priority():
-            return
-        for offset, bump in person_actions.pending_bumps(self.state_dir, self.bumps.offset):
-            action = bump.action
-            place = self._bump_place(action.step_key, bump.unit) if isinstance(action, person_actions.SetBump) else None
-            refusal = place if isinstance(place, str) else ""
-            moves = self.bumps.moves
-            if isinstance(action, person_actions.SetBump) and not bump.unit:
-                # A bump of a run with no unit is the head move of that row (List 949).
-                full_order = self._full_queue_ids()
-                if not refusal and action.step_key not in full_order:
-                    refusal = "the step left the queue"
-                if not refusal:
-                    full_index = full_order.index(action.step_key)
-                    # The same pin move as a page move (List 944).
-                    _, self.queue_pins = move_queue_pin(tuple(full_order), self.queue_pins, action.step_key,
-                                                        QueueHeadAnchor(), len(self.lost_move_ids))
-                    self.pass_stale = True
-                    if isinstance(place, WaiterPlace):
-                        moves = {**moves, place.episode: person_actions.AppliedBump(place.move_id, place.owner,
-                            place.since, bump.actor, action.from_place or full_index + 1, 1, bump.written_at)}
-            elif not refusal:
-                previous = self.priority
-                from_place = action.from_place if isinstance(action, person_actions.SetBump) else 0
-                if isinstance(place, WaiterPlace) and not from_place:
-                    from_place = next((index for index, (_, row) in enumerate(self._queue_order(), 1)
-                                       if row.get("move_id") == place.move_id), 0)
-                refusal = self._change_priority("set" if isinstance(action, person_actions.SetBump) else "clear",
-                    bump.unit, bump.reason, bump.actor, bump.id, bump.written_at)
-                if isinstance(place, WaiterPlace) and self.priority != previous and not refusal:
-                    moves = {**moves, place.episode: person_actions.AppliedBump(
-                        place.move_id, place.owner, place.since, bump.actor, from_place, 1, bump.written_at)}
-            refusals = self.bumps.refusals
+    def _apply_action(self, entry: person_actions.PersonAction, progress: person_actions.MoveProgress
+                      ) -> tuple[str, person_actions.MoveProgress]:
+        """Apply one saved grant, revoke or move; return the refusal text and the new progress (List 408)."""
+        action = entry.action
+        if isinstance(action, person_actions.GrantMoves):
+            saved_grant = person_actions.SavedGrant(action, entry.words, entry.actor, entry.written_at)
+            return "", replace(progress, grants={**progress.grants, entry.id: saved_grant})
+        if isinstance(action, person_actions.RevokeGrant):
+            saved = progress.grants.get(action.grant)
+            if saved is None:
+                return f"no grant {action.grant}", progress
+            if not isinstance(saved.revoked_at, person_actions.NotRevoked):
+                return "the grant was revoked", progress
+            return "", replace(progress, grants={**progress.grants, action.grant: replace(saved, revoked_at=entry.written_at)})
+        if action.step_key in progress.moves:
+            return "the run already has a move", progress
+        found = self._move_place(action.step_key)
+        if isinstance(found, str):
+            return found, progress
+        unit, place_number = found
+        grants, words = progress.grants, entry.words
+        if isinstance(action.approval, person_actions.GrantApproval):
+            grant = action.approval.grant
+            saved = grants.get(grant)
+            if saved is None:
+                return f"no grant {grant}", progress
+            if refusal := person_actions.grant_refusal(saved, entry.agent, unit, entry.written_at):
+                return refusal, progress
+            # One use of the grant is spent in the same state change that applies the move.
+            grants, words = {**grants, grant: replace(saved, used=saved.used + 1)}, saved.words
+        elif not words.strip():
+            return "the move has no words of nate", progress
+        # The same head pin as a page move (List 944), for the exact run only.
+        _, self.queue_pins = move_queue_pin(tuple(self._full_queue_ids()), self.queue_pins, action.step_key,
+                                            QueueHeadAnchor(), len(self.lost_move_ids))
+        self.pass_stale = True
+        move = person_actions.AppliedMove(entry.id, unit, entry.actor, entry.agent, words, action.approval,
+                                          action.from_place or place_number, entry.written_at)
+        return "", replace(progress, moves={**progress.moves, action.step_key: move}, grants=grants)
+
+    def _apply_moves(self) -> None:
+        """End the moves of runs that left the line, then apply each new move record (List 408)."""
+        progress = self.moves
+        if progress.moves:
+            waiting = set(self._full_queue_ids())
+            if not progress.moves.keys() <= waiting:
+                # A move ends when its run starts, cancels or exits; the same rule holds after a restart.
+                progress = replace(progress, moves={key: move for key, move in progress.moves.items() if key in waiting})
+                self.moves = progress
+                self.persist()
+        for offset, entry in person_actions.pending_actions(self.state_dir, progress.offset):
+            refusal, progress = self._apply_action(entry, replace(progress, offset=offset))
             if refusal:
-                refusals = (*refusals, person_actions.BumpNotApplied(bump.unit, refusal))
-            self.bumps = person_actions.BumpProgress(offset, refusals, moves)
+                progress = replace(progress, refusals=(
+                    *progress.refusals, person_actions.ActionNotApplied(entry.id, entry.unit, refusal)))
+            self.moves = progress
             self.persist()
-            if not self._settle_priority():
-                return
 
     def _mutation_reply(self, key: str, reply: wire.Ok | wire.Refused | wire.QueueMoveConflict,
                         reservation: str = "") -> list[wire.Reply]:
@@ -9601,8 +9346,8 @@ done
         # A due pass can find journal changes and expired holds without a reader event.
         if self.clock.monotonic() >= due:
             self.input_event_count += 1
-        if any(descriptor == self.priority_events for descriptor, _events in ready):
-            _ = os.eventfd_read(self.priority_events)
+        if any(descriptor == self.alert_events for descriptor, _events in ready):
+            _ = os.eventfd_read(self.alert_events)
             if any(job.future is not None and job.future.done() for job in self.source_alert_jobs):
                 self.persist()
         if any(descriptor == self.reading_events for descriptor, _events in ready):
@@ -9633,7 +9378,7 @@ done
             self.pending_configuration = self._read_configuration()
             self._schedule_pass()
         # These events can change placement after the loop reads ready requests.
-        if watches or (isinstance(self.pending_priority, PendingPriorityRoster) and self.pending_priority.result.done()):
+        if watches:
             self.input_event_count += 1
         # Drain ready requests before any expiry pass, including requests queued
         # on a connection accepted this turn. A silent peer cannot delay expiry.
@@ -9672,7 +9417,6 @@ done
                         self._remove_waiter(waiting, claim_disposition=WaiterClaimDisposition.RETURN)
                 self._prune_watches()
                 self._schedule_pass()
-        self._finish_priority_roster()
         if not self.stopped and self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
             _ = self.run_pass()
         if self.stopped:
@@ -9752,14 +9496,12 @@ done
                 worker.thread.join()
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
-        if isinstance(self.pending_priority, PendingPriorityRoster):
-            self.pending_priority.thread.join()
         self.reading_alert_send.finish()
         self.settlement_alert_send.finish()
         self.source_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
-        os.close(self.priority_events)
+        os.close(self.alert_events)
         self.deferred_requests.clear()
         self.parked_placements.clear()
         for connection in tuple(self.connections.values()):
@@ -9947,48 +9689,11 @@ def drain_check(directory: Path, *, service: bool, include_gate_callers: bool, p
     return 1
 
 
-def export_priority(directory: Path) -> None:
-    """Export the drained priority and retire the service state before rollback."""
-    writes = ServiceStateWrites(directory)
-    writes.require()
-    if drain_check(directory, service=True, include_gate_callers=True, proc=SystemProc()):
-        raise ValueError("service is not drained; priority was not exported")
-    try:
-        state = read_state(directory)
-    except FileNotFoundError:
-        return
-    for record in state.reservations.values():
-        writes.register(record)
-    def persist() -> None:
-        writes.require()
-        write_text_atomic(directory / "state.json", wire.encode_record(state))
-    def advance_generation() -> None:
-        nonlocal state
-        state = replace(state, build_history_generation=state.build_history_generation + 1)
-        persist()
-    for episode, record in list(state.reservations.items()):
-        outcome, status, end_kind = finalization_outcome(record.ending)
-        try:
-            _ = gate.finalize_reservation(Path(record.path), reservation_row(record), outcome,
-                datetime.now(UTC), status, intents=StateIntents(state.reservations,
-                    advance_generation, episode, persist, _no_fault, state.places, writes),
-                end_kind=end_kind)
-        except Exception as error:
-            raise ValueError(f"cannot finalize reservation {record.reservation_id}: {error}; service state kept") from error
-    path = gate.queue_priority_path(directory)
-    if isinstance(state.priority, records.NoQueuePriority):
-        path.unlink(missing_ok=True)
-    else:
-        # The legacy reader uses the same domain codec without an envelope.
-        write_text_atomic(path, wire.encode_record(state.priority))
-    (directory / "state.json").unlink()
-
-
 def main() -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("command", choices=("serve", "drain-check", "export-priority", "state-check"))
+    _ = parser.add_argument("command", choices=("serve", "drain-check", "state-check"))
     default_state_dir = store.root() / "admission"
     _ = parser.add_argument("--state-dir", type=Path, default=default_state_dir)
     _ = parser.add_argument("--service", action="store_true")
@@ -10004,9 +9709,6 @@ def main() -> int:
                                include_gate_callers=args.state_dir == default_state_dir, proc=SystemProc())
         if args.command == "state-check":
             return state_check(args.state_dir)
-        if args.command == "export-priority":
-            export_priority(args.state_dir)
-            return 0
         from scripts.build_queue.scaler_reading import ScalerChild
 
         # The AWS reading runs in a child process, so its CPU time never delays an answer of the loop thread.

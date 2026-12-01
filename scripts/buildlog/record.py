@@ -1437,16 +1437,6 @@ def hold_event(args: list[str]) -> None:
 
 
 
-def queue_priority(action: Literal["set", "clear"], unit: str,
-                   why: str, set_by: str, at: float, *, transition_id: str = "", start: int = 0) -> None:
-    host = store.host_name()
-    _ = append_row_once(store.host_file(host, at), {
-        "kind": "queue_priority", "v": RECORD_VERSION,
-        "id": transition_id or f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
-        "action": action, "unit": unit, "why": why, "set_by": set_by,
-    }, start)
-
-
 class IdleFloorTarget(TypedDict):
     folder: str
     last_use: float

@@ -6,8 +6,7 @@ from scripts.production import checkpoint_gate
 
 import argparse
 import fcntl
-from collections.abc import Generator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stdout
 from datetime import datetime, tzinfo
 from io import StringIO
 import os
@@ -15,7 +14,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest import mock
@@ -27,7 +25,6 @@ from zoneinfo import ZoneInfo
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import land_main, main_publish
-from scripts.message import sessions
 
 from scripts.production.merge_checkpoint import promote, request_from
 from scripts.production import behavior_check, gate, merge_checkpoint, production_doc, promotion, showrunners, staff
@@ -288,79 +285,6 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(duplicate.process.returncode, 0, duplicate.process.stdout + duplicate.process.stderr)
         self.assertEqual(len(self.events("style_sync.py")), 2, "a completed delivery must not run again")
 
-    def test_slow_gate_delivery_leaves_push_lock_available_before_retry_launch(self) -> None:
-        self.prepare_bump_gate()
-        self.promotions = str(self.promote)
-        self.production_doc()
-        checkpoint = self.checkpoint()
-        with self.refuse_bump_gate_launch(), mock.patch.object(merge_checkpoint, "promote", side_effect=(
-                checkpoint_gate.Stop("promote", "failed", "fixture promotion failed", "retry"))):
-            failed = self.run_checkpoint(checkpoint, "--bump")
-        self.assertEqual(failed.process.returncode, 1, failed.process.stdout + failed.process.stderr)
-        merge_head = self.git("rev-parse", "HEAD")
-        path = merge_checkpoint.checkpoint_step_record(self.checkout, merge_head, "bump-gate")
-        record = checkpoint_gate.read_record(path)
-        record["delivered_to"] = []
-        checkpoint_gate.save_record(path, record)
-        fix = self.push_main_change("fast-fix.txt", "new main tip\n")
-        (self.state / "slow-delivery").touch()
-        command = (
-            "import sys\nfrom pathlib import Path\n"
-            'with open(Path(sys.argv[1]).parents[1] / "scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})\nfrom scripts.production import checkpoint_gate as checkpoint\n'
-            "path = Path(sys.argv[2])\ncheckpoint.send_result(path, checkpoint.read_record(path))\n"
-        )
-        output = self.enterContext((self.state / "slow-delivery.log").open("w"))
-        sender = subprocess.Popen([sys.executable, "-c", command, str(Path(merge_checkpoint.__file__).parent), str(path)],
-                                  cwd=self.checkout, env=self.env, stdout=output, stderr=subprocess.STDOUT)
-
-        def stop_sender() -> None:
-            (self.state / "delivery-release").touch()
-            _ = sender.wait(timeout=TEST_HANG_GUARD_SECS)
-
-        self.addCleanup(stop_sender)
-        wait_until(lambda: (self.state / "delivery-started").exists(), self.state, processes=(sender,))
-        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-        retry_waits = threading.Event()
-        failures: list[BaseException] = []
-        original_lock = checkpoint_gate.record_lock
-
-        @contextmanager
-        def observe_lock(record_path: Path) -> Generator[None]:
-            retry_waits.set()
-            with original_lock(record_path):
-                yield
-
-        def probe_push_lock() -> None:
-            try:
-                self.assertTrue(retry_waits.wait(TEST_HANG_GUARD_SECS), "the retry must reach the record lock")
-                with (common / "main-push.lock").open("a") as held:
-                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(held, fcntl.LOCK_UN)
-            except BaseException as error:
-                failures.append(error)
-            finally:
-                (self.state / "delivery-release").touch()
-
-        probe = threading.Thread(target=probe_push_lock)
-        probe.start()
-        try:
-            with mock.patch.object(checkpoint_gate, "record_lock", side_effect=observe_lock):
-                retried = self.run_checkpoint(checkpoint, "--bump")
-        finally:
-            probe.join(timeout=TEST_HANG_GUARD_SECS)
-        self.assertFalse(probe.is_alive(), "the push lock probe must finish")
-        self.assertEqual(failures, [], "slow gate delivery must leave the push lock available")
-        self.assertEqual(retried.process.returncode, 0, retried.process.stdout + retried.process.stderr)
-        self.assertEqual(sender.wait(timeout=TEST_HANG_GUARD_SECS), 0,
-                         (self.state / "slow-delivery.log").read_text())
-        run, = self.wait_bump_gate_runs(1)
-        self.assertEqual(self.git("merge-base", "--is-ancestor", fix, run.head), "")
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), run.head)
-        self.release_bump_gate()
-        completed = self.wait_bump_result_at(path)
-        self.assertEqual(completed["tip"], run.head)
-        self.assertEqual(completed["result"], "green")
-
     def assert_publication_records_survive_promotion_failure(self, *, mac_failure: bool, handoff: bool) -> None:
         self.promotions = str(self.promote)
         if mac_failure:
@@ -435,139 +359,6 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
     def test_handoff_mac_pull_failure_keeps_publication_records_without_duplicates(self) -> None:
         self.assert_publication_records_survive_promotion_failure(mac_failure=True, handoff=True)
-
-    def test_bump_gate_is_launched_before_local_promotion_and_reused_on_retry(self) -> None:
-        class InterruptedPromotion(BaseException):
-            pass
-
-        self.prepare_bump_gate()
-        gate_command = self.bin / "checkpoint-test"
-        self.executable(gate_command, gate_command.read_text() + '''
-(state / "detached-lock-marker").write_text(os.environ.get("MAIN_PUSH_LOCK_HELD", ""))
-''')
-        self.promotions = str(self.promote)
-        self.production_doc()
-        checkpoint = self.checkpoint()
-        records: list[checkpoint_gate.BumpGateRecord] = []
-        original_promote = merge_checkpoint.promote
-
-        def promote_after_gate(request: merge_checkpoint.MergeRequest, tip: str, *,
-                               local_only: bool = False) -> merge_checkpoint.CheckpointPublication:
-            self.assertTrue(local_only)
-            self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
-            merge_head = self.git("rev-parse", "HEAD")
-            path = merge_checkpoint.checkpoint_step_record(self.checkout, merge_head, "bump-gate")
-            self.assertTrue(path.exists(), "the gate must be recorded before promotion starts")
-            record = checkpoint_gate.read_record(path)
-            self.assertEqual(record["tip"], tip)
-            self.assertEqual(record["result"], "pending")
-            self.assertGreater(record["pid"], 0)
-            self.assertIsInstance(sessions.process_liveness(record["pid"], record["proc_start"]),
-                                  sessions.LiveSessionProcess)
-            run, = self.wait_bump_gate_runs(1)
-            self.assertEqual((run.head, run.gate_pid, run.gate_start),
-                             (tip, record["pid"], record["proc_start"]))
-            records.append(record)
-            if len(records) == 1:
-                raise InterruptedPromotion
-            return original_promote(request, tip, local_only=local_only)
-
-        with mock.patch.object(merge_checkpoint, "promote", side_effect=promote_after_gate):
-            with self.assertRaises(InterruptedPromotion):
-                _ = self.run_checkpoint(checkpoint, "--bump")
-            retried = self.run_checkpoint(checkpoint, "--bump")
-        self.assertEqual(retried.process.returncode, 0, retried.process.stdout + retried.process.stderr)
-        first, second = records
-        self.assertEqual(first, second, "a live same-tip gate must keep its original runner")
-        self.assertEqual(len(self.bump_gate_runs()), 1)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), first["tip"])
-        self.release_bump_gate()
-        self.assertEqual(self.wait_bump_result(first["tip"])["result"], "green")
-        self.assertEqual((self.state / "detached-lock-marker").read_text(), "")
-
-    def assert_gate_notices_follow_local_promotion(self, *, launch_failure: bool) -> None:
-        self.prepare_bump_gate(red=True)
-        self.promotions = str(self.promote)
-        self.production_doc()
-        checkpoint = self.checkpoint()
-        if not launch_failure:
-            marker = self.state / "stop-before-showrunner-notice"
-            marker.touch()
-            first = self.run_checkpoint(checkpoint, "--bump")
-            self.assertEqual(first.process.returncode, 0, first.process.stdout + first.process.stderr)
-            run, = self.wait_bump_gate_runs(1)
-            self.release_bump_gate()
-            self.wait_bump_gate_exit(run)
-            self.assertEqual(self.bump_gate_record(run.head)["result"], "red")
-            self.assertEqual(len(self.bump_notices()), 1)
-            marker.unlink()
-        original_start = merge_checkpoint.start_gate
-        original_promote = merge_checkpoint.promote
-        original_send = checkpoint_gate.send_result
-        delivered: list[str] = []
-
-        def start(request: merge_checkpoint.MergeRequest, paths: tuple[str, ...], merge_head: str, tip: str) -> None:
-            if launch_failure:
-                with self.refuse_bump_gate_launch():
-                    original_start(request, paths, merge_head, tip)
-            else:
-                original_start(request, paths, merge_head, tip)
-
-        def local(request: merge_checkpoint.MergeRequest, tip: str, *,
-                  local_only: bool = False) -> merge_checkpoint.CheckpointPublication:
-            self.assertTrue(local_only)
-            path = merge_checkpoint.checkpoint_step_record(self.checkout, self.git("rev-parse", "HEAD"), "bump-gate")
-            self.assertEqual(checkpoint_gate.read_record(path)["result"], "red")
-            self.assertEqual(len(self.bump_notices()), 0 if launch_failure else 1,
-                             "completed gate notices must wait until after local promotion")
-            return original_promote(request, tip, local_only=local_only)
-
-        def send(path: Path, record: checkpoint_gate.BumpGateRecord) -> None:
-            self.assert_main_push_lock_available()
-            self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), record["tip"])
-            delivered.append(record["tip"])
-            original_send(path, record)
-
-        with mock.patch.object(merge_checkpoint, "start_gate", side_effect=start), \
-                mock.patch.object(merge_checkpoint, "promote", side_effect=local), \
-                mock.patch.object(checkpoint_gate, "send_result", side_effect=send):
-            result = self.run_checkpoint(checkpoint, "--bump")
-        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
-        self.assertEqual(delivered, [self.git("rev-parse", "HEAD")])
-        gate_path = merge_checkpoint.checkpoint_step_record(self.checkout, self.git("rev-parse", "HEAD"), "bump-gate")
-        gate_record = checkpoint_gate.read_record(gate_path)
-        self.assertEqual(len(self.bump_notices()), 2, Path(gate_record["log"]).read_text())
-        self.assertEqual(len(self.bump_gate_runs()), 0 if launch_failure else 1)
-
-    def test_launcher_failure_notices_wait_for_promotion_and_push_lock_release(self) -> None:
-        self.assert_gate_notices_follow_local_promotion(launch_failure=True)
-
-    def test_completed_gate_retry_notices_wait_for_promotion_and_push_lock_release(self) -> None:
-        self.assert_gate_notices_follow_local_promotion(launch_failure=False)
-
-    def assert_bump_gate_survives_promotion_failure(self, *, mac_failure: bool) -> None:
-        self.prepare_bump_gate(red=True, blocked=False)
-        self.promotions = str(self.promote)
-        if mac_failure:
-            self.promotions += ", mac " + str(self.root / "mac-installed")
-            _ = (self.state / "mac-rc").write_text("1\n")
-        else:
-            self.write(self.promote, "src/alpha.txt", "local edit\n")
-        self.production_doc()
-        result = self.run_checkpoint(self.checkpoint(), "--bump")
-        self.assertEqual(result.process.returncode, 1, result.process.stdout)
-        self.assertIn("promote: failed", result.process.stdout)
-        tip = self.git("rev-parse", "production", cwd=self.origin)
-        run, = self.wait_bump_gate_runs(1)
-        self.assertEqual(run.head, tip)
-        self.assertEqual(self.wait_bump_result(tip)["result"], "red")
-        self.assertEqual(len(self.bump_notices()), 2)
-
-    def test_local_promotion_failure_still_runs_and_reports_the_bump_gate(self) -> None:
-        self.assert_bump_gate_survives_promotion_failure(mac_failure=False)
-
-    def test_mac_promotion_failure_still_runs_and_reports_the_bump_gate(self) -> None:
-        self.assert_bump_gate_survives_promotion_failure(mac_failure=True)
 
     def assert_promotion_releases_lock_before_notices_and_mac(self, *, handoff: bool) -> None:
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")

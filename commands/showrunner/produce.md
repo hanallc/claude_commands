@@ -621,7 +621,7 @@ notice to the unit director before any merge command runs:
    Stop a detached merge with `detached_runs.py stop --reason "<why>" <record>`.
    A showrunner can always stop its own merge batch.
    Keep each item's flags on its line.
-   Use single commands for `--bump` and child handoffs.
+   Use single commands for child handoffs.
    Add one `--trailer <line>` per required attribution line. Use
    `--regime trial` if the broad review used the craft lens. The default regime is `after`.
    Use `--holds <K>` for the number of held checkpoints in this phase.
@@ -637,11 +637,7 @@ notice to the unit director before any merge command runs:
    With either flag, omit `--review-trial` and `--delivers`. Add
    `--cancel-prior` only with `Push: validate_and_push` when this push supersedes
    an older queued or running CI run on the merge branch and no CI point is
-   watching its result or diagnosing a red run. Add `--bump` only for a user's
-   bump: merge and push the code checkpoint first, then gate the pushed tip
-   in a detached clone in the background; red goes to the unit and the
-   showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
-   and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
+   watching its result or diagnosing a red run. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
    A single checkpoint reruns red packages. A fresh batch can drop one row after module probes prove its failure.
    If a survivor rebuild stops before publication, resend the same full batch.
    Return every stopped row to its requester. Proceed with the next queued item.

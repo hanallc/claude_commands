@@ -1479,27 +1479,6 @@ class ClientTests(unittest.TestCase):
             PrivateSocketSelector, fixture, before_read=answer_requests)))
         return [peer for _endpoint, peer in pairs], received, dial
 
-    def test_priority_commands_from_any_session_send_the_actor(self) -> None:
-        for claude, codex, actor in (("ordinary-session", "codex-session", "ordinary-session"),
-                                      ("", "codex-session", "codex-session"), ("", "", "user")):
-            for argv in (("priority-set", "unit"), ("priority-clear",)):
-                with self.subTest(actor=actor, argv=argv), \
-                     mock.patch.dict(os.environ), \
-                     mock.patch.object(client, "_mutation", return_value=wire.Ok()) as mutation, \
-                     redirect_stdout(io.StringIO()):
-                    for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
-                        _ = os.environ.pop(key, None)
-                    if claude:
-                        os.environ["CLAUDE_CODE_SESSION_ID"] = claude
-                    if codex:
-                        os.environ["CODEX_THREAD_ID"] = codex
-                    self.assertEqual(client.main(list(argv)), 0)
-                    mutation.assert_called_once()
-                    request = cast(wire.PrioritySetRequest | wire.PriorityClearRequest,
-                                   mutation.call_args.args[0])
-                    self.assertIsInstance(request, (wire.PrioritySetRequest, wire.PriorityClearRequest))
-                    self.assertEqual(request.actor, actor)
-
     def test_unusable_config_exits_with_checker_failure_and_names_the_key(self) -> None:
         with AdmissionFixture() as fixture:
             original = fixture.request()
@@ -2014,9 +1993,6 @@ class ClientTests(unittest.TestCase):
         mutations: dict[str, Callable[[], object]] = {
             "release": lambda: client.release("stem", 137, records.read_memory_config()),
             "width": lambda: client.width("stem", 3),
-            "priority-set": lambda: client.priority_set("unit", "urgent", "director"),
-            "priority-clear": lambda: client.priority_clear("director"),
-            "priority-clear-unit": lambda: client.priority_clear("director", "demo"),
             "token-wait": lambda: client.token_wait("stem", records.read_memory_config())}
         for kind in ("admit", "launch", *mutations):
             with self.subTest(kind=kind), AdmissionFixture() as fixture:
@@ -4790,8 +4766,7 @@ class ClientTests(unittest.TestCase):
 
     def test_mutations_resend_the_same_request_id_after_transport_closes(self) -> None:
         mutations: tuple[Callable[[], object], ...] = (
-            lambda: client.release("stem", 137, records.read_memory_config()), lambda: client.width("stem", 3),
-            lambda: client.priority_set("unit", "urgent", "director"))
+            lambda: client.release("stem", 137, records.read_memory_config()), lambda: client.width("stem", 3))
         for mutation in mutations:
             with self.subTest(mutation=mutation), AdmissionFixture() as fixture:
                 transport = self.use_transport(fixture, Exchange(b""), Exchange(reply_bytes(wire.Ok())))

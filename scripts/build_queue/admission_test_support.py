@@ -6,6 +6,7 @@ from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
 
 from scripts.build_queue.queue_fixture import write_memory_config
+from scripts.build_queue import person_actions
 
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
@@ -57,6 +58,8 @@ FIXTURE_POLICY = admission_policy_fixture()
 # run_once wakes for each scheduled pass and each socket, eventfd or watch event, and loop_turn
 # wakes it for a test thread. This cap only bounds an idle turn.
 SERVING_POLL_SECONDS = 1.0
+
+WORDS_APPROVAL = person_actions.WordsApproval()
 
 
 class FakeClock:
@@ -157,7 +160,7 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def wake_loop(self) -> None:
         with self.wake_lock:
             if not self.closed:
-                os.eventfd_write(self.priority_events, 1)
+                os.eventfd_write(self.alert_events, 1)
 
     @override
     def _source_paths(self) -> set[Path]:
@@ -762,6 +765,21 @@ class AdmissionFixture(ExitStack):
                     self.server.run_once(float("inf"))
             with peer.makefile("rb") as stream:
                 return [wire.parse_reply(stream.readline())]
+
+    def approve_move(self, pid: int, *, words: str = "nate: move it first", actor: str = "user",
+                     agent: str = "", approval: person_actions.WordsApproval | person_actions.GrantApproval
+                     = WORDS_APPROVAL, unit: str = "") -> person_actions.MoveProgress:
+        """Record an approved move of the waiting run of this pid, then run one pass (List 408)."""
+        with self.loop_turn():
+            key = next(waiting.row.get("move_id", "") for waiting in self.server.waiters.values()
+                       if waiting.row["pid"] == pid)
+            order = self.server._full_queue_ids()  # pyright: ignore[reportPrivateUsage]
+            place = order.index(key) + 1 if key in order else 0
+            person_actions.save_action(self.state_dir, person_actions.PersonAction(
+                f"move-{pid}-{uuid.uuid4().hex[:8]}", person_actions.MoveRun(key, place, approval),
+                unit, actor, agent, self.clock.now(), words))
+            _ = self.run_pass()
+            return self.server.moves
 
     def occupy_host(self) -> wire.Admitted:
         """Keep one measured run active without another memory keep-aside."""

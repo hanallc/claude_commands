@@ -1,0 +1,31 @@
+---
+description: Move one waiting run to place 1 with nate's approval.
+argument-hint: "<position|session|folder> --words \"<nate's words>\" | --grant <id> | grant … | revoke …"
+---
+
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/build_queue.py $ARGUMENTS`.
+Show its output in a `text` block.
+Use `/build:page` for the Builds page.
+
+A move puts one exact waiting run, or one kept place, at place 1 one time.
+Other runs of the same unit keep their places.
+The move ends when the run starts, is cancelled or exits.
+
+Each move needs nate's approval in one of two forms:
+
+1. `--words "<nate's words>"`: nate's own words for this move. Copy them exactly. Never write words for nate.
+2. `--grant <grant id>`: a grant that nate gave to your staff id. The grant must name the run's unit, be in its period, and have moves left.
+
+`grant <staff id> --units <unit,...> [--start <time>] [--end <time>] [--count <n>] --words "<nate's words>"` records a grant.
+A grant needs `--end`, `--count` or both. A time with no zone is in the user's zone.
+`revoke <grant id> --words "<nate's words>"` ends a grant.
+
+The command prints `recorded` and the record id.
+The queue applies the record on its next pass.
+The Builds page shows the move on its row, with who asked and nate's words.
+A move that the queue refuses shows on the page with its reason.
+A second move of the same run is refused.
+An unmatched selector exits 3 with a refusal.
+A bare `/build:move` prints the usage and the Builds page link.
+
+nate's drag on the Builds page is a separate control. It stays nate's own.

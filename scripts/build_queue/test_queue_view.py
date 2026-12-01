@@ -816,7 +816,7 @@ class QueueViewTests(QueueViewFixtureTests):
         return replace(queue_model(self.fixture), reading=reply.reading)
 
 
-    def test_unit_override_survives_restart_and_matches_priority(self) -> None:
+    def test_unit_override_survives_restart_and_matches_the_move(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
@@ -831,11 +831,9 @@ class QueueViewTests(QueueViewFixtureTests):
             _ = fixture.server.handle_request(later)
             labels = {first.identity.session_id: UnitLabels("first", "builds", "other-unit"),
                       later.identity.session_id: UnitLabels("gate", "builds", "wrong-unit")}
-            with mock.patch.object(gate, "priority_labels", return_value=labels):
-                refused, = fixture.completed_queue_change(wire.PrioritySetRequest("wrong-bump", "wrong-unit", "urgent", "user"))
-                self.assertIsInstance(refused, wire.Refused)
-                replies = fixture.completed_queue_change(wire.PrioritySetRequest("bump-unit", "queue-unit", "urgent", "user"))
-                self.assertEqual(replies, [wire.Ok()])
+            with mock.patch.object(gate, "session_units", return_value=labels):
+                moves = fixture.approve_move(later.owner.pid, unit="queue-unit")
+                self.assertEqual([move.unit for move in moves.moves.values()], ["queue-unit"])
                 model = self.service_model(fixture)
                 self.assertEqual([step.pid for step in model.reading.view.waiting], [later.owner.pid, first.owner.pid])
                 self.assertEqual(model.reading.view.waiting[0].unit, "queue-unit")

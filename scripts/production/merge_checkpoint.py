@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -50,7 +50,6 @@ from scripts.direct import phase_reservation, progress_history  # noqa: E402
 from scripts.production import gate, production_doc, session_staff, staff, unit_config, unit_lookup, unit_names  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
-from scripts.message import sessions  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import conf  # noqa: E402
 from scripts.message import session_send  # noqa: E402
@@ -186,7 +185,6 @@ class MergeRequest(NamedTuple):
     holds: int
     merge_defects: int
     excluded: str
-    bump: bool = False
     staff_record: staff.StaffSnapshot | None = None
     staff_parent: Production | StaffParentIsDestination = StaffParentIsDestination()
     batch_argument_line: str = ""
@@ -301,14 +299,6 @@ def parse_merge_tests(lines: list[str], checkout: Path) -> tuple[tuple[str, ...]
     return tuple(commands)
 
 
-def user_bump(args: argparse.Namespace) -> bool:
-    bump = cast(bool, getattr(args, "bump", False))
-    if bump and any((cast(bool, args.shrink), cast(bool, args.as_built),
-                     cast(str | None, getattr(args, "from_child", None)))):
-        raise Refusal("--bump applies only to a code checkpoint requested by the user")
-    return bump
-
-
 def worktree_in_repo(row: staff.StaffRow, main_checkout: Path) -> bool:
     location = row.worktree
     if not isinstance(location, staff.PresentWorktree) or location.machine != remote.local_machine():
@@ -343,7 +333,6 @@ def require_merge_branch(production: ProductionDocument) -> None:
 
 
 def request_from(args: argparse.Namespace) -> MergeRequest:
-    bump = user_bump(args)
     record = staff.snapshot()
     production = read_production(cast(str, args.production), record)
     name = cast(str, args.unit)
@@ -395,7 +384,7 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
                         tuple(cast(list[str], args.trailer)), review_trial, delivers or "",
                         cast(bool, args.cancel_prior), cast(str, args.started),
                         cast(str, args.regime), cast(int, args.holds), cast(int, args.merge_defects),
-                        cast(str | None, args.excluded) or "", bump, record, parent_production)
+                        cast(str | None, args.excluded) or "", record, parent_production)
 
 
 class MergedCheckpoint(NamedTuple):
@@ -1780,7 +1769,7 @@ def record(request: MergeRequest, merge_head: str, tests_green: str) -> None:
             detail = result.stdout.strip() + "; " + detail
     suffix = "; promoted" if isinstance(request.promotion, production_doc.PromoteTo) else ""
     entry = (f"- {datetime.now(parent.zone):%H:%M %Z}: {recorded}"
-             + ("gate after push" if request.bump else f"{tests_green} green") + f"; pushed{suffix}")
+             + f"{tests_green} green; pushed{suffix}")
     _ = production_log.append_lines(parent.log, (entry,))
     checkpoint_gate.report("record", "ok", detail)
 
@@ -1877,80 +1866,6 @@ def record_pushed_merges(production: ProductionDocument, merge_head: str, source
             project=project, phase_id=phase_id, issue=issue, merge_commit=commit,
             source_checkpoint=source, target_branch=production.merge_branch, merged_at=stamp,
         )
-
-
-def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, tip: str) -> None:
-    """Record and launch at most one gate for this tip, without delivering notices."""
-    path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
-    resume_delivery = False
-    launch_failure = ""
-    log = path.with_name("bump-gate.log")
-    parent = request.parent_production
-    record: checkpoint_gate.BumpGateRecord = {
-        "tip": tip, "checkpoint": request.commit,
-        "production_doc": str(parent.doc), "name": parent.name,
-        "owner_id": str(parent.owner.id), "unit_id": str(request.unit.staff_id),
-        "merge_branch": request.production.merge_branch, "checkout": str(request.production.checkout),
-        "production_log": str(parent.log),
-        "zone": str(parent.zone), "unit": request.unit.name,
-        "delivered_to": [],
-        "paths": list(paths), "merge_tests": [list(command) for command in request.merge_tests],
-        "flakes": sorted(request.flakes), "flaky_tests": sorted(request.flaky_tests),
-        "started": datetime.now(parent.zone).isoformat(), "pid": 0, "proc_start": "",
-        "result": "pending", "detail": "", "log": str(log),
-    }
-    with checkpoint_gate.record_lock(path):
-        if path.exists():
-            previous = checkpoint_gate.read_record(path)
-            if previous["tip"] == tip:
-                if previous["result"] != "pending":
-                    record = previous
-                    resume_delivery = True
-                else:
-                    live = sessions.process_liveness(previous["pid"], previous["proc_start"])
-                    if isinstance(live, sessions.LiveSessionProcess):
-                        checkpoint_gate.report("bump gate", "ok", f"tip {tip} gate still runs as pid {previous['pid']}")
-                        return
-                    if isinstance(live, sessions.SessionLivenessUnknown):
-                        checkpoint_gate.report("bump gate", "held", live.reason)
-                        return
-        if not resume_delivery:
-            checkpoint_gate.save_record(path, record)
-            with log.open("a", encoding="utf-8") as output:
-                try:
-                    process = subprocess.Popen(
-                        [PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
-                        cwd=request.production.checkout, stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
-                    )
-                    record["pid"] = process.pid
-                    record["proc_start"] = sessions.process_start(process.pid) or ""
-                    checkpoint_gate.save_record(path, record)
-                except OSError as error:
-                    launch_failure = f"start failed: {error}"
-                    record["result"] = "red"
-                    record["detail"] = launch_failure
-                    checkpoint_gate.save_record(path, record)
-    if resume_delivery or launch_failure:
-        if launch_failure:
-            with Path(record["log"]).open("a", encoding="utf-8") as output:
-                _ = output.write(launch_failure + "\n")
-        checkpoint_gate.report("bump gate", "failed" if launch_failure else "ok",
-               f"{launch_failure or 'tip ' + tip + ' already ' + record['result']}; log {record['log']}")
-        return
-    checkpoint_gate.report("bump gate", "ok", f"started pid {record['pid']} on pushed tip {tip}; log {record['log']}")
-
-
-def deliver_gate_result(request: MergeRequest, merge_head: str, tip: str) -> None:
-    """Retry completed notices only after the caller releases the main push lock."""
-    path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
-    if not path.exists():
-        return
-    record = checkpoint_gate.read_record(path)
-    if record["tip"] != tip or record["result"] == "pending":
-        return
-    with Path(record["log"]).open("a", encoding="utf-8") as output, redirect_stdout(output):
-        checkpoint_gate.send_result(path, record)
 
 
 def resolved_checkpoint(request: MergeRequest) -> MergeRequest:
@@ -2101,8 +2016,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         request = resolved_checkpoint(request)
         already = ancestry(request)
         work_branch = checkpoint_work_branch(request, already_merged=already)
-        tests_green = ("gate after push" if request.bump else
-                       "merge tests" if isinstance(request.kind, CodeCheckpoint) else "no tests")
+        tests_green = "merge tests" if isinstance(request.kind, CodeCheckpoint) else "no tests"
         pushed = pushed_state(request.production, request.commit) if already else NotYetPushed()
         if not already:
             commits, checkpoint_paths, own_paths, merge_head = merge_checked_checkpoint(request, batch_checkout=batch_checkout)
@@ -2113,7 +2027,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
             commits = change_review.merge_commits(request.production.checkout, merge_head)
             # A run killed between its merge and its push left a merge nothing has tested.
             steps = ("scope", "conflicts", "other units", "merge")
-            if isinstance(pushed, PushedTip) and not request.bump:
+            if isinstance(pushed, PushedTip):
                 steps += ("test", "red")
             for step in steps:
                 checkpoint_gate.report(step, "ok", "checkpoint already merged; resuming promotion")
@@ -2141,8 +2055,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
 
         def retest(paths: tuple[str, ...], test_tip: str) -> None:
             nonlocal tests_green, batch_test_started
-            if request.bump:
-                return
             try:
                 if isinstance(request.kind, CodeCheckpoint):
                     with merge_gate_wait(request.unit.worktree, request.phase, request.unit.name, request.commit):
@@ -2175,47 +2087,34 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                 raise checkpoint_gate.Stop("red", "failed", str(error),
                            "repair the test logging failure and send a new checkpoint") from error
 
-        if request.bump:
-            checkpoint_gate.report("test", "ok", "user bump: the gate runs on the pushed tip in the background")
-        elif isinstance(pushed, NotYetPushed):
+        if isinstance(pushed, NotYetPushed):
             retest(paths, test_tip)
         promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
         tip = ""
         try:
             try:
-                with ExitStack() as gate_lock:
-                    if request.bump:
-                        path = production_checkpoint_step_record(request.production, merge_head, "bump-gate")
-                        _ = gate_lock.enter_context(checkpoint_gate.record_lock(path))
-                    published_tip = pushed.tip if isinstance(pushed, PushedTip) else test_tip
-                    rollback_tip = pushed.tip if isinstance(pushed, PushedTip) else before_merge_tip
-                    with tested_main_push(request.production, published_tip, retest, rollback_tip,
-                                          follow_main=not isinstance(pushed, PushedTip) or not promotion_done.exists(),
-                                          checkout_tip=test_tip, batch_checkout=batch_checkout) as tested_tip:
-                        batch_checkout = KEEP_BATCH_CHECKOUT
-                        if isinstance(pushed, PushedTip):
-                            tip = pushed.tip
-                            if tested_tip != tip:
-                                tip = push_git(request.production, tested_tip)
-                            checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
-                        else:
-                            push_base = before_merge_tip if not already else ""
-                            if isinstance(push_scope, ResumedBatchPush):
-                                push_base = push_scope.before_batch_tip
-                            with push_rollback(request.production, push_base, expected_tip=tested_tip):
-                                tip = publish_checkpoint(request, request.scratch, tested_tip)
-                        report_pushed_worktrees(request.production, present=True)
-                        if request.bump:
-                            paths = tuple(good(git(request.production.checkout, "diff", "--name-only",
-                                                   before_merge_tip, tip), "test").splitlines())
-                            start_gate(request, paths, merge_head, tip)
-                        gate_lock.close()
-                        published = promote(request, tip, local_only=True)
-                        delete_landed_branch(request, work_branch, published, tip)
+                published_tip = pushed.tip if isinstance(pushed, PushedTip) else test_tip
+                rollback_tip = pushed.tip if isinstance(pushed, PushedTip) else before_merge_tip
+                with tested_main_push(request.production, published_tip, retest, rollback_tip,
+                                      follow_main=not isinstance(pushed, PushedTip) or not promotion_done.exists(),
+                                      checkout_tip=test_tip, batch_checkout=batch_checkout) as tested_tip:
+                    batch_checkout = KEEP_BATCH_CHECKOUT
+                    if isinstance(pushed, PushedTip):
+                        tip = pushed.tip
+                        if tested_tip != tip:
+                            tip = push_git(request.production, tested_tip)
+                        checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
+                    else:
+                        push_base = before_merge_tip if not already else ""
+                        if isinstance(push_scope, ResumedBatchPush):
+                            push_base = push_scope.before_batch_tip
+                        with push_rollback(request.production, push_base, expected_tip=tested_tip):
+                            tip = publish_checkpoint(request, request.scratch, tested_tip)
+                    report_pushed_worktrees(request.production, present=True)
+                    published = promote(request, tip, local_only=True)
+                    delete_landed_branch(request, work_branch, published, tip)
             finally:
                 if tip:
-                    if request.bump:
-                        deliver_gate_result(request, merge_head, tip)
                     into(request.production.checkout, request.production.merge_branch,
                          "the merge branch collects every unit's checkpoints", "the unit’s next checkpoint")
             finish_promotion(request, published)
@@ -3281,8 +3180,6 @@ def checkpoint_parser(*, batch_item: bool = False) -> argparse.ArgumentParser:
     _ = parser.add_argument("--review-trial")
     _ = parser.add_argument("--delivers")
     _ = parser.add_argument("--cancel-prior", action="store_true")
-    _ = parser.add_argument("--bump", action="store_true",
-                            help="only a user's bump: push a code checkpoint before its background gate")
     _ = parser.add_argument("--started", required=batch_item)
     _ = parser.add_argument("--regime", choices=("after", "trial"), default="after")
     _ = parser.add_argument("--holds", type=int, default=0)
@@ -3308,8 +3205,8 @@ def batch_requests(path: Path, production: str) -> tuple[MergeRequest, ...]:
         words = shlex.split(line)
         parser = checkpoint_parser(batch_item=True)
         args = parser.parse_args(words)
-        if cast(bool, args.bump) or cast(str | None, args.from_child) is not None or cast(str | None, args.checkpoint) is not None:
-            raise Refusal(f"{path}:{number}: --bump, --from-child and --checkpoint are not batch items")
+        if cast(str | None, args.from_child) is not None or cast(str | None, args.checkpoint) is not None:
+            raise Refusal(f"{path}:{number}: --from-child and --checkpoint are not batch items")
         args.production = production
         require_unit_arguments(parser, args)
         requests.append(request_from(args)._replace(batch_argument_line=shlex.join(words)))
@@ -3344,11 +3241,10 @@ def main() -> int:
         parser.error("the following arguments are required: --started")
     if cast(str | None, args.from_child):
         try:
-            _ = user_bump(args)
             if not cast(str | None, args.checkpoint):
                 raise Refusal("--from-child requires --checkpoint")
             if any((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash),
-                    cast(bool, args.shrink), cast(bool, args.as_built), cast(bool, args.bump), cast(str | None, args.review_trial),
+                    cast(bool, args.shrink), cast(bool, args.as_built), cast(str | None, args.review_trial),
                     cast(str | None, args.delivers), cast(bool, args.cancel_prior),
                     cast(list[str], args.trailer),
                     cast(str, args.regime) != "after", cast(int, args.holds), cast(int, args.merge_defects),

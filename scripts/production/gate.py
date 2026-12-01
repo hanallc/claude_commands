@@ -4855,7 +4855,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
         caller = step_identity(mode.value, str(repo))
         labels: Mapping[str, memory_admit.UnitMembership] = {}
         if caller.session_id and not caller.unit:
-            labels = memory_admit.priority_labels([caller.session_id])
+            labels = memory_admit.session_units([caller.session_id])
         if memory_admit.queue_unit(caller.unit, caller.session_id, labels) == exempt_unit:
             machine = HoldExemptNamedModuleMachine()
     return run_suites(repo, mode=mode, machine=machine, local_grant=local_grant,

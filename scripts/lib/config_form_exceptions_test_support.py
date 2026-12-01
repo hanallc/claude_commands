@@ -352,7 +352,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "prefixes.admit-sock",
             "prefixes.admit-test",
             "prefixes.bulk-rule-test",
-            "prefixes.bump-gate",
             "prefixes.checkpoint-doc",
             "prefixes.checkpoint-paths",
             "prefixes.ci-point",

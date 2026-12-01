@@ -1,5 +1,7 @@
 # builds-resources — Next
 
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 ## Items to consider
 
 - [ ] **Record memory PSI avg10 every 5–10 seconds, independently of admission passes.**

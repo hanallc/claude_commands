@@ -175,7 +175,6 @@ It handles `checkpoint_gate.Stop`, `OSError`, and `ValueError`.
 The loop's yield lies outside its preparation rollback scope.
 Each caller therefore retains its own push rollback policy.
 A rejected resumed handoff keeps its existing unpublished merge.
-The bump path pushes first and starts its background gate afterward.
 
 A main conflict aborts the merge and reports the conflicting paths.
 A conflict with main ends a batch and returns each row with the conflicting paths.

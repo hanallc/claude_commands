@@ -43,7 +43,6 @@ The installed scripts retain their environment override refusal.
 These checks include maximum, wave, history, lifecycle, and sidecar paths.
 Later requests and passes reuse this validation.
 `StateIntents` uses this same boundary.
-`export_priority()` checks its directory and saved reservation paths separately.
 Cancellation recovery retains its saved time and queue identity.
 The client still obtains its initial estimate through `step_estimate()`.
 The estimate cache has no writer.
@@ -289,14 +288,14 @@ Only `copies.py` knows if the gate took a run, so its claim failure or its end c
 So the claim failure finds the attempt current, and the queue places the episode only once.
 When the gate ran and ended, the attempt stays current until `copies.py` ends. Then the next pass closes it as lost with `RetryAt(now)`.
 Final command results remain terminal.
-A retry retains the episode, queue time, run place, and priority.
+A retry retains the episode, queue time, run place, and approved move.
 Each retry receives a new attempt identity.
 A late report cannot close a replacement attempt.
 Version 1 and 2 requests retain their existing local or scaler destinations and reply shapes.
 Placement messages require version 3.
 
 Converted local candidates and fixed local waiters use the same queue order and memory planner.
-Priority changes affect the next placement pass.
+Approved moves and drags affect the next placement pass.
 The planner evaluates continuation memory, pressure, spacing, starts-alone admission, and head protection.
 Remote selection removes the local projection before local effects commit.
 It releases that waiting step's unused continuation claim.
@@ -490,7 +489,7 @@ Durable waiter records retain only the step arrival time.
 An absent wait retains its run identity so it can use the run place while it exists.
 Each step retains its own `since` for reconnects, waiting age, token reacquisition, and AWS eligibility.
 Each step also retains its own owner, episode, and reservation.
-Queue priority remains the first ordering field.
+An approved move or a drag pin comes first; then the queue time orders the rest.
 A CI step uses the same `order_since` field for its job start; see "CI cargo admission".
 
 The service retains the run's process watch between steps.
@@ -556,7 +555,7 @@ The first two minutes use the same calculation. A run never counts its use twice
 The display shows zero room for a shortfall. The cap explanation shows the shortfall.
 These readings never reduce a promise from history.
 
-Waiting steps follow priority, first run arrival, step arrival, and PID order.
+Waiting steps follow approved moves and pins, then first run arrival, step arrival, and PID order.
 A younger run starts only when its need fits after the first run's need remains protected.
 The first run can start despite insufficient room when no admitted run or held slot remains.
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
@@ -603,7 +602,7 @@ The pass uses that policy for readings, decisions, and explanations. Its stored 
 Queries project the stored `PassResult` through `queue_read_from_pass`. A release marks the stored result stale; the next query computes its evidence once without granting a step.
 `queue_read()` supplies one `QueueRead` for the complete queue page.
 A failed query raises `AdmissionUnavailable` within the query bound. Commands print `build queue: admission service unavailable: <reason>` and exit 2.
-`/build:page` shows the running and waiting steps, memory use, wait reasons, priority, and cloud slot counts.
+`/build:page` shows the running and waiting steps, memory use, wait reasons, approved moves, and cloud slot counts.
 The Builds page shows the saved Mac idle alert first, in red.
 The feed reads it through `mac_idle.view_alert_line()`, which also checks the live Mac state, and sends its text in `mac_idle_alert`.
 An empty value hides the alert on the page.
@@ -631,7 +630,6 @@ A kept claim (`mac_test.run_is_kept()`: the leftovers of a stopped run) shows as
 A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in place of the run mark, under the heading and in a repository cell. The legend names it `A place kept by a stopped run`.
 `limits_view.read_mac()` carries the kind as `MacClaimUse`. A kept claim still counts in the limit. A repository cell counts it in `used` and in `kept`, and its hover names it under `Places`.
 
-The feed uses `head_facts.priority_text()` for the page's `priority_text` line.
 A waiting step's hover puts each field on its own line: the wait time, the reason, and `can run on`.
 `can run on` is one line that names the targets that can take the step now.
 A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state unknown)`.
@@ -666,8 +664,7 @@ The status line under the free amount names one cause, in this order:
 4. The GPU test slot. When free does not cover the step's need, the line also names the need and free.
 5. One running build that leaves too little free.
 Use `/build:page` for the queue view and admission evidence.
-Use `/build:bump <position|session|folder>` to set a waiting unit's priority.
-Use `/build:bump clear [unit]` to remove priority.
+Use `/build:move <position|session|folder>` to move one waiting run to place 1 with nate's approval.
 `queue_evidence.py` formats the recorded memory amounts for the Builds page and memory reports.
 Admission and release calculations remain in `memory_admit.py`.
 The codec supplies an inactive legacy `QueueInputs.override` field for pinned clients.
@@ -680,53 +677,44 @@ An expired estimate requires a client refresh through the service.
 | `release` | Finalize one reservation |
 | `width` | Record the requested test width |
 | `token_wait` | Finalize a reservation and preserve its queue place |
-| `priority_set`, `priority_clear` | Add a unit entry to the priority list, or remove entries |
 | `view`, `explain`, `mine` | Read the stored pass |
 
-`/build:bump` selects a waiting step by position, session, or folder.
+### Approved moves (List 408)
+
+`/build:move` selects one waiting run by position, session, or folder.
 A numeric selector uses the published queue view and includes kept positions.
 A session or folder selector can also use the saved queue order.
-Set and clear append to `admission/person_actions.jsonl` under a file lock.
-Each record contains an id, actor, time, and reason.
-A set also contains the selected step's queue key and position.
-The command syncs the record and prints its id.
+The command appends one record to `admission/queue_moves.jsonl` under a file lock, syncs it, and prints its id.
 The command uses no service socket.
-The service still accepts socket priority requests from existing clients.
-Both paths apply priority through `_change_priority`.
-An empty saved clear advances the journal offset without reading history.
-An empty clear from a socket checks history.
-Neither empty clear writes a transition.
+The socket refuses the old `priority_set`, `priority_run_set` and `priority_clear` types as an invalid envelope.
 
-`--words` supplies the record's reason and the history entry's reason.
-The command passes the user's request as `--words`.
-The command and the socket refuse a session that supplies no words.
-A plain shell without words stores `typed by nate in a plain shell`.
+A record is one of three actions in `person_actions.py`:
+
+1. `MoveRun`: the run's queue key, its place when recorded, and the approval.
+2. `GrantMoves`: a staff id, its units, a start, an end or a count, and nate's words.
+3. `RevokeGrant`: the grant id and nate's words.
+
+A move's approval is nate's words (`--words`) or a grant in force (`--grant`).
+A plain shell actor stores `typed by nate in a plain shell`.
 `queue_command_actor()` checks `CLAUDE_CODE_SESSION_ID`, then `CODEX_THREAD_ID`, then uses `"user"`.
 
-A set stores the actor in `set_by` and resolves the actor's name for `asker`.
-If the roster has no name, the entry shows the session id.
-A plain shell shows `nate (plain shell)`.
-An older entry with no actor name shows its reason alone.
-A pending transition stays in state until the service writes its history row.
-The service retries a failed history write before it applies another change.
+Each pass reads new records in file order before it orders the waiters.
+It saves the byte offset, the applied moves, the refusals, and the grants in `state.json` (`moves`).
+A restart resumes at that offset, so no record applies twice.
+An applied move pins the run to the head with the same pin as a drag to place 1.
+The move ends when its run leaves the queue: it starts, is cancelled, or exits.
+Other runs of the same unit keep their places.
+The service refuses a record with a reason and keeps the refusal:
 
-`/build:bump` resolves the waiting step's recorded unit before it checks roster labels.
-The no-unit display placeholder supplies no unit.
-A step with no unit gets a bump record with an empty unit (List 949).
-The service applies it as the head move of that row, with the same pin as a drag to place 1 on the Builds page.
-It adds no unit priority.
-Unknown units keep the saved priority and return exit 3 with a refusal on stdout.
-Each pass applies bump records in file order before it ranks the waiters.
-The service saves the byte offset with the priority change in `admission/state.json`.
-A restart resumes at that offset.
-Complete records stay in the file.
-A bump for a departed step saves a refusal with the offset.
-The Builds page shows the saved time of each pending record in the user's zone.
-It shows the reason for each refusal.
-An applied record leaves the list of pending records.
-The priority tooltip shows the units in order and one `Bump` line for each entry.
-Each entry shows the unit, the actor's name, and the user's words.
-The service saves an applied move with the admission episode and the journal offset.
+- the run left the queue, or the run already has a move;
+- the move has no words of nate;
+- the grant is unknown, revoked, ended, not started, out of moves, or names another agent or unit.
+
+A grant with a count debits one move in the same state write that applies the move.
+The Builds page shows the saved time of each pending record and the reason for each refusal.
+An applied move shows on its row with the actor and nate's words, and leaves when the move ends.
+The old `person_actions.jsonl` bump journal moves to `person_actions.archived.jsonl` at start; no pass reads it.
+A state file from an older service drops its `priority` and `bumps` fields when it is read.
 The Builds page tables have no Moved column, and the feed rows carry no move (nate, 11-30, List 919).
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
@@ -740,7 +728,7 @@ Unavailable settings produce refusals rather than replacement policy values.
 
 ### Durable state and lifetime
 
-`admission/state.json` holds reservations, waiter places, episodes, queue priority, start spacing, and the replay ledger.
+`admission/state.json` holds reservations, waiter places, episodes, approved moves, start spacing, and the replay ledger.
 It also holds placement requests, assignments and current attempt keys.
 `SavedPlacementAssignment` retains assignment state, launch permission, exact provider reference, consumed holder identity, and retry decision.
 It also retains a terminal report intent until fresh provider evidence permits settlement.
@@ -797,7 +785,7 @@ The finalizer matches `reservation_id` to prevent a duplicate history row after 
 The finalizer records completed measurements for history. A first-step handoff records none: its peak is the preparation, not the step. Release creates the run slot without changing the accepted need.
 
 At the first start without `state.json`, the service imports the old admission files through their existing readers.
-It imports live reservations, saved intents, waiter places, token handoffs, priority, and start spacing.
+It imports live reservations, saved intents, waiter places, token handoffs, and start spacing.
 It writes state before it deletes imported files. Later starts import nothing.
 The old `.waiting`, `.reservation`, `.token-wait`, and `queue_priority.json` forms have no live writer.
 There is no admission lock.
@@ -822,8 +810,8 @@ The service saves a `HeldPlace` when a failed run qualifies to keep its place.
 The record keeps the failed step, the run identity, its targets, and the expiry time.
 An older record can omit the failed step.
 The record also keeps a queue id and the session and folder of the failed run's caller.
-The view uses the queue rank, including priority, to place each kept row in the waiting order.
-A kept place is a member of the move line, so a move or a bump moves it as it moves a waiting step (List 835).
+The view uses the queue rank to place each kept row in the waiting order.
+A kept place is a member of the move line, so a drag or an approved move moves it as it moves a waiting step (List 835).
 The next run of the same key takes the kept place's place, and a moved kept place hands its move to that run.
 The service supplies the full waiting order for moves, including waiters without a display name.
 The Builds page uses that order to number the preview and the confirmed move.
@@ -835,7 +823,7 @@ The hover shows the failed run, step, failure time, and deadline.
 The hover includes the time zone in the failure time and deadline.
 The hover shows the match rule for the saved job.
 `build_queue.py` uses the same place numbers.
-It finds a kept place by number, session or folder, as it finds a waiting step, and records a bump for its unit.
+It finds a kept place by number, session or folder, as it finds a waiting step, and records a move for it.
 
 The snapshot contains the pass readings, its policy, and the remaining waiters.
 The AWS controller reads this snapshot without a live queue request.
@@ -899,7 +887,7 @@ It compares Cargo waits and pressure holds with and without overlapping gate int
 Admission, queue readers, blocker searches, and release searches use that result.
 The head keeps its accepted need while it waits.
 Younger runs can start only if they leave room for that need.
-The rule applies with and without queue priority.
+The rule applies with and without an approved move.
 
 The Phase 20 calibration has insufficient evidence.
 The calibration requires seven days under the deployed Phase 39 configuration.
@@ -1368,7 +1356,7 @@ The sender processes entries in order for each folder.
 A refusal after a clear keeps its own entry, even if it matches an earlier refusal.
 A failed entry leaves other folders eligible.
 The shared name check rejects blank text, dashes, raw IDs, text with `$`, and the fallback label.
-A staff unit uses its own name for priority. A worker uses its parent unit.
+A staff unit uses its own name. A worker uses its parent unit.
 A showrunner keeps its caller name and has an empty unit.
 A valid wait resets checker-failure time. Checker failures after a wait retry until `BUILDLOG_MEM_CHECK_RETRY_S`.
 A first checker failure or explicit refusal stops at once. A launch deadline applies during transport and checker retries.
@@ -1464,7 +1452,7 @@ As before, a service that starts with an unusable configuration has no scheduled
 The first deployment must load the new service code before the reload guard can apply.
 If a check before a configuration refusal finds a pending source change, the service saves its state and stops for immediate reload.
 After the reload decision, the service sends no replies and writes no more queue state.
-Clients can retry unacknowledged priority changes after the service restarts.
+Clients can retry unacknowledged mutation requests after the service restarts.
 The journal gives the unusable configuration as the reason for skipping the settle interval.
 If no source change is pending, the pass preserves the next scheduled check time.
 With a usable configuration, the service waits for the settle interval before it reloads.
@@ -1526,16 +1514,8 @@ Both commands only read state. A nonempty count refuses the drain.
 `state-check` reads `state.json` with the same strict reader as `serve`, from the same directory: `--state-dir`, which defaults to the live admission directory `serve` uses. It exits 0 when the file reads or is absent, and 2 with the error otherwise.
 Promotion runs it from the target tree, so code that cannot read the live state does not reach main.
 
-1. Hold natedev before rollback.
-2. Require quiet builds and `drain-check --service` reporting `drained`.
-3. Stop and disable both units before the rollback rebuild.
-4. Run `export-priority` to preserve the active priority and remove the drained `admission/state.json`.
-5. Revert the cut-over only after the export succeeds.
-6. Release the hold.
-
-A bare revert can hide live service charges from the restored checker. Never revert before the drain.
-An export retry preserves the exported priority when `state.json` is absent.
-The next cut-over imports the polling checker's current priority because the retired state file is absent.
+The `export-priority` rollback to the polling checker is retired with the unit priority (List 408).
+A rollback of the service code reads the same `state.json`. An older service ignores the `moves` field and its approved moves.
 
 ### Cargo wrapper (natedev only)
 
@@ -1587,7 +1567,7 @@ Install on natedev from the repo root with `scripts/build_hold/install_cargo_wra
 
 `verify.sh` also times the `cargo` board-token acquisition and passes it as `BUILDLOG_TOKEN_WAIT_S`. The clock is Bash's `$SECONDS`, or the integer in `UNIT_TOKEN_CLOCK_FILE` when set, so a test advances a file instead of sleeping. A wait that times out exits 1 before any call is recorded, so its time is in no row.
 
-Durable `Waiter` rows keep their join and token clocks. `RankedWaiter.order` holds `PriorityUnit` or `NormalOrder` only in the resolved queue. Priority transitions decode to `SettledPriority` or `PendingPriorityTransition`; a pending transition keeps its id and saved month-log offset through retries. One cleanup guard isolates both a failed token-wait intent and failed dead-owner reservation finalization. Each failure logs its record path and keeps the record for the next poll; other cleanup and admission continue.
+Durable `Waiter` rows keep their join and token clocks. One cleanup guard isolates both a failed token-wait intent and failed dead-owner reservation finalization. Each failure logs its record path and keeps the record for the next poll; other cleanup and admission continue.
 
 ### Cargo token reclaim (`scripts/direct/board.sh`)
 
@@ -2613,7 +2593,7 @@ Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.
 `query_timeout_seconds` stays 0.5.
 `QueueExplanation.decided_from` keeps the inputs for release calculations. Those calculations admit nothing and write nothing.
-`apply_queue_priority` supplies the priority order. The generic codec stores domain records for replies and service state.
+The generic codec stores domain records for replies and service state.
 
 Admission callers retain one hash of their loaded admission sources.
 `admission_code.py` owns `ADMISSION_CODE_PATHS` and `admission_code_version()` and includes itself in the hash.
@@ -2623,23 +2603,15 @@ Persistence removes dead caller identities, including reused PIDs, and retains l
 The shell retains its version in `BUILDLOG_ADMISSION_CODE_VERSION` before admission starts.
 The drain check requires matching entry content and a matching recorded version; an unknown version prevents a completed drain.
 
-### Priority and token waits after the service switch
+### Queue order and token waits after the service switch
 
 The service owns the durable admission state and the socket.
-`RankedWaiter` adds `PriorityUnit` or `NormalOrder` to a resolved row through `rank_waiter`.
+`rank_waiter` copies a durable row into a `RankedWaiter` for the resolved queue.
 A durable waiter has no `priority_rank` or resolved `order` field.
-The order is priority, the step's original order time, then pid.
+The order is the step's original order time, then step arrival, then pid. Approved moves and drag pins apply on top of it.
 Token waiters keep their clocks and places but cannot protect room as the head.
 `TokenWaitersOnly` distinguishes a token-only queue from an empty queue.
 
-Priority accepts real roster units, including units without a waiting step.
-The no-unit display placeholder is not a unit.
-Unassigned sessions retain `NormalOrder`, including with an old placeholder priority record.
-Unknown units return exit 3 with a stdout line starting `build queue: `.
-
-`SettledPriority` and `PendingPriorityTransition` name the priority publication states.
-A pending transition saves its log offset before the service publishes state.
-Retries retain the transition id and read only the saved log tail.
 The service imports old files once.
 A failed cleanup logs its path and retains its record.
 Each later finalization attempt uses the same guard, so other admissions continue.
@@ -2716,7 +2688,7 @@ Room equals free memory minus `safety_gib` and run keep-asides. The safety is 3 
 The cap equals our swap-backed use plus CI use plus free memory minus safety. It does not limit an estimate.
 The first two minutes use the same formula. Use and kept bytes never count the need twice.
 
-The first eligible step follows queue priority, first run arrival, step arrival, and PID.
+The first eligible step follows approved moves and pins, then first run arrival, step arrival, and PID.
 A younger run starts only if its need fits room minus the first run's need.
 Pressure or unreadable pressure holds new starts and extra memory only while it lasts.
 An unreadable pressure file shows `pressure unreadable: <path>` with a short error or `incomplete` when available.
@@ -3047,9 +3019,9 @@ Authorization also precedes caller version records and saved state changes.
 Runner request ids start with `uid:<account>:`.
 The service checks the owner's account and process start time.
 It also checks a caller-named run's account and process start time.
-Runner accounts cannot change priority or admit the head.
+Runner accounts cannot move a run or admit the head.
 Cleanup and width changes require a reservation from the same account.
-The account prefix also binds replay and pending priority access.
+The account prefix also binds replay access.
 Saved reservation and ledger records retain their existing shapes.
 The service wraps saved grants as `RunnerAdmitted` only when it sends them.
 
@@ -3103,7 +3075,7 @@ A later failed read keeps the saved job start.
 The service copies a `JobStart` into the waiting row as `ci_job_start` and into the saved `WaiterPlace`.
 The service sets `order_since` to the earliest of the step arrival, the run place, and the job start.
 So each step of one CI job ranks at the job start, ahead of steps that arrived after the job started.
-Queue priority remains the first ordering field.
+An approved move or a drag pin still comes first.
 A step with `NoJobStart` keeps its arrival place.
 `state.json` saves the job start with the waiter place, so the place survives a service restart.
 The Builds page shows the job start only in the hover of the waiting row, under `Job start`.
@@ -3194,7 +3166,7 @@ See [Synchronous verify helpers](build-targets.md#synchronous-verify-helpers) fo
 
 ### Move a waiting step
 
-A drag acts like a bump: main's claim rules run on the shared order.
+A drag acts like an approved move: main's claim rules run on the shared order.
 
 Use the three-line handle on the Builds page to move a wait to any place in the list.
 A wait of a natedev caller can move, whichever host it waits for, the Mac included (List 836).
@@ -3210,7 +3182,7 @@ A refresh keeps the ID.
 The service saves pins in `state.json` when a move completes.
 A pin records the wait ID and an anchor.
 The anchor identifies the row directly ahead or the head of the queue.
-The service applies the usual priority and arrival rules to all saved waits.
+The service applies the usual arrival rules to all saved waits.
 It then places each pinned wait directly after its anchor.
 A move gives the moved row a new anchor and keeps its former successor in place.
 Absent and unnamed waits stay in the full order.
@@ -3221,7 +3193,7 @@ The grant pass shows a newly granted row in Waiting without a move handle.
 The first pass that counts its reservation shows the row in Running and includes the memory charge.
 When run times tie, the earlier step arrival comes first. PID breaks a tie in step arrival.
 A confirmed move or Undo changes queue order only.
-A drag can return a waiting row's unstarted slot claim, as a bump does.
+A drag can return a waiting row's unstarted slot claim, as an approved move does.
 A departing row loses its pin.
 A row anchored to the departing row inherits its anchor or its predecessor in the full order.
 A local reservation keeps its saved place until the service sees processes in its scope.
@@ -3240,7 +3212,7 @@ The service refuses a move only when the moved row left the queue: `That step le
 A drop beside a row that left goes after the nearest remaining row above that row.
 The service finds that place in the line of the page's revision, from the last 32 lines it saved in memory.
 For an older revision, the moved row keeps its place.
-A bump of a run with no unit uses the same move path as a page move.
+An approved move uses the same head pin as a page move to place 1.
 The replay ledger records the reply and the anchor from before the move.
 Undo restores the step to that anchor in the full order.
 The anchor is the head or the row that directly preceded the step.

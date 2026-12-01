@@ -19,9 +19,6 @@
   "unit-board": "<span class=\"staff-name\" data-color-text=\"role.unit-director\" style=\"color:#ffaf02\">unit-board</span>"
  },
  "build_tools_bytes": 7665958912,
- "queued_priority_units": [
-  "cables"
- ],
  "move_revision": "68123fca9eaf412daeeeb4f3f61fc82b",
  "walk": [
   {
@@ -230,15 +227,6 @@
    "machine": "natedev",
    "vcpus": 32,
    "tokens": 1,
-   "priority_text": "queue priority: aws (the user's bump)",
-   "priority_entries": [
-    {
-     "unit": "aws",
-     "why": "the user's bump",
-     "set_at": 199219.0097875595,
-     "set_by": "506b6872-03cb-4a1a-9465-fbd9cf88975e"
-    }
-   ],
    "key": "f828dcdb66450c0106c585a7"
   },
   {
@@ -299,15 +287,6 @@
    "machine": "natedev",
    "vcpus": 32,
    "tokens": 12,
-   "priority_text": "queue priority: natemerge (the user's bump: natemerge merge tests first while AWS holds the account)",
-   "priority_entries": [
-    {
-     "unit": "natemerge",
-     "why": "the user's bump: natemerge merge tests first while AWS holds the account",
-     "set_at": -169703.9164853096,
-     "set_by": "506b6872-03cb-4a1a-9465-fbd9cf88975e"
-    }
-   ],
    "key": "97ee36b8e63e901e8e76787f"
   },
   {
@@ -368,15 +347,6 @@
    "machine": "natedev",
    "vcpus": 32,
    "tokens": 12,
-   "priority_text": "queue priority: natemerge (the user's bump: natemerge merge tests first while AWS holds the account)",
-   "priority_entries": [
-    {
-     "unit": "natemerge",
-     "why": "the user's bump: natemerge merge tests first while AWS holds the account",
-     "set_at": -169703.9164853096,
-     "set_by": "506b6872-03cb-4a1a-9465-fbd9cf88975e"
-    }
-   ],
    "key": "gate-proof-running"
   }
  ],
@@ -435,15 +405,6 @@
     "row_id": "895f3a4d416249b3b3d204b8409cac74",
     "movable": true
    },
-   "priority_text": "queue priority: cables (the user's bump)",
-   "priority_entries": [
-    {
-     "unit": "cables",
-     "why": "the user's bump",
-     "set_at": 199640.9484410286,
-     "set_by": "506b6872-03cb-4a1a-9465-fbd9cf88975e"
-    }
-   ],
    "first_in_line": true,
    "head_room": {
     "unavailable": "",

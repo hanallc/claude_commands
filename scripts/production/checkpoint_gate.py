@@ -1,7 +1,6 @@
-"""Run checkpoint tests and record and deliver bump gate results."""
+"""Run checkpoint tests."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -10,24 +9,20 @@ import signal
 import subprocess
 import tomllib
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
-from contextvars import ContextVar
+from contextlib import ExitStack, suppress
 from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, TypedDict, cast
+from typing import Literal, NamedTuple, cast
 
 from scripts.copies import copies
-from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
     command_program, parse_command_program,
 )
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
-from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
-from scripts.message import session_send
 from scripts.production import production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
@@ -610,112 +605,3 @@ def unit_red(red: tuple[RedStep, ...], log: Path) -> RedCheckpointTests:
 def test_passed(result: subprocess.CompletedProcess[str]) -> bool:
     """Accept only status zero."""
     return result.returncode == 0
-
-
-class BumpGateRecord(TypedDict):
-    """The gate plan and its process or completed result, owned by one merge."""
-
-    tip: str
-    checkpoint: str
-    production_doc: str
-    owner_id: str
-    unit_id: str
-    name: str
-    merge_branch: str
-    checkout: str
-    # Older gates store the LOG relative to their recorded checkout.
-    production_log: str
-    zone: str
-    unit: str
-    delivered_to: list[Literal["unit", "showrunner"]]
-    paths: list[str]
-    merge_tests: list[list[str]]
-    flakes: list[str]
-    flaky_tests: list[str]
-    started: str
-    pid: int
-    proc_start: str
-    result: Literal["pending", "green", "red", "blocked"]
-    detail: str
-    log: str
-
-_held_record_locks: ContextVar[frozenset[Path]] = ContextVar("held_record_locks", default=frozenset())
-
-
-@contextmanager
-def record_lock(path: Path) -> Generator[None]:
-    held = _held_record_locks.get()
-    if path in held:
-        yield
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_name(path.name + ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        token = _held_record_locks.set(held | {path})
-        try:
-            yield
-        finally:
-            _held_record_locks.reset(token)
-
-
-def read_record(path: Path) -> BumpGateRecord:
-    raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    if not isinstance(raw, dict):
-        raise ValueError(f"invalid bump gate record: {path}")
-    return cast(BumpGateRecord, cast(object, raw))
-
-
-def save_record(path: Path, record: BumpGateRecord) -> None:
-    write_text_atomic(path, json.dumps(record, indent=2) + "\n")
-
-
-def same_gate_runner(first: BumpGateRecord, second: BumpGateRecord) -> bool:
-    return (first["tip"], first["pid"], first["proc_start"]) == (second["tip"], second["pid"], second["proc_start"])
-
-
-def send_result(path: Path, record: BumpGateRecord) -> None:
-    """Deliver each pending notice to the current recipient. Save each successful delivery."""
-    with record_lock(path):
-        current = read_record(path)
-        if not same_gate_runner(current, record) or current["result"] == "pending":
-            print("bump gate delivery superseded; no notice sent", flush=True)
-            return
-        text = (f"Bump gate {current['result']}: {current['unit']}; tip {current['tip']}; "
-                + f"{current['detail']}; log {current['log']}")
-        script = tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
-        recipients: tuple[Literal["unit", "showrunner"], ...] = (
-            ("showrunner",) if current["result"] == "green" else ("unit", "showrunner"))
-        delivered = current.get("delivered_to", [])
-        current["delivered_to"] = delivered
-        for recipient in recipients:
-            if recipient in delivered:
-                continue
-            for attempt in (1, 2):
-                try:
-                    members = staff.snapshot().rows_by_id
-                    owner = members[staff.StaffId(current["owner_id"])]
-                    target = members[staff.StaffId(current["unit_id"])] if recipient == "unit" else owner
-                    address = f"session:{target.current_session}"
-                    result = subprocess.run(
-                        session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script)),
-                        capture_output=True, text=True, check=False,
-                    )
-                    if result.returncode:
-                        raise ValueError(failure_detail(result))
-                    delivered.append(recipient)
-                    save_record(path, current)
-                    break
-                except (OSError, ValueError, KeyError) as error:
-                    print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
-
-
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> None:
-    with record_lock(path):
-        current = read_record(path)
-        if not same_gate_runner(current, record):
-            print("bump gate completion superseded; no result saved or notice sent", flush=True)
-            return
-        current["result"] = result
-        current["detail"] = " ".join(detail.splitlines())
-        save_record(path, current)
-    send_result(path, current)

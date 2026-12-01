@@ -2378,10 +2378,10 @@ assert not loaded, loaded
         parent = self.root / "record parent with spaces"
         parent.mkdir()
         path = folders.create_build_folder(folders.UniqueBuildFolder(
-            "bump-gate-", folders.ExplicitBuildParent(parent)))
+            "ci-point-", folders.ExplicitBuildParent(parent)))
         self.assertEqual(path.parent, parent)
         self.assertEqual(path.stat().st_dev, parent.stat().st_dev)
-        self.assertTrue(path.name.startswith("bump-gate-"))
+        self.assertTrue(path.name.startswith("ci-point-"))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
         self.assertFalse((path / copy_record.RECORD).exists())
 
@@ -2547,7 +2547,7 @@ assert not loaded, loaded
     def test_context_removes_nonempty_read_only_subfolders(self) -> None:
         path = self.root
         try:
-            with folders.temporary_build_folder(folders.UniqueBuildFolder("bump-gate-")) as name:
+            with folders.temporary_build_folder(folders.UniqueBuildFolder("ci-point-")) as name:
                 path = Path(name)
                 nested = path / "read-only-copy"
                 nested.mkdir()
@@ -2568,7 +2568,7 @@ assert not loaded, loaded
                 path = self.root
                 nested = self.root
                 try:
-                    with folders.temporary_build_folder(folders.UniqueBuildFolder("bump-gate-")) as path:
+                    with folders.temporary_build_folder(folders.UniqueBuildFolder("ci-point-")) as path:
                         nested = path / "private-output"
                         nested.mkdir()
                         _ = (nested / "output").write_text("compiled output")
@@ -2587,7 +2587,7 @@ assert not loaded, loaded
         path = self.root
         locked = self.root
         try:
-            with folders.temporary_build_folder(folders.UniqueBuildFolder("bump-gate-")) as path:
+            with folders.temporary_build_folder(folders.UniqueBuildFolder("ci-point-")) as path:
                 locked = path / "locked"
                 locked.mkdir()
                 (locked / "link").symlink_to("missing")

@@ -1,5 +1,7 @@
 # Production — builds
 
+> **List 408 (2026-12-01):** The unit priority, `/build:bump`, `/showrunner:bump`, checkpoint `--bump`, the bump gate and `export-priority` are removed. `/build:move` moves one waiting run with nate's approval. Text below that names the removed controls is history.
+
 > **Status: PRODUCTION — running.** The build system every session uses on natedev and the Mac: memory admission, the build queue, build holds, slots and disk sweeps; `verify.sh`, its pass records and the Mac test offload; and the build log with its reports (the user, 2026-10-29, via natedev).
 
 ## Production Context

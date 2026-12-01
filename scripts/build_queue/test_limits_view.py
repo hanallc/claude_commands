@@ -478,8 +478,7 @@ class BuildLimitsTests(unittest.TestCase):
                 (6, wire.CloudSlotWait(1, 4)),
                 (7, wire.CloudSlotWait(1, 4, ReservedCloudSlot())),
             ))
-        ranked: records.RankedWaiter = {"pid": 1, "start_time": "1", "since": now, "need": 0,
-                                        "order": records.NormalOrder()}
+        ranked: records.RankedWaiter = {"pid": 1, "start_time": "1", "since": now, "need": 0}
         queue = wire.CloudQueueRead(replace(reading.view, waiting=waiting), explanation, [(Path("one"), ranked)],
                                     cloud=cloud, cloud_slots=4, cloud_gate_stale_pushes=1)
         names = {1: "Run limit", 2: "Disk wait", 3: "Memory wait", 4: "AWS target wait", 5: "Mac wait",

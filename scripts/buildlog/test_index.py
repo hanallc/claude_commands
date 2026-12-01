@@ -2011,22 +2011,6 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
         self.assertEqual(self.rows("PRAGMA index_info(steps_call)"), [(0, 28, "call_id")])
         self.assertIn("steps_call", str(self.rows("EXPLAIN QUERY PLAN SELECT id FROM steps WHERE call_id = ?", "call")))
 
-    def test_queue_bump_reaches_query_rebuild_and_schema(self) -> None:
-        event: Record = {"kind": "queue_bump", "v": 1, "id": "move-1", "host": "natedev", "at": STAMP,
-                         "actor": "user", "session": "session-id", "step": "nextest", "folder": "/tmp/tree", "old_position": 3}
-        self.write(self.host_file, event)
-        _ = index.update()
-        self.assertEqual(self.rows("SELECT actor, session, step, folder, old_position FROM queue_bumps"),
-                         [("user", "session-id", "nextest", "/tmp/tree", 3)])
-        _ = index.update()
-        self.assertEqual(self.rows("SELECT count(*) FROM queue_bumps"), [(1,)])
-        schema = subprocess.run([sys.executable, str(CLI), "schema"], capture_output=True, text=True, check=False)
-        self.assertIn("TABLE queue_bumps", schema.stdout)
-        with closing(sqlite3.connect(index.index_path_in(self.root))) as connection:
-            _ = connection.execute("PRAGMA user_version = 1")
-        _ = index.update()
-        self.assertEqual(self.rows("SELECT old_position FROM queue_bumps"), [(3,)])
-
     def test_mac_holder_and_hold_event_schema_keep_source_and_identity_indexes(self) -> None:
         self.write(self.host_file, call("busy", mac="declined", mac_reason="busy", mac_holder="hana nextest"), call("old"))
         _ = index.update()

@@ -1,4 +1,4 @@
-"""Save a person's priority changes for the next admission pass."""
+"""Save approved queue moves and move grants for the next admission pass (List 408)."""
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -15,85 +15,159 @@ from scripts.build_queue import snapshot_codec as codec
 from scripts.buildlog import store
 from scripts.lib.atomic_file import sync_folder
 
-JOURNAL_NAME = "person_actions.jsonl"
+JOURNAL_NAME = "queue_moves.jsonl"
+# The old bump journal stays as history only; no pass reads it, so a rollback replays no bump (List 408).
+BUMP_JOURNAL_NAME = "person_actions.jsonl"
+BUMP_ARCHIVE_NAME = "person_actions.archived.jsonl"
+STATE_KEY = "moves"
 
 
 def asked_words(why: str | wire.WordsNotGiven, actor: str) -> str | wire.Refused:
-    """Resolve the reason before a priority change."""
+    """Resolve nate's words before a queue change."""
     if isinstance(why, str) and why.strip():
         return why
     if actor == records.PLAIN_SHELL_ACTOR:
         return records.PLAIN_SHELL_WORDS
-    return wire.Refused("--words is required: pass the user's words; the queue priority did not change")
+    return wire.Refused("--words is required: pass nate's words; the queue did not change")
 
 
 @dataclass(frozen=True)
-class SetBump:
+class WordsApproval:
+    """nate's words in the request approve this one move."""
+
+
+@dataclass(frozen=True)
+class GrantApproval:
+    """A grant of nate in force approves this move of its agent."""
+    grant: str
+
+
+@dataclass(frozen=True)
+class MoveRun:
+    """Put one exact waiting run, or one kept place, at the front of the line one time."""
     step_key: str
-    from_place: int = 0
+    from_place: int
+    approval: WordsApproval | GrantApproval
 
 
 @dataclass(frozen=True)
-class ClearBump:
-    """Clear one unit, or all units when the record names no unit."""
+class NoGrantEnd:
+    """The grant has no end time; its count closes it."""
 
 
 @dataclass(frozen=True)
-class Bump:
+class NoGrantCount:
+    """The grant allows each move until its end time."""
+
+
+@dataclass(frozen=True)
+class GrantMoves:
+    """nate lets one agent, by staff ID, move the runs of named units."""
+    agent: str
+    units: tuple[str, ...]
+    start: float
+    end: float | NoGrantEnd
+    count: int | NoGrantCount
+
+
+@dataclass(frozen=True)
+class RevokeGrant:
+    grant: str
+
+
+@dataclass(frozen=True)
+class PersonAction:
     id: str
-    action: SetBump | ClearBump
+    action: MoveRun | GrantMoves | RevokeGrant
     unit: str
     actor: str
+    # The actor's staff ID, or no text when the actor has no staff row.
+    agent: str
     written_at: float
-    reason: str
+    words: str
 
 
 @dataclass(frozen=True)
-class BumpNotApplied:
+class ActionNotApplied:
+    id: str
     unit: str
     reason: str
 
 
 @dataclass(frozen=True)
-class AppliedBump:
-    step_key: str
-    owner: wire.Owner
-    since: float
-    who: str
+class AppliedMove:
+    """An approved move in force. It ends when its run starts, cancels or exits."""
+    id: str
+    unit: str
+    actor: str
+    agent: str
+    # nate's words: the move's own words, or the words of its grant.
+    words: str
+    approval: WordsApproval | GrantApproval
     from_place: int
-    to_place: int
     at: float
 
 
 @dataclass(frozen=True)
-class BumpProgress:
-    offset: int = 0
-    refusals: tuple[BumpNotApplied, ...] = ()
-    moves: dict[str, AppliedBump] = field(default_factory=dict)
-
-
-class UnknownBumpUnit(ValueError):
+class NotRevoked:
     pass
 
 
-def _saved_state(directory: Path) -> tuple[BumpProgress, dict[str, object]]:
+@dataclass(frozen=True)
+class SavedGrant:
+    grant: GrantMoves
+    words: str
+    given_by: str
+    given_at: float
+    used: int = 0
+    revoked_at: float | NotRevoked = NotRevoked()
+
+
+@dataclass(frozen=True)
+class MoveProgress:
+    offset: int = 0
+    refusals: tuple[ActionNotApplied, ...] = ()
+    # Episode for a waiting run, kept place id for a kept place.
+    moves: dict[str, AppliedMove] = field(default_factory=dict)
+    grants: dict[str, SavedGrant] = field(default_factory=dict)
+
+
+def grant_refusal(saved: SavedGrant, agent: str, unit: str, at: float) -> str:
+    """Name why a grant does not approve this move, or return no text."""
+    grant = saved.grant
+    if not isinstance(saved.revoked_at, NotRevoked):
+        return "the grant was revoked"
+    if agent != grant.agent:
+        return "the grant names another agent"
+    if unit not in grant.units:
+        return f"the grant does not name unit {unit or 'with no name'}"
+    if at < grant.start:
+        return "the grant has not started"
+    if isinstance(grant.end, float) and at >= grant.end:
+        return "the grant ended"
+    if isinstance(grant.count, int) and saved.used >= grant.count:
+        return "the grant has no moves left"
+    return ""
+
+
+def _saved_state(directory: Path) -> MoveProgress:
     try:
         state = cast(dict[str, object], json.loads((directory / "state.json").read_bytes()))
     except FileNotFoundError:
-        return BumpProgress(), {}
-    progress = cast(BumpProgress, codec.parse_snapshot_value(state["bumps"], BumpProgress)) if "bumps" in state else BumpProgress()
-    return progress, state
+        return MoveProgress()
+    value = state.get(STATE_KEY)
+    return cast(MoveProgress, codec.parse_snapshot_value(value, MoveProgress)) if value is not None else MoveProgress()
 
 
-def _entries(stream: BinaryIO, offset: int) -> Iterator[tuple[int, Bump]]:
+def _entries(stream: BinaryIO, offset: int) -> Iterator[tuple[int, PersonAction]]:
     if offset < 0 or offset > os.fstat(stream.fileno()).st_size:
-        raise ValueError("invalid saved bump offset")
+        raise ValueError("invalid saved move offset")
     _ = stream.seek(offset)
     while (line := stream.readline()).endswith(b"\n"):
-        yield stream.tell(), wire.parse_record(line.decode(), Bump)
+        yield stream.tell(), wire.parse_record(line.decode(), PersonAction)
 
 
-def pending_bumps(directory: Path, offset: int) -> Iterator[tuple[int, Bump]]:
+def pending_actions(directory: Path, offset: int) -> Iterator[tuple[int, PersonAction]]:
     try:
         stream = (directory / JOURNAL_NAME).open("rb")
     except FileNotFoundError:
@@ -105,40 +179,33 @@ def pending_bumps(directory: Path, offset: int) -> Iterator[tuple[int, Bump]]:
     yield from pending
 
 
-def bump_progress(directory: Path) -> BumpProgress:
-    return _saved_state(directory)[0] if (directory / JOURNAL_NAME).exists() else BumpProgress()
+def move_progress(directory: Path) -> MoveProgress:
+    return _saved_state(directory) if (directory / JOURNAL_NAME).exists() else MoveProgress()
 
 
-def bump_status(directory: Path, progress: BumpProgress | None = None) -> tuple[Bump | BumpNotApplied, ...]:
+def action_status(directory: Path, progress: MoveProgress | None = None
+                  ) -> tuple[PersonAction | ActionNotApplied, ...]:
     if progress is None:
-        progress = bump_progress(directory)
-    return (*progress.refusals, *(bump for _, bump in pending_bumps(directory, progress.offset)))
+        progress = move_progress(directory)
+    return (*progress.refusals, *(action for _, action in pending_actions(directory, progress.offset)))
 
 
-def _can_clear(directory: Path, stream: BinaryIO, unit: str) -> bool:
-    progress, state = _saved_state(directory)
-    value = state.get("priority")
-    active = False
-    if isinstance(value, dict):
-        saved = records.upgrade_queue_priority(cast(dict[str, object], value))
-    else:
-        saved = {}
-    if saved.get("kind") == "QueuePriority":
-        priority = cast(records.QueuePriority, codec.parse_snapshot_value(saved, records.QueuePriority))
-        active = any(entry["unit"] == unit for entry in priority.entries)
-    for _, bump in _entries(stream, progress.offset):
-        if bump.unit == unit:
-            active = isinstance(bump.action, SetBump)
-        elif isinstance(bump.action, ClearBump) and not bump.unit:
-            active = False
-    return active
-
-
-def save_bump(directory: Path, bump: Bump) -> None:
+def save_action(directory: Path, action: PersonAction) -> None:
     path = directory / JOURNAL_NAME
     override_guard.require_shared_state_write(Path(__file__), "build_queue/person_actions.py", path)
     with store.locked_append(path) as stream:
-        if isinstance(bump.action, ClearBump) and bump.unit and not _can_clear(directory, stream, bump.unit):
-            raise UnknownBumpUnit(f"unknown unit {bump.unit}; the queue priority did not change")
-        store.append_locked(stream, codec.snapshot_value(bump))
+        store.append_locked(stream, codec.snapshot_value(action))
+    sync_folder(directory)
+
+
+def archive_bump_journal(directory: Path) -> None:
+    """Move the old bump journal out of the replay path; keep each archive (List 408)."""
+    journal = directory / BUMP_JOURNAL_NAME
+    if not journal.exists():
+        return
+    override_guard.require_shared_state_write(Path(__file__), "build_queue/person_actions.py", journal)
+    archive = directory / BUMP_ARCHIVE_NAME
+    if archive.exists():
+        archive = directory / f"person_actions.archived.{journal.stat().st_mtime_ns}.jsonl"
+    _ = journal.rename(archive)
     sync_folder(directory)
