@@ -10,7 +10,8 @@
   },
   "build_admission": {
     "cloud_gate_slots": 49,
-    "head_stall_alert_minutes": 9
+    "head_stall_alert_minutes": 9,
+    "max_runs.natedev.hana": 51
   },
   "build_targets": {
     "enabled.mac-linux": 22,
