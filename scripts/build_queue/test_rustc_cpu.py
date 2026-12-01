@@ -75,13 +75,15 @@ class RecordTests(unittest.TestCase):
     def test_run_records_a_server_compile_and_returns_its_exit_code(self) -> None:
         home = self.root / "home"
         compiler = write_program(self.root / "rustc", 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; exit "$1"\n')
-        environment = {rustc_cpu.CARGO_ENV: "42", rustc_cpu.CLIENT_ENV: str(os.getpid() + 1)}
-        self.assertEqual(rustc_cpu.run(["rustc_cpu.py", str(compiler), "3"], environment, home), 3)
-        recorded = rustc_cpu.recorded_seconds(rustc_cpu.records_folder(home), "cargo-42")
-        self.assertGreater(recorded, 0.0)
-        self.assertEqual(rustc_cpu.run(["rustc_cpu.py", str(compiler), "0"],
-                                       {**environment, rustc_cpu.CLIENT_ENV: str(os.getppid())}, home), 0)
-        self.assertEqual(rustc_cpu.recorded_seconds(rustc_cpu.records_folder(home), "cargo-42"), recorded)
+        self.assertEqual(rustc_cpu.run(["rustc_cpu.py", str(compiler), "3"], {rustc_cpu.CARGO_ENV: "42"}, home), 3)
+        self.assertGreater(rustc_cpu.recorded_seconds(rustc_cpu.records_folder(home), "cargo-42"), 0.0)
+
+    def test_only_a_parent_other_than_the_sccache_client_is_a_server(self) -> None:
+        for environment, parent, expected in (({rustc_cpu.CLIENT_ENV: "7"}, 7, False),
+                                              ({rustc_cpu.CLIENT_ENV: "7"}, 8, True),
+                                              ({}, 7, True)):
+            with self.subTest(environment=environment, parent=parent):
+                self.assertEqual(rustc_cpu.runs_in_server(environment, parent), expected)
 
     def test_run_returns_the_shell_code_of_a_signal(self) -> None:
         compiler = write_program(self.root / "rustc", "kill -TERM $$\n")
