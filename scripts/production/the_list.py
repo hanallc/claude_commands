@@ -121,6 +121,12 @@ class ItemType(StrEnum):
     TASK = "Task"
 
 
+class NoItemType(Enum):
+    """Item 941: an item from before the type field shows no type until its producer picks one."""
+
+    ABSENT = "no type"
+
+
 # A failed change is a Bug and a validation is a Task (morty, item 941).
 TYPE_BY_REPORT = {ReportKind.BUG: ItemType.BUG, ReportKind.ENHANCEMENT: ItemType.ENHANCEMENT,
                   ReportKind.INVESTIGATION: ItemType.INVESTIGATION, ReportKind.CHANGE: ItemType.BUG,
@@ -991,6 +997,8 @@ class ListItem:
     legacy_read_replies: frozenset[UnreadAnswerId] = frozenset()
     keyless_question_kind: QuestionItemKind | NoQuestionItem = NoQuestionItem.ORDINARY
     tags: tuple[Tag, ...] = ()
+    # The type a producer picked. A report or a question gives its own type.
+    item_type: ItemType | NoItemType = NoItemType.ABSENT
     # The one thing nate does before a Needs me item can go on.
     needs_me_sentence: str = ""
     description: str = ""
@@ -1166,6 +1174,7 @@ class ItemFieldChanges(TypedDict, total=False):
     evidence: str
     done_when: str
     schedule: Schedule
+    item_type: ItemType
     needs_me_sentence: str
     description: str
 
@@ -2156,13 +2165,29 @@ def _review_keys(value: object) -> tuple[str, ...]:
     return tuple(cast(list[str], entries))
 
 
-def item_type(item: ListItem) -> ItemType:
-    """Read the one type of an item: its report kind, a question, or else a task."""
+def item_type(item: ListItem) -> ItemType | NoItemType:
+    """Read the one type of an item: the producer's pick, its report kind, or a question."""
+    if isinstance(item.item_type, ItemType):
+        return item.item_type
     if isinstance(item.report, ListReport):
         return TYPE_BY_REPORT[item.report.kind]
     if item.question_kind is not NoQuestionItem.ORDINARY:
         return ItemType.QUESTION
-    return ItemType.TASK
+    return NoItemType.ABSENT
+
+
+def title_type(title: str) -> ItemType | NoItemType:
+    """Read a type from a title that starts with one, as in "Bug: the page is slow"."""
+    word, colon, _ = title.partition(":")
+    if not colon:
+        return NoItemType.ABSENT
+    return next((kind for kind in ItemType if kind.value.casefold() == word.strip().casefold()), NoItemType.ABSENT)
+
+
+def _read_item_type(text: str) -> ItemType:
+    if text not in ItemType:
+        raise ListError(f"item_type must be one of {', '.join(kind.value for kind in ItemType)}")
+    return ItemType(text)
 
 
 def _check_tag_count(tags: tuple[Tag, ...]) -> None:
@@ -2242,6 +2267,8 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                     values[field] = staff_id(text, field)
                 case "state":
                     values[field] = _item_state(text)
+                case "item_type":
+                    values[field] = _read_item_type(text)
                 case "requested_by":
                     values[field] = _requester(text)
                 case "next_check":
@@ -2702,6 +2729,7 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     _read_asks(fields.get("asks", "[]")),
                     _read_report(fields.get("report", ""), fields.get("report_review_key", "")),
                     exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags,
+                    item_type=_read_item_type(fields["item_type"]) if "item_type" in fields else NoItemType.ABSENT,
                     needs_me_sentence=fields.get("needs_me_sentence", ""), description=fields.get("description", ""))
 
 
@@ -2792,6 +2820,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
         fields["legacy_read_replies"] = _write_legacy_reply_marks(item.legacy_read_replies)
     if item.asks:
         fields["asks"] = json.dumps([_stored_ask(ask) for ask in item.asks], ensure_ascii=False)
+    if isinstance(item.item_type, ItemType):
+        fields["item_type"] = item.item_type.value
     if item.needs_me_sentence and item.state is ItemState.NEEDS_ME:
         # An item that leaves Needs me drops its sentence, so a later move needs a new one.
         fields["needs_me_sentence"] = item.needs_me_sentence
@@ -3445,7 +3475,8 @@ def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source
     store = _store(route.keeper)
     with _list_allocation(store):
         item = _new_item(store.next_number(), title, owner, route.keeper, source,
-                         {"producer": route.producer, "unit": route.unit}, reviews=(review_key,))
+                         {"producer": route.producer, "unit": route.unit, "item_type": ItemType.TASK},
+                         reviews=(review_key,))
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
             store.reserve_number(item.number)
@@ -3539,14 +3570,15 @@ def _review_unit_name(unit: ReviewListUnit, members: staff.StaffSnapshot) -> str
 
 
 def add_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, producer: staff.StaffId,
-                    unit: str | ReviewListUnit, words: str, evidence: str, review_key: str, source: str, reservation: Path) -> int:
+                    unit: str | ReviewListUnit, words: str, evidence: str, review_key: str, source: str, reservation: Path,
+                    item_type: ItemType) -> int:
     return file_review_item(keeper, title, owner=owner, producer=producer, unit=unit, words=words, evidence=evidence,
-                            review_key=review_key, source=source, reservation=reservation).number
+                            review_key=review_key, source=source, reservation=reservation, item_type=item_type).number
 
 
 def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, producer: staff.StaffId,
                      unit: str | ReviewListUnit, words: str, evidence: str, review_key: str, source: str,
-                     reservation: Path) -> investigation.ListDestination:
+                     reservation: Path, item_type: ItemType) -> investigation.ListDestination:
     """Reserve a number for this Review filing and publish its List row."""
     if review_key.startswith("investigation/"):
         try:
@@ -3599,8 +3631,8 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
                            if isinstance(reserved, NextNumber) else reserved)
             unit_name = _review_unit_name(unit, staff.authority_snapshot()) if isinstance(unit, ReviewListUnit) else unit
             item = _new_item(destination.number, title, owner, keeper, source,
-                             {"producer": producer, "unit": unit_name, "latest_status": words, "evidence": evidence},
-                             reviews=(review_key,))
+                             {"producer": producer, "unit": unit_name, "latest_status": words, "evidence": evidence,
+                              "item_type": item_type}, reviews=(review_key,))
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(destination.number)
@@ -4672,6 +4704,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         if changed != item or schedule_changed or reads_question:
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
+            # A new type sorts the item and is no news for nate, as a tag is not.
+            type_only = (changed.item_type != item.item_type and not schedule_changed and not reads_question
+                         and replace(changed, item_type=item.item_type) == item)
             event = TagsChanged(changed.tags) if tags_only else what(changed) if callable(what) else what
             if isinstance(event, FieldChange) and schedule_changed:
                 log_fields: LogFields = {**event.fields, "schedule": changed.schedule}
@@ -4690,7 +4725,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.native_question, NativeQuestionItem)
                                  and bool(unread_answer_ids(item)))
-            unread_since = (item.unread_since if tags_only or keep_reply_update and not stays_unread
+            unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
@@ -6007,7 +6042,8 @@ def save_related_item_action(keeper: staff.StaffId, identity: str, request: Page
 
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
-                           "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence")
+                           "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
+                           "item_type")
 _PRODUCER_SCHEDULE_FIELDS = ("start", "do", "repeat", "scope")
 _PRODUCER_UPDATE_OPTIONS = tuple("--" + field.replace("_", "-") for field in _PRODUCER_UPDATE_FIELDS)
 PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field for field in _PRODUCER_SCHEDULE_FIELDS))
@@ -7828,15 +7864,23 @@ _MOVE_EFFICIENCY = "Efficiency without the tag efficiency"
 _MOVE_FREE_TAGS = "Tags that go away"
 
 
+def _item_identities(store: record_store.NumberedRecords) -> list[str]:
+    return sorted((path.stem for path in store.folder().iterdir() if path.suffix == ".md" and store.valid_id(path.stem)),
+                  key=lambda stem: int(stem[1:]))
+
+
+def _move_line(item: ListItem, members: staff.StaffSnapshot) -> str:
+    producer = members.by_id(item.producer)
+    return f"{item.id} ({producer.name if producer is not None else item.producer}) {item.title}"
+
+
 def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
     """Say what the item model move (item 941) changes on each record. Write nothing."""
     store = _store(keeper)
     renames: dict[str, int] = {}
     checks: dict[str, list[str]] = {heading: [] for heading in (
         _MOVE_NO_SENTENCE, _MOVE_NO_PERSON, _MOVE_NO_NUMBERS, _MOVE_EFFICIENCY, _MOVE_FREE_TAGS)}
-    identities = sorted((path.stem for path in store.folder().iterdir()
-                         if path.suffix == ".md" and store.valid_id(path.stem)), key=lambda stem: int(stem[1:]))
-    for identity in identities:
+    for identity in _item_identities(store):
         fields, _ = store.read(identity)
         item = load(keeper, identity)
         stored = fields.get("state", "")
@@ -7845,8 +7889,7 @@ def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
             renames[rename] = renames.get(rename, 0) + 1
         if item.state is ItemState.CLOSED:
             continue
-        producer = members.by_id(item.producer)
-        line = f"{item.id} ({producer.name if producer is not None else item.producer}) {item.title}"
+        line = _move_line(item, members)
         free = [tag.text for tag in item.tags if tag != EFFICIENCY_TAG]
         for heading, applies in (
                 (_MOVE_NO_SENTENCE, item.state is ItemState.NEEDS_ME and not item.needs_me_sentence),
@@ -7865,6 +7908,36 @@ def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
     for heading, entries in checks.items():
         lines.append(f"{heading}: {len(entries)}")
         lines.extend("  " + entry for entry in entries)
+    return "\n".join(lines) + "\n"
+
+
+TYPE_MOVE_SOURCE = "item type move"
+
+
+def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> str:
+    """Give each item with no type the type that its title starts with (item 941). Write only with write."""
+    moves: list[tuple[ListItem, ItemType]] = []
+    untyped = 0
+    for identity in _item_identities(_store(keeper)):
+        item = load(keeper, identity)
+        if not isinstance(item_type(item), NoItemType):
+            continue
+        untyped += 1
+        if isinstance(kind := title_type(item.title), ItemType):
+            moves.append((item, kind))
+    for item, kind in moves if write else ():
+        def pick(current: ListItem, _moment: datetime, kind: ItemType = kind) -> ListItem:
+            return replace(current, item_type=kind)
+
+        _ = _change(keeper, item.id, pick, FieldChange("Updated", {"item_type": kind}), TYPE_MOVE_SOURCE, unread=False)
+    heading = "items changed." if write else "items change. Dry run: no record changes."
+    lines = [f"Item type move: {len(moves)} {heading}"]
+    for kind in ItemType:
+        entries = [_move_line(item, members) for item, chosen in moves if chosen is kind]
+        if entries:
+            lines.append(f"{kind.value}: {len(entries)}")
+            lines.extend("  " + entry for entry in entries)
+    lines.append(f"No type after the move: {untyped - len(moves)}")
     return "\n".join(lines) + "\n"
 
 
@@ -7970,6 +8043,9 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     producer = options.get("producer")
     if isinstance(producer, str):
         changes["producer"] = producer_id(members, producer)
+    kind = options.get("item_type")
+    if isinstance(kind, str):
+        changes["item_type"] = _read_item_type(kind)
     state, next_check, eta, requested = (options.get(key) for key in ("state", "next_check", "eta", "requested_by"))
     if isinstance(state, str):
         changes["state"] = ItemState(state)
@@ -8219,6 +8295,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
     _ = commands.add_parser("model-move", help="dry run: say what the item model move changes; write nothing")
+    type_move_command = commands.add_parser("type-move", help="give each item with no type the type its title starts with")
+    _ = type_move_command.add_argument("--write", action="store_true", help="save the types; without it, write nothing")
     withdrawal = commands.add_parser("withdraw-ask", help="withdraw an open List ask")
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
@@ -8263,6 +8341,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             for key in ("unit", "next-check", "eta", "next-step", "latest-status", "evidence", "add-evidence", "done-when"):
                 _ = command.add_argument("--" + key)
             _ = command.add_argument("--needs-me-sentence", help="one sentence: what nate does for a Needs me item")
+            _ = command.add_argument("--item-type", required=name == "add", choices=[kind.value for kind in ItemType])
             _ = command.add_argument("--state", type=_cli_state,
                                      choices=[state.value for state in ItemState if state != ItemState.CLOSED])
             _ = command.add_argument("--start", help="ISO time with an offset or [IANA zone]")
@@ -8394,6 +8473,11 @@ def main(argv: list[str] | None = None) -> int:
             if caller.id != morty:
                 raise ListError(f"only morty can run {name}")
             print(model_move_plan(keeper, record), end="")
+            return 0
+        if name == "type-move":
+            if caller.id != morty:
+                raise ListError(f"only morty can run {name}")
+            print(type_move(keeper, record, write=cast(bool, args.write)), end="")
             return 0
         if name in ("move-review-bugs", "move-review-waits"):
             if caller.id != morty:

@@ -54,6 +54,7 @@ FIELD_LABELS = {
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
     "closing_words": "Closing words", "needs_me_sentence": "Needs me", "description": "Description",
+    "item_type": "Type",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
            *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Update")
@@ -642,29 +643,35 @@ class NoSignedPriority(Enum):
 type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSignedPriority
 
 
-def type_icon(kind: the_list.ItemType) -> str:
-    """Show the one type of an item as its icon before the title."""
+NO_TYPE = "no-type"
+
+
+def type_icon(kind: the_list.ItemType | the_list.NoItemType) -> str:
+    """Show the one type of an item as its icon before the title. An item with no type shows no icon."""
+    if isinstance(kind, the_list.NoItemType):
+        return ""
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
     return (f'<span class="list-type" role="img" aria-label="{kind.value}" title="{kind.value}" '
             + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>')
 
 
-def type_value(kind: the_list.ItemType) -> str:
+def type_value(kind: the_list.ItemType | the_list.NoItemType) -> str:
     """Name a type in the row data and the type query."""
-    return kind.value.lower()
+    return NO_TYPE if isinstance(kind, the_list.NoItemType) else kind.value.lower()
 
 
-TYPE_VALUES = frozenset(type_value(kind) for kind in the_list.ItemType)
+TYPE_VALUES = frozenset((*(type_value(kind) for kind in the_list.ItemType), NO_TYPE))
 
 
 def type_chips(counts: Counter[str]) -> list[record_table.Chip]:
-    """Show All, then each type with its icon and count."""
+    """Show All, then each type with its icon and count, then the items with no type."""
     chips = [record_table.Chip("all", "All", counts["all"])]
     for kind in the_list.ItemType:
         value = type_value(kind)
         icon, color = page_frame.ITEM_TYPE_STYLES[value]
         label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>' + kind.value
         chips.append(record_table.Chip(value, label, counts[value]))
+    chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
     return chips
 
 

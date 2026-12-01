@@ -3056,12 +3056,14 @@ window.fetch=()=>new Promise(resolve=>{
                                  (the_list.ReportKind.ENHANCEMENT, "L999", "Show the region.")):
             _ = the_list.file_report(MORTY.id, the_list.ListReport(kind, key, words), words, owner=OWNER.id,
                                      producer=DWIGHT.id, unit="", source="nate", state=the_list.ItemState.WORKING)
+        # Item 941: an item from before the type field shows no icon and counts under No type.
+        _ = self.add("Older item", number=5, item_type=the_list.NoItemType.ABSENT)
         page = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=bug").decode()
         hidden = {match[1]: match[2].endswith(" hidden")
                   for match in re.finditer(r'<tbody data-list-item data-key="[^"]+/L(\d+)"([^>]*)>', page)}
-        self.assertEqual(hidden, {"1": True, "2": True, "3": False, "4": True})
+        self.assertEqual(hidden, {"1": True, "2": True, "3": False, "4": True, "5": True})
         self.assertRegex(page, r'id="filter-type-bug" data-filter-value="bug" aria-pressed="true" data-filter-count="1"')
-        self.assertRegex(page, r'id="filter-type-all" data-filter-value="all" aria-pressed="false" data-filter-count="4"')
+        self.assertRegex(page, r'id="filter-type-all" data-filter-value="all" aria-pressed="false" data-filter-count="5"')
         self.assertLess(page.index('data-filter-row="owner"'), page.index('data-filter-row="type"'))
         self.assertLess(page.index('data-filter-row="type"'), page.index('data-filter-row="show"'))
         self.browser_row_expansion(r"""
@@ -3069,9 +3071,16 @@ window.fetch=()=>new Promise(resolve=>{
   .map(button=>[button.dataset.filterValue,button.querySelector('b').textContent]));
  const shown=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join();
  const types=counts('type');
- check(types.all==='4' && types.task==='2' && types.bug==='1' && types.enhancement==='1' && types.question==='0',
+ check(types.all==='5' && types.task==='2' && types.bug==='1' && types.enhancement==='1' && types.question==='0'
+       && types['no-type']==='1' && Object.keys(types).at(-1)==='no-type',
        'The Type row counts each type: '+JSON.stringify(types));
  check(document.querySelector('#filter-type-bug .list-type-chip svg'),'Each type chip shows its icon.');
+ check(document.querySelector('#filter-type-no-type').textContent.startsWith('No type') &&
+       !document.querySelector('#filter-type-no-type svg'),'The last chip is No type, with no icon.');
+ const older=rows.find(row=>row.dataset.number==='5');
+ check(!older.querySelector('.list-type') && older.dataset.itemType==='no-type','An item with no type shows no icon.');
+ chip('type','no-type').click();
+ check(shown()==='5','No type shows only the item with no type: '+shown());
  chip('type','bug').click();
  check(shown()==='3','Bug shows only the Bug report: '+shown());
  check(new URLSearchParams(location.hash.slice(1)).get('type')==='bug','The place keeps the type.');
@@ -9184,12 +9193,16 @@ document.body.append(result);
     def add(self, title: str, state: the_list.ItemState = the_list.ItemState.WORKING, *,
             owner: the_list.ItemOwner = OWNER.id, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
             next_check: the_list.NextCheck = the_list.NoTimestamp.UNSET,
-            evidence: str = "Read https://example.invalid/proof?x=1&y=2.") -> the_list.ListItem:
-        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes={
+            evidence: str = "Read https://example.invalid/proof?x=1&y=2.",
+            item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.TASK) -> the_list.ListItem:
+        changes: the_list.ItemChanges = {
             "state": state, "next_check": next_check, "next_step": "Read the result and check the page.",
             "latest_status": "The page reads the saved records.", "done_when": "The checks pass.",
             "evidence": evidence,
-            "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))})
+            "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
+        if isinstance(item_type, the_list.ItemType):
+            changes["item_type"] = item_type
+        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
 
     def test_row_state_notes_and_eta_follow_the_item_model(self) -> None:
         working = self.add("Working with a time", number=1)

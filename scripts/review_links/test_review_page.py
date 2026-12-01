@@ -7689,7 +7689,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.addCleanup(cache.close)
         key = 'page-owner/C1'
         words = 'Check the dialog twice.'
-        linked = the_list.add_review_item(keeper.id, 'Check the dialog', owner=self.fixture.unit.id,
+        linked = the_list.add_review_item(keeper.id, 'Check the dialog', item_type=the_list.ItemType.TASK, owner=self.fixture.unit.id,
                                           producer=keeper.id, unit='', words='The existing List item.',
                                           evidence='', review_key=key, source='morty',
                                           reservation=self.fixture.temporary/'validation-number')

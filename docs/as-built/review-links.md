@@ -1831,6 +1831,7 @@ A second click reverses that order.
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
 The rows go in this order: Tag, Owner, Type, Show.
 The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+The last chip, No type, has no icon and counts the items with no type.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
@@ -2712,8 +2713,15 @@ The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 Each row shows the item type as one icon before the title (item 941).
-`the_list.item_type` reads the type: the report kind, a question, or else a Task.
+`the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
+An item with none of these has no type and shows no icon. There is no default type.
 A failed change is a Bug and a validation is a Task.
+Each new item gets a type. `the_list.py add` requires `--item-type`, and a producer changes it with `update --item-type`.
+A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
+A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
+A change of type only keeps the unread mark of the item, as a tag change does.
+morty runs `the_list.py type-move` to give each item with no type the type that its title starts with.
+It writes nothing without `--write`, and it lists each item and the count that keeps no type.
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
 Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
 Delivered green and Closed dim gray.

@@ -299,7 +299,7 @@ class BrainList:
         from scripts.production import the_list
 
         keeper, brain = self._ids()
-        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence}
+        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence, "item_type": the_list.ItemType.BUG}
         if isinstance(related, ClosedBug):
             changes["related_to"] = (related.number,)
         return the_list.add(keeper, title, owner=brain, source=SOURCE,
