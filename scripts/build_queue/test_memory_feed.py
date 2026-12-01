@@ -765,6 +765,26 @@ class MemoryFeedTests(unittest.TestCase):
             unproved_command = next(row for row in rows if row["pid"] == 8200)
             self.assertNotIn("kill_ref", unproved_command)
 
+    def test_an_outside_row_below_a_test_run_shares_the_test_run_kill(self) -> None:
+        members = write_outside_queue_fixture(self.root, siblings=(8200,))
+        inputs = captured_reading().explanation.decided_from
+        run = kill_action.GateRunCandidate(8102, "8102", "runner-session", "test affected")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(9102, "9102"), staff.StaffId("builds"),
+                                            "builds, a showrunner", "builds", "showrunner")
+        owners = memory_feed.FeedStaff(members)
+        with (mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)),
+              mock.patch.object(kill_action, "gate_targets", return_value={run.reference: target}) as targets):
+            rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
+            self.assertEqual(rows[8102].get("kill_ref"), run.reference)
+            self.assertEqual(rows[8200].get("kill_ref"),
+                             kill_action.OutsideKillCandidate(8200, "8200", rows[8200]["command"]).reference)
+            targets.assert_called_once()
+            stale = kill_action.GateRunCandidate(8102, "1", "runner-session", "test affected")
+            targets.return_value = {stale.reference: replace(target, candidate=stale)}
+            rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
+            self.assertEqual(rows[8102].get("kill_ref"),
+                             kill_action.OutsideKillCandidate(8102, "8102", rows[8102]["command"]).reference)
+
     def test_outside_detached_kill_requires_a_registered_agent_ancestor(self) -> None:
         members = write_outside_queue_fixture(self.root)
         _ = write_outside_detached_fixture(self.root)
@@ -1213,7 +1233,7 @@ class MemoryFeedTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "build_admission.conf",
                                  f"query_timeout_seconds={FIXTURE_GUEST_REPORT_SECONDS}\n")
         _ = write_config_fixture(self.root / "build_steps.conf",
-            "changes.default=no branch\nchanges.integrate={branch} branch\n"
+            "changes.integrate={branch} branch\n"
             + "names.integrate=integrate\nnames.test-affected=test affected\nnames.test=test\n"
             + "names.gate=gate\n")
         _ = write_config_fixture(self.root / "review_links.conf")
@@ -1588,6 +1608,37 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual((row.get("caller"), row.get("machine"), row["state"]),
                          ("phases", "mac-linux", "running"))
 
+    def test_a_test_run_row_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010: the service names the copies.py run of a test run; Kill stops that run.
+        now = 200_000.0
+        step = GatePlacementStep("gate-session", "phases", "gate", "/fixture/claude_commands", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, unit="phases",
+            assignment_host="guest", assignment_target="mac-linux", job=StepJob("test-affected"),
+            placement_candidates=gate_candidates(placement.AllowedHost()),
+            owner_run=LiveBuildRun(4242, "77", 0.0))
+        run = kill_action.GateRunCandidate(4242, "77", "gate-session", "test affected")
+
+        def target(candidate: kill_action.GateRunCandidate, *_: object) -> kill_action.GateKillTarget:
+            self.assertEqual(candidate, run)
+            return kill_action.GateKillTarget(candidate, kill_action.GateChild(4243, "78"), staff.StaffId("phases-id"),
+                                              "phases, a unit director", "phases", "unit director")
+
+        def no_route(*_: object) -> kill_action.NoStopRoute:
+            return kill_action.NoStopRoute()
+
+        routes: tuple[tuple[Callable[..., object], str | None], ...] = ((target, run.reference), (no_route, None))
+        for route, expected in routes:
+            with (self.subTest(expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                    return_value=fixture_published_view(captured_reading(running=(step,)))),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(gate, "process_table", return_value={}),
+                  mock.patch.object(kill_action, "gate_target", side_effect=route)):
+                page = memory_feed.reading()
+            (row,) = (cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("guest_unconfirmed"))
+            self.assertEqual(row.get("kill_ref"), expected)
+
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
@@ -1664,6 +1715,25 @@ process.stdout.write($("leftover-rows").innerHTML);
                     "4242-99", ("natedev",), 1, "failed", failed_step=failed_step, position=1)
                 row = memory_feed.held_place_row(kept, UTC, names)
                 self.assertEqual((row["verify"], row["step"]), expected)
+
+    def test_kept_place_of_a_gate_run_names_its_job_and_never_gate(self) -> None:
+        # List 834: nate saw "gate" as the step of a kept place. A run row shows its job, such as "test all".
+        names = read_step_names()
+        for job, shown in (("test-all", "test all"), ("test-modules", "test named"), ("test-affected", "test affected")):
+            for failed_step in ("gate", "test-affected"):
+                with self.subTest(job=job, failed_step=failed_step):
+                    kept = admission_records.HeldPlace("linus", "claude_commands", job, 85, 90, 1890,
+                        "4242-99", ("natedev",), 1, "failed", failed_step=failed_step, position=1)
+                    row = memory_feed.held_place_row(kept, UTC, names)
+                    self.assertEqual((row["verify"], row["step"], row["failed_step"]), ("", shown, shown))
+        # A gate run that saved no job shows no step, never the program name.
+        kept = admission_records.HeldPlace("linus", "claude_commands", "", 85, 90, 1890,
+            "4242-99", ("natedev",), 1, "failed", failed_step="gate", position=1)
+        row = memory_feed.held_place_row(kept, UTC, names)
+        self.assertEqual((row["step"], row["failed_step"]), ("", ""))
+        kept = admission_records.HeldPlace("linus", "claude_commands", "verify-lint", 85, 90, 1890,
+            "4242-99", ("natedev",), 1, "failed", failed_step="mend", position=1)
+        self.assertEqual(memory_feed.held_place_row(kept, UTC, names)["failed_step"], "mend")
 
     def test_kept_place_follows_a_ci_job_that_started_before_it(self) -> None:
         from scripts.build_queue import build_queue
@@ -2583,7 +2653,8 @@ process.stdout.write(JSON.stringify({
                     self.assertEqual(job, expected)
                     notes = memory_feed.job_notes(job, names)
                     self.assertTrue(notes.get("about"))
-                    self.assertEqual(notes.get("changes"), "sdlc branch" if expected.step == "integrate" else "no branch")
+                    # nate, 12-01 (List 898): a job that only tests changes no branch, so its changes text is empty.
+                    self.assertEqual(notes.get("changes"), "sdlc branch" if expected.step == "integrate" else "")
             self.assertIsInstance(memory_feed.step_job("nextest", 10, proc), memory_feed.NotGateStep)
             self.assertIsInstance(memory_feed.step_job("gate", 99, proc), memory_feed.CommandUnreadable)
         for command, named in (
@@ -2680,13 +2751,12 @@ process.stdout.write(JSON.stringify({
         command.parent.mkdir()
         _ = command.write_bytes(b"python3\0gate.py\0--affected\0--full\0")
         _ = write_config_fixture(self.root / "build_steps.conf",
-                                 "names.test-all=test all\nabout.test-all=runs every test\nabout.gate-job=\n"
-                                 + "changes.default=no branch\n")
+                                 "names.test-all=test all\nabout.test-all=runs every test\nabout.gate-job=\n")
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
             page = memory_feed.reading()
         row, = page["waiters"]
-        # Every row has a description (b1ea3138c0); a run with no unit keeps the default changes text.
-        self.assertEqual(row.get("changes"), "no branch")
+        # Every row has a description (b1ea3138c0). A run that only tests has empty changes text (nate, 12-01, List 898).
+        self.assertEqual(row.get("changes"), "")
         self.assertEqual(row.get("about"), "runs every test")
         self.assertEqual(row["unit"], "")
         self.assertIn("test all", row["name"])
@@ -4112,6 +4182,34 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(row.get("name_parts"), [{"kind": "staff", "text": "panes"}])
         self.assertIn('data-color-text="role.unit-director"', page.get("staff_names", {}).get("panes", ""))
 
+    def test_a_verify_call_between_steps_keeps_the_kill_of_its_steps(self) -> None:
+        # List 1010 row f: the hold row of a Verify call between its steps keeps its Kill.
+        inputs = captured_reading().explanation.decided_from
+        run = LiveBuildRun(101, "retained-run", inputs.now - 60)
+        director = staff.StaffRow(staff.StaffId("panes"), "unit", "panes", staff.StaffRoot(),
+                                 current_session=staff.StaffId("director-session"))
+        facts = admission_records.EndedStepFacts("check", admission_records.PackageNotRecorded(),
+            admission_records.EndedStepFactNotRecorded(), "/fixture", director.id)
+        slot = admission_records.BetweenStepsSlot(run, "previous", admission_records.GIB, inputs.now + 10, facts)
+        reading = gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
+        leader = kill_action.GateRunCandidate(101, "retained-run", "director-session", "verify.sh")
+        target = kill_action.GateKillTarget(leader, kill_action.GateChild(101, "retained-run", "verify.sh"),
+                                            director.id, "panes, a unit director", "panes", "unit director")
+        for machine, route, expected in (("natedev", target, leader.reference),
+                                         ("natedev", kill_action.NoStopRoute(), None), ("mac", target, None)):
+            with (self.subTest(machine=machine, expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
+                  mock.patch.object(memory_feed, "host_name", return_value=machine),
+                  mock.patch.object(kill_action, "between_steps_target", return_value=route) as between):
+                page = memory_feed.reading()
+            row, = [row for row in page["walk"] if row.get("between_steps")]
+            self.assertEqual(row.get("kill_ref"), expected)
+            if machine == "natedev":
+                self.assertEqual(between.call_args.args[:2], (run, "director-session"))
+            else:
+                between.assert_not_called()
+
     def test_live_run_between_steps_shows_as_between_steps_not_unowned_processes(self) -> None:
         # List 718: the natedev owner of a guest run showed in the "unowned processes" group.
         live = leftover_step(30, small=True)
@@ -4835,6 +4933,31 @@ const refresh = createPageRefresh(tick);
         self.assertEqual((running_call["verb"], waiting_call["total"]), ("final", 2))
         self.assertNotIn("verify", direct)
 
+    def test_a_verify_call_under_copies_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010 row d: a Verify call that copies.py runs has no detached record of its own.
+        run = kill_action.GateRunCandidate(4242, "77", "session", "verify.sh")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(4243, "78", "verify.sh"), staff.StaffId("unit"),
+                                            "report, a unit director", "report", "unit director")
+        # List 1010 row b: a Verify call that a session shell started stops by TERM to its top verify.sh.
+        leader = kill_action.GateRunCandidate(4243, "78", "session", "verify.sh")
+        session = kill_action.GateKillTarget(leader, kill_action.GateChild(4243, "78", "verify.sh"),
+                                             staff.StaffId("unit"), "report, a unit director", "report", "unit director")
+        none = kill_action.NoStopRoute()
+        routes: tuple[tuple[kill_action.GateKillTarget | kill_action.NoStopRoute,
+                            kill_action.GateKillTarget | kill_action.NoStopRoute, str | None], ...] = (
+            (target, none, run.reference), (none, session, leader.reference), (none, none, None))
+        for route, session_route, expected in routes:
+            with (self.subTest(expected=expected),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(kill_action, "resolved_target", return_value=none),
+                  mock.patch.object(kill_action, "copies_verify_target", return_value=route) as copies,
+                  mock.patch.object(kill_action, "session_cargo_target", return_value=none),
+                  mock.patch.object(kill_action, "session_verify_target", return_value=session_route)):
+                page = self.verify_call_page()
+            running, = [row for row in page["walk"] if "verify" in row]
+            self.assertEqual(running.get("kill_ref"), expected)
+            copies.assert_called_once()
+
     def test_the_page_shortens_calls_without_changing_the_record(self) -> None:
         cases = (
             ("verify test " + " ".join(f"--filter check_{index}" for index in range(14)),
@@ -5005,6 +5128,26 @@ const refresh = createPageRefresh(tick);
         last_pid = last.run.pid if isinstance(last.run, LiveBuildRun) else last.pid
         self.assertEqual([row.get("first_in_line", False) for row in page["waiters"]],
                          [row["pid"] == last_pid for row in page["waiters"]])
+
+    def test_fits_follows_the_walk_room_check(self) -> None:
+        # List 1027: the room a held remote start keeps makes the walk refuse a step that the free memory alone fits.
+        reading = with_wait_reason(reservation_reading(), admission_records.NeedsMemory())
+        captured = reading.explanation.room
+        assert isinstance(captured, admission_records.MemoryRoom)
+        waiter = reading.view.waiting[0]
+        self.assertLessEqual(waiter.need, captured.signed_room)
+        for passes in (False, True):
+            with self.subTest(passes=passes):
+                basis = admission_records.Fits() if passes else admission_records.DoesNotFit()
+                check = admission_records.RoomCheck(waiter.need, waiter.need if passes else waiter.need - 1, passes, basis=basis)
+                head = admission_records.HeadExplanation(waiter, admission_records.NeedSourceNotRecorded(),
+                    admission_records.AdmissionDecision("hold", 0, 0, 0, 0), check,
+                    admission_records.FreeCheck(captured.available, waiter.need, 0, 0, 0, True),
+                    cause=admission_records.NeedsMemory())
+                current = replace(reading, explanation=replace(reading.explanation, head=head))
+                with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)):
+                    first = memory_feed.reading()["waiters"][0]
+                self.assertIs(first.get("fits"), passes)
 
     def test_each_wait_reason_says_why_in_the_same_form(self) -> None:
         gib = admission_records.GIB
@@ -5317,7 +5460,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row["title"]["step"], title.format(caller=caller))
                     self.assertEqual(row["name"], name.format(caller=caller))
                     self.assertEqual(row.get("about"), "Runs 1 named test modules")
-                    self.assertEqual(row.get("changes"), "no branch")
+                    self.assertEqual(row.get("changes"), "")
 
         integration = self.gate_job_page("gate", ("python3", "gate.py"), showrunner=True)
         for rows in (integration["walk"], integration["waiters"]):
@@ -5329,7 +5472,7 @@ const refresh = createPageRefresh(tick);
         row, = [row for row in page["walk"] if row.get("kind") == "cloud"]
         self.assertEqual(row["name"], "devtools: test all")
         self.assertEqual(row.get("about"), "Runs every test module")
-        self.assertEqual(row.get("changes"), "no branch")
+        self.assertEqual(row.get("changes"), "")
         self.assertEqual(row.get("call"), "gate.py --tests-only --full")
 
     def owner_machine_page(self, owner: unit_labels.UnitLabels, *, ci: bool = False,
@@ -6803,7 +6946,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(costs["records_start"], "2026-01-01")
         self.assertEqual(costs["price_day"], "2026-01-01")
         self.assertEqual(costs["today"], "2026-01-02")
-        self.assertEqual(costs["limits"], {"day_usd": "20.00", "month_usd": "400.00", "reserve_usd": "3.00"})
+        self.assertEqual(costs["limits"], {"day_usd": "20.00", "month_usd": "400.00"})
         today, billed = costs["days"]
         self.assertEqual(today["state"], "estimate")
         self.assertEqual(today["amount_usd"], "4.00")
@@ -6993,7 +7136,7 @@ const refresh = createPageRefresh(tick);
         install_cost_settings(account_fixture_path(self.root))
         actual = aws_costs.read_saved_costs(AWS_COST_TIME)
         self.assertEqual(actual, {**aws_costs.empty_costs(AWS_COST_TIME), "limits": {
-            "day_usd": "20.00", "month_usd": "400.00", "reserve_usd": "3.00"}})
+            "day_usd": "20.00", "month_usd": "400.00"}})
 
         book = write_aws_cost_fixture(self.root)
         book.path.unlink()
@@ -7090,7 +7233,8 @@ class PageTextTests(unittest.TestCase):
                 self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 
 
-KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
+KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
+              "U1", "U2")
 
 
 def debugger_answers(port: int) -> bool:
@@ -7238,6 +7382,13 @@ class BuildsPageProofTests(unittest.TestCase):
         self.assertEqual(verdict.get("proof"), "Kill control")
         self.assertEqual(list(directory.glob("*.png")), [])
 
+    def test_every_running_test_run_row_with_a_stop_route_shows_kill(self) -> None:
+        # List 1010: nate wants Kill on every run. The proof names the Mac row as the one gap left.
+        _, verdict = self.run_page_proof(gate=True, mode="--kill-every-row")
+        self.assertEqual(verdict.get("rows"), [["row:every-verify", "Kill this run"], ["row:every-aws", "Kill this run"],
+                                               ["row:every-guest", "Kill this run"], ["row:every-mac", None],
+                                           ["outside:ffff", "Kill this run"]])
+
     def check_kill_cell(self, cell: str) -> None:
         # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.
         results = BuildsPageProofTests.kill_cell_results
@@ -7292,6 +7443,12 @@ class BuildsPageProofTests(unittest.TestCase):
 
     def test_new_saved_kill_hides_the_refused_post_error(self) -> None:
         self.check_kill_cell("D3")
+
+    def test_undo_of_a_held_kill_keeps_the_run(self) -> None:
+        self.check_kill_cell("U1")
+
+    def test_a_held_kill_leaves_after_the_undo_time(self) -> None:
+        self.check_kill_cell("U2")
 
     def test_gate_flag_keeps_the_queue_rows_proof_mode(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--queue-rows")

@@ -106,7 +106,7 @@ Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 Run an `update` command from a List message as it is.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
-A Working item needs an owner and an ETA with a date.
+A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
 Only a Working item goes to Needs me, Blocked or Paused.
 For Needs me, give `--needs-me-sentence` with one sentence on what nate does.
 For Blocked, give `--blocked-by N:Delivered` for each item it waits for.
@@ -119,13 +119,16 @@ Write no time in `--source`.
 Name your top priority item with `the_list.py top-priority --id L<n>`.
 Nate can change the top priority item on the Studio page.
 
-Add your own item with `the_list.py add --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+Add your own item with `the_list.py add --item-type <type> --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
+Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use morty's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
 Use Delivered only when the whole item is done and nate can check it. Use Working while more work follows.
 Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 Ask morty only to assign an item to a different producer.

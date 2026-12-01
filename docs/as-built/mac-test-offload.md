@@ -37,8 +37,10 @@ The remote claim checks the place again before the step starts.
 
 A gate that runs in the Mac Linux guest runs its requested type checks and tests in the same numbered copy.
 The guest puts the type-check environment in the copy's gate tool folder.
-For a run with type checks, the guest checks for `basedpyright` and `uv` before it starts the gate.
-If a tool is missing, the guest stops the run before a test starts.
+For a run with type checks, natedev puts its own basedpyright version in the request (`type_checker`, from `gate.type_checker_requirement`).
+The guest image has no basedpyright. Before the gate starts, the guest installs that version with `uv` and runs it with the guest node, as the AWS box does (`gate.install_type_checker`).
+A set `GATE_BASEDPYRIGHT` names the tool, and then the guest installs nothing.
+If `uv` is missing, the request has no version, or the install fails, the guest stops the run before a test starts.
 The guest returns the type-check result with the test results.
 The guest runner writes the `mac-linux run start` line to standard error before the gate starts its suites.
 The caller reads guest standard error while the run is active and keeps all its bytes for the result.
@@ -550,12 +552,18 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It preserves recent sessions and finished sessions.
   A Mac step skips this removal when it has an explicit `--target-dir`.
   A missing target or a failed removal does not stop the build.
+  The Mac writes one `sweep_trim` row for the target when the removal frees measured space.
+  The row records the bytes freed, the `abandoned session` cause, and the `partial` extent.
+  The recorder runs in the background. The build continues if the recorder waits for the build-log lock or fails.
 - **Cleanup.** The remote command trims the mirror target after it reports the verdict.
   A custom `--target-dir` produces `mac_cleanup=skipped`. A request that fetches output keeps the mirror target.
   The trim uses `mac_budget_gib.<repo>` or the default `mac_budget_gib`.
   It holds the exclusive mirror lease and uses the shared removal guard.
   It removes Cargo groups and loose files in `deps`, `build`, `.fingerprint`, and `incremental` by access time.
   It checks for open files before each removal. It removes the oldest output first and keeps the target directory.
+  The trim stops before the next Cargo group when `floor_sweep_timeout_s` has passed since its start. Natedev waits the same time.
+  A stopped trim above its budget prints `trim time limit reached` and has status 1.
+  Each output that frees space gets one `sweep_trim` row with the `budget take` cause and the `partial` extent.
   The `mac_trim` marker gives the status, elapsed seconds, budget result, remaining size in KiB, and budget in GiB.
   The reader treats the marker as diagnostic text.
   Its final `detail` field contains up to 240 printable ASCII bytes from the last nonblank trim output line.
@@ -802,6 +810,7 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores its mirrors under `mirror_root`. The floor sweep can also remove Cargo output under `~/build`. It keeps the source checkouts and their target links. The Mac writes step records. Natedev writes call records.
+- Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
   The watcher releases a kept claim when its saved mirror is empty and its exact fence settles, or when the Mac idle rule permits release.
 - One live claim can hold a repository. A whole-Mac claim in `run.json` excludes all other claims.

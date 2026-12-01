@@ -165,7 +165,7 @@ function fixtureSaveState(){
   start:time(animation.startTime),current:time(animation.currentTime),
   duration:animation.effect?.getComputedTiming().duration,target:animation.effect?.target?.className || ''}));
  return JSON.stringify({...page,animations,timeline:time(document.timeline.currentTime),
-  visibility:document.visibilityState,now:Math.round(performance.now()),trace:fixtureSaveTrace});
+  visibility:document.visibilityState,focus:document.hasFocus(),now:Math.round(performance.now()),trace:fixtureSaveTrace});
 }
 let onSaveRefresh,saveRefreshStep=0;
 function nextSaveRefresh(){
@@ -5438,7 +5438,9 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         def open_tab(send: Callable[..., object]) -> str:
             try:
                 original = window_handle(send('WebDriver:GetWindowHandle'), 'value')
-                tab = window_handle(send('WebDriver:NewWindow', type='tab'), 'handle')
+                # A tab opened in the background and then selected can keep a page that never paints,
+                # so its new animations stay pending.
+                tab = window_handle(send('WebDriver:NewWindow', type='tab', focus=True), 'handle')
                 if tab == original:
                     raise AssertionError('Firefox returned the original window as the new tab.')
                 _ = send('WebDriver:SwitchToWindow', handle=tab)
@@ -5946,7 +5948,9 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(()=>listConnected && list()?.readyState==='interactive' && aliasLink('questions'),
    'the connected interactive List document');
   aliasLink('questions').click();
-  await until(()=>review()!==failed && review().querySelector('[data-review-loading]'),'the second Review request');
+  // Firefox can keep the end of a held response unparsed, so wait for the loading document, not its last element.
+  await until(()=>review()!==failed && new URL(review().URL).pathname===REVIEW_PATH && review().readyState==='loading',
+   'the second Review request');
   check(review().readyState==='loading','The second Review document waits for the fixture.');
   check(frame.contentWindow.location.hash.startsWith('#') && !frame.contentWindow.location.search,
    'The alias reloads Review at a fragment URL.');
@@ -6027,12 +6031,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
 })();
 </script>"""
         for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
-                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key)):
+                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key),
+                            ('REVIEW_PATH', review_page.PAGE_PATH)):
             probe = probe.replace(name, json.dumps(value))
         shell_html = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+
                                    probe+'<img hidden src="/complete"></body>', 1).encode()
         review_head, review_body = review.split('</head>', 1)
-        review_start = (review_head+'</head><body><span hidden data-review-loading></span>').encode()
+        review_start = (review_head+'</head><body>').encode()
         review_end = review_body.removeprefix('<body>').encode()
         results: list[list[str]] = []
         review_requests: list[tuple[int, str]] = []
@@ -6628,6 +6633,52 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
             payload = source.split('data-review-index>', 1)[1].split('</script>', 1)[0]
             self.assertEqual(unpack_index(payload), entries, 'Every Show carries the same complete index.')
             self.assertNotIn('<span data-list-count', source)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_empty_state_filter_names_the_state_and_resets_to_all(self) -> None:
+        deadline = datetime(2099, 1, 1, tzinfo=user_zone())
+        for key in ('page-owner/C1', 'page-owner/C2', 'page-owner/C3'):
+            review_later.save(key, deadline)
+        markup = browser_markup(self.root)
+        probe = r'''<script>
+const failures=[];
+const clock=Date.now;
+try{
+ const ordinary=document.querySelector('[data-empty]');
+ if(index.size!==3 || [...index.values()].some(entry=>entry.hiddenUntil<=Date.now()))
+  failures.push('All three items are parked.');
+ const checkEmpty=()=>{
+  if(ordinary.hidden || ordinary.textContent!=='No items in this view.' ||
+   document.querySelector('[data-empty-result]'))
+   failures.push('The page shows its usual empty text while every item is parked.');
+ };
+ checkEmpty();
+ const search=document.querySelector('#list-search');
+ search.value='no match';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ checkEmpty();
+ const all=document.querySelector('#filter-show-all');
+ all.click();
+ checkEmpty();
+
+ Date.now=()=>AFTER_LATER;
+ search.value='';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ [...document.querySelectorAll('[data-filter-row="show"] [data-filter-value]')]
+  .find(button=>button.firstChild.textContent.trim()==='Done').click();
+ const table=document.querySelector('.review-queue table');
+ const empty=table.querySelector('[data-empty-result]');
+ if(empty?.querySelector('[role="status"]').textContent!=='No item matches Show: Done.')
+  failures.push('The table names the empty Show filter.');
+ empty.querySelector('[data-reset-empty-filters]').click();
+ if(table.querySelector('[data-empty-result]') || !table.querySelector('[data-list-item]:not([hidden])') ||
+  all.getAttribute('aria-pressed')!=='true' || document.activeElement!==search)
+  failures.push('Show all items reveals the Review rows and focuses search.');
+}catch(error){failures.push(String(error));}
+finally{Date.now=clock;}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>'''.replace("AFTER_LATER", str(int(deadline.timestamp() * 1000) + 1))
+        self.assertEqual(firefox_probe_results(markup.replace("</body>", probe + "</body>", 1).encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_show_chips_keep_counts_address_reload_and_refresh(self) -> None:
@@ -7249,7 +7300,9 @@ window.fetch=async(url,options)=>{
   form.querySelector('[data-later-preset="soon"]').click();
   if(!form.dataset.sending) throw new Error('Later did not start.');
   await saved;
-  check(rows().length===0 && !review.querySelector('[data-empty]').hidden,'Later empties the selected Question view.');
+  const emptyResult=review.querySelector('[data-empty-result]:not([hidden]) [role="status"]');
+  check(rows().length===0 && review.querySelector('[data-empty]').hidden && emptyResult?.textContent.startsWith('No item matches '),
+   'Later empties the selected Question view and the empty row names the filter: '+emptyResult?.textContent);
   for(const button of [chip('type','question'),chip('show','all'),chip('owner',owner)]){
    check(button.getAttribute('aria-pressed')==='true' && button.querySelector('b').textContent==='0',
     'The selected chip displays zero in the empty view.');
@@ -7803,7 +7856,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.addCleanup(cache.close)
         key = 'page-owner/C1'
         words = 'Check the dialog twice.'
-        linked = the_list.add_review_item(keeper.id, 'Check the dialog', owner=self.fixture.unit.id,
+        linked = the_list.add_review_item(keeper.id, 'Check the dialog', item_type=the_list.ItemType.TASK, owner=self.fixture.unit.id,
                                           producer=keeper.id, unit='', words='The existing List item.',
                                           evidence='', review_key=key, source='morty',
                                           reservation=self.fixture.temporary/'validation-number')

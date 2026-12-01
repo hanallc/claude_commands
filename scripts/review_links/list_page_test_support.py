@@ -56,7 +56,7 @@ NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
     the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
@@ -413,7 +413,9 @@ class ListPageFixture(unittest.TestCase):
             @override
             def html_response(self, status: int, content: bytes, *, delivery_pending: bool | None = None,
                               builds_version: str = "", content_security_policy: str = "",
-                              cache_gzip: bool = False) -> None:
+                              cache_gzip: bool = False, prepared: bytes = b"") -> None:
+                # The probe changes the content, so the prepared gzip copy does not apply.
+                del prepared
                 if self.path == studio_page.PAGE_PATH:
                     content = content.replace(b"</body>", probe.encode() + b"</body>", 1)
                 super().html_response(status, content, delivery_pending=delivery_pending, builds_version=builds_version,
@@ -1765,7 +1767,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         answer = "All controls fit on mobile."
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=answered")
             self.studio_review_check(r"""
  const item=row(1);
  const form=(await openRow(item)).querySelector('[data-question-read]');
@@ -1899,12 +1901,16 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def add(self, title: str, state: the_list.ItemState = the_list.ItemState.WORKING, *,
             owner: the_list.ItemOwner = OWNER.id, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
             next_check: the_list.NextCheck = the_list.NoTimestamp.UNSET,
-            evidence: str = "Read https://example.invalid/proof?x=1&y=2.") -> the_list.ListItem:
-        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes={
+            evidence: str = "Read https://example.invalid/proof?x=1&y=2.",
+            item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.TASK) -> the_list.ListItem:
+        changes: the_list.ItemChanges = {
             "state": state, "next_check": next_check, "next_step": "Read the result and check the page.",
             "latest_status": "The page reads the saved records.", "done_when": "The checks pass.",
             "evidence": evidence,
-            "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))})
+            "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
+        if isinstance(item_type, the_list.ItemType):
+            changes["item_type"] = item_type
+        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
 
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)

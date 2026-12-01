@@ -73,7 +73,6 @@ class Day(TypedDict):
 class Limits(TypedDict):
     day_usd: str
     month_usd: str
-    reserve_usd: str
 
 
 class KeptItem(TypedDict):
@@ -117,7 +116,7 @@ KEY_REFUSALS = frozenset({"UnrecognizedClientException", "InvalidClientTokenId",
 def empty_costs(instant: int) -> AwsCosts:
     return {"zone": user_zone_name(), "read_at": None, "next_read_at": None, "read_error": None, "price_day": None,
             "records_start": None, "today": bill_day(instant),
-            "limits": {"day_usd": "0.00", "month_usd": "0.00", "reserve_usd": "0.00"}, "days": [], "kept": None}
+            "limits": {"day_usd": "0.00", "month_usd": "0.00"}, "days": [], "kept": None}
 
 
 def bill_day(instant: int) -> str:
@@ -522,8 +521,7 @@ def read_limits(configuration: conf.ConfigRead) -> Limits:
         value = configuration.origin(key, config.money)
         return usd(value.value) if isinstance(value, conf.UsableLiveValue) else "0.00"
 
-    return {"day_usd": limit("daily_limit_usd"), "month_usd": limit("monthly_limit_usd"),
-            "reserve_usd": limit("limit_reserve_usd")}
+    return {"day_usd": limit("daily_limit_usd"), "month_usd": limit("monthly_limit_usd")}
 
 
 def read_saved_costs(instant: int) -> AwsCosts:

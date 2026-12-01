@@ -103,7 +103,7 @@ from scripts.production.gate_modules import GateRefused, discover_test_modules, 
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
-    ModuleCoverage, SelectedModules as SelectedModules,
+    ModuleCoverage, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
 )
 from scripts.production.affected_modules import (  # noqa: E402
@@ -1408,6 +1408,19 @@ def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
     _ = index.update()
     with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
         return gate_record.history_time_limit(connection, vcpus, modules, jobs, targeted)
+
+
+def used_reads_due() -> bool:
+    """Read the report index: an AWS merge gate records used reads until the first green one of the day."""
+    from scripts.buildlog import index
+
+    path = index.index_path()
+    if not path.exists() and not any(store.root().glob("*/*.jsonl")):
+        return True
+    _ = index.update()
+    day_start = datetime.now(user_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+    with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
+        return gate_record.used_reads_due(connection, day_start)
 
 
 def failure_log_tail(output: str) -> str:
@@ -3370,11 +3383,7 @@ def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> dict[str
     }
 
 
-def push_nightly_result(args: GateArguments, result: GateRun | Exception, *, tests_due: bool = True) -> None:
-    if isinstance(result, Exception):
-        reason = nightly_run.not_run_reason(result)
-        nightly_run.send_push(args.merge_branch, "nightly.not_run", lambda: nightly_run.not_run_values(reason))
-        return
+def push_nightly_result(args: GateArguments, result: GateRun, *, tests_due: bool = True) -> None:
     nightly_run.send_push(args.merge_branch, "nightly.result", lambda: {
         "branch": args.merge_branch, "time": datetime.now(user_zone()).strftime("%H:%M %Z"),
         **nightly_check_values(result, tests_due=tests_due)})
@@ -4292,9 +4301,11 @@ def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
             record_main_red(clone, run, owner_told=True)
             return 1
     except (Exception, KeyboardInterrupt) as error:
-        if not result_sent and not (isinstance(run, GateRun) and not run.passed):
+        if not result_sent and isinstance(run, GateRun) and run.passed:
+            push_nightly_result(args, run)
+        elif not result_sent and not isinstance(run, GateRun):
             reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
-            push_nightly_result(args, run if isinstance(run, GateRun) else reason)
+            nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
         raise
 
 
@@ -4579,10 +4590,19 @@ class MacLinuxGateRoute(Protocol):
 
     def route(self, repo: Path, *, mode: SuiteMode, full: bool,
               module_time_limit_s: float | None, selected: AllModules | TreeSelection,
-              gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
-              assignment: placement.PlacementAssignment) -> GateRun | GuestNotStartedOutcome | GuestGateBlocked | str: ...
+              record: RecordSelection | NoGateRecord, gate_job: StepJob | GateJobNotRecorded,
+              type_dirs: Sequence[str], assignment: placement.PlacementAssignment
+              ) -> GateRun | GuestNotStartedOutcome | GuestGateBlocked | str: ...
 
     def new_run_settings(self) -> GuestToolSettings | GuestNotStartedOutcome | str: ...
+
+
+# The Mac SSH hop gives exit status 0 for each command, so the guest prints this word when it finds the tools.
+# The guest installs natedev's basedpyright with uv for each run; a set GATE_BASEDPYRIGHT names the tool to use instead.
+GUEST_TYPE_TOOLS_FOUND = 'type-tools-found'
+GUEST_TYPE_TOOLS_PROBE = ('command -v "${GATE_UV:-uv}" >/dev/null && '
+                          + '{ [ -z "${GATE_BASEDPYRIGHT:-}" ] || command -v "$GATE_BASEDPYRIGHT" >/dev/null; } && '
+                          + f'echo {GUEST_TYPE_TOOLS_FOUND}')
 
 
 def guest_has_type_tools(guest: MacLinuxGateRoute) -> bool:
@@ -4590,10 +4610,10 @@ def guest_has_type_tools(guest: MacLinuxGateRoute) -> bool:
         settings = guest.new_run_settings()
         if isinstance(settings, str) or not hasattr(settings, 'command'):
             return False
-        command = cast(GuestToolSettings, settings).command(
-            'command -v "${GATE_BASEDPYRIGHT:-basedpyright}" && command -v "${GATE_UV:-uv}"')
-        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=30, check=False).returncode == 0
+        command = cast(GuestToolSettings, settings).command(GUEST_TYPE_TOOLS_PROBE)
+        found = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, timeout=30, check=False).stdout
+        return GUEST_TYPE_TOOLS_FOUND in found.splitlines()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
 
@@ -4635,7 +4655,9 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         local = run_local_subset((), type_dirs)
         return combine_gate_runs(outcome, local, seconds=outcome.seconds + local.seconds)
 
-    def run_cloud(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection) -> GateRun:
+    def run_cloud(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection,
+                  _record: RecordSelection | NoGateRecord) -> GateRun:
+        # The AWS box names its own record selection from the request mode.
         try:
             # Only a type check run has the box install the type checker; other runs check types on natedev.
             outcome = cloud.route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
@@ -4652,13 +4674,15 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             raise GateRefused(f"AWS gate failed: {outcome}")
         return finish_remote(outcome)
 
-    def run_guest(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection) -> GateRun:
+    def run_guest(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection,
+                  record: RecordSelection | NoGateRecord) -> GateRun:
         guest = cast(MacLinuxGateRoute, cast(object, import_module("scripts.build_targets.mac_linux")))
         local_types = nightly_types and bool(type_dirs) and not guest_has_type_tools(guest)
         try:
             outcome = guest.route(repo, mode=mode, full=full,
                                   module_time_limit_s=None if named else module_time_limit_s,
-                                  selected=selection, gate_job=gate_job, type_dirs=() if local_types else type_dirs,
+                                  selected=selection, record=record, gate_job=gate_job,
+                                  type_dirs=() if local_types else type_dirs,
                                   assignment=assignment)
         except guest.GuestEndUnproven as error:
             detail = ' '.join((str(error), *getattr(error, '__notes__', ())))
@@ -4758,15 +4782,17 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
 
     def select_and_run(routed: RoutedGateTree, dirty: set[str]) -> GateRun:
         if types_only:
-            return run_selected(TreeSelection((), routed.tree))
+            return run_selected(TreeSelection((), routed.tree), NoGateRecord())
         if named:
             selection = TreeSelection(tuple(f"scripts/{name}" for name in named), routed.tree)
-            run = run_selected(selection)
+            # A named run writes no gate_run on any machine, as run_suites does for NamedModules.
+            run = run_selected(selection, NoGateRecord())
             return replace(run, selection_certified=False, coverage=ModuleCoverage.SUBSET)
         if mode is SuiteMode.GATE:
-            return run_selected(ALL_MODULES)
+            return run_selected(ALL_MODULES, RecordSelection("full"))
 
         selected: AllModules | TreeSelection = ALL_MODULES
+        record = RecordSelection("full")
         if not full:
             tested_tree = (UnrecordableTestTree("checkout is dirty", tuple(sorted(dirty))) if dirty
                            else head_test_tree(repo))
@@ -4776,20 +4802,22 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
             if ledger.reuse(report=not type_dirs):
                 if type_dirs and isinstance(target, MacLinuxAssignment):
-                    return run_selected(TreeSelection((), routed.tree))
+                    return run_selected(TreeSelection((), routed.tree), NoGateRecord())
                 return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
             paths = selection.modules if isinstance(selection, AffectedSelection) else tuple(path for _, path in modules)
             selected = TreeSelection(tuple(str(path.relative_to(repo)) for path in paths), routed.tree)
+            if isinstance(selection, AffectedSelection):
+                record = RecordSelection("affected")
             if isinstance(selection, AffectedSelection) and not selection.modules:
                 if type_dirs:
                     if isinstance(target, MacLinuxAssignment):
-                        return run_selected(selected)
+                        return run_selected(selected, NoGateRecord())
                     return finish_remote(GateRun((), 0.0, 0.0, selection_certified=True))
                 routed.pending_pass = PendingEmptyAffectedPass(ledger, selection, modules, NO_FULL_RUN_REQUIRED,
                                                               started_at=time.time())
                 return GateRun((), 0.0, 0.0, selection_certified=True)
 
-        return run_selected(selected)
+        return run_selected(selected, record)
 
     return run_routed(select_and_run)
 

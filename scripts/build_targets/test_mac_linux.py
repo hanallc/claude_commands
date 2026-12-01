@@ -25,7 +25,7 @@ import tempfile
 from threading import Event, Lock, Thread, Timer
 import time
 from types import CodeType
-from typing import ClassVar, cast, override
+from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -50,7 +50,7 @@ from scripts.lint.memory_test_support import write_config_fixture, write_private
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.production import affected_modules, checkpoint_gate, gate, land_runs
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection
+from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.test_checkpoint_gate import GatePlacementFixture
 from scripts.test_times.gate_record import NoGateTimeLimit, WallClockSpan
 
@@ -458,6 +458,10 @@ class WholeMachine:
 class MacLinuxGuestGateParent:
     path: Path
     account_home: Path
+
+
+def install_type_checker(requirement):
+    return 'fixture uv installs nothing'
 
 
 def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_limit_s, time_limit, suite_location):
@@ -1531,9 +1535,10 @@ fi
                                      'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
               patch.object(tempfile, 'TemporaryDirectory', snapshot_index),
               patch.object(tempfile, 'TemporaryFile', side_effect=AssertionError('Keep the bootstrap in memory.'))):
+            record = RecordSelection('full') if isinstance(selected, AllModules) else NoGateRecord()
             result = mac_linux.route(self.repo, mode=mode, full=mode is SuiteMode.GATE, selected=selected,
-                                     module_time_limit_s=module_time_limit_s, gate_job=gate_job, assignment=self.placed,
-                                     type_dirs=type_dirs)
+                                     record=record, module_time_limit_s=module_time_limit_s, gate_job=gate_job,
+                                     assignment=self.placed, type_dirs=type_dirs)
         self.assertEqual(self.git('for-each-ref', 'refs/mac-linux'), '')
         return result
 
@@ -3027,7 +3032,8 @@ fi
 
     def test_a_targeted_run_without_the_natedev_module_list_fails_before_ssh(self) -> None:
         result = mac_linux.route(self.repo, mode=SuiteMode.TARGETED, full=False, selected=ALL_MODULES,
-                                 module_time_limit_s=3, gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
+                                 record=RecordSelection('full'), module_time_limit_s=3,
+                                 gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
         self.assertEqual(result, 'mac-linux: the targeted run has no module list from the natedev selection')
         self.assert_guest_clean()
 
@@ -3503,6 +3509,23 @@ with (patch.object(conf, 'read', read_config),
             self.assertEqual(mac_linux.read_guest_main(settings), mac_linux.GuestMain('a' * 40))
         self.assertEqual(ssh.call_count, 2)
 
+    def test_guest_bundle_retry_launch_error_does_not_start_backoff(self) -> None:
+        settings = mac_linux.read_settings(conf.read(self.registry))
+        refused = subprocess.CompletedProcess(['ssh'], mac_linux.INNER_CONNECT_STATUS, '',
+            f'{mac_linux.INNER_CONNECT_MARKER}\nssh: connect to host fixture port 22: Connection refused\n')
+        launch_error = OSError('fixture retry did not launch')
+        healthy = subprocess.CompletedProcess(['ssh'], 0, '', '')
+        with (patch.object(mac_linux, 'run_guest_ssh', side_effect=[refused, launch_error, healthy]) as ssh,
+              patch.object(mac_linux, 'sleep') as delay):
+            with self.assertRaisesRegex(mac_linux.GuestTookNoRun, 'fixture retry did not launch') as result:
+                _ = mac_linux.guest_bundle(self.repo, settings)
+            self.assertIs(eligibility.read_backoff(time.time(), mac_linux.TARGET), eligibility.NO_BACKOFF)
+            self.assertIs(result.exception.__cause__, launch_error)
+            self.assertEqual(mac_linux.guest_bundle(self.repo, settings),
+                             mac_linux.FullBundle(mac_linux.BundleReason.FIRST_RUN))
+        self.assertEqual(ssh.call_count, 3)
+        delay.assert_called_once_with(mac_linux.CONNECT_RETRY_SECONDS)
+
     def test_guest_main_first_success_clears_backoff(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
         offload.write_backoff(time.time(), mac_linux.TARGET, strict=True)
@@ -3697,13 +3720,13 @@ with (patch.object(conf, 'read', read_config),
             'import sys',
             'from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED',
             'from scripts.build_targets import mac_linux',
-            'from scripts.production.gate_routes import ALL_MODULES, SuiteMode',
+            'from scripts.production.gate_routes import ALL_MODULES, RecordSelection, SuiteMode',
             'from scripts.build_queue import admission_wire',
             f'mac_linux.__file__ = {str(self.runner_repo / mac_linux.RUNNER_PATH)!r}',
             'mac_linux.consume_launch_permission = lambda claim, assignment: None',
             'mac_linux.report_guest_start = lambda armed, dispatch, **timing: None',
             'mac_linux.route(Path(sys.argv[1]), mode=SuiteMode.GATE, full=True, module_time_limit_s=3,',
-            '                selected=ALL_MODULES, gate_job=GATE_JOB_NOT_RECORDED,',
+            '                selected=ALL_MODULES, record=RecordSelection("full"), gate_job=GATE_JOB_NOT_RECORDED,',
             '                assignment=admission_wire.read_assignment(Path(sys.argv[2])).assignment)'))
         placement_file = self.root / 'assignment.json'
         admission_client.write_assignment(placement_file, wire.Assignment(self.placed))
@@ -3938,7 +3961,8 @@ with (patch.object(conf, 'read', read_config),
                   patch.object(mac_linux, 'prove_guest_end', wraps=mac_linux.prove_guest_end) as proof):
                 with self.assertRaises(mac_linux.GuestEndUnproven) as raised:
                     _ = mac_linux.route(self.repo, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                                        selected=ALL_MODULES, gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
+                                        selected=ALL_MODULES, record=RecordSelection('full'),
+                                        gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
                 first, = attempts
                 failure, = unproven
                 assert isinstance(failure, mac_linux.GuestEndUnproven), failure
@@ -5223,6 +5247,23 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual([job.module for job in result.jobs], ['test_first.py', 'test_second.py'])
         self.assertEqual(list((store.root() / mac_linux.TARGET).glob('*.jsonl')), [])
 
+    def test_affected_guest_run_records_affected_selection(self) -> None:
+        # List 1006: an --affected guest run writes one gate_run with selection "affected".
+        selection = affected_modules.AffectedSelection(
+            affected_modules.CertifiedBase(self.git('rev-parse', 'HEAD'), '2026-12-01T00:00:00Z'),
+            ('scripts/fixture/test_second.py',), (self.repo / 'scripts/fixture/test_second.py',))
+        ledger = Mock(reuse=Mock(return_value=False))
+        with (patch.dict(os.environ, {'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+              patch.object(gate, 'select_targeted_modules', return_value=(selection, ledger))):
+            result = gate.run_gate_suites(self.repo, mode=SuiteMode.TARGETED, module_time_limit_s=3,
+                                          target=gate.MacLinuxAssignment(self.placed))
+        self.assertTrue(result.passed)
+        self.assertEqual([job.module for job in result.jobs], ['test_second.py'])
+        row = self.recorded_guest_gate()
+        self.assertEqual((row['host'], row['step'], row['selection']), (mac_linux.TARGET, 'test-affected', 'affected'))
+        self.assertEqual([module['module'] for module in cast(list[dict[str, object]], row['modules'])],
+                         ['test_second.py'])
+
     def test_guest_saves_distinct_start_and_end_mac_load(self) -> None:
         start = time.time() - 2
         end = start + 1
@@ -5790,6 +5831,14 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn('Guest cleanup: ended', reason)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_guest_installs_the_natedev_type_checker_version(self) -> None:
+        environment = {key: value for key, value in os.environ.items() if key != 'GATE_BASEDPYRIGHT'}
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(gate, 'type_checker_requirement', return_value='basedpyright==9.9.9')):
+            reason = self.unconfirmed(self.route(type_dirs=('scripts',)))
+        self.assertIn('The guest cannot install basedpyright==9.9.9: fixture uv installs nothing', reason)
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
     def test_missing_type_tool_on_guest_and_natedev_ends_the_gate_red(self) -> None:
         fixture = GatePlacementFixture(self)
         self.placed = guest = replace(fixture.guest, attempt=f'{48:032x}')
@@ -5928,6 +5977,37 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(result.passed)
         self.assertEqual([job.module for job in result.jobs], ['test_added.py', 'test_first.py', 'test_second.py'])
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+
+@final
+class GuestTypeCheckerTest(unittest.TestCase):
+    launcher: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        uv = folder / 'uv'
+        _ = uv.write_text('#!/bin/sh\n', encoding='utf-8')
+        uv.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items() if key != 'GATE_BASEDPYRIGHT'}
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {**environment, 'GATE_UV': str(uv)}, clear=True)))
+        self.launcher = folder / 'basedpyright'
+
+    def test_the_installed_launcher_runs_the_type_check(self) -> None:
+        with patch.object(gate, 'install_type_checker', return_value=self.launcher) as install:
+            mac_linux.install_guest_type_checker('basedpyright==1.39.10')
+        install.assert_called_once_with('basedpyright==1.39.10')
+        self.assertEqual(os.environ['GATE_BASEDPYRIGHT'], str(self.launcher))
+
+    def test_a_failed_install_or_no_version_refuses_the_run(self) -> None:
+        with patch.object(gate, 'install_type_checker', return_value='uv exited 2') as install:
+            with self.assertRaisesRegex(mac_linux.GuestUnavailable,
+                                        r'^The guest cannot install basedpyright==1\.39\.10: uv exited 2$'):
+                mac_linux.install_guest_type_checker('basedpyright==1.39.10')
+            with self.assertRaisesRegex(mac_linux.GuestUnavailable, '^The gate request names no basedpyright version'):
+                mac_linux.install_guest_type_checker('')
+        install.assert_called_once_with('basedpyright==1.39.10')
+        self.assertNotIn('GATE_BASEDPYRIGHT', os.environ)
 
 
 if __name__ == '__main__':

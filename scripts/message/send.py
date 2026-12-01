@@ -1925,6 +1925,15 @@ def is_once_accepted_skip(detail: str) -> bool:
     return detail in (ONCE_ACCEPTED, "the earlier copy has confirmed delivery")
 
 
+def key_window_skip_reason(key: str, address: str, last: str, minutes: float) -> str:
+    """A keyed repeat window skips a send only after a sent or kept copy of that key."""
+    return f"key {key!r} last sent to {address} at {last}, inside its {minutes:g}-minute window"
+
+
+def is_key_window_skip(detail: str, key: str) -> bool:
+    return detail.startswith(f"key {key!r} last sent to ")
+
+
 def record_once_locked(keys: Iterable[str]) -> None:
     keys = tuple(keys)
     if not keys:
@@ -2074,7 +2083,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                                                          push=push))
                     minutes = repeat.total_seconds() / 60
                     return RepeatAccepted(
-                        f"key {message.key!r} last sent to {USER if push else address} at {last}, inside its {minutes:g}-minute window")
+                        key_window_skip_reason(message.key, USER if push else address, last, minutes))
     return ClaimGranted()
 
 
@@ -2640,7 +2649,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             if live:
                 return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
             minutes = repeat.total_seconds() / 60
-            return RepeatAccepted(f"key {message.key!r} last sent to {recipient.value} at {last}, inside its {minutes:g}-minute window")
+            return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes))
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
                    else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
@@ -3921,7 +3930,7 @@ def matching_recipients(
     addressed = to.startswith(("session:", "worker:", "codex:"))
     if observed.problems and not addressed:
         return LocalRosterIncomplete(observed.diagnostics)
-    peer = roster.peer_roster(os.environ)
+    peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
     problems = [*observed.diagnostics, *peer.diagnostics]
     member = NoStaffRecipient() if native else _staff_recipient_match(to, membership, observed=[*observed.entries, *peer.entries])
     if isinstance(member, RecipientLookupFailed):

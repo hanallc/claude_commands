@@ -620,6 +620,8 @@ The SSH input stays open until the weekly reset, and the Mac checks it before ea
 The Mac stops each Codex home that holds the login, and skips a linked home.
 It selects a process when its own Codex home and its nearest Codex ancestor use that account.
 It reads processes through libproc and signals each one by its PID version.
+A process that fails a read is read again after 0, 0.05 and 0.2 seconds.
+So a short-lived process that exits during the scan is skipped, not reported as unverified.
 It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
 The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
 The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
@@ -907,6 +909,7 @@ The last known good rate can appear while the current weekly balance is unavaila
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
 Both **empty at** and **weekly reset** show the time today, the weekday and time within six days, or the day and month.
 The **empty at** value uses the **left** percentage color from the same row.
+The **empty at** and **weekly reset** headers and values are right-aligned.
 For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
 The credit rate includes the balance from the usage store at its recorded time.
 A zero Codex credit balance shows a dash and the tooltip **The paid credits are used up.**

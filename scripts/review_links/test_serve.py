@@ -77,7 +77,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
-    reply_proofs, reply_tokens, review_link, review_submissions,
+    reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
@@ -85,6 +85,7 @@ from scripts.review_links import (
 )
 from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
 from scripts.lib.process_group import run_process_group
+from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
@@ -3354,7 +3355,7 @@ addEventListener('DOMContentLoaded', async () => {
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
-        number = the_list.add_review_item(keeper.id, "Choose a layout", owner=owner.id, producer=owner.id, unit="",
+        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.TASK, owner=owner.id, producer=owner.id, unit="",
             words=saved.words, evidence=review_page.PAGE_PATH + "#" + urlencode({"jump": review_key}),
             review_key=review_key, source="nate via New item", reservation=self.root / "legacy-number")
         destination = investigation.ListDestination(keeper.id, number)
@@ -3418,7 +3419,7 @@ addEventListener('DOMContentLoaded', async () => {
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
-        number = the_list.add_review_item(keeper.id, "Choose a layout", owner=owner.id, producer=owner.id, unit="",
+        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.TASK, owner=owner.id, producer=owner.id, unit="",
             words=saved.words, evidence=review_page.PAGE_PATH + "#" + urlencode({"jump": review_key}),
             review_key=review_key, source="nate via New item", reservation=self.root / "legacy-number")
         identity = f"L{number}"
@@ -6261,11 +6262,14 @@ addEventListener('DOMContentLoaded', async () => {
             output = command[command.index("--screenshot") + 1]
             started = time.monotonic()
             try:
-                result = run_process_group(
-                    ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
-                     f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
-                    timeout=timeout,
-                )
+                # Chrome aborts when TMPDIR is too long for its singleton socket, as on the Linux guest.
+                with browser_socket_environment() as environment:
+                    result = run_process_group(
+                        ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                         "--no-first-run", f"--user-data-dir={profile}", f"--window-size={size}",
+                         f"--screenshot={output}", command[-1]],
+                        timeout=timeout, env=environment,
+                    )
             except subprocess.TimeoutExpired:
                 stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",
                                                  time.monotonic() - started, f"Chrome alive at the {timeout:g} s limit"))
@@ -8090,8 +8094,10 @@ addEventListener('DOMContentLoaded', async () => {
   const openRow=()=>page.querySelector('[data-number="504"]');
   const visibleRows=()=>page.querySelectorAll('tbody[data-list-item]:not([hidden])');
   const producer=CSS.escape('staff:'+openRow().dataset.producer);
-  // All shows Closed items too; their rows load after the first paint.
+  // All shows Closed items too; their rows load when the reader comes near the end of the open rows.
+  page.querySelector('[data-closed-rows-end]').scrollIntoView();
   await until(()=>page.querySelector('[data-closed-row]'),'The Closed rows did not load.');
+  win.scrollTo(0,0);
   page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
   check(visibleRows().length===52,'The producer filter must show 52 items.');
   const tell=async(realm,item,words)=>{
@@ -11800,7 +11806,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index + 1}", "--text", answer]), 0)
                 answered = the_list.load(keeper.id, item.id)
                 self.assertIs(answered.state, the_list.ItemState.ANSWERED)
-                self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [str(item.number)])
+                self.assertEqual(self.list_filter_markup("?show=answered")[0], [str(item.number)])
                 if index + 1 == len(questions):
                     break
                 route = the_list.ListQuestionRouting(staff.snapshot()).followup_receiver(keeper.id, answered.producer)
@@ -11893,7 +11899,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(current.native_question, item.native_question)
         answer, = the_list.unread_answer_ids(current)
         self.assertEqual(answer, the_list.ReturnedAnswerId(f"submission/question/{question.request_id}", "followup:1"))
-        page = self.request(f"{studio_page.PAGE_PATH}?show=needs-me")
+        page = self.request(f"{studio_page.PAGE_PATH}?show=answered")
         self.assertEqual(page.status, 200, page.body)
         summary = re.search(rb'<tbody data-list-item[^>]*data-state="Working"[^>]*>', page.body)
         assert summary is not None
@@ -13532,7 +13538,9 @@ addEventListener('DOMContentLoaded', async () => {
         _ = the_list.update(morty.id, item.id, {"title": "Read the new List page"}, source="morty")
         self.assertIn(b"Read the new List page", self.request(studio_page.PAGE_PATH).body)
         self.assertNotEqual(self.post(list_page.PAGE_PATH, "id=L1")[0], 200)
-        with patch.object(list_page, "render", side_effect=OSError("fixture read failed")):
+        # The inputs are the same as for the kept page, so only a page past its age renders again.
+        with (patch.object(list_page, "render", side_effect=OSError("fixture read failed")),
+              patch.object(studio_cache, "refresh_seconds", return_value=-1.0)):
             failed = self.request(studio_page.PAGE_PATH)
             self.assertEqual(failed.status, 503)
             self.assertIn(b"The Studio page is not available.", failed.body)
@@ -13984,7 +13992,9 @@ addEventListener('DOMContentLoaded', async () => {
 
     def list_filter_markup(self, query: str = "", *,
                            path: str = studio_page.PAGE_PATH) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
-        with patch.object(record_table, "count_filter_row", wraps=record_table.count_filter_row) as count:
+        # The kept Studio page skips the render, so the count check needs a render on each read.
+        with (patch.object(studio_cache, "refresh_seconds", return_value=-1.0),
+              patch.object(record_table, "count_filter_row", wraps=record_table.count_filter_row) as count):
             response = self.request(path + query)
         self.assertEqual(response.status, 200)
         count.assert_called()
@@ -16848,6 +16858,46 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, json.loads(body)),
                              (400, {"reason": "The Kill request is invalid or too large."}))
             stop.assert_not_called()
+
+    def test_build_kill_waits_for_undo_and_undo_keeps_the_run(self) -> None:
+        """List 281: a confirmed Kill waits for the Undo time. Undo stops it; undo_seconds 0 sends it at once."""
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=1\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+        reference, handle = "a" * 64, "b" * 64
+        form = urlencode({"token": self.server.new_item_token, "reference": reference, "handle": handle,
+                          "words": "Use the next slot.", "kill_number": "0"}).encode()
+        marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        result = {"reference": reference, "kill_number": 1, "stop": "Stopped"}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "builds_operator", return_value=False) as operator,
+              patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              patch.object(self.server.kill_actions, "stop", return_value=result) as stop):
+            self.assertEqual(self.held_http("POST", kill_action.PATH, form, headers=marked)[:2], (403, ""))
+            self.assertEqual(self.hold_states(), [])
+            operator.return_value = True
+            status, hold, fields = self.held_http("POST", kill_action.PATH, form, headers=marked)
+            self.assertEqual((status, hold, fields["seconds"]), (202, "held", 1), fields)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{fields['hold']}/undo")[:1], (200,))
+            time.sleep(1.5)
+            stop.assert_not_called()
+            status, hold, fields = self.held_http("POST", kill_action.PATH, form, headers=marked)
+            self.assertEqual((status, hold), (202, "held"))
+            # The operator check ran when the hold started. The replay from this server does not repeat it.
+            operator.return_value = False
+            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            self.assertEqual((status, hold, answer), (200, "", {"result": result}))
+            stop.assert_called_once_with(reference, handle, "Use the next slot.", 0)
+            # A replay without a valid proof is refused.
+            replay = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REPLAY_HEADER: "1",
+                      send_hold.REPLAY_PROOF_HEADER: f"{fields['hold']}.wrong"}
+            self.assertEqual(self.held_http("POST", kill_action.PATH, form, headers=replay)[:1], (409,))
+            stop.assert_called_once()
+            operator.return_value = True
+            _ = write_config_fixture(conf.path("review_links"),
+                                     "undo_seconds=0\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+            self.assertEqual(self.held_http("POST", kill_action.PATH, form, headers=marked),
+                             (200, "", {"result": result}))
+            self.assertEqual(stop.call_count, 2)
 
     def publish_kill_rows(self, *references: str, outside: tuple[str, ...] = ()) -> None:
         folder = self.root / "builds"

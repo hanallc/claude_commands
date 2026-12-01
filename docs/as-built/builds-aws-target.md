@@ -945,9 +945,18 @@ The worker keeps AWS CLI call times in memory, including times for failed calls.
 The `started_at` field holds the wall-clock start time.
 The `ended_at` field adds the monotonic duration to that start time.
 Each existing launch reply or `finished` row can save those times in `aws_cli_calls`.
+Each of those rows also saves `attempt_started_at`, the wall-clock time at which the worker started the attempt (List 781).
+The time from `attempt_started_at` to the first call is the local work before the first AWS call.
+Those rows also save `local_steps`: the name, start and end of each local step before the box starts (List 781).
+The steps are `launch_switch`, `reconcile`, `read_snapshot`, `charges`, `reserve_gate`, `gate_owner`, `check_launch_booking`, `launch_access` and `module_seconds`.
+A step that makes AWS calls includes their time; `aws_cli_calls` names those calls.
+Only the offline reader returns `local_steps`.
 The worker discards times with no later row to save them.
 Examples include an upload failure before launch and a price read that ends after the final row.
 Only the offline reader returns those times.
+The worker writes the launch inputs (source, request, guest program and module times) to S3 at the same time.
+The box reads them only after `run-instances`, so their order does not matter.
+A failed write fails the start after all writes end.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
@@ -1192,7 +1201,7 @@ After a failed send, the next read collects and tries all pending changes again.
 The report's costs pane must call `CostLedger.accrued_cost` for the current day or month to date.
 The function returns `cost`, `limit_count`, and the cost and bill state for each UTC day in the window.
 `cost` is the ledger estimate plus the same complete-day adjustment that the guard uses.
-`limit_count` is the admission guard's value, equal to `cost` plus reserves and headroom.
+`limit_count` is the admission guard's value, equal to `cost` plus reserves.
 The function reports an unavailable limit count when the admission guard cannot calculate it.
 The per-day costs add up to `cost` and include separately named query fees and any rounding adjustment.
 The pane displays a counted bill as “Billed, final” only when the bill sets `provisional` to JSON `false`.
@@ -1451,11 +1460,16 @@ The user approved the combined table on 2026-11-18.
    A page refresh keeps the horizontal scroll position.
 
 A region filter at the top of the page shows all regions by default; the user asked for it on 2026-11-14 through builds.
+When the filters hide every price row, the table names the filters.
+It names Runs only when the price table has run-cost columns.
+**Show all items** restores all regions and the default Show, Types and Runs choices.
 1. A chip for each region toggles it. `All` shows every region again.
    The chips show the groups `us`, `eu`, `ap`, `ca` and `sa` in that order, each A to Z; a region outside them comes last.
    `aws_page.region_filter_key` sets the order; the user asked for it on 2026-11-15 through sdlc and builds.
    `None` at the end clears every region, so one click then shows only that region; the user asked for it on 2026-11-15 through builds.
-   With no region chosen, each card says `No region chosen.` A reload with no region saved shows every region.
+   With no region chosen, the empty price table names Regions when the snapshot has price rows.
+   Other tables with rows can still say `No region chosen.`
+   A reload with no region saved shows every region.
 2. Every section follows it: tables with a region column drop the other columns, and tables with a region row drop the other rows.
 3. The colors, the box and the table marks use only the chosen regions. `Table.values` holds the number of each cell.
    One region has no column scale or column box.

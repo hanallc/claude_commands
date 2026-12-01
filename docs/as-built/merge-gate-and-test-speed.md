@@ -620,7 +620,8 @@ A failed module can run once more alone.
 A named run on natedev has no time limit.
 On `mac-linux`, `run.time_limit_seconds` limits each module and the full run.
 Named runs on natedev or `mac-linux` create no gate record.
-For a full-suite request on `mac-linux`, the controller records both passing and failing guest results.
+For a full or `--affected` run on `mac-linux`, the controller records both passing and failing guest results.
+The gate passes the record selection, `full` or `affected`, to the guest route (List 1006).
 It saves module times and Mac load readings in `${BUILDLOG_DIR:-~/.local/state/buildlog}/mac-linux/YYYY-MM.jsonl`.
 It saves failing module output in `mac-linux/logs/YYYY-MM/` under the same Buildlog root.
 The guest record omits the vCPU count, so the shared time-limit history skips it.
@@ -767,7 +768,8 @@ It uses the production's standing checkout through `copies.standing(owner, repo,
 It runs all test modules and basedpyright over `NIGHTLY_TYPE_DIRS`, which names `scripts` and includes hooks.
 The 03:00 timer calls this path.
 Each green exit sends `nightly.result`.
-An exit before the checks start sends `nightly.not_run`.
+An exit before the checks end sends `nightly.not_run` and tells the production owner.
+This covers a failed fetch, a refused copy, a guest that took no run, and an interrupt.
 The result names the branch, finish time, type result and full test result.
 The failure push shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
 The gate reads the schedule from `claude-nightly.timer`.
@@ -827,6 +829,8 @@ A green run sends `nightly.result`, with the tests shown as `not part of this ch
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
 A run with no result sends `nightly.not_run` and tells the production owner.
+The owner notice names the job, the error line and the log place.
+The log place is `journalctl [--user] -u <service>` from `/proc/self/cgroup`, or the process id outside a service.
 These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
 The gate checks the types-only placement inside the type check, so a refused placement sends the notice once.
 The queue reads the gate job of the `copies.py basedpyright` owner as its gate command, `gate.py --types-only`.

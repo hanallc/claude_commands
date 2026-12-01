@@ -636,9 +636,10 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
 `add` and `update` follow the item model (item 941):
 
 - Only a Working item goes to Needs me, Blocked or Paused. `add` starts an item New, Working or Scheduled.
-- A Working item needs an owner and an ETA with a date. A change of the state, owner or ETA checks it.
+- A Working item needs an owner and an ETA: a date, or `Waiting for nate`. A change of the state, owner or ETA checks it.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
+- A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
 
 When an item becomes Delivered or Closed, each Blocked item that waits only for Delivered or Closed items goes to Working.
 That write uses the source of the write that finished the item.
@@ -681,7 +682,7 @@ Unknown opened and updated times remain empty.
 Other time fields accept offset ISO times and read a date as local midnight.
 An empty optional time removes that time.
 
-1. Add an item with `the_list.py add --owner <showrunner staff id> --title <text> --source <source>`.
+1. Add an item with `the_list.py add --item-type <type> --owner <showrunner staff id> --title <text> --source <source>`.
 2. Use `add --number <n>` as morty to advance the sequence to a specified number.
 3. Change fields with `update --id L<n> --source <source>` and the corresponding field options.
 4. Park or unpark an item with `park --id L<n> --until <condition> --source <source>`.

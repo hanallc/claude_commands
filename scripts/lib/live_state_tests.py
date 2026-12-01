@@ -294,6 +294,15 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_folder_inside_a_repository_or_outside_the_temporary_root_is_refused",
          'commit_config_fixture(Path(tempfile.gettempdir()) / "build_admission.conf")'),
     )),
+    *kept_sites("scripts/mac_test/test_abandoned_sessions.py", Access.PROCESS, Effect.READ,
+                "Read the folder, descriptors and command of the recorder that the fixture started.", (
+        ("test_recorder_releases_listed_lease_before_python_starts",
+         'self.assertEqual((proc / "cwd").readlink(), Path("/"))'),
+        ("test_recorder_releases_listed_lease_before_python_starts",
+         'open_paths = [fd.readlink() for fd in (proc / "fd").iterdir()]'),
+        ("test_recorder_releases_listed_lease_before_python_starts",
+         'command_line = subprocess.run('),
+    )),
     *kept_sites("scripts/mac_test/test_copy_watch.py", Access.PROCESS, Effect.READ,
                 "Check that the fixture’s recorded process has ended.", (
         ("test_copy_failure_first_stops_the_natedev_group_and_wins",

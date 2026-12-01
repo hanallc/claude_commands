@@ -1421,7 +1421,10 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                     @override
                     def html_response(self, status: int, content: bytes, *,
                                       delivery_pending: bool | None = None, builds_version: str = "",
-                                      content_security_policy: str = "", cache_gzip: bool = False) -> None:
+                                      content_security_policy: str = "", cache_gzip: bool = False,
+                                      prepared: bytes = b"") -> None:
+                        # The probe changes the content, so the prepared gzip copy does not apply.
+                        del prepared
                         if self.path in (studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
                             content = content.replace(b'</body>', probe.encode() + b'</body>')
                         super().html_response(status, content, delivery_pending=delivery_pending,
@@ -1576,10 +1579,10 @@ frame.addEventListener('load',async()=>{
  try{
   const doc=frame.contentDocument,win=frame.contentWindow;
   const row=id=>doc.querySelector('[data-number="'+id+'"]');
-  const closedRead=()=>win.performance.getEntriesByType('resource').some(entry=>entry.name.includes('closed-rows=1'));
-  for(let tries=0;tries<100 && !closedRead();tries++) await frames(win);
   await frames(win);
-  const source=row(1),target=row(number),search=doc.querySelector('#list-search');
+  // A closed target row loads only after the click, so the probe reads the target after it.
+  const source=row(1),search=doc.querySelector('#list-search');
+  let target=row(number);
   if(scenario==='open'){
    const address=new URL(location.href);
    const place=new URL(address.searchParams.get('at.studio'),location.href);
@@ -1641,6 +1644,11 @@ frame.addEventListener('load',async()=>{
    const timeout=setTimeout(done,1500);
   });
   win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
+  const rowExpected=number!=='99' && scenario!=='closed';
+  for(let tries=0;tries<100 && rowExpected && !row(number);tries++) await frames(win);
+  target=row(number);
+  // The follow to a row that arrives late sends the console its new place in a later task.
+  for(let tries=0;tries<100 && consolePlace()!==win.location.href;tries++) await frames(win);
   if(debounced){
    await debounced;
    check(!target.hidden && expanded(target) && search.value==='','the target stays open after the pending input settles');
