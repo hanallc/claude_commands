@@ -4670,6 +4670,12 @@ class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
             return list_page.LinkedReviewRead.FROM_DISK
         return snapshot.records
 
+    def linked_version(self) -> str:
+        """Name the published records. A rebuild with no change keeps the same version."""
+        with self._condition:
+            snapshot = self._snapshot
+        return "" if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot.version
+
 
 @dataclass(frozen=True)
 class StaffSnapshotUnloaded:
@@ -4988,7 +4994,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
-            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_records())
+            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_version())
+
+    def list_review_version(self) -> str:
+        """Name the Review records that a Studio render reads; empty while it reads them from disk."""
+        cache = self.review_cache
+        if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
+            return cache.linked_version()
+        return ""
 
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache

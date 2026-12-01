@@ -19,7 +19,6 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.production import record_store
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import list_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -73,11 +72,12 @@ class StudioInputs:
     """The render inputs that are not List files."""
     members: StaffSnapshot
     zone: ZoneInfo
-    reviews: list_page.ImmediateReviewRecords
+    # The version of the published Review records, or empty while a render reads them from disk.
+    reviews: str
 
     def same(self, other: StudioInputs) -> bool:
-        # The Review cache publishes a new records object for each change.
-        return self.members == other.members and self.zone == other.zone and self.reviews is other.reviews
+        # A Review rebuild with no change keeps its version, so it leaves the kept page current.
+        return self.members == other.members and self.zone == other.zone and self.reviews == other.reviews
 
 
 @dataclass(frozen=True)

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from scripts.production import staff
-from scripts.review_links import list_page, studio_cache
+from scripts.review_links import studio_cache
 
 ZONE = ZoneInfo("America/New_York")
 
@@ -24,10 +24,10 @@ class Inputs:
     def __init__(self) -> None:
         self.members: staff.StaffSnapshot = cast(staff.StaffSnapshot, object())
         self.zone: ZoneInfo = ZONE
-        self.reviews: dict[str, object] = {}
+        self.reviews: str = "first version"
 
     def read(self) -> studio_cache.StudioInputs:
-        return studio_cache.StudioInputs(self.members, self.zone, cast(list_page.ReviewRecords, self.reviews))
+        return studio_cache.StudioInputs(self.members, self.zone, self.reviews)
 
 
 class Renderer:
@@ -135,12 +135,21 @@ class StudioPageCacheTests(unittest.TestCase):
         case = self.fixture()
         changes = (lambda: setattr(case.inputs, "members", object()),
                    lambda: setattr(case.inputs, "zone", ZoneInfo("Europe/Berlin")),
-                   lambda: setattr(case.inputs, "reviews", {}))
+                   lambda: setattr(case.inputs, "reviews", "second version"))
         with periods(60):
             _ = case.cache.read("")
             for count, change in enumerate(changes, start=2):
                 change()
                 self.assertEqual(case.cache.read("").body, f":first:{count}".encode())
+
+    def test_a_review_rebuild_with_the_same_version_keeps_the_page(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            first = case.cache.read("")
+            # A rebuild publishes new objects with the same version.
+            case.inputs.reviews = "".join(["first", " version"])
+            self.assertIs(case.cache.read(""), first)
+        self.assertEqual(case.renderer.renders, 1)
 
     def test_a_read_serves_a_page_past_its_clock_age_without_a_render(self) -> None:
         case = self.fixture()
