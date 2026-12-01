@@ -58,7 +58,8 @@ from scripts.mac_test.claim_state import (
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import (
-    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection,
+    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord,
+    RecordSelection, SuiteMode, TreeSelection,
 )
 from scripts.test_times import gate_record
 from scripts.test_times.gate_record import TYPE_CHECK_JOB
@@ -2787,7 +2788,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
 
 
 def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest, run: MacLinuxGateRun,
-                      samples: GuestGateSamples) -> None:
+                      samples: GuestGateSamples, record: RecordSelection) -> None:
     """Write the guest verdict and module times to the controller's Buildlog."""
     try:
         at = samples.start.at
@@ -2795,7 +2796,7 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
                                          samples.end.at, request['mode'])
         # The guest uses a fixed time limit. Keep its rows out of the shared time limit history.
         _ = row.pop('vcpus')
-        row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection='full',
+        row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection=record.name,
                    reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
                    max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
                    mac_load_end=samples.end.mac_load)
@@ -2824,8 +2825,8 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
 
 
 def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float | None,
-          selected: AllModules | TreeSelection, gate_job: StepJob | GateJobNotRecorded,
-          assignment: PlacementAssignment, type_dirs: Sequence[str] = ()
+          selected: AllModules | TreeSelection, record: RecordSelection | NoGateRecord,
+          gate_job: StepJob | GateJobNotRecorded, assignment: PlacementAssignment, type_dirs: Sequence[str] = ()
           ) -> MacLinuxGateRun | GuestNotStarted | GuestGateBlocked | str:
     """Run a gate on the assigned guest.
 
@@ -3000,8 +3001,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
         completion = placement.AttemptCompleted((status or 1) if checkout_changed else status)
         if checkout_changed:
             return GuestGateBlocked('the checkout changed during the guest run')
-        if isinstance(selected, AllModules) and isinstance(dispatch.samples, GuestGateSamples):
-            record_guest_gate(repo, source, request, run, dispatch.samples)
+        if isinstance(record, RecordSelection) and isinstance(dispatch.samples, GuestGateSamples):
+            record_guest_gate(repo, source, request, run, dispatch.samples, record)
         return run
     except mac_run.MacRunRefused as error:
         return refused(str(error))

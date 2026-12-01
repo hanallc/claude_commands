@@ -39,7 +39,7 @@ from scripts.mac_test import claim_state, mac_gate
 from scripts.production import gate, mac_gate_process
 from scripts.copies import copies
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import ModuleCoverage, SuiteMode, TreeSelection
+from scripts.production.gate_routes import ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.gate_test_support import gate_suites
 
@@ -515,8 +515,8 @@ class MacGateSuitesTests(GateSuitesFixture):
                                        target=checked_target(SuiteMode.GATE, job))
         self.assertIs(run, result)
         guest.assert_called_once_with(self.checkout, mode=SuiteMode.GATE, full=True, module_time_limit_s=30,
-                                     selected=gate.ALL_MODULES, gate_job=job, type_dirs=("scripts",),
-                                     assignment=assignment)
+                                     selected=gate.ALL_MODULES, record=RecordSelection("full"), gate_job=job,
+                                     type_dirs=("scripts",), assignment=assignment)
         self.placement_status.assert_called_once_with("episode", "attempt")
         self.cloud_route.assert_not_called()
         local.assert_not_called()
@@ -563,8 +563,8 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.assertIs(run, result)
         guest.assert_called_once_with(self.checkout, mode=SuiteMode.TARGETED, full=False,
                                      module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S,
-                                     selected=TreeSelection((), tree), gate_job=job, type_dirs=("scripts",),
-                                     assignment=assignment)
+                                     selected=TreeSelection((), tree), record=NoGateRecord(), gate_job=job,
+                                     type_dirs=("scripts",), assignment=assignment)
         self.cloud_route.assert_not_called()
         local.assert_not_called()
 
@@ -591,8 +591,8 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.assertIs(run, result)
         guest.assert_called_once_with(self.checkout, mode=SuiteMode.TARGETED, full=False,
                                      module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S,
-                                     selected=TreeSelection((LIB_SECOND,), tree), gate_job=job, type_dirs=(),
-                                     assignment=assignment)
+                                     selected=TreeSelection((LIB_SECOND,), tree), record=RecordSelection("affected"),
+                                     gate_job=job, type_dirs=(), assignment=assignment)
         output = self.output.getvalue()
         self.assertEqual(output.count("affected: "), 1, output)
         self.assertRegex(output, r"affected: 1 of 2 modules \(base [^\n]+\(cache \d+ hits, \d+ misses;")

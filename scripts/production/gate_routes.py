@@ -90,6 +90,17 @@ class TreeSelection:
     tree: str
 
 
+@dataclass(frozen=True)
+class RecordSelection:
+    """Name the selection that a guest run writes in its gate_run record, as a natedev run does (List 1006)."""
+    name: Literal["full", "affected"]
+
+
+@dataclass(frozen=True)
+class NoGateRecord:
+    """Write no gate_run record: a named run, or a run that starts no test module."""
+
+
 class ModuleCoverage(Enum):
     COMPLETE = auto()
     SUBSET = auto()

@@ -628,7 +628,8 @@ A failed module can run once more alone.
 A named run on natedev has no time limit.
 On `mac-linux`, `run.time_limit_seconds` limits each module and the full run.
 Named runs on natedev or `mac-linux` create no gate record.
-For a full-suite request on `mac-linux`, the controller records both passing and failing guest results.
+For a full or `--affected` run on `mac-linux`, the controller records both passing and failing guest results.
+The gate passes the record selection, `full` or `affected`, to the guest route (List 1006).
 It saves module times and Mac load readings in `${BUILDLOG_DIR:-~/.local/state/buildlog}/mac-linux/YYYY-MM.jsonl`.
 It saves failing module output in `mac-linux/logs/YYYY-MM/` under the same Buildlog root.
 The guest record omits the vCPU count, so the shared time-limit history skips it.
