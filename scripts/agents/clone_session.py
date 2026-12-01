@@ -12,7 +12,7 @@ from typing import Literal, cast
 
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, set_model, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
-from scripts.lib import codex_models_cache, models_registry
+from scripts.lib import claude_flags, codex_models_cache, models_registry
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
@@ -174,7 +174,7 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
                   "Wait for a request addressed to you.")
     if source.kind == "codex":
         return ["fork", source.identity, *models_registry.codex_model_arguments(settings), "--", prompt]
-    launched = pane_launch.parse_claude_arguments(source.launch.arguments)
+    launched = claude_flags.parse_claude_arguments(source.launch.arguments)
     arguments = pane_record.claude_conversation_arguments(source.identity, name,
         pane_record.ClaudeResumeSettings(settings.model, settings.effort),
         launched.plugin_directories, remote_control=True, fork=True)
