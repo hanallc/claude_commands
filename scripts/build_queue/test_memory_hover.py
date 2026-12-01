@@ -1156,14 +1156,17 @@ class MemoryHoverTests(unittest.TestCase):
         folder = {"kind": "RecordedRunFolder", "path": "/Users/guest/build/7", "home": "/Users/guest"}
         data = {"walk": [mac, {**mac, "run_folder": folder}],
                 "waiters": [{**row, "head_room": {"unavailable": True}}]}
-        for key, location in (("row:fixture-run-0", []), ("row:fixture-run-1", [("Folder", "~/build/7")]),
-                              ("wait:fixture-wait-0", [])):
+        # List 913: the title shows the run state, never unavailable.
+        for key, state, location in (("row:fixture-run-0", "running", []),
+                                     ("row:fixture-run-1", "running", [("Folder", "~/build/7")]),
+                                     ("wait:fixture-wait-0", "waiting", [])):
             with self.subTest(key=key):
                 rows = cast(list[dict[str, object]], self.page_expression(f"tooltipRows('{key}', data)", data))
                 self.assertEqual([(row["label"], row["value"]) for row in rows],
-                                 [("demo nextest", "unavailable"), ("", "Checks the workspace targets and runs the selected tests"),
+                                 [("demo nextest", state), ("", "Checks the workspace targets and runs the selected tests"),
                                   ("Changes", "no branch"), ("Step", "nextest (2 of 2)"),
                                   *location, ("Call", "verify final demo")])
+                self.assertNotIn("unavailable", str(rows))
 
     def test_the_done_column_uses_each_counter_and_preserves_unknown_progress(self) -> None:
         for phase, unit, done, total, percent, expected in (
