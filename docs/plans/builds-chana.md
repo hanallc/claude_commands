@@ -128,6 +128,31 @@ The timing round runs one box at a time, so it fits.
 
 **Gotchas:** `gate-deployment.json` keeps its `instance_types` field. It records the stack's allowed types, not the setting key.
 
+### Phase l1023: AWS spend card breakdown (Lists 1023, 1042)
+
+**Status:** done
+
+builds assigned this at 11:43 EST Dec 1. nate approved picture 58b35fc5f5fd at 11:42 EST.
+
+#### Work Order
+
+**Goal:** Build the three spend cards as the picture shows them.
+
+**Spec:**
+- nate 09:15 EST: "the aws page must break these costs down - showing the used + the fixed and the total - the approved extra spend should not have the fixed cost represented".
+- Each card shows the amount inside the daily limit and the amount outside it, also at zero.
+- Each card lists Used, Fixed, Hana storage (a part of Fixed), Booked rest of running machines and Total.
+- Used is machine time inside the daily limit. Outside is machine time only.
+- Yesterday shows the AWS bill so far when a bill read exists, split by usage type.
+- Yesterday names the highest daily limit of that day (List 1042), from the git history of `aws_target.conf`.
+- Month to date is the sum of the day breakdowns of the month.
+
+**Files:** `scripts/aws_target/ledger.py`, `scripts/aws_target/spend.py`, `scripts/aws_target/aws_page.py`, `scripts/aws_target/aws_prices.html`, their tests.
+
+**Workers:** none: no worker capacity, the director writes it.
+
+**Acceptance gate:** the spend tests pass, basedpyright reports zero, one dark desktop picture of the real page, and a green `--affected` run.
+
 ### Phase 1: first number with existing code
 
 - Read the natedev buildlog for Hana step times of the last 14 days: wall time, CPU seconds and peak memory for each step.

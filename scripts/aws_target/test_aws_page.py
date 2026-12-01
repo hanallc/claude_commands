@@ -261,23 +261,64 @@ class AwsPageLaunchStateTests(PageCostFixture):
         self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
 
 
-class AwsPageOutsideDailyLimitTests(unittest.TestCase):
-    def test_spend_day_names_the_runs_outside_the_daily_limit_and_their_words(self) -> None:
-        counted = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4)
-        outside = replace(counted, outside_daily_limit=ledger.OutsideDailyLimitSpend(
-            2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')))
-        spend = aws_spend.Spend((outside,), Decimal(10), Decimal(400))
-        tile = aws_page.day_tile('Today', '2026-11-30', spend, True)
-        self.assertEqual(tile['usd'], '$0.75')
+class AwsPageSpendCardTests(unittest.TestCase):
+    """nate's List 1023 picture 58b35fc5f5fd: each card splits the cost inside the daily limit and names the rest."""
+
+    def test_today_splits_used_fixed_and_booked_and_keeps_the_outside_line_at_zero(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+                                parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
+        tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
+        self.assertEqual((tile['usd'], tile.get('inside'), tile.get('outside')),
+                         ('$2.25', 'inside the daily limit', {'usd': '$0.00', 'label': 'outside the daily limit'}))
+        self.assertEqual([(row['label'], row['usd'], row['kind']) for row in tile.get('breakdown', [])], [
+            ('Used', '$1.50', ''), ('Fixed', '$0.50', ''), ('Hana storage', '$0.20', 'sub'),
+            ('Booked rest of running machines', '$0.25', ''), ('Total', '$2.25', 'total')])
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 gate runs.')
+        self.assertNotIn('title', tile)
+
+    def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
+                                outside_daily_limit=ledger.OutsideDailyLimitSpend(
+                                    2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')),
+                                parts=ledger.SpendParts(Decimal('1.5'), booked_outside=Decimal('.5')))
+        tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
+        self.assertEqual((tile['usd'], tile.get('outside')),
+                         ('$0.75', {'usd': '$1.75', 'label': 'outside the daily limit'}))
+        self.assertEqual([row['usd'] for row in tile.get('breakdown', [])], ['$0.25', '$0.50', '$0.00', '$0.00', '$0.75'])
         self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
-                                       + ' 2 outside. Day total $2.00.')
-        self.assertEqual((tile.get('inside'), tile.get('outside')),
-                         ('inside the daily limit', {'usd': '$1.25', 'label': 'outside the daily limit'}))
+                                       + ' 2 outside.')
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
-        plain = aws_page.day_tile('Today', '2026-11-30', replace(spend, days=(counted,)), True)
-        self.assertNotIn('title', plain)
-        self.assertNotIn('outside', plain)
-        self.assertNotIn('outside', plain['note'])
+
+    def test_yesterday_shows_the_bill_so_far_and_the_highest_limit_of_that_day(self) -> None:
+        day = ledger.DailySpend('2026-11-30', 'estimated from the newest bill',
+                                (ledger.SpendGroupCost('compute', Decimal('64.65')),), 967,
+                                parts=ledger.SpendParts(Decimal(60)),
+                                bill_so_far=ledger.BillSoFar(Decimal('37.62'), Decimal('35.83')))
+        # nate's tunes of Nov 29 and Nov 30 (EST): 35 -> 70, 70 -> 10, 10 -> 20.
+        changes = aws_spend.limit_changes('\n'.join((
+            'commit 1795983001', '@@ -3 +3 @@', '-daily_limit_usd=35', '+daily_limit_usd=70',
+            'commit 1796079463', '-daily_limit_usd=70', '+daily_limit_usd=10', '-monthly_limit_usd=400',
+            'commit 1796079841', '-daily_limit_usd=10', '+daily_limit_usd=20')))
+        spend = aws_spend.Spend((day,), Decimal(20), Decimal(400))
+        tile = aws_page.day_tile('Yesterday', '2026-11-30', spend, past=True, limit_changes=changes)
+        self.assertEqual((tile['usd'], [row['usd'] for row in tile.get('breakdown', [])]),
+                         ('$37.62', ['$35.83', '$1.79', '$0.00', '$0.00', '$37.62']))
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, AWS bill so far (it can still change), of the $70.00 daily limit'
+                                       + ' (the highest limit that day). 967 gate runs.')
+        # Today keeps the estimate of the same day.
+        self.assertEqual(aws_page.day_tile('Today', '2026-11-30', spend)['usd'], '$64.65')
+        self.assertEqual([aws_spend.highest_daily_limit(changes, Decimal(20), day) for day in
+                          ('2026-11-28', '2026-11-29', '2026-12-01')], [Decimal(35), Decimal(70), Decimal(20)])
+        self.assertEqual(aws_spend.highest_daily_limit((), Decimal(20), '2026-11-30'), Decimal(20))
+
+    def test_month_to_date_sums_the_day_cards_of_the_month(self) -> None:
+        def day(name: str, usd: str, machine: str, outside: str = '0') -> ledger.DailySpend:
+            return ledger.DailySpend(name, 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(usd)),), 1,
+                                     outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal(outside)),
+                                     parts=ledger.SpendParts(Decimal(machine)))
+        days = (day('2026-12-02', '3', '2', '1'), day('2026-12-01', '2', '1.5'), day('2026-11-30', '9', '8'))
+        card = aws_spend.month_card(days, datetime(2026, 12, 2, tzinfo=UTC).date())
+        self.assertEqual(card, aws_spend.CardSpend(Decimal('2.5'), Decimal('1.5'), Decimal(0), Decimal(0), Decimal(1)))
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):

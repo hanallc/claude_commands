@@ -1236,9 +1236,9 @@ The monthly limit still counts the run.
 
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
-On a day with marked runs, the AWS page spend day shows two amounts side by side, at the same size.
-The first is the cost inside the daily limit, and the second, in the warning color, is the cost outside it.
-Its note gives the count of runs inside and outside and the day total, and its tooltip gives the words.
+Each AWS page spend card shows two amounts side by side, at the same size, also at zero.
+The first is the cost inside the daily limit, and the second, in the warning color, is the machine time outside it.
+On a day with marked runs, its note gives the count of runs inside and outside, and its tooltip gives the words.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
@@ -1410,6 +1410,12 @@ A launch alert above the Spend card shows only when AWS does not run the gates (
 It shows for a launch refusal, `enabled=off` and an invalid `enabled` value, with a red edge.
 It does not show when launches work or when no launch is recorded.
 A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
+Each card splits the cost inside the daily limit into Used, Fixed, Booked rest of running machines and Total (nate, List 1023, picture 58b35fc5f5fd).
+Used is machine time (Spot and On-Demand usage). Fixed is every other cost, and its Hana storage part shows under it.
+Booked is the rest of the open gate and Hana machine time that the reservations hold for that day.
+Yesterday shows the AWS bill so far when its bill has not settled, split by usage type, and the ledger estimate when there is no bill.
+Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
+Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
 The day is the UTC day. The hourly buildlog run publishes the page, so the spend is current to the last hour.
 After each push to main, `.claude/config/post_push.sh` publishes it again
