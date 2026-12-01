@@ -606,52 +606,60 @@ USAGE_ONLY = json.dumps({'Not': {'Dimensions': {'Key': 'RECORD_TYPE', 'Values': 
 
 def fetch_account_charges(api: AwsCli, start: int, end: int, now: int,
                           read_usd: Decimal) -> tuple[ledger.ChargeRead, ...]:
-    """Read daily account costs by usage type and count every API page."""
+    """Read daily account costs by usage type and count every API page.
+
+    A read that fails after AWS answered a page raises ChargeReadError with the fee of the answered pages.
+    """
     period = f'Start={datetime.fromtimestamp(start, UTC):%Y-%m-%d},End={datetime.fromtimestamp(end, UTC):%Y-%m-%d}'
     days: dict[str, ledger.ChargeRead] = {}
     token = ''
     pages = 0
-    while True:
-        arguments = ['--time-period', period, '--granularity', 'DAILY', '--metrics', 'UnblendedCost', 'UsageQuantity',
-                     '--group-by', 'Type=DIMENSION,Key=USAGE_TYPE', '--filter', USAGE_ONLY, '--no-paginate']
-        if token:
-            arguments.extend(('--next-page-token', token))
-        reply = api.call('get-cost-and-usage', *arguments, service='ce')
-        items = ledger.rows(reply, 'ResultsByTime')
-        if not items:
-            raise ValueError('Cost Explorer daily reply is unavailable')
-        pages += 1
-        for item in items:
-            bounds = ledger.mapping(item['TimePeriod'])
-            day = ledger.text(bounds, 'Start')
-            usage: list[ledger.UsageTypeCost] = []
-            for group in ledger.rows(item, 'Groups'):
-                keys = cast(list[str], group['Keys'])
-                metrics = ledger.mapping(group['Metrics'])
-                cost = ledger.mapping(metrics['UnblendedCost'])
-                quantity = ledger.mapping(metrics['UsageQuantity'])
-                if cost.get('Unit') != 'USD':
-                    raise ValueError('Cost Explorer requires USD')
-                # AWS can send a usage group with an empty quantity Unit. The Unit is only a label, so keep it as ''.
-                unit = quantity.get('Unit', '')
-                if not isinstance(unit, str):
-                    raise ValueError('Cost Explorer usage unit is not text')
-                usage.append(ledger.UsageTypeCost(keys[0], conf.decimal(ledger.text(cost, 'Amount')),
-                                                  conf.decimal(ledger.text(quantity, 'Amount')), unit))
-            previous = days.get(day)
-            combined: dict[str, ledger.UsageTypeCost] = {}
-            for row in (*previous.usage_types, *usage) if previous else usage:
-                old = combined.get(row.usage_type, ledger.UsageTypeCost(row.usage_type, Decimal(0)))
-                combined[row.usage_type] = replace(row, usd=old.usd + row.usd, quantity=old.quantity + row.quantity)
-            types = tuple(row for _, row in sorted(combined.items()))
-            days[day] = ledger.ChargeRead(day, now,
-                int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp()),
-                int(datetime.fromisoformat(ledger.text(bounds, 'End')).replace(tzinfo=UTC).timestamp()),
-                sum((row.usd for row in types), Decimal(0)), Decimal(0), Decimal(0), types,
-                item['Estimated'] is True or bool(previous and previous.provisional))
-        token = str(reply.get('NextPageToken', ''))
-        if not token:
-            break
+    try:
+        while True:
+            arguments = ['--time-period', period, '--granularity', 'DAILY', '--metrics', 'UnblendedCost', 'UsageQuantity',
+                         '--group-by', 'Type=DIMENSION,Key=USAGE_TYPE', '--filter', USAGE_ONLY, '--no-paginate']
+            if token:
+                arguments.extend(('--next-page-token', token))
+            reply = api.call('get-cost-and-usage', *arguments, service='ce')
+            pages += 1
+            items = ledger.rows(reply, 'ResultsByTime')
+            if not items:
+                raise ValueError('Cost Explorer daily reply is unavailable')
+            for item in items:
+                bounds = ledger.mapping(item['TimePeriod'])
+                day = ledger.text(bounds, 'Start')
+                usage: list[ledger.UsageTypeCost] = []
+                for group in ledger.rows(item, 'Groups'):
+                    keys = cast(list[str], group['Keys'])
+                    metrics = ledger.mapping(group['Metrics'])
+                    cost = ledger.mapping(metrics['UnblendedCost'])
+                    quantity = ledger.mapping(metrics['UsageQuantity'])
+                    if cost.get('Unit') != 'USD':
+                        raise ValueError('Cost Explorer requires USD')
+                    # AWS can send a usage group with an empty quantity Unit. The Unit is only a label, so keep it as ''.
+                    unit = quantity.get('Unit', '')
+                    if not isinstance(unit, str):
+                        raise ValueError('Cost Explorer usage unit is not text')
+                    usage.append(ledger.UsageTypeCost(keys[0], conf.decimal(ledger.text(cost, 'Amount')),
+                                                      conf.decimal(ledger.text(quantity, 'Amount')), unit))
+                previous = days.get(day)
+                combined: dict[str, ledger.UsageTypeCost] = {}
+                for row in (*previous.usage_types, *usage) if previous else usage:
+                    old = combined.get(row.usage_type, ledger.UsageTypeCost(row.usage_type, Decimal(0)))
+                    combined[row.usage_type] = replace(row, usd=old.usd + row.usd, quantity=old.quantity + row.quantity)
+                types = tuple(row for _, row in sorted(combined.items()))
+                days[day] = ledger.ChargeRead(day, now,
+                    int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp()),
+                    int(datetime.fromisoformat(ledger.text(bounds, 'End')).replace(tzinfo=UTC).timestamp()),
+                    sum((row.usd for row in types), Decimal(0)), Decimal(0), Decimal(0), types,
+                    item['Estimated'] is True or bool(previous and previous.provisional))
+            token = str(reply.get('NextPageToken', ''))
+            if not token:
+                break
+    except Exception as error:
+        if not pages:
+            raise
+        raise ledger.ChargeReadError(str(error) or type(error).__name__, read_usd * pages) from error
     readings = tuple(days[day] for day in sorted(days))
     return (*readings[:-1], replace(readings[-1], query_usd=read_usd * pages))
 
@@ -680,7 +688,8 @@ class AccountRefresh:
             settings = read_settings(self.settings_path)
             return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
 
-        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
+        return measurement.read_charges(self.settings_path, self.directory, now, fetch,
+                                        after_failure=ledger.AfterFailedRead.READ_AGAIN)
 
 
 def refused_key_code(error: Exception) -> str:
