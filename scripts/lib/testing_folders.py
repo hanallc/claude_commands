@@ -68,7 +68,7 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     previous = {name: os.environ.get(name) for name in ("TMPDIR", RUN_FOLDER_ENV, SESSION_ROOT_ENV, STATE_ROOT_ENV)}
     old_tempdir = tempfile.tempdir
     request = build_folders.UniqueBuildFolder("r", build_folders.ExplicitBuildParent(parent))
-    with build_folders.temporary_build_folder(request) as path:
+    with build_folders.temporary_build_folder(request) as path, build_folders.mark_test_run_folder(path):
         os.environ["TMPDIR"] = str(path)
         os.environ[RUN_FOLDER_ENV] = str(path)
         os.environ.update(private_roots(path))
