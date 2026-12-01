@@ -77,7 +77,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
-    reply_proofs, reply_tokens, review_link, review_submissions,
+    reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
@@ -1798,6 +1798,30 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post_undo_time("15", token=self.server.new_item_token)[0], 400)
             self.assertEqual(self.post_undo_time("20", token="wrong")[0], 403)
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
+
+    def test_settings_saves_the_studio_closed_items_switch(self) -> None:
+        switch = rb'name="studio-closed" value="%s" class="mac-switch" role="switch" aria-checked="%s"'
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        def post(value: str, token: str) -> tuple[int, object]:
+            body = urlencode({"studio-closed": value, "token": token}).encode()
+            status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)
+            return status, saved
+
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            # Item 1009: the switch is off until the user turns it on.
+            self.assertIn(switch % (b"on", b"false"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(b'data-show-closed="false"', self.request(studio_page.PAGE_PATH).body)
+            self.assertEqual(post("on", self.server.new_item_token), (200, {"show_closed": True}))
+            self.assertTrue(settings_page.studio_shows_closed(self.root))
+            self.assertIn(switch % (b"off", b"true"), self.request(settings_page.PAGE_PATH).body)
+            # The saved switch reaches the cached Studio page at once.
+            self.assertIn(b'data-show-closed="true"', self.request(studio_page.PAGE_PATH).body)
+            self.assertEqual(post("maybe", self.server.new_item_token)[0], 400)
+            self.assertEqual(post("off", "wrong")[0], 403)
+            self.assertTrue(settings_page.studio_shows_closed(self.root))
+            self.assertEqual(post("off", self.server.new_item_token), (200, {"show_closed": False}))
+            self.assertFalse(settings_page.studio_shows_closed(self.root))
 
     def test_settings_saves_a_theme_that_marks_every_console_document(self) -> None:
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -8082,7 +8106,9 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
     def test_browser_version_notice_tell_hides_the_item_during_undo(self) -> None:
-        with capture_sender("send_to_staff") as send:
+        # The Studio shows the Closed rows under All only with the Settings switch on.
+        with (capture_sender("send_to_staff") as send,
+              patch.object(settings_page, "studio_shows_closed", return_value=True)):
             _ = self.check_version_notice_browser(version_probe(br"""
   const studio=()=>document.querySelector('iframe[data-console-page="studio"]');
   const card=()=>document.querySelector('iframe[data-version-card]');
@@ -13538,7 +13564,9 @@ addEventListener('DOMContentLoaded', async () => {
         _ = the_list.update(morty.id, item.id, {"title": "Read the new List page"}, source="morty")
         self.assertIn(b"Read the new List page", self.request(studio_page.PAGE_PATH).body)
         self.assertNotEqual(self.post(list_page.PAGE_PATH, "id=L1")[0], 200)
-        with patch.object(list_page, "render", side_effect=OSError("fixture read failed")):
+        # The inputs are the same as for the kept page, so only a page past its age renders again.
+        with (patch.object(list_page, "render", side_effect=OSError("fixture read failed")),
+              patch.object(studio_cache, "refresh_seconds", return_value=-1.0)):
             failed = self.request(studio_page.PAGE_PATH)
             self.assertEqual(failed.status, 503)
             self.assertIn(b"The Studio page is not available.", failed.body)
@@ -13990,7 +14018,9 @@ addEventListener('DOMContentLoaded', async () => {
 
     def list_filter_markup(self, query: str = "", *,
                            path: str = studio_page.PAGE_PATH) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
-        with patch.object(record_table, "count_filter_row", wraps=record_table.count_filter_row) as count:
+        # The kept Studio page skips the render, so the count check needs a render on each read.
+        with (patch.object(studio_cache, "refresh_seconds", return_value=-1.0),
+              patch.object(record_table, "count_filter_row", wraps=record_table.count_filter_row) as count):
             response = self.request(path + query)
         self.assertEqual(response.status, 200)
         count.assert_called()

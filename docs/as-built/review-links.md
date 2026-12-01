@@ -121,6 +121,10 @@ Without a saved theme, each page follows the light or dark mode of the system, a
 A choice changes the shell and every open console page at once, without a reload.
 `console_theme.palette` gives each color token its light, dark and High contrast values.
 High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
+Below **Undo time**, the macOS-style switch **Show closed items in The Studio** is off by default (item 1009).
+The server saves it in `.review-link-studio-closed.json` in the store folder. The switch moves at once; a refused save moves it back.
+When off, the Studio hides closed items, has no Closed chip, and counts no closed item. A link to a closed item in an open item still opens it.
+An open Studio takes a new switch state on its next refresh.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, and Scheduled.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -365,11 +369,11 @@ The frame measures each open window at these times:
 - when a picture loads.
 It measures first with the current value. A window that meets with the value keeps it, so the measure keeps the scroll of the window.
 Only when the window does not meet with the value, the frame removes it and measures again.
-This second measure is necessary for the zoom image, because its width follows its height limit.
+This second measure is necessary for the zoom panel, because its top and height follow the value.
 A scroll does not change the left and right edges. On a scroll, the frame moves the copy and sets the value again only when it changes.
 A centered window stays centered on both axes.
 Its maximum height is `100dvh - 2 * max(16px, --page-window-top)`, so a tall window that meets the area clears the copy.
-New item, the other console dialogs and the picture zoom image use this limit.
+New item and the other console dialogs use this limit. The zoom panel starts at `max(16px, --page-window-top)` and ends 16px above the bottom of the view.
 A window that does not meet the area has no value, so it keeps the place and the height limit of main.
 The Accounts color picker keeps its place next to its swatch, and the copy covers none of its controls.
 The List review box is placed at the top of the view, so it starts below the action area.
@@ -668,7 +672,9 @@ Temporary change images stay outside the Images page and its new mark.
 A page without an items function, or an unavailable page, never shows the icon.
 The console posts `open=<id>` for the page it shows to `/console/news`.
 While the Rebuilds page is open, it posts an empty `open=`, which records no page as seen.
-It posts when it loads, at each page choice, and at each `page_refresh_seconds` interval while the browser tab is visible.
+A window without focus also posts an empty `open=`.
+Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
+It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
@@ -1411,6 +1417,14 @@ The existing question ID rule refuses a reply to a superseded exchange.
 A native answer without the current question ID cannot replace a newer Review question.
 `change_review.py verdict` refuses a verdict while a change is Waiting for an answer.
 These commands retain the existing refusal text and exit 1.
+
+Item 1021: an answer that makes a new List item names it.
+1. Each staff answer command takes `--new-item L<n>`: `the_list.py answer`, `change_page.py answer-question`, `update_registration.py reply`, `images.py answer` and `investigation.py answer`.
+2. The option checks that item L<n> exists and adds the line `New item: L<n>` to the answer text. The line goes with the answer into every store and every filed copy.
+3. An answer whose text says "new item" or "new List item" with no such line is refused: "This answer names a new item. Add --new-item L<number>." The console names "New item window", "New item button" and similar do not count.
+4. The List shows the line under the answer as "New item: #<n> <title>", a link that opens the item card.
+5. The new item shows "From question: #<n> <question> · answered by <name>, <time>" under its description, a link back to the item that holds the question. `the_list.folder_links` finds that answer from the folder index, which rereads only changed rows.
+6. `scripts/production/new_item_answer.py` holds the shared check.
 Each showrunner check uses its delivery attempt as the validation ID.
 Initial and recovered messages include `change_review.py verdict --validation <id>` with the complete answer command.
 The native verdict command refuses a missing, old or completed validation ID under the same rule.
@@ -1776,7 +1790,20 @@ An unconfirmed action keeps the row expanded.
 If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
-`/console/studio.html` reads the numbered List records on each request.
+`/console/studio.html` reads the numbered List records when it renders.
+The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+A read gets the kept page while each of these stays the same:
+- every file and folder that the render opened or listed, by its file stamp before the read;
+- the staff snapshot, the user zone and the Review records object;
+- the page age, which is at most `page_refresh_seconds` from the render start.
+A Python audit hook records the file stamps on the render thread.
+A path that the render only tests for existence gets no stamp, so the age limit bounds that case.
+Otherwise the read renders again, so a read after a write shows the write.
+Two reads of one query share one render.
+A background worker renders a query again before its page expires or after a write.
+It does this for `studio_cache_warm_seconds` after the last read of that query.
+A failed render keeps no page, and the next read tries again.
+The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
 For a new draft, select a producer in **To**.
@@ -1929,7 +1956,8 @@ Saved links with the retired Show values still open: `questions` selects Needs m
 `producer-answering`, `waiting-answer`, and `morty-answering` select Working.
 `scheduled` selects New.
 `done` selects Closed.
-All includes every item, including parked and Closed items.
+All includes every item, including parked and Closed items, when the Settings switch shows closed items.
+With the switch off, a closed item shows only while a link or the reader opens it. A Closed address selects All.
 The page reads the Closed rows (`?closed-rows=1`) only when one can show (item 713).
 That is the Closed chip, a search, a link to a closed item, or no open row for the filters.
 Under All, the rows load when the reader comes near the end of the open rows.
@@ -3180,14 +3208,19 @@ A card with an image shows these parts in order.
 5. The **Feedback** field. `feedback_rows` in `config/review_links.conf` sets its height.
 6. The **Approved**, **Send Feedback**, and **Ask question** buttons.
 
-A plain click on a single image or either pair image opens the shared image zoom.
-The zoom centers the full image over a dark backdrop within the page view.
-It fits the view with a 16px margin and never exceeds the image's natural size.
-When the image meets the action area, its height also clears the copy, and the image stays centered.
-Escape or a click on the backdrop or image closes it.
-In a pair zoom, a badge above the image says Before or After.
+A plain click on a single image or either pair image opens the shared image zoom (item 707).
+The zoom is a panel over the page. A dim backdrop covers the rest of the page.
+The panel spans the area of the image: the item with its log (`.list-panel`), a dialog such as New item, an element with `data-image-zoom-area`, or `main`. It is at least 480px wide.
+The panel starts at the top of the image, and moves up when the image needs more room. It stays in the view with a 16px margin.
+A tool row is at the top of the panel: the badge and arrow buttons of a group, then − (Make smaller), the level, + (Magnify), Open in a new tab and × (Close).
+The image starts at Fit: the whole image shows in the panel, and never larger than its natural size.
+The steps are Fit, 1.5×, 2×, 3× and 4× of Fit. + and = step up and − steps down. A click on the image steps up and keeps the point under the pointer in place.
+A tool that turns off at the end of the steps is dim, and focus goes back to the panel.
+A magnified image scrolls in the panel.
+Escape, × or a click on the backdrop closes it.
+In a pair zoom, a badge in the tool row says Before or After.
 The left arrow key shows the before image and the right arrow key shows the after image.
-A left and a right arrow button at the sides of the view do the same. A button is dim and off at the end of the pair.
+A left and a right arrow button in the tool row do the same. A button is dim and off at the end of the pair. A move shows the next image at Fit.
 A hover or keyboard focus on a button that is on shows a tip, such as "Press ← to show Before". On a Mac the tip names ◀ or ▶. A screen without hover shows no tip, so a tap only changes the picture.
 A single image has no badge, no arrow buttons, and ignores the arrow keys. An arrow key with a modifier keeps the browser action.
 In a sequence zoom, the badge shows the place and name, such as "2 of 5: Builds", and the arrows move through every image.
@@ -3196,6 +3229,8 @@ The page keeps its scroll position and returns focus to the image link that open
 Shift, Ctrl, Meta and Alt clicks retain the browser's link action.
 Middle clicks and the right-click menu retain the browser's link action.
 `page_frame.ZOOM_STYLE` and `ZOOM_SCRIPT` supply one zoom through `change_page.document`.
+`page_frame.with_zoom` adds them in `serve.owned_document` to each owned console page that lacks them.
+Every image link with `data-image-zoom` uses it: the Images page, the Changes page, the Review page, the List and Studio item screenshots, the New item screenshot and the pasted image previews.
 One document click listener handles `data-image-zoom` links, including links from later page updates.
 The modal dialog takes focus and uses the image's alt text as its accessible name.
 
@@ -3874,6 +3909,20 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 - `GET /console/go-check?id=<go id>&caller=<staff id>` answers `go_check.py` with JSON `ok` and `text`.
   It gives 200 and marks the record used for the first check by the target, and 403 for each refusal.
 - Each request writes the standard access line to stderr.
+
+### Pasted images in words boxes
+
+List 707. nate can paste an image into a words box. The image goes with the words to the assignee.
+- The boxes: the Studio item words box and its schedule words box, the Review item words box, the Images Feedback box and the Builds Kill box. A box has the `data-paste-image` attribute.
+- Title, filter and search fields take no image. The New item window keeps its own image upload.
+- `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
+- A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
+- The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
+- A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
+- Each preview has an × button. It deletes the image line from the box and the preview goes.
+- A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
+- An image whose line nate deletes before the send stays in `pasted/`.
 
 ### Undo after Send
 

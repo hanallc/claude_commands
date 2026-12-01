@@ -128,6 +128,7 @@ Use Delivered only when the whole item is done and nate can check it. Use Workin
 Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 Ask morty only to assign an item to a different producer.

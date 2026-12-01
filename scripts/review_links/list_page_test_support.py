@@ -33,7 +33,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
-from scripts.review_links import console, list_page, serve, staff_names, studio_page
+from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
@@ -72,6 +72,9 @@ def without_scripts(markup: str) -> str:
 
 
 FIXTURE_ETA = "Nov 16 15:00 EST"
+# A New item send in the live window test makes up to three real server saves and a recipient read.
+# A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
+LIVE_WINDOW_STEP_MS = 30_000
 
 
 def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
@@ -329,15 +332,17 @@ class ListPageFixture(unittest.TestCase):
  result.id='probe-results';
  const until=(element,ready,step)=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(finish);
+  const started=performance.now();
   const timer=setTimeout(()=>{
    observer.disconnect();
    const dialog=document.querySelector('#review-new-item');
    const send=dialog.querySelector('[type="submit"]');
    const error=dialog.querySelector('.new-item-error');
    reject(new Error(step+' did not settle. '+JSON.stringify({
-    open:dialog.open,disabled:send.disabled,error:error.textContent,hidden:error.hidden
+    open:dialog.open,disabled:send.disabled,error:error.textContent,hidden:error.hidden,
+    ms:Math.round(performance.now()-started)
    })));
-  },5000);
+  },__STEP_MS__);
   function finish(){
    if(ready()){clearTimeout(timer);observer.disconnect();resolve();}
   }
@@ -392,6 +397,7 @@ class ListPageFixture(unittest.TestCase):
 </script>"""
         probe = probe.replace("__WORDS__", json.dumps(words)).replace("__RETRY__", json.dumps(lose_reply))
         probe = probe.replace("__KIND__", json.dumps(kind)).replace("__PRODUCER__", json.dumps(MORTY.id))
+        probe = probe.replace("__STEP_MS__", str(LIVE_WINDOW_STEP_MS))
 
         @final
         class TrackedDeliveryServer(serve.ReviewLinksServer):
@@ -413,7 +419,9 @@ class ListPageFixture(unittest.TestCase):
             @override
             def html_response(self, status: int, content: bytes, *, delivery_pending: bool | None = None,
                               builds_version: str = "", content_security_policy: str = "",
-                              cache_gzip: bool = False) -> None:
+                              cache_gzip: bool = False, prepared: bytes = b"") -> None:
+                # The probe changes the content, so the prepared gzip copy does not apply.
+                del prepared
                 if self.path == studio_page.PAGE_PATH:
                     content = content.replace(b"</body>", probe.encode() + b"</body>", 1)
                 super().html_response(status, content, delivery_pending=delivery_pending, builds_version=builds_version,
@@ -1889,6 +1897,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
         _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
+        # The tests of the Closed rows run with the Settings switch on; StudioClosedSwitchTests turn it off.
+        _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))
         _ = change_page.console_folder(self.root / "reviews")
 
     def assign_legacy_producer(self, item: the_list.ListItem, identity: staff.StaffId) -> the_list.ListItem:

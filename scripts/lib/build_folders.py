@@ -22,6 +22,7 @@ import signal
 import stat
 import subprocess
 from enum import Enum, auto
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -534,6 +535,48 @@ def _parse_number(name: str) -> int:
 
 _selected_build_root: ContextVar[Path | UseConfiguredValue] = ContextVar(
     "selected_build_root", default=UseConfiguredValue.CURRENT)
+# The private folder of the test run in this process. A test can clear the environment, so the process keeps it too.
+_test_run_folder: Path | None = None
+
+
+class LiveBuildRootInTest(AssertionError):
+    """A test fixture configuration gives the live build root."""
+
+
+@cache
+def _template_build_root() -> str:
+    """Return the build root that the repository configuration gives this host."""
+    from scripts.lib import conf
+
+    return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
+
+
+@contextmanager
+def mark_test_run_folder(folder: Path) -> Generator[None]:
+    """Name the private folder of the test run in this process."""
+    global _test_run_folder
+    previous = _test_run_folder
+    _test_run_folder = folder.resolve()
+    try:
+        yield
+    finally:
+        _test_run_folder = previous
+
+
+def _refuse_live_root_in_test(root: Path, configured: str) -> None:
+    """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
+    if "CONF_DIR" not in os.environ:
+        return
+    run = _test_run_folder
+    if run is None and (inherited := os.environ.get(TEST_RUN_FOLDER_ENV)):
+        run = Path(inherited).resolve()
+    if run is None:
+        return
+    resolved = root.resolve()
+    if run == resolved or not run.is_relative_to(resolved) or configured != _template_build_root():
+        return
+    raise LiveBuildRootInTest(f"{root}: the fixture keeps the live build root, which holds the test run folder {run}. "
+                              + "Give the fixture a private build root.")
 
 
 @contextmanager
@@ -553,7 +596,10 @@ def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue
         if isinstance(root, Path):
             return root
         settings = _settings()
-    return Path(settings.text("roots.build")).expanduser()
+    configured = settings.text("roots.build")
+    root = Path(configured).expanduser()
+    _refuse_live_root_in_test(root, configured)
+    return root
 
 
 def repo_word(repository: Path) -> str:
