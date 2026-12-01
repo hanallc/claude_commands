@@ -683,7 +683,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         if arguments[:2] == [sys.executable, str(WORKTREES)]:
             return forked_worktrees(arguments[1:], folder, self.environment, timeout=20)
         # test_cargo_repairs_the_target_and_refuses_an_unassigned_checkout keeps a real start through started.
-        if arguments[:2] == [sys.executable, str(CARGO_FOLDER)]:
+        # --exec-checked replaces the process with cargo, so it keeps a real start too.
+        if arguments[:2] == [sys.executable, str(CARGO_FOLDER)] and arguments[2:3] != ["--exec-checked"]:
             return call_main(lambda: cargo_folder.main(sys.argv[1:]), arguments[1:], env=self.environment, cwd=folder)
         return self.started(folder, arguments)
 
