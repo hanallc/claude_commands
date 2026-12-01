@@ -53,6 +53,22 @@ def setUpModule() -> None:
     configure_test_environment()
 
 
+class ParentProductionTests(unittest.TestCase):
+    def test_parent_production_resolves_the_parent_at_the_time_of_use(self) -> None:
+        # List 921: a batch row read the parent document at its path from before a folder move.
+        captured = cast(production_doc.Production, object())
+        moved = cast(production_doc.Production, object())
+        fields = [None] * len(merge_checkpoint.MergeRequest._fields)
+        request = merge_checkpoint.MergeRequest._make(fields)._replace(staff_parent=captured)
+        with mock.patch.object(production_doc, "current_production", return_value=moved) as current:
+            self.assertIs(request.parent_production, moved)
+        current.assert_called_once_with(captured)
+        refusal = production_doc.Refusal("cannot read production doc: gone")
+        with (mock.patch.object(production_doc, "current_production", side_effect=refusal),
+              self.assertRaisesRegex(OSError, "gone")):
+            _ = request.parent_production
+
+
 class CheckpointTestFolderTests(unittest.TestCase):
     def test_package_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:

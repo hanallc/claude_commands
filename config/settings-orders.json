@@ -4,20 +4,25 @@
     "codex_credit_accounts": 38,
     "login_sitting_interval_days": 25
   },
+  "agent_notes": {
+    "parts.vault_save.interval_seconds": 54
+  },
   "aws_target": {
     "accounting_zone": 8,
     "daily_limit_usd": 48
   },
   "build_admission": {
     "cloud_gate_slots": 49,
-    "head_stall_alert_minutes": 9
+    "head_stall_alert_minutes": 9,
+    "max_runs.natedev.claude_commands": 52,
+    "max_runs.natedev.hana": 51
   },
   "build_targets": {
     "enabled.mac-linux": 22,
     "notices.mac": 32
   },
   "cloud_gate": {
-    "enabled": 35,
+    "enabled": 53,
     "hana_gpu_route_enabled": 3,
     "instance_types": 36,
     "max_gate_minutes": 37
@@ -39,7 +44,7 @@
   },
   "mac_test": {
     "free_floor_gib": 27,
-    "offload": 21,
+    "offload": 55,
     "probe_timeout_s": 26
   },
   "send": {

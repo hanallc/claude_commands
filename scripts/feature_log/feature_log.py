@@ -857,12 +857,18 @@ def _commit_identity(project: str, link: str) -> str:
     return f"https://github.com/{PROJECTS[project].repo}/commit/{link.rsplit('/', 1)[1].lower()}"
 
 
+def checkout_folder(source: Path | StaffShowrunnerCheckout) -> Path:
+    """Return the checkout folder on this machine; a showrunner checkout that cannot be read raises Refusal or OSError."""
+    if isinstance(source, StaffShowrunnerCheckout):
+        return session_staff.showrunner_folder(session_staff.local_showrunner_document(source.name))
+    return source
+
+
 def _commit_date(project: ProjectSpec, sha: str) -> str:
     """Read the commit's committer date from the first checkout that holds it."""
     for source in project.checkouts:
         try:
-            checkout = (session_staff.showrunner_folder(session_staff.local_showrunner_document(source.name))
-                        if isinstance(source, StaffShowrunnerCheckout) else source)
+            checkout = checkout_folder(source)
             result = subprocess.run(
                 ["git", "-C", str(checkout), "show", "-s", "--format=%cI", sha],
                 capture_output=True,

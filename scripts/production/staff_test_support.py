@@ -13,7 +13,7 @@ import shutil
 import signal
 import socket
 import subprocess
-from subprocess import Popen as start_staff_owner
+from scripts.lib.process_supervisor import launch as start_staff_owner
 from subprocess import run as run_fixture_git
 import sys
 import tempfile
@@ -283,16 +283,6 @@ def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     return replace(row, name=name)
 
 
-def _migrated_log(doc: staff.LiveDoc | staff.WrappedDoc) -> staff.ShowrunnerLog:
-    """Copy a legacy Log line as staff.py migrate-showrunner-logs does; otherwise use the fixture default."""
-    from scripts.production import session_staff
-
-    default = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
-    if not doc.path.is_file():
-        return default
-    return session_staff.showrunner_log_binding(doc.path, staff.SHOWRUNNER_LOG_UNFILLED, default=default)
-
-
 def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.StaffRow:
     """Write a producer mark in the old fixture format."""
     path = staff.record_path()
@@ -327,7 +317,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
     if (kind == "showrunner" and not isinstance(doc, staff.DocUnfilled)
             and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
             and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
-        showrunner_log = _migrated_log(doc)
+        showrunner_log = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
     if kind == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")
@@ -820,9 +810,8 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-parent_pid = int(sys.argv[1])
-if os.getppid() != parent_pid:
-    raise SystemExit
+# The launch guardian is the parent. It ends this server when the test ends, and the server stops when it is gone.
+parent_pid = os.getppid()
 close_token = os.environ.pop('STAFF_TEST_OWNER_CLOSE_TOKEN')
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
@@ -947,10 +936,9 @@ class SharedStaffOwner:
         write_text_atomic(script, STAFF_OWNER_SERVER)
         errors = self.lifetime.enter_context((self.root / "fake-staff-owner.log").open("w"))
         process = self.lifetime.enter_context(start_staff_owner(
-            [sys.executable, str(script), str(os.getpid())], cwd=self.root,
+            [sys.executable, str(script)], cwd=self.root,
             env={**os.environ, "TMPDIR": str(self.root), "STAFF_TEST_OWNER_CLOSE_TOKEN": close_token},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True,
-            start_new_session=True,
         ))
         self.pid = process.pid
         port = ""
@@ -1330,9 +1318,9 @@ class StaffTestCase(unittest.TestCase):
         commands: list[list[str]] = []
         for line in self.ssh_log.read_text().splitlines():
             arguments = cast(list[str], json.loads(line))
-            self.assertEqual(arguments[:4], fake_ssh.STAFF_SSH_OPTIONS)
-            self.assertEqual(arguments[4], "natedev")
-            command = shlex.split(arguments[5]) if len(arguments) == 6 else arguments[5:]
+            self.assertEqual(arguments[:2], ["-o", "BatchMode=yes"])
+            self.assertEqual(arguments[2], "natedev")
+            command = shlex.split(arguments[3]) if len(arguments) == 4 else arguments[3:]
             self.assertEqual(command[:2], ["~/.claude/scripts/lib/py", "~/.claude/scripts/production/staff.py"])
             self.assertIn("--json", command[2:])
             commands.append(command[2:])

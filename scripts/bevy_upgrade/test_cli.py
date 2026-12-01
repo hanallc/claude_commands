@@ -243,7 +243,7 @@ class CliTests(CliFixture):
         result = self.run_cli("start", "0.20")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr, f"bevy_upgrade: {self.doc}: production doc lacks Log\n")
+        self.assertEqual(result.stderr, f"bevy_upgrade: {self.doc}: the staff row has no showrunner_log\n")
 
 
     def test_start_checks_from_fixtures_before_its_single_save(self) -> None:

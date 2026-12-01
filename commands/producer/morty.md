@@ -59,7 +59,7 @@ Distinguish reported results from verified evidence. A checkpoint, merge, instal
 Ask about unfinished prerequisites: the blocker, next action owner, current action, and support for the estimate.
 Do not repeat answered questions. Read existing evidence without starting builds or tests for status.
 nate's verdicts and question answers go to the owner, not to morty.
-Read them from the records before an item says `Waiting for nate`, as `morty-operations.md` shows.
+Read them from the records before an item says `Needs me`, as `morty-operations.md` shows.
 Then correct the item state and ask the owner for nate's answer.
 nate's words on a List page item of another producer go to that producer. Read them from the item log.
 Review the code of your own top items under `/producer:produce` → Code review of top items.

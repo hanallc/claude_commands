@@ -41,6 +41,13 @@ class ProductionLogTests(RegistrationFixture):
 
 
 class CodeWriterTests(unittest.TestCase):
+    def test_append_to_a_missing_folder_fails_and_makes_no_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            moved = Path(root) / "old-checkout"
+            with self.assertRaises(FileNotFoundError):
+                _ = production_log.append_lines(moved / "docs" / "log.md", ("- 08:01 PST: alpha merged.",))
+            self.assertFalse(moved.exists())
+
     def test_code_event_goes_before_state_at_full_length(self) -> None:
         original = production_log.format_state("### STATE 08:00 PST", ("none", "none", "review results"))
         event = "- 08:01 PST: alpha recorded " + "x" * 210
