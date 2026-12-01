@@ -7751,6 +7751,25 @@ class MacCullTests(SweepCase):
         self.assertTrue(later.parent.is_dir())
         self.assertTrue(used.parent.is_dir())
 
+    def removal_rows(self) -> list[tuple[object, object, object, object]]:
+        return [(row["folder"], row["cause"], row["extent"], row["bytes_freed"]) for row in self.trim_rows()]
+
+    def test_floor_writes_one_floor_take_row_for_a_whole_output_removal(self) -> None:
+        old, _ = self.output("old", time.time() - 4 * DAY)
+        target = old.parent
+        result = self.cull(lambda _: int(not target.exists()))
+        self.assertFalse(target.exists())
+        self.assertEqual(self.removal_rows(), [(str(target), "floor take", "whole", result.removed)])
+
+    def test_floor_writes_one_floor_take_row_for_a_trim_of_a_recent_repository(self) -> None:
+        now = time.time()
+        tree, older = self.output("sample", now - 4 * DAY)
+        _ = unit(tree, "deps", "newer", DEMO, now)
+        _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        outcome = self.cull(lambda _: int(not older.exists()))
+        self.assertFalse(older.exists())
+        self.assertEqual(self.removal_rows(), [(str(tree.parent), "floor take", "partial", outcome.removed)])
+
     def test_floor_removes_kept_remote_claim_output_only_after_idle_release(self) -> None:
         from scripts.copies.remote_test_support import warm_claim_servers
 
@@ -8123,6 +8142,21 @@ class MacCullTests(SweepCase):
             self.assertEqual(self.trim(tree, budget), 0)
         self.assertFalse(folder.exists())
         self.assertTrue(grouped.is_file())
+
+    def test_post_run_trim_writes_one_budget_take_row_only_when_it_frees_space(self) -> None:
+        now = time.time()
+        tree, _ = self.output("sample", now - DAY)
+        folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
+        size = sum(path.lstat().st_blocks * 512 for path in tree.parent.rglob("*"))
+        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+            self.assertEqual(self.trim(tree, size + GIB), 0)
+            self.assertEqual(self.trim_rows(), [])
+            kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
+            self.assertEqual(self.trim(tree, sum(path.stat().st_blocks * 512 for path in kept) + 8 * 1024), 0)
+        self.assertFalse(folder.exists())
+        (row,) = self.trim_rows()
+        self.assertEqual((row["folder"], row["cause"], row["extent"]), (str(tree.parent), "budget take", "partial"))
+        self.assertGreater(cast(int, row["bytes_freed"]), 0)
 
     def test_a_stopped_trim_takes_a_new_layout_fingerprint_before_its_outputs(self) -> None:
         tree, _ = self.output("sample", time.time())
