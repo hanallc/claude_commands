@@ -595,3 +595,30 @@ basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `re
 
 **Gotchas:**
 - Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and writes the port in a separate write call. A wait for the file alone reads `''`.
+
+### Phase 22 — Bug: copies.py imports no module that reaches back to it  · status: todo
+
+#### Work Order
+
+**Goal:** basedpyright reports no import cycle through `copies.py` and `nightly_run.py`, with `reportImportCycles` on and no check made weaker.
+
+**Spec:**
+1. `copies.run_type_check` imports `nightly_run`. `nightly_run.not_run_values` imports `pushover` for `phone_message_limit`. `pushover` imports `the_list`, and that chain reaches `worktrees`, `lint/sweep` and `mac_test/offload`, which import `copies`. This closes the cycle.
+2. `pushover` is the only `nightly_run` import that reaches `copies`.
+3. Move the phone footer layout (`MESSAGE_MAX`, `SESSION_SOURCE`, `FREE_TEXT`, `sender_name`, the footer and `phone_message_limit`) from `pushover.py` to a new low module `notify/phone_footer.py`. `pushover` and each caller import it from there. No `TYPE_CHECKING` import and no `import_module`.
+4. Each test and assert stays.
+
+**Files:**
+- `scripts/notify/phone_footer.py`
+- `scripts/notify/pushover.py`
+- `scripts/notify/test_pushover.py`
+- `scripts/production/nightly_run.py`
+- `scripts/production/test_gate_suites_types.py`
+- `scripts/agents/stop_resume.py`
+- `scripts/agents/test_stop_resume.py`
+
+**Workers:** none.
+
+**Constraints from prior phases:**
+- builds 07:06 EST Dec 1: bug priority. Break the `copies` → `nightly_run` edge at its cause, by a plain move. Prove basedpyright 0 on the files. The `gate_pin` cycle is aws's fix (6e07655655).
+- nate's rule of 11-19: no type check on merges.
