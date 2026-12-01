@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import pasted_image, review_link, review_submissions
+from scripts.review_links import page_frame, pasted_image, review_link, review_submissions
 from scripts.review_links.browser_test_support import firefox_probe_results
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==")
@@ -71,7 +71,7 @@ class PastedImageTests(unittest.TestCase):
         self.assertEqual(pasted_image.with_assets(b"<p>fragment</p>"), b"<p>fragment</p>")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the paste behavior")
-    def test_a_paste_adds_the_image_line_and_a_preview_that_magnifies_and_deletes(self) -> None:
+    def test_a_paste_adds_the_image_line_and_a_preview_that_zooms_and_deletes(self) -> None:
         path = "/srv/attachments/pasted/" + "a" * 20 + ".png"
         setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];"
                  + "window.fetch=(url,options)=>{if(url!=='" + pasted_image.PATH + "') return realFetch(url,options);"
@@ -100,21 +100,20 @@ class PastedImageTests(unittest.TestCase):
  check(previews?.matches('[data-paste-image-previews]') && !previews.hidden, 'the preview row shows');
  const photo = previews?.querySelector('img');
  check(photo?.getAttribute('src') === '__URL__', 'the preview reads the saved image');
- check(!photo?.closest('a'), 'the preview is a plain image, so the browser menu opens it in a new tab');
- const shown = photo?.closest('.paste-image-preview');
- photo?.click();
- check(shown?.hasAttribute('data-magnified'), 'a click magnifies the image');
- photo?.click();
- check(!shown?.hasAttribute('data-magnified'), 'a second click makes it small');
- photo?.click();
- let closed = false;
- const closer = event => { if (event.key === 'Escape') closed = true; };
- document.addEventListener('keydown', closer);
- photo?.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
- check(!shown?.hasAttribute('data-magnified') && !closed, 'Escape makes it small and the page does not get it');
- photo?.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
- check(closed, 'the next Escape goes to the page');
- document.removeEventListener('keydown', closer);
+ const link = photo?.closest('a[data-image-zoom]');
+ check(link?.getAttribute('href') === '__URL__' && link.target === '_blank', 'the preview links to the image');
+ const zoom = document.querySelector('[data-image-zoom-dialog]');
+ const level = () => zoom?.querySelector('[data-image-zoom-level]').textContent;
+ const press = key => zoom?.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
+ link?.click();
+ check(zoom?.open && zoom.querySelector('img').src === link?.href && level() === 'Fit',
+       'a click opens the shared zoom at Fit');
+ press('+');
+ check(level() === '1.5×', 'the + key magnifies one step');
+ press('-');
+ check(level() === 'Fit', 'the - key makes it smaller');
+ press('Escape');
+ check(!zoom?.open && document.activeElement === link, 'Escape closes the zoom and returns focus to the preview');
  paste(title, png);
  await new Promise(r => setTimeout(r, 50));
  check(title.value === '' && posts.length === 1, 'a box without the mark takes no image');
@@ -139,7 +138,7 @@ class PastedImageTests(unittest.TestCase):
         probe = (probe.replace("__PNG__", base64.b64encode(PNG).decode()).replace("__PATH__", path)
                  .replace("__URL__", url))
         page = ("<!doctype html><html><head>" + setup + "</head><body>" + probe + "</body></html>").encode()
-        self.assertEqual(firefox_probe_results(pasted_image.with_assets(page)), [[]])
+        self.assertEqual(firefox_probe_results(page_frame.with_zoom(pasted_image.with_assets(page))), [[]])
 
 
 if __name__ == "__main__":

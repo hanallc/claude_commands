@@ -474,8 +474,23 @@ class ImagesTests(ImagesFixture):
   link.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, ...modified}));
   check(allowed && !zoom.open, 'modified clicks keep the link action');
  }
- link.click();zoom.querySelector('img').click();
- check(!zoom.open && document.activeElement === link, 'an image click closes the zoom and returns focus');
+ link.click();
+ const level = () => zoom.querySelector('[data-image-zoom-level]').textContent;
+ const tool = name => zoom.querySelector(`[data-image-zoom-tool="${name}"]`);
+ check(level() === 'Fit' && tool('smaller').disabled && !tool('larger').disabled, 'the zoom opens at Fit');
+ check(tool('open').href === link.href && tool('open').target === '_blank', 'the zoom opens the image in a new tab');
+ zoom.querySelector('img').click();
+ check(zoom.open && level() === '1.5×' && !tool('smaller').disabled, 'an image click magnifies one step');
+ for (let step = 0; step < 5; step++) tool('larger').click();
+ check(level() === '4×' && tool('larger').disabled && document.activeElement === zoom,
+       'the steps end at 4x and the turned off tool returns focus to the zoom');
+ zoom.dispatchEvent(new KeyboardEvent('keydown', {key:'-', bubbles:true, cancelable:true}));
+ check(level() === '3×', 'the - key makes the image smaller');
+ tool('close').click();
+ check(!zoom.open && document.activeElement === link, 'the close tool closes the zoom and returns focus');
+ link.click();
+ check(level() === 'Fit', 'the zoom opens at Fit again');
+ zoom.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
  link.click();zoom.click();
  check(!zoom.open, 'a backdrop click closes the zoom');
  link.click();zoom.dispatchEvent(new Event('cancel', {cancelable:true}));

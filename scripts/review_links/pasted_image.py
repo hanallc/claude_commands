@@ -13,10 +13,9 @@ STYLE = """<style>
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
 .paste-image-preview{position:relative;display:block}
-.paste-image-preview[data-magnified]{flex-basis:100%}
-.paste-image-preview img{display:block;height:56px;max-width:120px;object-fit:cover;cursor:zoom-in;
+.paste-image-preview a{display:block}
+.paste-image-preview img{display:block;height:56px;max-width:120px;object-fit:cover;
  border:1px solid var(--line,#555);border-radius:6px}
-.paste-image-preview[data-magnified] img{height:auto;max-width:100%;max-height:70vh;object-fit:contain;cursor:zoom-out}
 .paste-image-remove{position:absolute;top:3px;right:3px;width:20px;height:20px;padding:0;border:0;border-radius:50%;
  font:14px/20px system-ui,sans-serif;text-align:center;color:#fff;background:rgb(0 0 0/.65);cursor:pointer}
 .paste-image-remove:hover,.paste-image-remove:focus-visible{background:rgb(0 0 0/.85)}
@@ -61,19 +60,18 @@ function preview(box) {
   const preview = document.createElement('span');
   preview.className = 'paste-image-preview';
   preview.dataset.pasteImageName = name;
-  // A click magnifies the image in place. The browser menu opens the image in a new tab.
+  // A click opens the shared image zoom of the page (page_frame.py).
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  link.dataset.imageZoom = '';
+  link.title = 'Magnify';
   const photo = document.createElement('img');
   photo.src = url;
   photo.alt = 'Pasted image';
   photo.loading = 'lazy';
-  photo.tabIndex = 0;
-  photo.title = 'Click to magnify';
-  photo.addEventListener('click', () => magnify(preview, !preview.hasAttribute('data-magnified')));
-  photo.addEventListener('keydown', event => {
-   if (event.key !== 'Enter' && event.key !== ' ') return;
-   event.preventDefault();
-   magnify(preview, !preview.hasAttribute('data-magnified'));
-  });
+  link.append(photo);
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.className = 'paste-image-remove';
@@ -81,25 +79,12 @@ function preview(box) {
   remove.setAttribute('aria-label', 'Delete image');
   remove.title = 'Delete image';
   remove.addEventListener('click', () => deleteImage(box, name));
-  preview.append(photo, remove);
+  preview.append(link, remove);
   return preview;
  }));
  found.previews.hidden = !names.length;
  if (names.length) shown.add(box); else shown.delete(box);
 }
-function magnify(preview, on) {
- preview.toggleAttribute('data-magnified', on);
- preview.querySelector('img').title = on ? 'Click or press Escape to make it small' : 'Click to magnify';
-}
-// Escape first makes a magnified image small, before the page closes its item.
-document.addEventListener('keydown', event => {
- if (event.key !== 'Escape') return;
- const open = document.querySelectorAll('.paste-image-preview[data-magnified]');
- if (!open.length) return;
- event.preventDefault();
- event.stopPropagation();
- open.forEach(preview => magnify(preview, false));
-}, true);
 function deleteImage(box, name) {
  const kept = box.value.split('\n').filter(line =>
   !(line.startsWith(PREFIX) && NAME.exec(line.slice(PREFIX.length).trim())?.[1] === name));
