@@ -2549,6 +2549,8 @@ def _refreshes(first: wire.Request | NoRequest, request: wire.Request) -> bool:
 
 # systemd passes the first inherited socket at this descriptor.
 LISTEN_FD = 3
+# A drop beside a row that left finds its place in a line at most this many revisions old (List 944).
+SEEN_MOVE_LINES = 32
 ADMISSION_SOURCE_RELOAD = "BUILD_ADMISSION_SOURCE_RELOAD"
 
 
@@ -2751,6 +2753,8 @@ class AdmissionServer:
         self.pending_cloud_groups: dict[str, PendingCloudGroup] = {}
         self.queue_pins: QueuePins = ()
         self.move_line: records.QueueMoveLine = records.QueueMoveLine(uuid.uuid4().hex, ())
+        # Recent lines by revision: a drop beside a row that left uses the line the page saw (List 944).
+        self.seen_move_lines: deque[records.QueueMoveLine] = deque(maxlen=SEEN_MOVE_LINES)
         self.reservations: dict[str, ReservationRecord] = {}
         self.lifecycle_outbox: tuple[PendingAdmission | PendingLeft, ...] = ()
         self.places: dict[str, WaiterPlace] = {}
@@ -3442,6 +3446,7 @@ class AdmissionServer:
                           kept: tuple[records.QueueMoveMember, ...]) -> records.QueueMoveLine:
         if (members != self.move_line.members or kept_runs != self.move_line.kept_runs
                 or kept != self.move_line.kept):
+            self.seen_move_lines.append(self.move_line)
             self.move_line = records.QueueMoveLine(uuid.uuid4().hex, members, kept_runs=kept_runs, kept=kept)
         return self.move_line
 
@@ -5006,6 +5011,7 @@ class AdmissionServer:
     def _set_queue_pins(self, pins: QueuePins) -> None:
         if pins != self.queue_pins:
             self.queue_pins = pins
+            self.seen_move_lines.append(self.move_line)
             self.move_line = replace(self.move_line, revision=uuid.uuid4().hex)
 
     def _hand_queue_id(self, kept_id: str, wait_id: str) -> None:
@@ -8776,14 +8782,15 @@ done
 
     def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, line: records.QueueMoveLine,
                           full_order: list[str]) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:
-        changed = wire.QueueMoveConflict(line, "The queue changed. Try the move again.")
+        # A move applies in any queue state; only a row that left the queue refuses it (List 944).
+        left = wire.QueueMoveConflict(line, "That step left the queue.")
         unavailable = wire.QueueMoveConflict(line, "Undo not available")
         by_id = {member.row_id: member for member in line.order()}
         row_id = request.row_id
         moving = by_id.get(row_id)
         undo = isinstance(request, wire.QueueUndoRequest)
-        if moving is None or not moving.movable or request.revision != line.revision:
-            return unavailable if undo else changed
+        if moving is None or not moving.movable:
+            return unavailable if undo else left
 
         visible_order = list(by_id)
         old_index = visible_order.index(row_id)
@@ -8803,13 +8810,14 @@ done
         else:
             drop = request.destination
             if drop.neighbor not in visible_order:
-                return changed
-            place = visible_order.index(drop.neighbor) + int(drop.side == "after")
+                drop = self._drop_beside_remaining_row(drop, request.revision, visible_order, old_index)
+            place = 0 if isinstance(drop, wire.QueueHeadDrop) else (
+                visible_order.index(drop.neighbor) + int(drop.side == "after"))
             if place == old_index:
                 return wire.QueueMoved(row_id, line, old_index + 1, old_index + 1), previous_anchor
-            destination = QueueHeadAnchor() if place == 0 else drop
+            destination = QueueHeadAnchor() if isinstance(drop, wire.QueueHeadDrop) or place == 0 else drop
 
-        self._move_pin(row_id, destination, full_order, full_index, previous_anchor, after_lost_runs=True)
+        previous_anchor = self._move_row(row_id, destination, full_order)
         kept_runs = dict(zip((member.row_id for member in line.kept), line.kept_runs, strict=True))
         members: list[records.QueueMoveMember] = []
         kept: list[records.QueueMoveMember] = []
@@ -8821,6 +8829,25 @@ done
         updated = self._revise_move_line(tuple(members), tuple(kept_runs[member.row_id] for member in kept), tuple(kept))
         new_index = next(index for index, member in enumerate(updated.order()) if member.row_id == row_id)
         return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1), previous_anchor
+
+    def _drop_beside_remaining_row(self, drop: wire.QueueDrop, revision: str, remaining: list[str],
+                                   old_index: int) -> wire.QueueDrop | wire.QueueHeadDrop:
+        """Put a row dropped beside a row that left after the nearest remaining row above that place (List 944)."""
+        seen = next((line for line in (self.move_line, *self.seen_move_lines) if line.revision == revision), None)
+        order = [member.row_id for member in seen.order()] if seen is not None else []
+        if drop.neighbor not in order:
+            # A line too old to know keeps the row in its place.
+            return wire.QueueDrop(remaining[old_index - 1], "after") if old_index else wire.QueueHeadDrop()
+        above = order[:order.index(drop.neighbor) + int(drop.side == "after")]
+        anchor = next((row_id for row_id in reversed(above) if row_id in remaining), None)
+        return wire.QueueHeadDrop() if anchor is None else wire.QueueDrop(anchor, "after")
+
+    def _move_row(self, row_id: str, destination: wire.QueueDrop | QueueAnchor, full_order: list[str]) -> QueueAnchor:
+        """Pin one row at its destination: the one path for a page move, an undo and a bump of a run with no unit."""
+        full_index = full_order.index(row_id)
+        previous_anchor = queue_anchor_at(full_order, full_index)
+        self._move_pin(row_id, destination, full_order, full_index, previous_anchor, after_lost_runs=True)
+        return previous_anchor
 
     def _move_pin(self, row_id: str, destination: wire.QueueDrop | QueueAnchor, order: list[str],
                   old_index: int, old_anchor: QueueAnchor, *, after_lost_runs: bool = False) -> None:
@@ -9016,8 +9043,7 @@ done
                     refusal = "the step left the queue"
                 if not refusal:
                     full_index = full_order.index(action.step_key)
-                    self._move_pin(action.step_key, QueueHeadAnchor(), full_order, full_index,
-                                   queue_anchor_at(full_order, full_index), after_lost_runs=True)
+                    _ = self._move_row(action.step_key, QueueHeadAnchor(), full_order)
                     self.pass_stale = True
                     if isinstance(place, WaiterPlace):
                         moves = {**moves, place.episode: person_actions.AppliedBump(place.move_id, place.owner,

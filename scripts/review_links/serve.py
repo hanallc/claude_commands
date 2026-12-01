@@ -3604,6 +3604,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {"reason": result.reason})
         else:
             content = cast(dict[str, object], json.loads(admission.encode_record(result)))
+            if isinstance(result, admission.QueueMoved):
+                # A Builds reading written after this time holds the move; the page keeps it until then (List 944).
+                content["answered_at"] = time.time()
             self.json_response(409 if isinstance(result, admission.QueueMoveConflict) else 200, content)
 
     def tune_token(self, query: str) -> None:
