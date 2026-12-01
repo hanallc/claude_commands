@@ -478,6 +478,7 @@ MOVE_DIALOG_PROBE = '''<script>
  const cancel=form.querySelector('[data-move-cancel]'), whenSet=form.querySelector('[data-move-when]');
  const resetName=form.querySelector('[data-move-reset-name]'), resetTime=form.querySelector('[data-move-reset-time]');
  const reason=form.querySelector('[data-move-reset-reason]'), error=form.querySelector('[data-move-error]');
+ const hint=()=>form.querySelector('[data-move-hint]').textContent;
  let nativeValidation=0;form.addEventListener('invalid',()=>nativeValidation++,true);
  const fields=index=>JSON.stringify(Object.fromEntries(new URLSearchParams(saves[index].options.body)));
  const reply=(index,ok,result)=>saves[index].resolve({ok,json:async()=>result});
@@ -498,7 +499,13 @@ MOVE_DIALOG_PROBE = '''<script>
    target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows both quotas and account color');
   check(resetName.textContent==='claude2' && resetTime.textContent==='Mon 11-16 15:00 UTC' && !when('reset').disabled
    && reason.hidden,'the reset choice names the target and its reset time');
-  check(form.querySelector('[data-move-group-name]').textContent==='units','the hint names the group');
+  check(hint()==='Save moves the units to claude2 when claude1 has 4.5% left of Fable.','the hint names the percent choice');
+  when('reset').click();check(hint()==='Save moves the units to claude2 when claude2 resets.','the hint names the reset choice');
+  when('now').click();check(hint()==='Save moves the units to claude2 now.','the hint names the now choice');
+  percent.value='6';percent.dispatchEvent(new Event('input',{bubbles:true}));
+  check(hint()==='Save moves the units to claude2 when claude1 has 6% left of Fable.','a typed percent changes the hint');
+  target('').click();check(hint()==='Save removes the next move.','No next move names the removal');
+  key('Escape');starts('units');
   check(!target('claude1') && !target('codex1'),'the current and Codex accounts are excluded');
   check(document.activeElement===target('claude2') && state()==='Paused','focus enters the dialog and refresh pauses');
   key('Tab',true);check(document.activeElement===save,'Shift+Tab wraps to Save');

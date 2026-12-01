@@ -1992,7 +1992,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <label class="move-measure"><input type="radio" name="measure" value="fable">Fable</label></span>
 </div></div>
 </fieldset>
-<p class="move-hint" data-move-instructions>Save moves the <span data-move-group-name></span> now, or at the reset, or at the %.</p>
+<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
@@ -2134,6 +2134,7 @@ let selected=null;
 const moveDialog=document.querySelector('[data-move-dialog]'), moveForm=moveDialog.querySelector('form');
 const moveChoices=moveForm.querySelector('[data-move-choices]'), moveWhen=moveForm.querySelector('[data-move-when]');
 const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.querySelector('[data-move-reset]');
+const moveHint=moveForm.querySelector('[data-move-hint]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
 // The open dialog's targets and the group's saved reset entry.
@@ -2441,6 +2442,19 @@ function updateMoveWhen(){
  reason.textContent=label+' has no known reset time.';reason.hidden=!label || Boolean(reset);
  if(moveReset.disabled && moveReset.checked) moveWhenChoice('percent').checked=true;
  moveWhen.disabled=!label;
+ updateMoveHint();
+}
+// The hint names only what Save does with the selected choices.
+function updateMoveHint(){
+ const label=moveChoices.querySelector(':checked')?.value ?? '';
+ if(!label){moveHint.replaceChildren('Save removes the next move.');return;}
+ const name=text=>moveAccountName(text,moveTargets.find(([account])=>account===text)?.[2] ?? '');
+ const when=moveWhen.querySelector('input[name=when]:checked')?.value;
+ const source=moveWhen.querySelector('[data-move-source]');
+ const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
+ moveHint.replaceChildren('Save moves the '+moveButton.dataset.moveGroup+' to ',name(label),
+  ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
+   : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
 function positionMoveDialog(){
  if(!moveButton) return;
@@ -2462,7 +2476,6 @@ function openMoveDialog(button){
  if(target && !choices.some(([label])=>label===target)) choices.push([target,'','','default','','default','','']);
  moveButton=button;button.setAttribute('aria-expanded','true');
  moveDialog.querySelector('#move-title').textContent='Next move of '+group;
- moveForm.querySelector('[data-move-group-name]').textContent=group;
  moveForm.querySelector('[data-move-current]').replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
  const source=moveForm.querySelector('[data-move-source]');
  source.textContent=account;source.style.color=color ?? '';
@@ -2484,6 +2497,7 @@ function openMoveDialog(button){
  moveWhenChoice('percent').checked=true;
  updateMoveWhen();
  if(moveSaved.reset && moveReset.dataset.reset===moveSaved.reset) moveReset.checked=true;
+ updateMoveHint();
  moveDialog.showModal();positionMoveDialog();
  (moveChoices.querySelector(':checked') ?? moveCancel).focus({preventScroll:true});
  updates.abandon();
@@ -2605,6 +2619,7 @@ document.addEventListener('keydown',event=>{
  event.preventDefault();button.click();
 });
 moveChoices.addEventListener('change',updateMoveWhen);
+for(const kind of ['input','change','click']) moveWhen.addEventListener(kind,updateMoveHint);
 // A typed percent, or a click on the percent or its measure, picks the percent choice.
 for(const kind of ['input','change','click']){
  moveWhen.querySelector('[data-move-percent-body]').addEventListener(kind,()=>{moveWhenChoice('percent').checked=true;});

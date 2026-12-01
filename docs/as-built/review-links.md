@@ -1709,7 +1709,11 @@ The dialog disables **Save** and the choices in that case.
 Editing a field changes only the form.
 Tab stays inside the dialog. Cancel and Escape discard edits and return focus to the arrow.
 The page pauses refresh while the dialog is open.
-The note above the buttons reads **Save moves the <group> now, or at the reset, or at the %.**
+The note above the buttons names only what Save does with the selected choices, and changes with them:
+1. **Save moves the <group> to <target> now.**
+2. **Save moves the <group> to <target> when <target> resets.**
+3. **Save moves the <group> to <target> when <source> has N% left of all models** (or **Fable**).
+4. With **No next move**: **Save removes the next move.**
 **Save** with the percent choice sets the first entry to the selected target, percent, and measure.
 The dialog checks the percent range from 0 to 100.
 An invalid percent keeps the dialog open and shows **The settings were not saved. Try again.**
