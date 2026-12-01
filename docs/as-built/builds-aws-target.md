@@ -1380,15 +1380,28 @@ After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
 The Prices and quotas card follows the Spend card.
 The user approved the combined table on 2026-11-18.
-1. The sticky filter area shows Geography, Regions, Show, Types, and Runs in that order.
+1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
    Show starts with Spot price, Cost per gate, and Quota on.
    Each Show chip toggles its columns.
    Types selects Standard or GPU, with Standard on the first view.
+   Rows has one chip, `only with offers`, on by default (user, 2026-11-30).
+   It hides a region with no Spot price for any type of the selected types.
+   A region with one or more Spot prices always shows. `offers=all` in the URL keeps the chip off.
 2. The first two columns show the region and its quota in vCPUs.
+   The region cell shows the code and the AWS console name, for example `eu-north-1 Europe (Stockholm)` (user, 2026-11-30).
    The quota is Standard quota or G and VT quota for the selected types.
    The quota has a blue-gray tint and stays visible when all Show chips are off.
    The next three columns show the requested vCPUs, request state, and request age.
-   A region without a request shows a dash in those columns.
+   A region without an open request shows a dash in those columns.
+   A request that AWS closed does not show (user, 2026-11-30).
+   The line under the title counts the open G and VT requests, for example `G and VT quota (32 vCPUs): 9 open`.
+   It counts every region, also a row that a chip hides. With no open request the line does not show.
+   The user tracks a request amount on the page (user, 2026-11-30, List L927). Nothing goes to AWS.
+   One pencil in the wanted header opens every wanted cell for edits; Save keeps all of them at once.
+   A field takes whole numbers of 1 or more; an empty field removes the amount.
+   The console saves the amounts in `quota-request-amounts.json` in the AWS state folder, then publishes the page.
+   The file holds `{"version": 1, "amounts": {"standard": {region: vCPUs}, "gpu": {...}}}`.
+   A saved amount wins in the cell. An open AWS request with another amount shows beside it, as `256 (AWS 300)`.
 3. Each type header includes its vCPU count.
    When multiple values show, each type groups the Spot (USD/h), Gate (USD), or Fit (boxes) columns.
    Fit divides the region quota by the type's vCPU count and rounds down.

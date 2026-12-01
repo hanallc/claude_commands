@@ -39,7 +39,7 @@ STARTED_NS = time.time_ns()
 
 from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
-from scripts.aws_target import aws_page, machines_page
+from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.lib import atomic_file, conf, scratch, session_folder
 from scripts.lib.file_lock import exclusive
@@ -55,6 +55,8 @@ from scripts.whoami import agent_accounts, usage_store
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
 QUEUE_MOVE_PATH = "/console/builds/queue-move"
+# The AWS page saves the quota request amounts the user tracks; nothing goes to AWS.
+QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 HELD_SEND_PATHS = frozenset((review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
                             images.PAGE_PATH, review_page.NEW_ITEM_PATH))
@@ -1692,6 +1694,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == console_tune.PAGE_PATH:
             self.tune_token(route.query)
             return None
+        if route.path == QUOTA_AMOUNTS_PATH:
+            self.tune_token(route.query)
+            return None
         if route.path == review_page.NEW_ITEM_PATH:
             return self.new_item_options()
         if route.path == review_page.ATTACHMENT_PATH:
@@ -2074,6 +2079,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == accounts_page.PAGE_PATH:
             self.accounts_post(route.query)
+            return
+        if route.path == QUOTA_AMOUNTS_PATH:
+            self.quota_amounts_post(route.query)
             return
         if not self.same_origin():
             self.send_error(403)
@@ -3654,6 +3662,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {**response, "reason": result.reason})
         else:
             self.json_response(200, {**response, "state": "saved"})
+
+    def quota_amounts_post(self, query: str) -> None:
+        """Save the quota request amounts from the AWS page, then publish the page again."""
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Open Save on the AWS page of this console."})
+            return
+        try:
+            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError("Use Save on the AWS page.")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 8192:
+                raise ValueError("Invalid amounts request size.")
+            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True, max_num_fields=2)
+            if set(fields) != {"token", "amounts"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError("Send one token and one amounts document.")
+            if not self.valid_request_token(fields["token"][0]):
+                self.json_response(403, {"reason": "The Save token expired. Save again."})
+                return
+            document: object = json.loads(fields["amounts"][0])  # pyright: ignore[reportAny]
+            saved = quota_amounts.save(quota_amounts.configured_directory(), document)
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        except OSError as error:
+            self.browser_failure(503, "The amounts could not be saved.", error)
+            return
+        try:
+            _ = aws_page.publish_configured()
+        except (OSError, ValueError) as error:
+            print(f"review-links AWS page publish after a save: {error}", file=sys.stderr)
+        self.json_response(200, {"amounts": saved})
 
     def settings_post(self, query: str) -> None:
         """Save the selected Undo time or theme from the console form."""
