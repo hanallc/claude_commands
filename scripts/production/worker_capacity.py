@@ -283,13 +283,17 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 recovery = turn_end.recover_stopped_in_run(run, row.id, hold=hold)
         except (herdr_types.HerdrFailure, OSError, ValueError, staff.StaffRefused, recorder_state.OldRecorderState) as error:
             return WorkerStopped(row.name, process, canceled, detached, PaneOpen("uncertain", str(error)))
+        # A dead worker sends no DONE. With no live detached run its pane closes, and the result record stays.
+        dead_reply = (recovery is worker.CompletionRecovery.WAITING_ON_REPLY
+                      and isinstance(state, worker_panes.StoppedWorker) and not detached)
         if recovery in (worker.CompletionRecovery.PENDING_CLOSE, worker.CompletionRecovery.WAITING_ON_REPLY,
-                        worker.CompletionRecovery.WAITING_ON_RUNS):
+                        worker.CompletionRecovery.WAITING_ON_RUNS) and not dead_reply:
             return WorkerStopped(row.name, process, canceled, detached, PaneOpen("kept", recovery.value))
-        if recovery is worker.CompletionRecovery.NO_PENDING_NOTICE and isinstance(state, worker_panes.StoppedWorker):
+        if isinstance(state, worker_panes.StoppedWorker) and (recovery is worker.CompletionRecovery.NO_PENDING_NOTICE or dead_reply):
             # The stop is complete here. The pane closes only when the close checks permit it.
             try:
-                closed = worker_panes.close(parent.id, name, lock=hold)
+                closed = worker_panes.close(parent.id, name, lock=hold,
+                                            park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
             except (herdr_types.HerdrFailure, OSError, ValueError, recorder_state.OldRecorderState) as error:
                 closed = worker_panes.UncertainWorker(row, " ".join(str(error).split()))
             if isinstance(closed, worker_panes.Kept):

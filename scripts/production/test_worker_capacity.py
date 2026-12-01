@@ -31,6 +31,7 @@ from scripts.whoami import quota_alert, quota_state
 FAULTS_TO = "fault-reader"
 HEADING = "Codex workers have no capacity. This is the stop report for your Codex workers."
 FAULT_HEADING = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
+DEAD_PANE = worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE
 
 
 def setUpModule() -> None:
@@ -220,7 +221,7 @@ class WorkerCapacityTests(StaffTestCase):
                 self.assertEqual(self.stop([opened, self.open_worker(self.claude)], opened, stopped), 0)
                 self.assertEqual([call.args[0] for call in self.stop_row.call_args_list], [self.codex])
                 self.cancel.assert_called_with(self.run_dir, self.codex.id)
-                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
                 self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
                     HEADING, "Stopped: implementer.",
                     "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
@@ -273,7 +274,7 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.sent, [])
         self.assertTrue(owed.exists())
         self.assertEqual(self.stop([stopped], stopped), 0)
-        self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+        self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
         self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
             HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
         self.assertFalse(owed.exists())
@@ -295,6 +296,26 @@ class WorkerCapacityTests(StaffTestCase):
         self.close.return_value = worker_panes.Kept("a detached run is live")
         self.assertEqual(self.stop([stopped], stopped), 1)
         self.assertFalse(quota_state.worker_stop_owed_path().exists())
+
+    def test_a_dead_worker_pane_that_waits_only_for_its_done_closes_unless_a_detached_run_is_live(self) -> None:
+        stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
+        waiting = worker.CompletionRecovery.WAITING_ON_REPLY
+        run = f"run-7: result {self.run_dir / detached_runs.DETACHED_RUNS_DIR / 'run-7.json'}; log /logs/run-7.log"
+        canceled = "Passes ended as canceled: implementer. Continue that work yourself from the worktree."
+        with mock.patch.object(turn_end, "recover_stopped_in_run", return_value=waiting):
+            self.assertEqual(self.stop([stopped], stopped), 0)
+            self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
+            self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([HEADING, canceled]))])
+            self.sent.clear()
+            self.close.reset_mock()
+            self.live_runs.return_value = [{"run_id": "run-7", "log": "/logs/run-7.log"}]
+            self.assertEqual(self.stop([stopped], stopped), 1)
+        self.close.assert_not_called()
+        line = f"Pane stays open: implementer: {waiting.value}; it closes when its detached run ends"
+        self.assertEqual(self.sent, [
+            (str(self.parent.id), worker_capacity.SENDER, "\n".join([
+                HEADING, canceled, f"Detached run of implementer continues: {run}.", line + "."])),
+            (FAULTS_TO, worker_capacity.SENDER, "\n".join([FAULT_HEADING, f"capacity-unit: {line}"]))])
 
     def test_a_second_sweep_returns_while_the_first_holds_the_lock(self) -> None:
         owed = quota_state.worker_stop_owed_path()
@@ -440,7 +461,7 @@ class WorkerCapacityTests(StaffTestCase):
                 self.stop_row.assert_not_called()
                 if change in ("none", "unknown backend", "owned pane unknown"):
                     self.cancel.assert_called_once_with(self.run_dir, self.codex.id)
-                    self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+                    self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
                     self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
                         HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
                 elif killed_pane_recovers:
@@ -618,7 +639,7 @@ class WorkerCapacityTests(StaffTestCase):
                     self.close.return_value = closed
                 self.live_runs.return_value = [{"run_id": "run-7", "log": "/logs/run-7.log"}] if held else []
                 self.assertEqual(self.stop([opened], opened, stopped), 1)
-                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
                 self.assertEqual(self.sent, [
                     (str(self.parent.id), worker_capacity.SENDER, "\n".join([
                         HEADING, "Stopped: implementer.",

@@ -2411,6 +2411,34 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual(self.world.closed, [])
                 self.assertIn(pane, self.world.locations)
 
+    def test_the_stop_close_closes_only_a_dead_worker_pane_that_waits_only_for_its_done(self) -> None:
+        awaiting = worker_panes.DispatchHoldsWorker(worker_panes.CompletionRecovery.WAITING_ON_REPLY)
+        dead = worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE
+        cases: tuple[tuple[bool, worker_panes.DispatchHoldsWorker, worker_panes.CloseEndedPane, bool], ...] = (
+            (False, awaiting, dead, True),
+            (False, awaiting, worker_panes.CloseEndedPane.CHECK, False),
+            (True, awaiting, dead, False),
+            (False, worker_panes.DispatchHoldsWorker("a detached run is live"), dead, False),
+        )
+        for index, (live, hold, park, closes) in enumerate(cases):
+            with self.subTest(live=live, hold=hold.blocker, park=park.name):
+                row = self.worker(f"dead{index}")
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=live)
+                observed = self.observation(row)
+                assert isinstance(observed, (worker_panes.OpenWorker, worker_panes.StoppedWorker))
+                with patch.object(worker_panes, "worker_dispatch_state", return_value=hold):
+                    allowed = worker_panes.can_close(observed, park=park)
+                    closed = worker_panes.close(self.parent.id, staff.WorkerName.parse(row.name), park=park)
+                if closes:
+                    self.assertIsInstance(allowed, worker_panes.CloseAllowed)
+                    self.assertEqual(closed, worker_panes.Closed())
+                    self.assertNotIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(allowed, worker_panes.Kept(hold.reason))
+                    self.assertEqual(closed, worker_panes.Kept(hold.reason))
+                    self.assertIn(pane, self.world.locations)
+
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")
         self.assertIsInstance(result, worker_panes.OpenWorker)

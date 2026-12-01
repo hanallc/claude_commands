@@ -600,6 +600,8 @@ A stop that leaves a worker not proved stopped, or a pane close uncertain, write
 Each quota pass starts the stop again while that record exists, so a worker that ends later loses its pane.
 The record holds the delivered reports; a later stop sends a director a report again only when its text changes.
 The stop deletes the record when it leaves nothing open or when the mode ends.
+A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
+A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
 The quota pass checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
