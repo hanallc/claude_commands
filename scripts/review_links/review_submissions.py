@@ -2325,7 +2325,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id or filing.refusal is not None:
             return ListDraftReplay()
         evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
-        words = read_words(request.words, "Your words", limits.words_chars, kind=request.kind)
+        words = new_item_dialog.request_words(request, limits.words_chars)
         screenshot = filing.screenshot
         committed = _committed_list_preview(folder)
         requested = send.preview
@@ -2541,7 +2541,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
     address = (SubmissionAddress(kind, request.recipient_id, request_id) if legacy_draft or browser_draft
                else _request_address(kind, request.recipient_id, request_id))
     words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else read_words(request.words, "Your words", limits.words_chars, kind=request.kind))
+             else new_item_dialog.request_words(request, limits.words_chars))
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
