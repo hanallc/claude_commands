@@ -45,7 +45,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, wr
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
-from scripts.production import issues, list_exchange
+from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, record_store, repeat_rule, session_pane, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
@@ -5891,29 +5891,96 @@ def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
     return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
 
 
+@dataclass(frozen=True)
+class NewItemSource:
+    """Item 1021: the answered question on another item whose answer names this item as its new item."""
+
+    number: int
+    question: str
+    answerer: staff.StaffId | list_exchange.RecordedAnswerer
+    answered: datetime | list_exchange.TimeNotRecorded
+
+
+def new_item_sources(keeper: staff.StaffId, item: ListItem) -> Iterator[tuple[int, NewItemSource]]:
+    """Give each new item that an answer on this item names, with the question that it answers."""
+    for question in item.questions:
+        answer = question.answer
+        if answer is not None:
+            for number in new_item_answer.numbers(answer.text):
+                yield number, NewItemSource(item.number, question.words, question.recipient_id(keeper),
+                                            datetime.fromisoformat(answer.answered_at))
+    for exchange in item.filed_exchanges:
+        answer = exchange.answer
+        if isinstance(answer, list_exchange.ExchangeAnswer):
+            for number in new_item_answer.numbers(answer.text):
+                answerer = exchange.answerer
+                yield number, NewItemSource(item.number, exchange.question,
+                                            answerer if isinstance(answerer, list_exchange.RecordedAnswerer)
+                                            else staff.StaffId(answerer), answer.time)
+
+
+def require_new_item(number: int, keeper: staff.StaffId | None = None) -> None:
+    """Item 1021: refuse an answer that names a List item that does not exist.
+
+    A machine without the List folder cannot check; the List then shows a wrong number as not found.
+    """
+    if keeper is None:
+        row = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
+        if row is None:
+            raise ListError("The List keeper is unavailable.")
+        keeper = row.id
+    if not folder(keeper).is_dir():
+        return
+    try:
+        _ = load(keeper, f"L{number}")
+    except (OSError, ListError) as error:
+        raise new_item_answer.NewItemRefused(f"No List item L{number}.") from error
+
+
+@dataclass(frozen=True)
+class _FolderRow:
+    stamp: record_store.FileStamp
+    number: int
+    befores: tuple[int, ...]
+    sources: tuple[tuple[int, NewItemSource], ...]
+
+
 _after_index_lock = threading.Lock()
-_after_indexes: dict[Path, dict[Path, tuple[record_store.FileStamp, int, tuple[int, ...]]]] = {}
+_after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
 
 
-def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
-    """Give the After numbers of each item that has any. A call reads again only the rows that changed."""
+def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
+    """Index the links of each item. A call reads again only the rows that changed."""
     store = _store(keeper)
     folder = store.folder()
     with _after_index_lock:
         known = _after_indexes.get(folder, {})
-        rows: dict[Path, tuple[record_store.FileStamp, int, tuple[int, ...]]] = {}
+        rows: dict[Path, _FolderRow] = {}
         for path in folder.glob(f"{store.prefix}*.md"):
             stamp = record_store.file_stamp(path)
             row = known.get(path)
-            if row is None or row[0] != stamp:
+            if row is None or row.stamp != stamp:
                 try:
                     item = load(keeper, path.stem)
                 except (OSError, ListError):
                     continue
-                row = stamp, item.number, after_numbers(item)
+                row = _FolderRow(stamp, item.number, after_numbers(item), tuple(new_item_sources(keeper, item)))
             rows[path] = row
         _after_indexes[folder] = rows
-    return {number: befores for _, number, befores in rows.values() if befores}
+    return rows.values()
+
+
+def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
+    """Give the After numbers of each item that has any."""
+    return {row.number: row.befores for row in _folder_rows(keeper) if row.befores}
+
+
+def folder_links(keeper: staff.StaffId) -> tuple[dict[int, tuple[int, ...]], dict[int, NewItemSource]]:
+    """Give the After numbers of each item and the answer that names each new item, from one folder read."""
+    rows = tuple(_folder_rows(keeper))
+    return ({row.number: row.befores for row in rows if row.befores},
+            {number: source for row in sorted(rows, key=lambda row: row.number, reverse=True)
+             for number, source in row.sources})
 
 
 def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[tuple[int, ...], ...]:
@@ -8325,6 +8392,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = answer.add_argument("id", help="the List item ID, such as L1")
     _ = answer.add_argument("--question", required=True, help="the question ID, such as Q1")
     _ = answer.add_argument("--text", required=True, help="the answer to show on The List")
+    _ = answer.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
     _ = answer.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + _CALLER_FIRST_HELP)
     ask = commands.add_parser("ask", help="ask nate for a Go or an approval on the List page")
     _ = ask.add_argument("id", help="the List item ID, such as L1")
@@ -8486,8 +8554,8 @@ def main(argv: list[str] | None = None) -> int:
             keeper = _record_keeper(answer_morty, caller.id, identity, cast(staff.StaffId | None, args.keeper),
                                     policy=_KeeperRouting.CALLER_FIRST)
             answerer = _QuestionAnswerer(caller, answer_morty)
-            result = page_question.answer(_ListQuestionStore(keeper, answerer=answerer), identity, question,
-                                          cast(str, args.text))
+            text = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item), keeper=keeper)
+            result = page_question.answer(_ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, page_question.AnswerRefused):
                 raise ListError(result.reason)
             print(f"answered {identity} {question}")
