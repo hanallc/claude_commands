@@ -1725,6 +1725,8 @@ class WaitOutput:
     last_resource: wire.PlacementResourceWait | wire.PlacementEvidenceWait = field(default_factory=wire.PlacementEvidenceWait)
     elapsed_memory_seconds: float = 0.0
     last_provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
+    # None until the first reply: the step record can hold an exclusion from the step start.
+    last_disk_exclusions: tuple[str, ...] | None = None
     announced_retries: set[str] = field(default_factory=set)
     announced_hana_image_stale: bool = False
     status_open: bool = False
@@ -1760,7 +1762,9 @@ class WaitOutput:
 
         if isinstance(reply, (wire.PlacementWait, wire.Assignment, wire.LocalPlacementGranted)):
             self.provider_diagnostics(reply.provider_diagnostics)
-            if reply.mac_disk_exclusions:
+            # An empty list is sent too, so the step record drops an exclusion when the Mac gets room.
+            if reply.mac_disk_exclusions != self.last_disk_exclusions:
+                self.last_disk_exclusions = reply.mac_disk_exclusions
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
