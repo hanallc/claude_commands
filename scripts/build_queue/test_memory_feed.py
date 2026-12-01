@@ -5094,6 +5094,26 @@ const refresh = createPageRefresh(tick);
         self.assertEqual([row.get("first_in_line", False) for row in page["waiters"]],
                          [row["pid"] == last_pid for row in page["waiters"]])
 
+    def test_fits_follows_the_walk_room_check(self) -> None:
+        # List 1027: the room a held remote start keeps makes the walk refuse a step that the free memory alone fits.
+        reading = with_wait_reason(reservation_reading(), admission_records.NeedsMemory())
+        captured = reading.explanation.room
+        assert isinstance(captured, admission_records.MemoryRoom)
+        waiter = reading.view.waiting[0]
+        self.assertLessEqual(waiter.need, captured.signed_room)
+        for passes in (False, True):
+            with self.subTest(passes=passes):
+                basis = admission_records.Fits() if passes else admission_records.DoesNotFit()
+                check = admission_records.RoomCheck(waiter.need, waiter.need if passes else waiter.need - 1, passes, basis=basis)
+                head = admission_records.HeadExplanation(waiter, admission_records.NeedSourceNotRecorded(),
+                    admission_records.AdmissionDecision("hold", 0, 0, 0, 0), check,
+                    admission_records.FreeCheck(captured.available, waiter.need, 0, 0, 0, True), False,
+                    cause=admission_records.NeedsMemory())
+                current = replace(reading, explanation=replace(reading.explanation, head=head))
+                with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)):
+                    first = memory_feed.reading()["waiters"][0]
+                self.assertIs(first.get("fits"), passes)
+
     def test_each_wait_reason_says_why_in_the_same_form(self) -> None:
         gib = admission_records.GIB
         decision = admission_records.AdmissionDecision("hold", 0, 0, 0, 0)
