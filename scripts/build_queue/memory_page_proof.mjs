@@ -2386,7 +2386,11 @@ try {
             emphasis.top === chart.top && Math.abs(emphasis.top - table.top) < 1;
         })()`));
         assert.deepEqual(preview.places, queueDragProof ? ['1','2','3','4','5'] : ['1','2','3','4','5','cloud']);
-        await evaluate('renderReading({...latest, read_at:latest.read_at+1}); true');
+        // A newer reading during the drag keeps the drag. The fixture clock moves to it, so the move answer
+        // is newer than every reading the page holds, as on the live service.
+        const dragReadAt = await evaluate('latest.read_at + 1');
+        queueFixture.read_at = Math.max(queueFixture.read_at, dragReadAt);
+        await evaluate(`renderReading({...latest, read_at:${dragReadAt}}); true`);
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
         // The page writes the line in the same event as the drop, the key or the click. When the page has
