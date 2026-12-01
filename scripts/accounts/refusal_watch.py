@@ -949,6 +949,9 @@ def _set_transition(state: WatchState, session_id: str, entry_id: str, transitio
     state["sessions"][session_id] = current
 
 
+CONTINUATION_HELD = frozenset(("kept", "queued", "replaced"))
+
+
 def _continue_session(session_id: str, entry_id: str) -> ContinuationDelivered | ContinuationNotDelivered:
     # Shutdown imports this watcher for its hold and cancellation; resolve its delivery boundary at use.
     messenger = cast(LiveSessionMessenger, cast(object, import_module("scripts.agents.restart_support")))
@@ -957,7 +960,9 @@ def _continue_session(session_id: str, entry_id: str) -> ContinuationDelivered |
             key=f"quota-continue-{session_id}-{entry_id}")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         return ContinuationNotDelivered(str(error).splitlines()[0] if str(error) else type(error).__name__)
-    if messenger.message_was_delivered(delivery):
+    # A kept, queued or replaced send waits in the message service and reaches the session later.
+    # The continue is then on its way; a resend each pass only replaces the held copy.
+    if messenger.message_was_delivered(delivery) or delivery["kind"] in CONTINUATION_HELD:
         return ContinuationDelivered()
     return ContinuationNotDelivered((delivery.get("reason", "send not delivered").splitlines() or ["queued"])[0])
 

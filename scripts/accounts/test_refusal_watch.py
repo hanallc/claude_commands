@@ -2019,6 +2019,29 @@ class RefusalWatchTests(unittest.TestCase):
         delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
             key="quota-continue-refused-unit-refusal-one")
 
+    def test_a_held_continuation_counts_as_sent_and_is_not_sent_again(self) -> None:
+        _ = self.groups()
+        _ = self.owner("refused-unit", host="unit")
+        _ = self.transcript("refused-unit", "You've hit your session limit")
+        reset = NOW + timedelta(minutes=19)
+        self.reading(SOURCE_LOGIN, 80, five=0, five_reset=reset)
+        _ = self.cli()
+        waited, = moves.read_moves()
+        self.next_entries(self.hold_rule())
+        WatchTime.at = reset
+        for kind in ("kept", "queued", "replaced"):
+            with self.subTest(kind=kind):
+                state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
+                refusal_watch._set_transition(state, "refused-unit", "refusal-one", "waited", waited["move_id"])  # pyright: ignore[reportPrivateUsage]
+                refusal_watch._save_state(state)  # pyright: ignore[reportPrivateUsage]
+                held = {"kind": kind, "reason": "KEPT: saved for the next batch"}
+                with patch.object(restart_support, "send_message", return_value=held) as delivery:
+                    self.assertEqual(self.cli()[0], 0)
+                    self.assertEqual(self.cli()[0], 0)
+                delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
+                    key="quota-continue-refused-unit-refusal-one")
+                self.assertEqual(refusal_watch._load_state()["sessions"]["refused-unit"]["state"], "continued")  # pyright: ignore[reportPrivateUsage]
+
     def test_pending_head_waits_for_a_known_refusal_reset_and_continues_without_choosing_an_account(self) -> None:
         for window in ("five_hour", "weekly"):
             with self.subTest(window=window):
