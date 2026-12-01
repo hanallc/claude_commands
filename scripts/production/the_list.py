@@ -10,6 +10,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -43,8 +44,7 @@ from scripts.lib import conf, operation_deadline, process_group
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
-from scripts.message import send_result, session_send
-from scripts.notify import push_texts
+from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange
 from scripts.production import delivery_state, goal, investigation, record_store, repeat_rule, session_pane, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
@@ -810,11 +810,13 @@ class RunNotice(StrEnum):
     OWNER_START = "owner start"
     PRODUCER_START = "producer start"
     PRODUCER_TIMEOUT = "producer timeout"
+    # Only older records hold this phone push; the List never sends it.
     USER_TIMEOUT = "user timeout"
 
 
 _START_NOTICES = (RunNotice.OWNER_START, RunNotice.PRODUCER_START)
-_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
+_TIMEOUT_NOTICES = (RunNotice.PRODUCER_TIMEOUT,)
+_OLDER_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
 
 
 class NoticeState(StrEnum):
@@ -830,7 +832,7 @@ class ScheduledNotice:
     state: NoticeState = NoticeState.READY
 
     def needs_check(self) -> bool:
-        return self.state in (NoticeState.READY, NoticeState.SENDING)
+        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING)
 
 
 @dataclass(frozen=True)
@@ -2076,8 +2078,9 @@ def _validate(item: ListItem) -> None:
         confirmation = delivery.confirmation
         if isinstance(confirmation, AwaitingConfirmation):
             _validate_time(confirmation.deadline)
-        kinds = (*_START_NOTICES, *_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else _START_NOTICES
-        if (len(delivery.notices) != len(kinds) or {notice.kind for notice in delivery.notices} != set(kinds)
+        timeouts = (_TIMEOUT_NOTICES, _OLDER_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else ((),)
+        kinds = {notice.kind for notice in delivery.notices}
+        if (len(delivery.notices) != len(kinds) or kinds not in [{*_START_NOTICES, *timeout} for timeout in timeouts]
                 or not re.fullmatch("[a-f0-9]{32}", delivery.key)
                 or delivery.key in seen_runs or delivery.log_index in seen_logs
                 or not 0 <= delivery.log_index < len(item.log)
@@ -2763,16 +2766,23 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
 
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
-            sources: list[Path] | None = None) -> list[ListItem]:
+            sources: list[Path] | None = None,
+            on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
     """Read the available rows for display."""
+    store = _store(keeper)
+
     def read(identity: str) -> ListItem | None:
         try:
             return load(keeper, identity)
-        except OSError as error:
+        except (OSError, ListError) as error:
+            if on_read_error is not None:
+                on_read_error(store.folder() / f"{identity}.md", error)
+            if isinstance(error, ListError):
+                raise
             print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
             return None
 
-    items = _store(keeper).records(read, sources=sources)
+    items = store.records(read, sources=sources)
     visible: list[ListItem] = []
     for item in items:
         if item is None:
@@ -2799,7 +2809,8 @@ class ScannedListRow:
 
 
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
-                         aliases: dict[Path, list[staff.StaffId]] | None = None) -> list[ScannedListRow]:
+                         aliases: dict[Path, list[staff.StaffId]] | None = None,
+                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
     found: list[ScannedListRow] = []
     seen: set[Path] = set()
@@ -2812,6 +2823,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
         return found
     except OSError as error:
         print(f"List folders {root}: {error}", file=sys.stderr)
+        if on_read_error is not None:
+            on_read_error(root, error)
         return found
     for owner in owners:
         keeper = staff.StaffId(owner.name)
@@ -2829,9 +2842,11 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 aliases.setdefault(physical, []).append(keeper)
             if physical in seen:
                 continue
-            items = records(keeper, include_closed=include_closed, sources=sources)
+            items = records(keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error)
         except OSError as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
+            if on_read_error is not None:
+                on_read_error(path, error)
             continue
         seen.add(physical)
         found.extend(ScannedListRow(keeper, item) for item in items)
@@ -3039,10 +3054,12 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
             _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
 
 
-def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None) -> list[ScannedListRow]:
+def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
+                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
     """Read only the List rows whose filed exchange or report key is in keys.
 
     The status line reads and watches the one index file, not every List row (List 391).
+    on_read_error gets the path of each row that cannot be read, so a caller does not keep a result without it.
     """
     if sources is not None:
         sources.append(handoff_index_path())
@@ -3057,6 +3074,8 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
         try:
             found.append(ScannedListRow(keeper, load(keeper, row["id"], sources=sources)))
         except (OSError, ListError) as error:
+            if on_read_error is not None:
+                on_read_error(_store(keeper).folder() / f"{row['id']}.md", error)
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
     return found
 
@@ -4364,6 +4383,26 @@ def file_change_verdict_report(saved_identity: str, key: str, words: str, *, tit
                            reservation=_ChangeVerdictFiling(row, words, rows))
 
 
+def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None:
+    """Record the verdict words and return the linked item to Working once."""
+    store = _store(keeper)
+    receipt = PageRequest('change-verdict:' + attempt, ReportVerdict.NOT_FIXED, '')
+    with store.locked():
+        item = load(keeper, identity)
+        if _previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
+            sync_folder(store.folder())
+            return
+        _open(item)
+        if key not in item.reviews or item.state is ItemState.SCHEDULED:
+            raise ListError(f'{identity}: The change no longer belongs to an active item.')
+        moment = now()
+        changed = _start_working(item, moment, PAGE_SOURCE) if item.state is not ItemState.WORKING else item
+        log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
+        if words.strip():
+            log += (ItemChange(moment, ChangeVerdict(key, words), _CHANGE_VERDICT_SOURCE),)
+        _save(store, replace(changed, updated=moment, log=log))
+
+
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
                 producer: staff.StaffId, unit: str, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
@@ -5102,9 +5141,6 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
     else:
         heading = f"Scheduled List item {number} has no confirmation"
         message = f"{heading}. {delivery.title} was due at {due}."
-    if notice is RunNotice.USER_TIMEOUT:
-        rendered = push_texts.render("nate.adhoc", sender="the List", title=heading, description=message)
-        return [*push_texts.user_send_argv(rendered, key=key), "--user-asked", *repeat]
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
                                   "--to", f"staff:{recipient}", "--text", message)
@@ -5140,8 +5176,13 @@ class ScheduledNoticeCapture:
     errors: IO[bytes]
 
 
+def _scheduled_send_seconds() -> float:
+    """Give each notice the full send.py budget. A session send takes about 6 s and can take 40 s."""
+    return send_budget.seconds()
+
+
 def _scheduled_send_budget_is_short(budget: float) -> bool:
-    return budget < _SCHEDULED_SEND_SECONDS
+    return budget < _scheduled_send_seconds()
 
 
 def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNotice,
@@ -5158,10 +5199,11 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
         inherited_deadline = worker_lifecycle.effective_deadline()
         launch_time = monotonic()
         time_left = inherited_deadline - launch_time
-        if time_left <= 0 or (require_full_budget and _scheduled_send_budget_is_short(time_left)):
+        send_seconds = _scheduled_send_seconds()
+        if time_left <= 0 or (require_full_budget and time_left < send_seconds):
             return False
-        budget = min(time_left, _SCHEDULED_SEND_SECONDS)
-        deadline = min(inherited_deadline, launch_time + _SCHEDULED_SEND_SECONDS)
+        budget = min(time_left, send_seconds)
+        deadline = min(inherited_deadline, launch_time + send_seconds)
         child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
                                  stdout=output, stderr=errors, start_new_session=True,
                                  pass_fds=(report_fd,), env=environment)
@@ -5200,9 +5242,13 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     raise ListError(detail)
 
 
-_SCHEDULED_SEND_SECONDS = 2.0
-_SCHEDULED_ITEM_SECONDS = 3.0
-_SCHEDULED_CHECK_SECONDS = 8.0
+# Budgets in whole send budgets: an item can send its first notice in full, and a check can finish a few items.
+_SCHEDULED_ITEM_SENDS = 1.5
+_SCHEDULED_CHECK_SENDS = 4.0
+SCHEDULED_JOB_UNIT = "the-list-scheduled"
+_SCHEDULED_JOB_START_SECONDS = 5.0
+# A test or an isolated run keeps its state folders in the job.
+_SCHEDULED_JOB_ENVIRONMENT = ("PATH", "SHOWRUNNER_STATE_DIR", "STAFF_FILE")
 _SCHEDULED_CHECK_READY = "ready"
 _SCHEDULED_CHECK_IDLE = "idle"
 _SCHEDULED_CHECK_FIELDS = frozenset({"scheduled_check", "schedule", "run_delivery"})
@@ -5322,7 +5368,7 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
     wait = _confirmation_wait()
     attempted = deferred = False
     try:
-        with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SECONDS):
+        with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SENDS * _scheduled_send_seconds()):
             for delivery in prepared.run_deliveries:
                 for notice in delivery.notices:
                     if not notice.needs_check():
@@ -5344,7 +5390,7 @@ def fire_scheduled(interval: timedelta) -> None:
     """Process due List runs under the natedev upkeep job lock."""
     if remote.local_machine() != staff.OWNER_MACHINE:
         return
-    deadline = monotonic() + operation_deadline.remaining(_SCHEDULED_CHECK_SECONDS)
+    deadline = monotonic() + operation_deadline.remaining(_SCHEDULED_CHECK_SENDS * _scheduled_send_seconds())
     with operation_deadline.within(deadline):
         keeper = producer_id(staff.snapshot(), "morty")
         store = _store(keeper)
@@ -5383,6 +5429,32 @@ def fire_scheduled(interval: timedelta) -> None:
         resume_after = deferred_after or resume_after
         if resume_after != previous:
             write_text_atomic(cursor, resume_after + "\n")
+
+
+def start_scheduled_job(interval: timedelta) -> None:
+    """Start the scheduled check as its own user unit, so Herdr upkeep does not wait for its sends.
+
+    One unit name lets one check run at a time; a start while it runs changes nothing.
+    """
+    if remote.local_machine() != staff.OWNER_MACHINE:
+        return
+    run_limit = math.ceil((_SCHEDULED_CHECK_SENDS + 1) * _scheduled_send_seconds())
+    environment = [f"--setenv={name}={os.environ[name]}" for name in _SCHEDULED_JOB_ENVIRONMENT
+                   if name in os.environ]
+    root = Path(__file__).resolve().parents[2]
+    command = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={SCHEDULED_JOB_UNIT}",
+               f"--property=RuntimeMaxSec={run_limit}", *environment,
+               str(root / "scripts/lib/py"), str(Path(__file__).resolve()),
+               "fire-scheduled", "--interval-seconds", str(interval.total_seconds())]
+    limit = operation_deadline.remaining(_SCHEDULED_JOB_START_SECONDS)
+    started = subprocess.run(command, capture_output=True, text=True, timeout=limit, check=False)
+    if started.returncode == 0:
+        return
+    active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", f"{SCHEDULED_JOB_UNIT}.service"],
+                            capture_output=True, timeout=operation_deadline.remaining(_SCHEDULED_JOB_START_SECONDS),
+                            check=False)
+    if active.returncode != 0:
+        raise ListError(started.stderr.strip() or "the scheduled check did not start")
 
 
 def save_page_schedule(keeper: staff.StaffId, identity: str, operation: ScheduleOperation,
@@ -5629,7 +5701,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
         if isinstance(title_edit, PageRequest) and item.title != title_edit.form_words:
-            raise ListError("The title changed. Open the item again.")
+            raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
@@ -5736,6 +5808,16 @@ def change_item_links() -> dict[str, tuple[str, ...]]:
             raise ListError(f"{item.id}: this List number exists in two List folders.")
         result[item.id] = item.reviews
     return result
+
+
+def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
+    """Name the change keys that a List report holds as its evidence."""
+    wanted = frozenset(keys)
+    reported: set[str] = set()
+    for row in _scan_change_links(wanted):
+        if isinstance(report := row.item.report, ListReport):
+            reported.update(wanted.intersection((report.evidence_key, report.original_evidence_key)))
+    return frozenset(reported)
 
 
 def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemChange:
@@ -6095,15 +6177,29 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
             and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
 
 
+_NO_LINKED_CHANGES: frozenset[str] = frozenset()
+
+
+def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
+                ) -> list[tuple[int, str, str | dict[str, object], str]]:
+    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
+                and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
+    return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
+            if not (_own_page_entry(entry) or _is_tell_move(log, index))]
+
+
+def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
+    """Find List updates that the open Question must show on request."""
+    text = json.dumps(_update_log(item, linked_changes), ensure_ascii=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:
     """Keep an update identity stable when page feedback adds log entries."""
     since = item.unread_at
     if not isinstance(since, datetime):
         return NoUnreadUpdate.ABSENT
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged))
-    changes = [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
-               if not (_own_page_entry(entry) or _is_tell_move(log, index))]
-    text = json.dumps((since.isoformat(), changes), ensure_ascii=False)
+    text = json.dumps((since.isoformat(), _update_log(item)), ensure_ascii=False)
     return UnreadUpdate(hashlib.sha256(text.encode()).hexdigest())
 
 
@@ -6149,11 +6245,11 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
                 yield change
 
 
-def unread_answer_ids(item: ListItem) -> frozenset[UnreadAnswerId]:
+def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
     """Find replies that still need acknowledgment."""
     question = isinstance(item.native_question, NativeQuestionItem)
     read_times: list[datetime] = []
-    answers: set[UnreadAnswerId] = set()
+    answers = set(linked_answers)
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
     for change in changes:
         content = change.what
@@ -6171,10 +6267,14 @@ def _clear_unread(item: ListItem) -> ListItem:
     return replace(item, unread_since=NoTimestamp.UNSET)
 
 
-def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId]) -> bool:
+NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again."
+
+
+def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
+                           shown_linked_answer: bool = False) -> bool:
     """Allow acknowledgment of a reply in every question state."""
     return (item.question_kind is not NoQuestionItem.ORDINARY
-            and (item.state is ItemState.ANSWERED or bool(unread_answers)))
+            and (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer))
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -6185,28 +6285,36 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
-                   page_request: PageRequest | NoPageRequest) -> ListEdit:
+                   page_request: PageRequest | NoPageRequest,
+                   prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
+                   ) -> ListEdit:
     """Return the result and the item read under the write lock.
 
     Mark read of an unread answer keeps the state of an ordinary item.
     With no unread answer, a page read of the item's wait sets Working and saves a next-step notice.
     """
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        if question_item(item) is not NoQuestionItem.ORDINARY:
-            if not question_can_mark_read(item, unread_answer_ids(item)) or (
-                    update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update):
-                raise ListError("A new answer arrived. Read it, then press Mark read again.")
+        question = question_item(item) is not NoQuestionItem.ORDINARY
+        changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
+        save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
+        if question:
+            if changed:
+                raise ListError(NEW_ANSWER_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
+        linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
+        unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
+        if question:
+            if not question_can_mark_read(item, unread_answers):
+                raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
-        if update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update:
+        if changed:
             return item
-        unread_answers = unread_answer_ids(item)
         read = _clear_unread(item)
         if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
@@ -6560,6 +6668,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if "unpark_no_change" in fields and (not receipt or action != "unpark"):
         raise ListError("invalid Unpark receipt")
     if receipt:
+        if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
+            return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "edit-title"):
             raise ListError("invalid List request receipt")
@@ -7587,6 +7697,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     """Build the command parser once for each program name. Parsing does not change it."""
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    scheduled = commands.add_parser("fire-scheduled", help="send the due scheduled run notices (the user unit runs it)")
+    _ = scheduled.add_argument("--interval-seconds", type=float, required=True, help="the Herdr upkeep interval")
     confirm = commands.add_parser("confirm", help="confirm the current scheduled run")
     _ = confirm.add_argument("--id", required=True)
     _ = confirm.add_argument("--run", default="", help="the run ID in the start message")
@@ -7724,6 +7836,9 @@ def main(argv: list[str] | None = None) -> int:
             _line(add_evidence, "evidence to add")
         if name == "confirm" and sys.platform == "darwin":
             return _confirm_on_natedev(cast(str, args.id), cast(str, args.run))
+        if name == "fire-scheduled":
+            fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
+            return 0
         record = staff.snapshot()
         session = staff.runtime_id() if name == "withdraw-ask" else staff.caller_identity()
         caller = record.by_current_session(session) if session or name != "withdraw-ask" else None

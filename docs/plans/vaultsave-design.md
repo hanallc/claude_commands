@@ -10,7 +10,9 @@ Pass `core.fsync=committed` per Git command during the first save and scheduled 
 
 1. List changed and deleted tracked paths against `HEAD` and untracked paths from `git ls-files --others --exclude-standard`.
 2. Apply the text rule below at every depth. Keep paths separate with NUL delimiters and use literal Git pathspecs.
-3. Mark eligible new paths with intent to add in one batch. Commit the selected paths together with `git commit --only`.
+3. Mark eligible new paths with intent to add. Commit the selected paths with `git commit --only`.
+   Each Git call that names paths takes at most `PATH_BATCH` (100) of them, so a large save makes one commit per batch.
+   A clean filter starts one process per path. One call for all paths can pass the `vault_git_seconds` limit.
 4. Log the result, the file count, and the commit hash when there is one.
 
 Defer the run when the index has staged changes other than intent-to-add entries.
@@ -25,9 +27,9 @@ Save regular files with these case-insensitive suffixes.
 
 | Types | Suffixes |
 | --- | --- |
-| Notes and text | `.md`, `.txt` |
-| Data and configuration | `.base`, `.json`, `.jsonl`, `.toml`, `.yaml` |
-| Source and pages | `.html`, `.js`, `.py`, `.rs`, `.sh` |
+| Notes and text | `.md`, `.patch`, `.txt` |
+| Data and configuration | `.base`, `.json`, `.jsonl`, `.toml`, `.tsv`, `.yaml` |
+| Source and pages | `.css`, `.html`, `.js`, `.py`, `.rs`, `.sh` |
 
 Include exact basenames `.gitignore`, `.gitattributes`, and `Cargo.lock`.
 Include Markdown backups named `*.md.backup-YYYYMMDDTHHMMSSffffff` with digits in the timestamp.
@@ -69,7 +71,7 @@ Scan checks the live index before removing the previous manifest.
 Fetch `origin/main` if the index is clear.
 The scan and commit use a private temporary folder under `vault-save-work` in the vault's Git folder, beside the manifest.
 Each step removes `vault-save-work` on exit.
-Stage the selected paths in a temporary index and object database. Use the vault's objects as an alternate.
+Stage the selected paths in batches of `PATH_BATCH` in a temporary index and object database. Use the vault's objects as an alternate.
 Copy the file bytes into a temporary folder. Include the staged blob bytes when a Git filter changes them.
 Run Gitleaks on the folder and `origin/main..HEAD` through `nix shell nixpkgs#gitleaks`.
 Write the manifest after both scans pass. Record the history, paths, blob hashes, and source hashes.
@@ -87,7 +89,7 @@ The director tells sdlc the redacted finding.
 The director reports a hit in a job-owned path at once.
 
 Commit takes the lock and checks the source hashes, modes, and filtered blob hashes against the manifest.
-Use `git hash-object` for the filtered hashes. Write the verified blobs after all checks pass.
+Use `git hash-object` for the filtered hashes. Stage the paths in batches of `PATH_BATCH`. Write the verified blobs after all checks pass.
 Build the tree from the scanned `HEAD` and the manifest in a temporary index. Create the commit with `git commit-tree`.
 Use `git update-ref` to advance main only if it still points to the scanned commit.
 Record the reviewed commit hash in the manifest state after main advances. Keep the original manifest hash for retries.

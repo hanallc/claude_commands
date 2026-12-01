@@ -23,7 +23,7 @@ First: send builds the first change you start, its expected gain in CPU s, and y
 From the user (via builds, 00:13 EST Nov 30): "remember we did a divide and conquer earlier - the new unit director can look across all tests and divide them (or their support file) across multiple workers." builds: read all tests, divide the test files or their support files into groups with no shared file, and give each group to one worker in parallel. Files that natest (AWS/guest, direct/test_verify_*) and report (test_page_frame, test_new_item_dialog, test_images) already hold stay with them. Send builds the full group list first.
 
 builds, 00:14 EST: read the branches natedev-testtime-b1..b5r, natedev-efficiency-testtime and natedev-typesafe-testtime before you redo a file; tell builds when done.
-builds, 00:16 EST: review_links/test_list_page.py goes to report. testcut owns review_links/browser_test_support.py; report asks builds before an edit there.
+builds, 00:16 EST: review_links/test_list_page.py goes to report (overtaken: builds 14:41 EST gives the split to testcut, phase 16). testcut owns review_links/browser_test_support.py; report asks builds before an edit there.
 
 builds, 00:22 EST: "Plan approved; start /unit:direct. Your three calls stand: 1. W (shared helpers) is yours; natest keeps aws_target/* and direct/test_verify_* with their support files. 2. Files under another unit's open change wait, yes. 3. Any product file change comes to me first with its measured gain."
 
@@ -61,7 +61,7 @@ builds, 00:56 EST: origin/builds holds the held natest deferral 2905da6353. test
 ### Numbers
 
 - AWS now (`show.py top --host aws`, 00:10 EST Nov 30): 948 modules, 7,258 median CPU s. Record target: 5,596.7 CPU s (bob, 2026-11-29 14:35). The cut needed: 1,661 CPU s. The record target is a step, not the end: the rounds continue past it while files still gain 3 CPU s or more (user, 00:44 EST).
-- Held by natest: direct/test_verify_* (152 files, 1,590 s), aws_target/ (173 s), production/test_hand_made_guest.py, lib/test_session_move.py, and the support files of these. Held by report: review_links/test_page_frame.py, test_new_item_dialog.py, test_images.py, test_list_page.py; test_times/test_module_run.py and buildlog/test_memory_records.py (builds, 01:09 EST); test_times/test_show.py, test_gate_record.py, test_module_cost.py and gate_record_test_support.py (builds, 02:14 EST). Held by resources: lib/test_build_folders.py, disks/test_cleanup_old_folders.py, lint/test_removal_bwrap.py (builds, 01:11 EST; lint/test_sweep.py stays in round 1, builds 01:13 EST). Resources slice 2 (builds, 03:29 EST; about 284 AWS s): production/merge_checkpoint_test_support.py with test_merge_checkpoint.py, test_merge_checkpoint_promotion.py, _bump, _rerun, _receipts, _validation, _history, _handoff, _ledger, _tree_cancel and _base_red; production/gate_suites_test_support.py with test_gate_suites_reruns.py, _resources, _admission, _types and _tripwires; production/test_checkpoint_gate.py. test_merge_checkpoint_batch.py, test_fast_track.py, test_production_lifecycle.py, test_gate_suites.py and test_gate_suites_mac.py stay with testcut.
+- Held by natest: direct/test_verify_* (152 files, 1,590 s), aws_target/ (173 s), production/test_hand_made_guest.py, lib/test_session_move.py, and the support files of these. Held by report: review_links/test_page_frame.py, test_new_item_dialog.py, test_images.py, test_list_page.py (split overtaken by phase 16, builds 14:41 EST); test_times/test_module_run.py and buildlog/test_memory_records.py (builds, 01:09 EST); test_times/test_show.py, test_gate_record.py, test_module_cost.py and gate_record_test_support.py (builds, 02:14 EST). Held by resources: lib/test_build_folders.py, disks/test_cleanup_old_folders.py, lint/test_removal_bwrap.py (builds, 01:11 EST; lint/test_sweep.py stays in round 1, builds 01:13 EST). Resources slice 2 (builds, 03:29 EST; about 284 AWS s): production/merge_checkpoint_test_support.py with test_merge_checkpoint.py, test_merge_checkpoint_promotion.py, _bump, _rerun, _receipts, _validation, _history, _handoff, _ledger, _tree_cancel and _base_red; production/gate_suites_test_support.py with test_gate_suites_reruns.py, _resources, _admission, _types and _tripwires; production/test_checkpoint_gate.py. test_merge_checkpoint_batch.py, test_fast_track.py, test_production_lifecycle.py, test_gate_suites.py and test_gate_suites_mac.py stay with testcut.
 - Open to testcut: 748 test files, 5,285 AWS s. A group's goal is the computed cut that brings each grown file back to its Nov 19 ratio (Nov 19 s / now s in test-time-shares.md, applied to AWS s; new files: 30%). The sum is 1,765 AWS s.
 
 ### Ownership rules
@@ -388,3 +388,94 @@ A statusline counts child of `assignment.py` loads 335 modules (128 repo modules
 - A new top-level import of a module in `COUNTS_PATH_UNLOADED` on the counts path fails the guard test.
 
 **Ruled out:** deferring `console_text.check`, `message.sessions`, `models_registry` and `unit_config`: other loaded modules import them, and `pane_launch`, `herdr` and `session_staff` use two of them at module level.
+
+### Phase 13 — Round 12: a config fixture merge runs each layer key search once  · status: done
+
+#### As-built
+
+`conf_fixture.config_lines` reads the defaults of its file name, then calls `_config_lines`, one `lru_cache(maxsize=256)` merge. The key holds only strings, the explicit flag and the two module-level readers, so no caller can change a cached input. The merge returns a tuple, and `config_lines` returns a new list on each call. The merge keeps one key for each line in a list, in step with the lines, so each layer key search is one `list.index` scan. The merged lines stay the same: a parity check of the old and new merge on 2490 inputs gives the same lines. Each test and each assertion stays. Nine config-fixture modules use about 4.7 CPU s less on AWS (back-to-back pair on claude-aws, 20 controls of 181 CPU s, control ratio 0.9947): 684.03 to 675.73 CPU s raw.
+
+**Files:**
+- `scripts/lib/conf_fixture.py` — `config_lines`, `_config_lines` and `_line_key`.
+
+**Gotchas:**
+- `lib/test_conf.py` patches `TEST_CONFIG_DEFAULTS`, so the merge key holds the defaults text, not the file name.
+- cProfile showed 10.1 s in `config_lines` for `review_links/test_review_page.py`; AWS shows about 1.3 s. A profile of millions of small calls overstates the AWS gain.
+
+### Phase 14 — Round 13: the live state walker reads names and calls with less work  · status: closed
+
+#### Work Order
+
+**Goal:** `lib/test_live_state_tests.py` (37.02 median AWS CPU s per run) uses less CPU. Each test and each assertion stays. The cost is `test_repository_uses_private_state_or_named_kept_places`: it parses 740 test files, then an AST walker reads each test. In the queued cProfile (165.9 s, 208.8M calls), `dotted` takes 23.9 s (15.9M calls) and `calls_in` takes 43.6 s.
+
+**Spec:**
+1. `dotted` walks an attribute chain in a loop: no recursion and no `lstrip`. The text stays the same for each node.
+2. `calls_in` reads its cache with one lookup and builds its list without a generator. It does not visit child nodes that hold no call: a name, a constant, a load or store context, or an operator.
+3. `TestSource.qualified(name)` does the import lookup of a dotted name. `target` calls it. `value` gives it the dotted key it has, so the key is not computed a second time.
+4. The per-test helper analysis stays as it is: its result depends on the frame of each test.
+
+**Files:** `scripts/lib/live_state_tests.py`.
+
+**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- builds 12:41 EST: keep the walker as easy to read as now. If the AWS pair is under 3 CPU s, revert and close the lever.
+- builds 12:34 EST: after List 845 is on main, builds runs the pair. Send builds the module, the two shas and the controls.
+
+**Acceptance gate:** a parity check of the old and new walker on every node of every repo test file gives the same `dotted`, `target` and `calls_in` results, and the old and new `violations` and `findings` of the repository are the same. The module's 35 tests pass. `basedpyright` on the changed file prints `0 errors, 0 warnings, 0 notes`. An AWS pair (`--targets claude-aws` on both sides, run by builds) on `lib/test_live_state_tests.py` plus 20 controls shows a gain of 3 CPU s or more with a control ratio near 1.0. The Round flow `--affected` run on the tip is green.
+
+#### Result
+
+Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a51339d97c14fe887ae8acf5cfedd8b 34.35 CPU s, after gate-7026a38a13364c3f93197685c1418452 33.55 CPU s, 20 controls ratio 1.002). The change (1994a0a535) is reverted. The parity check was clean: 959 files, 7,219,539 nodes, the same findings.
+
+**Gotcha:** the cProfile showed about 40 s in `dotted` and `calls_in`; on AWS it was 0.8 s. Small-call walker work in a profile overstates the AWS gain far more than 7 times.
+
+### Phase 15 — Round 14: a failed module reruns only its failed tests (List 887)  · status: done
+
+#### As-built
+
+`module_run.py <start_dir> <pattern> [<class>.<test> ...]` runs only the named tests of the one module that the pattern finds. With no names, it runs the whole module. A name that the module does not have fails the run through the loader. After the parallel pass, `gate.rerun_scope` reads the failed tests (`gate_record.FAILED_STATUSES`: `fail`, `error`, `unexpected_success`) from the first run's module times. When each failure is a `Class.test` row, the rerun request carries `FailedTests(names)`. Otherwise it carries `WHOLE_MODULE`: an import failure (`_FailedTest.<module>`), a fixture row, a module with no readable times and a memory-stopped module rerun whole. A failed test must pass alone. The limit of eight modules, one module at a time and all config keys stay. The record keeps both attempts. A partial rerun writes no CPU or peak record, so the module record keeps the whole first run. In `--affected` run gate-57214877 (748 of 960 modules, green), one failed test of `review_links/test_list_page.py` reran alone in 13.73 s, against 326.41 s for the whole module.
+
+**Files:**
+- `scripts/test_times/module_run.py` — the named tests.
+- `scripts/production/gate.py` — `rerun_scope`, `WholeModule`, `FailedTests` and `GateJobRequest.tests`.
+- `scripts/test_times/gate_record.py` — `FAILED_STATUSES`.
+- `scripts/production/test_gate_suites_reruns.py` — the partial and whole-module reruns.
+- `docs/as-built/merge-gate-and-test-speed.md` — the rerun scope.
+
+**Gotchas:**
+- A partial rerun loads the named tests directly, so the module's `load_tests` does not run.
+- A partial rerun reads fewer files than the first attempt. A reader of the reads record joins the reads of all attempts, as `full_run_reads` does.
+- A subtest failure records under its parent test, so the parent test reruns.
+
+### Phase 16 — Round 15: test_list_page runs as three modules  · status: todo
+
+#### Work Order
+
+**Goal:** `review_links/test_list_page.py` (328-343 s AWS wall, 188-202 CPU s, the last module of each AWS gate) runs as three modules of about equal wall, so the box ends sooner. Each test and each assertion stays.
+
+**Spec:**
+1. `review_links/list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
+2. `test_list_page_firefox.py` holds every test that starts the shared Firefox (72 tests, about 164 s natedev wall). `test_list_page_delivery.py` holds the send, delivery, receipt and Not fixed tests (about 159 s). `test_list_page.py` keeps the rest (about 139 s).
+3. The move is mechanical: each test body stays byte for byte. Only the import blocks, the class headers and the Chrome patch target of `test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup` change.
+4. `config/mac_gate_modules.txt` needs two new lines; they go to builds for nate's go and are not committed before it.
+
+**Files:**
+- `scripts/review_links/test_list_page.py`
+- `scripts/review_links/test_list_page_delivery.py`
+- `scripts/review_links/test_list_page_firefox.py`
+- `scripts/review_links/list_page_test_support.py`
+- `docs/as-built/staff-accessors.md`
+
+**Workers:** none.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- builds 14:30 EST: "A with 3 parts". Measure both the module CPU and the whole run's tests-to-end time on the box in the AWS pair.
+- builds 14:41 EST: merge main first; the split goes into the merge line behind each of the 9 open branches that edit test_list_page.py and are in a merge line then. testcut ports the hunks of each branch that merges after the split.
+- builds 15:05 EST: hold the split until nate's go on the two `config/mac_gate_modules.txt` lines. Without them, the Mac gate loses two files.
+
+**Acceptance gate:** the same test count and assertion count before and after. `basedpyright` 0/0/0 on the four files. Each module passes through the queue. The Round flow `--affected` run on the tip is green. An AWS pair run by builds shows the module CPU and the box tests-to-end time.
