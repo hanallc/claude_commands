@@ -4652,7 +4652,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             staff_scope=self.staff_read_scope)
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
-            self.studio_build, self.studio_inputs)
+            self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE)
         self.new_item_token: str = secrets.token_urlsafe()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)

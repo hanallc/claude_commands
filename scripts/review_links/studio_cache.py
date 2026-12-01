@@ -116,6 +116,8 @@ class StudioPageCache:
     build: Callable[[str], bytes]
     inputs: Callable[[], StudioInputs]
     interval: float = 1.0
+    # The live console renders the start query when it starts; a fixture server renders only the queries it reads.
+    warm_start: bool = True
     _slots: dict[str, _QuerySlot] = field(default_factory=dict, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
@@ -126,7 +128,7 @@ class StudioPageCache:
         self._thread = threading.Thread(target=self._warm, name='studio-page', daemon=True)
 
     def start(self) -> None:
-        """Render the start query now, then keep each recently read query current."""
+        """Render the start query now when warm_start is set, then keep each recently read query current."""
         self._thread.start()
 
     def close(self) -> None:
@@ -203,7 +205,7 @@ class StudioPageCache:
     def _warm(self) -> None:
         """Render the start query, then render each recently read query again after a write or at its clock age."""
         last_failure = ''
-        first = True
+        first = self.warm_start
         while first or not self._stop.wait(self.interval):
             try:
                 if first:
@@ -219,6 +221,10 @@ class StudioPageCache:
                     last_failure = failure
 
     def _warm_once(self) -> None:
+        with self._lock:
+            # A pass with no query reads no settings.
+            if not self._slots:
+                return
         window, clock = warm_minutes() * 60, clock_seconds()
         now = time.monotonic()
         with self._lock:

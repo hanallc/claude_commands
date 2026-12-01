@@ -73,20 +73,20 @@ def periods(clock: float, warm_minutes: float = 60.0) -> Generator[None]:
 class Fixture:
     """One List file, its renderer, the other inputs and a cache that reads them."""
 
-    def __init__(self, folder: Path, *, interval: float = 1.0) -> None:
+    def __init__(self, folder: Path, *, interval: float = 1.0, warm_start: bool = True) -> None:
         self.record: Path = folder / "item.md"
         _ = self.record.write_text("first", encoding="utf-8")
         self.renderer: Renderer = Renderer(self.record)
         self.inputs: Inputs = Inputs()
         self.cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
-            self.renderer.build, self.inputs.read, interval=interval)
+            self.renderer.build, self.inputs.read, interval=interval, warm_start=warm_start)
 
 
 class StudioPageCacheTests(unittest.TestCase):
-    def fixture(self, *, interval: float = 1.0) -> Fixture:
+    def fixture(self, *, interval: float = 1.0, warm_start: bool = True) -> Fixture:
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        made = Fixture(Path(folder.name), interval=interval)
+        made = Fixture(Path(folder.name), interval=interval, warm_start=warm_start)
         self.addCleanup(made.cache.close)
         return made
 
@@ -158,6 +158,16 @@ class StudioPageCacheTests(unittest.TestCase):
             case.cache.close()
         self.assertEqual(page.body, b":first:1")
         self.assertEqual(case.renderer.queries, [""])
+
+    def test_a_worker_without_warm_start_renders_and_reads_no_settings_before_a_read(self) -> None:
+        case = self.fixture(interval=0.01, warm_start=False)
+        with (patch.object(studio_cache, "clock_seconds", return_value=60.0) as clock,
+              patch.object(studio_cache, "warm_minutes", return_value=60.0) as warm):
+            case.cache.start()
+            self.assertFalse(case.renderer.rendered.wait(0.2))
+            case.cache.close()
+        self.assertEqual(case.renderer.queries, [])
+        self.assertEqual((clock.call_count, warm.call_count), (0, 0))
 
     def test_a_read_during_a_clock_age_render_gets_the_kept_page(self) -> None:
         case = self.fixture(interval=0.01)
