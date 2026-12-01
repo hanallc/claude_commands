@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import statistics
@@ -18,12 +19,15 @@ import time
 from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
 
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
 
 
 TestStatus = Literal["pass", "fail", "error", "skip", "expected_failure", "unexpected_success"]
 _TEST_STATUSES = frozenset(cast(tuple[str, ...], get_args(TestStatus)))
+# A test with one of these statuses fails its module.
+FAILED_STATUSES: Final[frozenset[TestStatus]] = frozenset(("fail", "error", "unexpected_success"))
 
 
 class TestTime(TypedDict):
@@ -257,6 +261,83 @@ def folder_scan_strings(scans: RecordedFolderScans) -> list[str]:
                   for folder in scans.folders)
 
 
+# A gate run row repeated the folder scans and content reads of each module, so a row grew to about
+# 10.8 MB and the AWS month file to 16 GB. A row now names each set by the sha256 of its JSON text.
+# The set file holds that text in the read-sets folder of the host folder. An older row keeps its
+# lists, and the index reads both forms the same way.
+READ_SETS_FOLDER: Final = "read-sets"
+type ReadSetField = Literal["folder_scans", "content_reads"]
+# Each list field and the field that names its kept set.
+READ_SET_FIELDS: Final[tuple[tuple[ReadSetField, str], ...]] = (("folder_scans", "folder_scans_set"),
+                                                                ("content_reads", "content_reads_set"))
+READ_SET_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
+
+
+def read_set_text(field: ReadSetField, value: object) -> str | None:
+    """Return the canonical JSON text of a read list, or None when the module has no record.
+
+    A value that is not a list of paths raises ValueError.
+    """
+    if field == "folder_scans":
+        folders = module_read_record(None, value, None).folder_scans
+        return json.dumps(folder_scan_strings(folders)) if isinstance(folders, RecordedFolderScans) else None
+    contents = module_read_record(None, None, value).content_reads
+    return json.dumps(sorted(contents.paths)) if isinstance(contents, RecordedContentReads) else None
+
+
+def read_set_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_set_path(host_folder: Path, digest: str) -> Path:
+    return host_folder / READ_SETS_FOLDER / digest[:2] / f"{digest}.json"
+
+
+def kept_read_sets(module: Mapping[str, object], host_folder: Path) -> dict[str, object]:
+    """Move each read list of one module to its set file; a list that cannot be kept stays in the row."""
+    kept = dict(module)
+    for field, set_field in READ_SET_FIELDS:
+        try:
+            text = read_set_text(field, module.get(field))
+        except ValueError:
+            continue
+        if text is None:
+            continue
+        digest = read_set_digest(text)
+        path = read_set_path(host_folder, digest)
+        try:
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_text_atomic(path, text)
+        except OSError:
+            continue
+        del kept[field]
+        kept[set_field] = digest
+    return kept
+
+
+def row_with_kept_read_sets(row: Mapping[str, object], host_folder: Path) -> dict[str, object]:
+    """Return a gate run row whose module read lists name their set files."""
+    modules = row.get("modules")
+    if not isinstance(modules, list):
+        return dict(row)
+    return {**row, "modules": [kept_read_sets(cast(Mapping[str, object], module), host_folder)
+                               if isinstance(module, dict) else module
+                               for module in cast(list[object], modules)]}
+
+
+def kept_read_set_text(host_folder: Path, field: ReadSetField, digest: object) -> str | None:
+    """Read the canonical text of a kept set; None when the name, the file or its text is not valid."""
+    if not isinstance(digest, str) or not READ_SET_DIGEST.fullmatch(digest):
+        return None
+    try:
+        text = read_set_path(host_folder, digest).read_text(encoding="utf-8")
+        canonical = read_set_text(field, cast(object, json.loads(text)))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return text if canonical == text and read_set_digest(text) == digest else None
+
+
 @dataclass(frozen=True)
 class TimingNotApplicable:
     """The type-check job runs no tests and writes no timing file."""
@@ -343,7 +424,7 @@ def kept_tests(times: ModuleTimes, slow_test_s: float) -> list[TestTime]:
     """Keep failures and tests that meet the time threshold."""
     return sorted(
         (test for test in times["tests"]
-         if test["status"] in {"fail", "error", "unexpected_success"} or test["s"] >= slow_test_s),
+         if test["status"] in FAILED_STATUSES or test["s"] >= slow_test_s),
         key=lambda test: test["s"], reverse=True,
     )
 
@@ -435,8 +516,10 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
                                 "id": record.new_id(host, epoch), "host": host, **run,
                                 "tests_run": sum(module["tests_run"] for module in run["modules"])}
         keep_failure_logs(entry["id"], host, epoch, run["modules"], executions)
-        with store.locked_append(store.host_file(host, epoch)) as handle:
-            store.append_locked(handle, entry)
+        path = store.host_file(host, epoch)
+        row = row_with_kept_read_sets(cast(Mapping[str, object], entry), path.parent)
+        with store.locked_append(path) as handle:
+            store.append_locked(handle, row)
             row_written = True
     except Exception as error:
         if row_written:
@@ -626,14 +709,11 @@ def gate_folder_status(root: Path) -> list[GateFolderStatus]:
 def main(argv: Sequence[str] | None = None) -> int:
     import argparse
 
-    from scripts.lib.build_folders import configured_gate_root
-
     parser = argparse.ArgumentParser(description="Read suite folders and their gate outcomes.")
-    _ = parser.add_argument("root", nargs="?", type=Path, help="suite parent (default: the configured gate root)")
+    _ = parser.add_argument("root", type=Path, help="suite parent")
     args = parser.parse_args(argv)
     try:
-        root = cast(Path | None, args.root)
-        for status in gate_folder_status(configured_gate_root() if root is None else root):
+        for status in gate_folder_status(cast(Path, args.root)):
             print(json.dumps(status))
     except (OSError, ValueError) as error:
         print(f"gate folder status: {error}", file=sys.stderr)
@@ -663,6 +743,42 @@ class ReadGateTimeLimit:
 READ_GATE_TIME_LIMIT: Final = ReadGateTimeLimit()
 
 
+class _GateHistoryMedian:
+    """Take the median of the selected wall times at their stored precision."""
+
+    def __init__(self) -> None:
+        self.walls: list[float] = []
+
+    def step(self, wall_s: float) -> None:
+        self.walls.append(float(wall_s))
+
+    def finalize(self) -> float:
+        return statistics.median(self.walls)
+
+
+# The indexer copies the run's start time and ID into each module row.
+_TARGETED_GATE_HISTORY_SQL = """WITH RECURSIVE requested AS MATERIALIZED (
+    SELECT key AS position, json_extract(value, '$[0]') AS suite, json_extract(value, '$[1]') AS module
+    FROM json_each(:keys)
+), history(position, median) AS (
+    VALUES (-1, 0.0)
+    UNION ALL
+    SELECT requested.position, (
+        SELECT gate_history_median(wall_s) FROM (
+            SELECT m.wall_s FROM gate_modules AS m
+            CROSS JOIN gate_runs AS r ON r.id = m.run_id
+            WHERE m.suite = requested.suite AND m.module = requested.module
+              AND m.status = 0 AND m.restart = '' AND m.wall_s > 0
+              AND r.vcpus = :vcpus AND r.status = 0 AND r.aborted = 0 AND r.selection != 'reused'
+            ORDER BY m.started_at DESC, m.run_id DESC, m.attempt DESC LIMIT :count
+        )
+    )
+    FROM history JOIN requested ON requested.position = history.position + 1
+    WHERE history.median IS NOT NULL
+)
+SELECT position, median FROM history WHERE position >= 0"""
+
+
 def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequence[str],
                        jobs: int, targeted: bool) -> GateTimeLimit | NoGateTimeLimit:
     """Use passing records from the same vCPU count and the configured history size.
@@ -672,7 +788,7 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     A full run counts only when it ran test modules: a run of the type check alone is shorter.
     """
     factor = conf.read("gate").number("gate_time_limit_factor")
-    count = conf.read("test_times").whole("top_runs")
+    count = conf.read("test_times").whole("slowest.claude_commands.runs")
     if not targeted:
         walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
             """SELECT wall_s FROM gate_runs
@@ -682,23 +798,46 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
         if walls:
             return GateTimeLimit(factor * statistics.median(walls))
         return NoGateTimeLimit(f"no passing full gate history for {vcpus} vCPUs at {jobs} jobs")
+    names = [path.removeprefix("scripts/") for path in modules]
+    keys = [name.split("/", 1) for name in names]
+    # SQLite accepts a float result. The type stub permits only int here.
+    connection.create_aggregate("gate_history_median", 1, _GateHistoryMedian)  # pyright: ignore[reportArgumentType]
+    rows = dict(cast(list[tuple[int, float | None]], connection.execute(
+        _TARGETED_GATE_HISTORY_SQL, {"vcpus": vcpus, "count": count, "keys": json.dumps(keys)}).fetchall()))
     medians: list[float] = []
-    for path in modules:
-        name = path.removeprefix("scripts/")
-        suite, module = name.split("/", 1)
-        walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
-            """SELECT m.wall_s FROM gate_modules m JOIN gate_runs r ON r.id = m.run_id
-               WHERE r.vcpus = ? AND r.status = 0 AND r.aborted = 0
-                 AND r.selection != 'reused' AND m.status = 0 AND m.restart = ''
-                 AND m.suite = ? AND m.module = ? AND m.wall_s > 0
-               ORDER BY r.started_at DESC, r.id DESC, m.attempt DESC LIMIT ?""",
-            (vcpus, suite, module, count)).fetchall())]
-        if not walls:
+    for position, name in enumerate(names):
+        median = rows[position]
+        if median is None:
             return NoGateTimeLimit(f"no passing module history for {name} on {vcpus} vCPUs")
-        medians.append(statistics.median(walls))
+        medians.append(median)
     if medians:
         return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs))
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
+
+
+_MODULE_SECONDS_SQL = """SELECT requested.suite || '/' || requested.module, (
+    SELECT gate_history_median(wall_s) FROM (
+        SELECT m.wall_s FROM gate_modules AS m
+        WHERE m.suite = requested.suite AND m.module = requested.module
+          AND m.status = 0 AND m.restart = '' AND m.wall_s > 0 AND m.src LIKE :source
+        ORDER BY m.started_at DESC, m.run_id DESC, m.attempt DESC LIMIT :count
+    )
+)
+FROM (SELECT json_extract(value, '$[0]') AS suite, json_extract(value, '$[1]') AS module FROM json_each(:keys)) AS requested"""
+
+
+def module_seconds(connection: sqlite3.Connection, modules: Sequence[str], place: str) -> dict[str, float]:
+    """Give each module its median passing wall time from the runs of one build log place.
+
+    The gate starts the slowest recorded module first. A module with no passing history is absent.
+    """
+    count = conf.read("test_times").whole("slowest.claude_commands.runs")
+    keys = [path.removeprefix("scripts/").split("/", 1) for path in modules]
+    # SQLite accepts a float result. The type stub permits only int here.
+    connection.create_aggregate("gate_history_median", 1, _GateHistoryMedian)  # pyright: ignore[reportArgumentType]
+    rows = cast(list[tuple[str, float | None]], connection.execute(
+        _MODULE_SECONDS_SQL, {"source": f"{place}/%", "count": count, "keys": json.dumps(keys)}).fetchall())
+    return {key: seconds for key, seconds in rows if seconds is not None}
 
 
 if __name__ == "__main__":

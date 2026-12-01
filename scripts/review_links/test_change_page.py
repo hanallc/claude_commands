@@ -766,6 +766,27 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(status.slots(page, row).question,
                                  change_page.AnsweredQuestion(original.question_id, original.text, words))
 
+    def test_a_reply_written_before_a_join_finds_the_moved_row(self) -> None:
+        from scripts.lib.user_zone import user_zone
+        from scripts.production.issues import Issue, frontmatter
+
+        path = self.temporary / "proposal.md"
+        _ = path.write_text("---\nstatus: open\nstage: backlog\nreview_state: waiting\n---\nThe layout.\n")
+        owner = self.showrunner_id
+        moved = review_items.proposal_item("proposal", Issue(path, frontmatter(path)), owner, owner,
+                                           "The layout", datetime.now(user_zone()), staff.snapshot())
+
+        class Reached(Exception):
+            pass
+
+        status = change_page.DeliveryStatus(self.root)
+        with (patch.object(review_items, "read", return_value=[moved]),
+              patch.object(change_review, "joined_key", return_value=moved.key) as joined,
+              patch.object(change_page.DeliveryStatus, "slots", side_effect=Reached)):
+            with self.assertRaises(Reached):
+                _ = change_page.answer_item("before/C1", "Use the new layout.", "Q1", status)
+        joined.assert_called_once_with("before/C1")
+
     def test_native_decision_replies_refuse_a_record_closed_during_review(self) -> None:
         from scripts.lib.user_zone import user_zone
         from scripts.production import proposal_issue
@@ -4257,7 +4278,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertIn("if(request!==newestRequest || !current()) return", body)
             self.assertIn("if(!fresh) throw new Error('The page has no review list.')", body)
         with self.subTest(refresh="a visible tab replaces an active load"):
-            self.assertIn("async function refreshPage(supersede=false,current=()=>true)", body)
+            self.assertIn("async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{})", body)
             self.assertIn("document.addEventListener('visibilitychange',()=>{restart();void refresh(true);})", body)
             self.assertIn("if(hidden()){draw();return;}", body)
         with self.subTest(navigation="one kind and a showrunner menu"):

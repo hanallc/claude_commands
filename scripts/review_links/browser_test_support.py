@@ -24,16 +24,60 @@ from unittest.mock import patch
 
 from scripts.lib import conf
 from scripts.lib.process_group import group_leader_has_exited, stop_process_group
+from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
+                                             short_socket_directory)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console
 
 
-class _Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
+                      ) -> tuple[subprocess.Popen[bytes], ShortSocketDirectory]:
+    """Start Chrome on its debugging pipe with its sockets in a short private folder."""
+    sockets = short_socket_directory(BROWSER_PREFIX)
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
+                                   env={**environment, **browser_socket_variables(sockets.name)},
+                                   start_new_session=True)
+    except BaseException:
+        sockets.cleanup()
+        raise
+    return process, sockets
+
+
+def pressure_text() -> str:
+    """Return the machine's memory and CPU pressure lines, for a browser stall message."""
+    lines: list[str] = []
+    for kind in ("memory", "cpu"):
+        try:
+            text = Path(f"/proc/pressure/{kind}").read_text(encoding="utf-8")
+        except OSError:
+            lines.append(f"{kind} pressure unavailable")
+            continue
+        lines.extend(f"{kind} {line}" for line in text.splitlines())
+    return "; ".join(lines)
+
+
+def browser_stall_text(problem: str, method: str, waited: float, process_state: str) -> str:
+    """Name what the browser was doing when it stopped answering, so a red names its trigger."""
+    return f"{problem} (last command {method}, waited {waited:.1f} s, {process_state}; {pressure_text()})"
+
+
+def chrome_stall_text(process: subprocess.Popen[bytes], method: str, started: float) -> str:
+    """Give the Chrome did not answer text for a pipe Chrome that stopped answering a command."""
+    returncode = process.poll()
+    state = f"Chrome pid {process.pid} alive" if returncode is None else f"Chrome pid {process.pid} exited {returncode}"
+    return browser_stall_text("Chrome did not answer", method, time.monotonic() - started, state)
+
+
+class Browser:
+    def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
+        # The process stops before its socket folder goes.
+        if sockets is not None:
+            _ = self.resources.callback(sockets.cleanup)
         _ = self.resources.callback(stop_process_group, process)
 
     def close(self) -> None:
@@ -59,7 +103,7 @@ class _ChromeCommandError(RuntimeError):
         self.error: dict[str, object] = error
 
 
-class Chrome(_Browser):
+class Chrome(Browser):
     """Keep one fixture tab and close the extra tabs after each test."""
 
     def __init__(self, root: Path) -> None:
@@ -68,17 +112,19 @@ class Chrome(_Browser):
         self.loaded: set[tuple[str, str]] = set()
         self.origins: set[str] = set()
         self.sequence: int = 0
+        self.last_method: str = "none"
+        self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
         with (root / "chrome.log").open("wb") as log:
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
-                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
+                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu",
+                 # A Chrome stopped before it unlinks a shared memory file leaves that file. TMPDIR goes with the test.
+                 "--disable-dev-shm-usage", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                start_new_session=True)
-        super().__init__(process)
+                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, shared_browser_environment())
+        super().__init__(process, sockets)
         with self.stop_on_error():
             writer = process.stdin
             assert writer is not None
@@ -139,13 +185,16 @@ class Chrome(_Browser):
             self.loaded.clear()
             self.session_storage_written = False
 
+    def stall_text(self) -> str:
+        return chrome_stall_text(self.process, self.last_method, self.last_started)
+
     def read(self, deadline: float) -> dict[str, object]:
         reader = self.process.stdout
         assert reader is not None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Chrome did not answer")
+                raise TimeoutError(self.stall_text())
             end = self.pending.find(b"\0")
             if end >= 0:
                 reply = cast(dict[str, object], json.loads(self.pending[:end]))
@@ -165,10 +214,10 @@ class Chrome(_Browser):
                     if not storage["storageId"]["isLocalStorage"]:
                         self.session_storage_written = True
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Chrome did not answer")
+                    raise TimeoutError(self.stall_text())
                 return reply
             if not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer")
+                raise TimeoutError(self.stall_text())
             chunk = os.read(reader.fileno(), 65536)
             if not chunk:
                 raise RuntimeError((self.root / "chrome.log").read_text(errors="replace"))
@@ -177,6 +226,7 @@ class Chrome(_Browser):
     def command(self, method: str, parameters: dict[str, object], session: str = "", *,
                 timeout: float = 20) -> dict[str, object]:
         self.sequence += 1
+        self.last_method, self.last_started = method, time.monotonic()
         request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
         if session:
             request["sessionId"] = session
@@ -254,15 +304,14 @@ class Chrome(_Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
-class Firefox(_Browser):
+class Firefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
     def __init__(self, root: Path, *, timeout: float | None = None) -> None:
         profile = root / "firefox"
         profile.mkdir()
         _ = (profile / "user.js").write_text(
-            'user_pref("marionette.port", 0);\n'
-            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
+            FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
         with (root / "firefox.log").open("wb") as log:
             process = subprocess.Popen(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
@@ -379,29 +428,6 @@ def private_firefox_command(profile: Path, width: int, height: int, *, dark: boo
 
 
 
-class Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
-        self.process: subprocess.Popen[bytes] = process
-        self.closed: bool = False
-        self.resources: ExitStack = ExitStack()
-        _ = self.resources.callback(stop_process_group, process)
-
-    def close(self) -> None:
-        if not self.closed:
-            self.closed = True
-            self.resources.close()
-
-    @contextmanager
-    def stop_on_error(self) -> Generator[None]:
-        try:
-            yield
-        except BaseException as error:
-            try:
-                self.close()
-            except BaseException as cleanup_error:
-                error.add_note(f"Browser cleanup failed: {cleanup_error}")
-            raise
-
 
 def shared_browser_environment() -> dict[str, str]:
     """Return the current environment with the browser folders of the process, not of the running test."""
@@ -463,6 +489,22 @@ class MarionetteFirefox(Browser):
     @contextmanager
     def page(self, destination: str, width: int, height: int, *, dark: bool = False,
              reduced_motion: bool = False) -> Generator[None]:
+        with self._page(destination, width, height, dark, reduced_motion, ""):
+            yield
+
+    @contextmanager
+    def single_origin_page(self, destination: str, width: int, height: int, *, dark: bool = False,
+                           reduced_motion: bool = False) -> Generator[None]:
+        """Open a clean tab for a probe whose requests stay on one loopback origin."""
+        url = urlsplit(destination)
+        if url.scheme != "http" or url.hostname != "127.0.0.1" or url.port is None:
+            raise ValueError(f"Expected a loopback probe with a port: {destination}")
+        with self._page(destination, width, height, dark, reduced_motion, f"http://127.0.0.1:{url.port}"):
+            yield
+
+    @contextmanager
+    def _page(self, destination: str, width: int, height: int, dark: bool, reduced_motion: bool,
+              probe_origin: str) -> Generator[None]:
         with self.stop_on_error():
             _ = self.command("Marionette:SetContext", {"value": "chrome"})
             cleared = cast(dict[str, object], self.command("WebDriver:ExecuteAsyncScript", {
@@ -473,10 +515,15 @@ Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
 if (arguments[2]) Services.prefs.setIntPref("ui.useOverlayScrollbars", 1);
 else Services.prefs.clearUserPref("ui.useOverlayScrollbars");
 const flags = Ci.nsIClearDataService;
-Services.clearData.deleteData(
-    flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
-    arguments[3]);
-""", "args": [int(dark), int(reduced_motion), int(width < FIREFOX_MIN_SHARED_WIDTH)],
+const data = flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY;
+const origin = arguments[3], done = arguments[4];
+if (origin) {
+    const principal = Services.scriptSecurityManager.createContentPrincipalFromOrigin(origin);
+    Services.clearData.deleteDataFromPrincipal(principal, false, data, done);
+} else {
+    Services.clearData.deleteData(data, done);
+}
+""", "args": [int(dark), int(reduced_motion), int(width < FIREFOX_MIN_SHARED_WIDTH), probe_origin],
             }))
             if cleared["value"] != 0:
                 raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
@@ -556,13 +603,11 @@ class PageChrome(Browser):
         self.log: Path = self.root / "chrome.log"
         with self.log.open("wb") as log:
             # Chrome reads commands on fd 3 and writes replies on fd 4.
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
-                 "--disable-gpu", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
-                 f"--user-data-dir={self.root / 'profile'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, env=shared_browser_environment(),
-                start_new_session=True)
-        super().__init__(process)
+                 "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
+                 f"--user-data-dir={self.root / 'profile'}", "about:blank"], log, shared_browser_environment())
+        super().__init__(process, sockets)
         self.pending: bytearray = bytearray()
         self.sequence: int = 0
         self.loaded: set[tuple[str, str]] = set()
@@ -660,6 +705,42 @@ def _close_page_chrome(key: tuple[str, ...], browser: PageChrome) -> None:
     browser.close()
     if _SharedPageChrome.browsers.get(key) is browser:
         del _SharedPageChrome.browsers[key]
+
+
+class _SharedChrome:
+    """Hold the fixture Chrome that the browser tests of this test module share."""
+
+    browser: Chrome | None = None
+
+
+def shared_chrome(case: unittest.TestCase) -> Chrome:
+    """Return the module's fixture Chrome; start it on first use and again after it stopped.
+
+    A Chrome start costs about 1 s of CPU. The cleanup of each test closes the extra tabs and clears cookies, cache,
+    storage and emulation, so a test sees no state of an earlier test.
+    """
+    browser = _SharedChrome.browser
+    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
+        browser.close()
+        browser = None
+    if browser is None:
+        root = Path(tempfile.mkdtemp(prefix="fixture-chrome-"))
+        try:
+            browser = Chrome(root)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        unittest.addModuleCleanup(_close_shared_chrome, browser)
+        _SharedChrome.browser = browser
+    case.addCleanup(browser.close_test_pages)
+    return browser
+
+
+def _close_shared_chrome(browser: Chrome) -> None:
+    browser.close()
+    shutil.rmtree(browser.root, ignore_errors=True)
+    if _SharedChrome.browser is browser:
+        _SharedChrome.browser = None
 
 
 def firefox_until_complete(destination: str, complete: threading.Event, *,
@@ -1099,9 +1180,11 @@ window.fetch=async(url,options={})=>{
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
             thread.start()
             try:
-                case.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/?page={identity}',
-                                                       complete, window_size=(1600, 900)),
-                                'Firefox did not post the status result.')
+                destination = f'http://127.0.0.1:{server.server_port}/?page={identity}'
+                browser = shared_firefox()
+                open_tab = browser.page if failed_markup else browser.single_origin_page
+                with open_tab(destination, 1600, 900):
+                    case.assertTrue(complete.wait(45), 'Firefox did not post the status result.')
             finally:
                 complete.set()
                 server.shutdown()

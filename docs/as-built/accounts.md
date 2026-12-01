@@ -46,9 +46,10 @@ The agent-notes job runs these parts in separate processes:
 9. Vault commits.
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
-`config/agent_notes.toml` supplies its schedules and process limits.
+`config/agent_notes.conf` supplies its schedules and process limits.
 An invalid schedule block fails its part. The other due parts still run.
-Herdr producer recovery, layout saves, and detection rules belong to herdr-upkeep, with `config/herdr_upkeep.toml`.
+Herdr upkeep handles producer recovery, layout saves and detection rules.
+It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
 ## Producer folder sizes
@@ -76,7 +77,9 @@ Natedev sends the Claude low quota and expiry pushes.
 The quota check uses saved weekly readings from `~/.local/state/agent-notes/readings.jsonl`.
 It divides the remaining percentage by the hourly usage rate from `run_out.py`.
 It adds that duration to the current time.
+The rate includes valid spans before and after a weekly reset and skips the refill span.
 The newest saved reading must be at most 15 minutes old.
+The weekly balance used for the forecast must come from the current weekly window.
 An in-use Claude account qualifies only if the forecast falls before its weekly reset and within the configured lead time.
 The lead time check uses a strict limit.
 Both pushes use the same scheduled move coverage rule.
@@ -99,16 +102,18 @@ The expiry template needs a current approval and uses the approved text without 
 
 The `Part.LOGINS` timer part calls `login_sittings.run` in its own child process.
 It runs in parallel with the other independent parts.
-`parts.logins` in `config/agent_notes.toml` sets a 120-second interval and a 45-second process limit.
+In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second interval.
+`parts.logins.timeout_seconds` sets a 45-second process limit.
 The argument-free `agent_notes.main` path does not call this reminder.
 The Mac usage refresher does not call this reminder.
 The module sends only on `login_sitting_machine`.
-It reads local dates through `accounts.read_status(source=StoredUsageOnly())`.
-It uses the same numbered Claude rows and `login_ends_at` values that stored status exports.
+It selects the numbered Claude rows through `accounts.read_status(source=StoredUsageOnly())`.
+It reads the current Claude login end from the same credential source as a live status read.
+If the current end is unavailable, it uses the stored date.
 Removed accounts cannot retain a date through an old usage-store directory link.
 This shared status path inspects account readiness but does not refresh usage.
 The timer runs `login_sittings exchange` through `ssh -o BatchMode=yes` and `remote.other_machine()`.
-One call sends the current reminder state and returns the peer's stored login dates.
+One call sends the current reminder state and returns the peer's login dates.
 The peer writes and flushes the date record before it tries to save the copy.
 It writes `copy_status` on a separate last line.
 The timer saves a complete date record even if the copy status misses the deadline.
@@ -124,7 +129,7 @@ The last successful peer read time and dates remain available after a failed dat
 | `login_sitting_first` | `2026-11-17T10:00:00-05:00` | The first sitting. |
 | `login_sitting_interval_days` | `5` | The interval between sittings. |
 | `login_safety_margin_days` | `3` | The immediate reminder margin. |
-| `login_peer_read_minutes` | `60` | The minimum interval between peer calls. |
+| `login_peer_read_minutes` | `60` | The minimum interval between timer peer calls. |
 | `login_peer_read_timeout_seconds` | `30` | The peer command limit. |
 
 Each pass reads these settings through `conf.read`.
@@ -156,6 +161,19 @@ If the directory sync fails after replacement, the reply marks the new copy's du
 The copy reflects the sending machine's state at the start of the call.
 The next call sends reminders that the timer records after the previous call starts.
 The Accounts page uses the timer's next request selector and reads only local data for the Logins card.
+The page hides the card when no login is due.
+**Read now** on the reminder host uses the Accounts POST action.
+The action reads the latest saved usage on each machine under the timer lock.
+It skips the wait between timer exchanges.
+A new login appears after that machine's next usage read.
+In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+A busy lock causes the action to refuse the request.
+The action updates the card in place when the read succeeds.
+The button stays disabled during the read.
+The server and browser use the sum of `login_peer_read_timeout_seconds` and `accounts_page_seconds` as the deadline.
+At the browser deadline, the button becomes available and the card shows a retry message.
+If the peer read fails, the card shows a message while a login is due.
 The other machine uses the copied dates for the next request.
 The timer and card match login dates by SSH alias.
 A changed local date can clear its own reported row before the next copy.
@@ -289,7 +307,7 @@ Unit directors and showrunners use `director` and `showrunner` in `[production.c
 Producers on two families, or an unreadable setting, give an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
-The existing Claude usage reader saves `limits.weekly_scoped` as `weekly_fable`.
+The existing Claude usage reader saves the Fable entry of the `limits` list (`kind` `weekly_scoped`, `scope.model.display_name` `Fable`) as `weekly_fable`.
 The picker checks the saved Fable window for the signed-in account.
 The reading must meet the usage age limit.
 An expired or unreadable Fable window blocks the candidate.
@@ -325,7 +343,9 @@ The timer records its rule's account and threshold apart from its initiator.
 Each batch file has one writer. The parent can record a launch failure only after a confirmed refusal.
 The child adopts the same file and keeps the roster and earlier results.
 Each write replaces the file atomically. A failed write logs one line and the move continues.
-The writer prunes after it saves the end mark. It keeps unended batches and the three newest end marks.
+No age or count limit removes an ended batch. It stays until nate clears it on the Accounts page.
+`moves.clear_moves()` removes one ended batch, or every ended batch. It refuses a running batch with `ActiveMoveNotCleared`.
+An interrupted batch has no live writer, so it is ended and can be cleared.
 If an unended batch loses its writer, unfinished members show as interrupted.
 The Accounts page starts a standard hand move of one failed member to its recorded destination.
 The retry uses the same queue and wait limit as a hand move from a terminal.
@@ -528,7 +548,7 @@ A changed head loses its old hold and notice state.
 `ResolvedHold` keeps the duration and its source.
 The half-point hold uses the selected account's rate from the Accounts page.
 The rate includes usage from all groups on that account.
-It can use partial readings after a weekly reset or an account move.
+It can use partial readings after a role moves to the account.
 It can also use the last known rate from a moved role's prior account.
 The default estimate is 40 minutes when no usable pace exists.
 The duration stays with the started hold rather than changing on each pass.
@@ -633,7 +653,7 @@ A refresh that clears the flag reports `notes refreshed; workers-back notice sen
 The flag survives state reloads and suppresses repeated ON notices during the same episode.
 `agent-notes.timer` starts `agent-notes.service` 30 seconds after the preceding service finishes, with one-second timer accuracy.
 `scripts/maintenance/agent_notes_job.py` runs its quota part after the notes part.
-`config/agent_notes.toml` sets the quota and notes intervals to 120 seconds.
+`config/agent_notes.conf` sets the quota and notes intervals to 120 seconds.
 Normal recovery takes about two to three minutes plus reading, restoration, and broadcast time.
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.
@@ -799,6 +819,15 @@ The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
+The scan excludes processes that no longer exist or belong to another user.
+For an unreadable process, the scan uses the executable link to identify Claude or another program.
+If the link is unreadable or identifies Node, the scan checks the command line.
+The fallback identifies `node` or `nodejs` as Claude when the script's file name is `claude`.
+If the required command line is also unreadable, the identity is unknown.
+The scan excludes processes that it identifies as another program.
+For Claude or an unknown identity, the scan reports the process as unverified if its home matches or the home check fails.
+An unreadable or invalid environment also causes the scan to count the process as unverified.
+A readable environment with no home excludes the process.
 The bare launcher and stop use the settings file for the same configuration layout.
 An explicit `CLAUDE_CONFIG_DIR` equal to `~/.claude` uses `~/.claude/.claude.json`.
 The implicit home uses `~/.claude.json`.
@@ -831,7 +860,8 @@ When sorting separates those rows, the account details appear at the start of ea
 An account without a role has an empty role cell.
 The page uses the remaining quota from the displayed weekly reading.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
-The page measures from the later of the weekly window start and the newest role selection that changed the account.
+The page measures from the start of the lookback or the latest role move in the lookback.
+The rate includes valid spans before and after a weekly reset.
 The role history sets the time even if the role has no members or the members fail to restart.
 A later member move does not change that time.
 When the role map knows the source label, it writes `source_account` in `roles.jsonl`.
@@ -850,14 +880,14 @@ An unknown prior account supplies no rate.
 The **used / hour** tooltip shows the source of the rate:
 
 - **Whole last hour** lists the first and last readings that count in the lookback.
-- **Partial data** lists the minutes that count since the move or reset. This rate mixes with the last known good rate when available.
+- **No rise in the last hour** applies when the whole-window rate finds no rise. Weekly readings rise in whole points, so a slow account can hold no rise for a full hour. The rate then counts from the reading before the last rise to the newest reading. The tooltip lists those two readings. The search stops at a gap over 15 minutes, at an excluded span such as a weekly reset, or at `rate.last_rise_reach_minutes` (180), so an idle account keeps no rate. A rise inside the lookback keeps the whole-window rate.
+- **Partial data** lists the minutes that count since the move. The page can mix this rate with the last known good rate.
 - **Last known good** lists the prior account, rate, and move time for each role with a known rate.
 
 The weight of the measured rate is the minutes that count divided by the lookback.
 The last known good rate is the sum of the rates on the accounts that recent roles left.
 Each prior rate uses the lookback that ends at the move.
-Its readings must belong to the weekly window that contains the move.
-If that window starts during the lookback, the prior rate uses the valid spans after the reset.
+The prior rate also includes valid spans on both sides of a weekly reset.
 The page carries rates only between accounts of the same tool.
 The page excludes refills, gaps over 15 minutes, spans that start at 100% used, and spans with two readings at 0% used.
 An otherwise valid span can end at 100% used.
@@ -878,13 +908,13 @@ If the forecast uses weekly quota and that balance is zero, the tooltip says **T
 If the rate is missing, both cells show a dash with an explanation.
 If the forecast reaches or passes the weekly reset, the tooltip says which balance lasts until the reset.
 The page shows times in the user's time zone.
-The Claude expiry push still uses the whole-window rate.
+The Claude expiry push uses the same rule for valid spans in the whole lookback.
 
 The Roles table has one row per role.
 It shows the selected account for each role.
 Each role has a color swatch and a line of its busy sessions over the last 24 hours.
 `scripts/accounts/role_activity.py` keeps those samples: the time and the busy count of each role.
-`role_activity.sample_now()` records one sample from the stored-usage status read, and the file keeps 24 hours.
+`role_activity.sample()` records one sample from the notes job's stored-usage status read, and the file keeps 24 hours.
 A gap longer than `role_activity.SAMPLE_GAP` (10 minutes) breaks the line. The notes job samples about every 2 minutes.
 The count columns are busy, idle and total. Each shows the total for the role across all accounts.
 A warning icon after the total names the paused and exited sessions of the role.
@@ -927,7 +957,7 @@ Configured accounts and role groups have a color swatch on the console Accounts 
 The swatch opens a color chooser with Try, Save, and Cancel.
 Try changes every label and swatch of that key locally without a request.
 Cancel or Escape restores the saved color.
-Save publishes the color through this checkout's `scripts/lib/tune.py` and refreshes the board.
+Save makes the color live through this checkout's `scripts/lib/tune.py` and refreshes the board; the row waits for main.
 Save records the value and its order in the settings journal before it writes the live value.
 Natedev issues the orders from a persistent counter. The published commit carries them in `config/settings-orders.json`.
 Each pull holds the journal lock from the ancestry check through restore.
@@ -1197,3 +1227,20 @@ It prints the account and estimated expiry in the user's zone.
 The relay child holds `CLAUDE_CODE_OAUTH_TOKEN` in its environment.
 Any process that runs as the same user can read the variable.
 The relay has used this design since 2026-10-01.
+
+## Account faults
+
+`StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
+Every other note is a fault. The Accounts page shows only the hand steps.
+The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
+Only natedev runs the fault watch, because the List lives there.
+`account_faults.fault_key()` keeps the words of a note and replaces each number with `#`.
+`~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
+It also holds each fault key with its first time, last time, read count, filed flag and bug number.
+A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
+A fault that stays makes one List bug: owner and producer brain, kept by morty, tag `fault:<10 hex of the key hash>`.
+Its evidence line is `<count> reads, first <time>, last <time>: <note>`. Each later read of the fault rewrites that line.
+A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
+A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+`account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
+The page reads only this file and the List titles. It does not read the Mac setting.

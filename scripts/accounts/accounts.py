@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -23,13 +24,12 @@ import socket
 import stat
 import subprocess
 import sys
-import tomllib
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter, OrderedDict
 from contextvars import Context, ContextVar
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
 from functools import cached_property, partial
@@ -48,7 +48,7 @@ _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, transcripts  # noqa: E402
+from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_folder, transcripts  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.lib.user_zone import user_zone
@@ -529,6 +529,8 @@ class CommandLine(argparse.Namespace):
     server: str = ""
     direction: McpDirection = "off"
     counts_lock: int = -1
+    claude_stop_request: str = ""
+    claude_weekly_logins: Sequence[str] = ()
     move_log: Path = Path()
 
 
@@ -647,6 +649,16 @@ class SelectableCodexAccount:
 def accounts_home() -> Path:
     """The account root selected from HOME for this call."""
     return Path.home()
+
+
+def is_mac_claude_stop_authority() -> bool:
+    """Use the Mac transport only from natedev's installed account state."""
+    if remote.local_machine() != role_map.ROLE_MAP_HOST:
+        return False
+    try:
+        return accounts_home().resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (KeyError, OSError, RuntimeError):
+        return False
 
 
 def main_config_dir() -> Path:
@@ -885,28 +897,15 @@ def read_json_object(path: Path | io.StringIO) -> dict[str, object]:
     return cast(dict[str, object], decoded)
 
 
-def trust_settings_file() -> Path:
-    return REPOSITORY_ROOT / "config" / "accounts.toml"
-
-
-def _accounts_settings_section(document: dict[str, object], name: str) -> dict[str, object]:
-    section = document.get(name)
-    if not isinstance(section, dict):
-        print(f"accounts: anomaly: {trust_settings_file()}: expected [{name}] section", file=sys.stderr)
-        return {}
-    return cast(dict[str, object], section)
-
-
-def _trusted_folders(document: dict[str, object]) -> tuple[str, ...]:
+def _trusted_folders(folders: str) -> tuple[str, ...]:
     """Resolve the configured project paths for this machine."""
-    folders = _accounts_settings_section(document, "trust").get("folders", [])
-    if not isinstance(folders, list):
-        print("accounts: anomaly: trust.folders must be a list", file=sys.stderr)
+    if not folders:
         return ()
     result: list[str] = []
-    for folder in cast(list[object], folders):
-        if isinstance(folder, str) and Path(folder).expanduser().is_absolute():
-            result.append(str(Path(folder).expanduser().absolute()))
+    for folder in folders.split(":"):
+        path = Path(folder).expanduser()
+        if path.is_absolute():
+            result.append(str(path))
         else:
             print("accounts: anomaly: trust folder is not an absolute path", file=sys.stderr)
     return tuple(dict.fromkeys(result))
@@ -960,12 +959,11 @@ class TrustConfiguration:
 
 def trust_configuration() -> TrustConfiguration:
     """Read and validate all trust settings before any home mutation or lock."""
-    path = trust_settings_file()
     try:
-        document = cast(dict[str, object], tomllib.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as error:
-        raise AccountsError(f"accounts: {path}: {error}") from error
-    return TrustConfiguration(_trusted_folders(document))
+        folders = conf.read("accounts").value("trust.folders", str, allow_blank=True)
+    except conf.Unusable as error:
+        raise AccountsError(f"accounts: {error}") from error
+    return TrustConfiguration(_trusted_folders(folders))
 
 
 def _change_trust_file(home: Path, path: Path,
@@ -1652,11 +1650,13 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     account_config = read_account_settings(account_config)
     if arguments[:1] == ["update"]:
         return _update_codex(arguments, account_config=account_config)
+    override = os.environ.get("CODEX_BIN", "")
+    program = _launch_program("codex", os.environ, override=override) if override else ""
     selected_label = role_account("workers").label if label == "workers" else label
     target = check_codex_target(selected_label, accounts_home() / ".codex")
     environment = launch_shell_environment(Path.cwd())
     environment["CODEX_HOME"] = str(target.home)
-    return _exec_agent("codex", _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
+    return _exec_agent("codex", program or _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
 
 
 @dataclass(frozen=True)
@@ -1772,8 +1772,8 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
     program = _launch_program("claude", environment)
     if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
         _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
-        arguments = [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments]
-        return _exec_agent("claude", str(SCRIPTS / "lib" / "py"), arguments, environment)
+        return _exec_program("claude", str(SCRIPTS / "lib" / "py"),
+            [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments], environment)
     arguments = models_registry.claude_arguments(arguments, environment)
     return _exec_agent("claude", program, arguments, models_registry.agent_environment(environment))
 
@@ -1803,7 +1803,17 @@ def _launch_program(tool: Literal["claude", "codex"], environment: Mapping[str, 
         raise AccountsError(f"accounts: could not start {tool}: {error}") from error
 
 
-def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str], environment: dict[str, str]) -> int:
+def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                environment: dict[str, str]) -> int:
+    if tool == "claude" and session_folder.claude_starts_session(arguments):
+        launch = session_folder.claude_launch(arguments)
+        with session_folder.prepare_launch(launch, environment, Path.cwd()) as folder:
+            return _exec_program(tool, program, launch.arguments, folder)
+    return _exec_program(tool, program, arguments, environment)
+
+
+def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                  environment: dict[str, str]) -> int:
     try:
         os.execvpe(program, [program, *arguments], environment)
     except OSError as error:
@@ -4500,6 +4510,50 @@ def claude_status_labels_on_both_machines() -> frozenset[str]:
     return local | labels
 
 
+def _stored_claude_weekly(logins: Collection[str], now: datetime, stale_after: timedelta) -> dict[str, usage_store.StoredUsage]:
+    stored = usage_store.load()
+    readings: dict[str, usage_store.StoredUsage] = {}
+    for login in logins:
+        key = usage_store.key("Claude", login)
+        windows = _decode_mac_weekly_usage(stored.get(key, {}), now, stale_after)
+        if windows:
+            readings[key] = windows
+    return readings
+
+
+def _decode_mac_weekly_usage(usage: object, now: datetime, stale_after: timedelta) -> usage_store.StoredUsage:
+    from scripts.production.codex_hard_stop import FreshMacWeeklyWindow, fresh_mac_weekly_window
+
+    windows = usage_store.StoredUsage()
+    if isinstance(usage, dict):
+        fields = cast(dict[str, object], usage)
+        weekly = fresh_mac_weekly_window(fields.get("weekly"), now, stale_after)
+        if isinstance(weekly, FreshMacWeeklyWindow):
+            windows["weekly"] = weekly.stored
+        fable = fresh_mac_weekly_window(fields.get("weekly_fable"), now, stale_after)
+        if isinstance(fable, FreshMacWeeklyWindow):
+            windows["weekly_fable"] = fable.stored
+    return windows
+
+
+def read_mac_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.StoredUsage]:
+    """Read the Mac's saved weekly windows for the requested logins."""
+    requested = frozenset(usage_store.key("Claude", login) for login in logins)
+    if not requested:
+        return {}
+    command = ("status", "--stored", "--json", *(f"--claude-weekly-login={login}" for login in sorted(requested)))
+    value = cast(object, json.loads(role_map.ssh_role_map(command, machine="mac")))
+    if not isinstance(value, dict):
+        raise ValueError("invalid Mac Claude usage reply")
+    now = datetime.now(timezone.utc)
+    stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+    readings: dict[str, usage_store.StoredUsage] = {}
+    for login, usage in cast(dict[str, object], value).items():
+        if login in requested and (windows := _decode_mac_weekly_usage(usage, now, stale_after)):
+            readings[login] = windows
+    return readings
+
+
 def account_statuses() -> list[AccountStatus]:
     """Inspect numbered folders and show noted accounts not yet set up."""
     statuses: list[AccountStatus] = []
@@ -4970,6 +5024,8 @@ class StatusReading:
     first_next_moves: FirstNextMoveEntries | NextMovesUnavailable = field(default_factory=NextMovesUnavailable)
     claude_registry_unreadable: bool = False
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
+    # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
+    hand_steps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -5107,9 +5163,9 @@ class AccountUsageRateInputs:
 
     now: datetime
     lookback: timedelta
+    last_rise_reach: timedelta
     rows: Mapping[str, StatusRow]
     history: run_out.AccountReadingHistory
-    source_resets: Mapping[str, datetime]
     arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
 
 
@@ -5133,12 +5189,10 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                          and arrival.destination.label == row.label)
         for row in rows
     }
-    resets = {row.label: row.resets_at for row in rows if isinstance(row.resets_at, datetime)}
-    resets.update({row.label: row.stored_weekly_reset for row in rows
-                   if isinstance(row.stored_weekly_reset, datetime)})
     return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
+                                  timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes")),
                                   {row.label: row for row in rows}, run_out.read_account_history(run_out.READINGS_LOG),
-                                  resets, arrivals)
+                                  arrivals)
 
 
 def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
@@ -5172,8 +5226,11 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
     if row is None:
         return run_out.NoUsageRate()
     current, reset = weekly_rate_reading(row)
-    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback, histories=inputs.history.weekly,
-                                   current_reset=reset, source_resets=inputs.source_resets, arrivals=inputs.arrivals[label])
+    if isinstance(reset, note_file.NoResetKnown) and isinstance(row.stored_weekly_reset, datetime):
+        reset = row.stored_weekly_reset
+    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback,
+                                   last_rise_reach=inputs.last_rise_reach, histories=inputs.history.weekly,
+                                   current_reset=reset, arrivals=inputs.arrivals[label])
 
 
 class StatusAccountDocument(TypedDict):
@@ -5983,6 +6040,15 @@ class StatusProblem:
     affected_roles: tuple[str, ...] = ()
 
 
+HAND_STEP_KINDS: frozenset[ProblemKind] = frozenset(
+    ("signed out", "wrong login", "identity", "access", "note", "unnoted", "unreadable note"))
+
+
+def is_hand_step(problem: StatusProblem) -> bool:
+    """Tell whether only nate can repair the problem: a login, a sign-in, a home or an account note."""
+    return isinstance(problem.cause, ProblemCause) and problem.cause.kind in HAND_STEP_KINDS
+
+
 def render_status_problem(problem: StatusProblem) -> str:
     if isinstance(problem.cause, ProblemCause) and isinstance(problem.cause.location, McpServerCause):
         line = f"{problem.subject} {problem.wrong}"
@@ -6537,7 +6603,9 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     problems.extend(diagnostics)
     for problem in problems:
         _observe_status_problem(problem)
-    notes = [render_status_problem(problem) for problem in merge_status_problems(problems)]
+    merged = merge_status_problems(problems)
+    notes = [render_status_problem(problem) for problem in merged]
+    hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     notes.extend(counts.problems)
     notes.extend(counts.peer_count_notes)
     detail_lines: tuple[str, ...] = ()
@@ -6549,7 +6617,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
-                         live_claude_accounts=local_sessions.live_claude_accounts)
+                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps)
 
 
 @dataclass
@@ -8009,6 +8077,8 @@ def _parser() -> argparse.ArgumentParser:
     _ = commands.add_parser("role-map-read")
     _ = commands.add_parser("completion-plan-read")
     _ = commands.add_parser("session-counts-read")
+    claude_stop = commands.add_parser("claude-stop-local")
+    _ = claude_stop.add_argument("claude_stop_request")
     counts_fetch = commands.add_parser("session-counts-fetch")
     _ = counts_fetch.add_argument("--counts-lock", type=int, required=True)
     writer = commands.add_parser("role-map-write")
@@ -8054,7 +8124,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = next_hold.add_argument("next_position", type=position)
     _ = next_hold.add_argument("hold_mode", type=next_moves.parse_hold_mode)
     _ = next_hold.add_argument("--expect", dest="next_expect", nargs=2, default=[], metavar=("PERCENT", "TARGET"))
-    parser.set_defaults(action="status", as_json=False, stored=False)
+    parser.set_defaults(action="status", as_json=False, stored=False, claude_weekly_logins=())
     _ = parser.add_argument("--detail", action="store_true")
     for action in ("setup", "check"):
         command = commands.add_parser(action)
@@ -8069,6 +8139,7 @@ def _parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status")
     _ = status.add_argument("--json", dest="as_json", action="store_true")
     _ = status.add_argument("--stored", action="store_true")
+    _ = status.add_argument("--claude-weekly-login", dest="claude_weekly_logins", action="append", default=[], help=argparse.SUPPRESS)
     _ = status.add_argument("--detail", action="store_true", default=argparse.SUPPRESS)
     placer = commands.add_parser("placement")
     _ = placer.add_argument("--explain", action="store_true")
@@ -8135,9 +8206,20 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     options = cast(CommandLine, parser.parse_args(argv))
     if options.as_json and options.detail:
         parser.error("--json and --detail cannot be used together")
+    if options.action == "status" and options.claude_weekly_logins and not (options.stored and options.as_json):
+        parser.error("--claude-weekly-login requires --stored and --json")
     if hasattr(options, "label"):
         options.label = note_file.canonical_label(options.label)
     try:
+        if options.action == "claude-stop-local":
+            from scripts.production import codex_hard_stop
+
+            try:
+                request = codex_hard_stop.MacClaudeStopRequest.decode(options.claude_stop_request)
+                print(json.dumps(asdict(codex_hard_stop.run_mac_claude_stop(request, sys.stdin.fileno()))))
+            except (OSError, ValueError) as error:
+                raise AccountsError(f"accounts: Mac Claude stop: {error}") from error
+            return 0
         if options.action == "session-counts-read":
             observed = _local_session_counts(include_models=True)
             print(json.dumps(_session_counts_document(observed.counts, models=observed.models,
@@ -8307,6 +8389,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(problem)
             return 1 if problems else 0
         if options.action == "status":
+            if options.claude_weekly_logins:
+                stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
+                print(json.dumps(_stored_claude_weekly(options.claude_weekly_logins, datetime.now(timezone.utc), stale_after)))
+                return 0
             source: UsageSource = StoredUsageOnly() if options.stored else RefreshStaleUsage()
             diagnostics = StatusDiagnostics()
             diagnostic_scope = _status_diagnostics.set(diagnostics)

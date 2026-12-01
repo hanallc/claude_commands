@@ -15,12 +15,33 @@ from scripts.lib import process_start, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import process_table, sessions
 from scripts.production import session_staff as labels, staff, staff_sources
+from scripts.production.production_doc import Refusal
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, fixture_session, unit_membership
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 
 
 class StatusDiscoveryTests(StaffTestCase):
+    def test_showrunner_git_reads_the_linked_checkout_branch_and_main_repository(self) -> None:
+        fixture = self.row_production()
+        repository = fixture.doc.parents[1]
+        def git(folder: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", "-C", str(folder), *arguments], check=True,
+                                  capture_output=True, text=True)
+
+        _ = git(repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
+        checkout = repository.with_name("showrunner-worktree")
+        _ = git(repository, "worktree", "add", "-b", "production", str(checkout))
+        document = checkout / "production.md"
+        _ = document.write_text("# Production\n")
+        self.assertEqual(labels.showrunner_git(document), labels.CheckoutGit(checkout, repository, "production"))
+        _ = git(checkout, "switch", "--detach")
+        with self.assertRaisesRegex(Refusal, f"{checkout}: .*detached HEAD"):
+            _ = labels.showrunner_git(document)
+        with self.assertRaisesRegex(Refusal, "outside.*Git checkout"):
+            _ = labels.showrunner_git(repository.with_name("outside") / "production.md")
+
     def test_worker_home_uses_the_recorded_account_with_shared_sessions(self) -> None:
         fixture = self.row_production()
         shared = Path.home() / ".codex" / "sessions"
@@ -38,8 +59,7 @@ class StatusDiscoveryTests(StaffTestCase):
         checkout = fixture.doc.parents[1]
         write_text_atomic(fixture.doc, "# Production\n"
                           + f"- **Repository:** `{checkout}`\n"
-                          + "- **Merge branch:** `merge-from-git`\n"
-                          + "- **Log:** `production.log`\n")
+                          + "- **Merge branch:** `merge-from-git`\n")
         retired = replace(fixture.unit, worktree=staff.RemovedWorktree("natedev", fixture.worktree))
         unfilled = replace(fixture.unit, worktree=staff.WorktreeUnfilled())
         show_worker = replace(fixture.worker, parent=staff.ReportsTo(fixture.runner.id))

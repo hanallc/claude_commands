@@ -465,7 +465,16 @@ def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId
         "recipient_id": recipient, "words": words, "evidence": {"kind": "none"}, "images": [],
         "page": "list", "page_recipient": routing,
         ("assignee_id" if routing == new_item_dialog.PageRecipient.PRODUCER else "list_assignee"): assignee,
+        **({"mockup_first": mockup_first(words)} if item_type in (ItemType.BUG, ItemType.ENHANCEMENT) else {}),
     }).encode()
+
+
+_NO_MOCKUP = re.compile(r"\bno mockup\b", re.IGNORECASE)
+
+
+def mockup_first(words: str) -> bool:
+    """A Bug or Enhancement asks for a mockup first unless nate's words say "no mockup"."""
+    return _NO_MOCKUP.search(words) is None
 
 
 @dataclass(frozen=True)

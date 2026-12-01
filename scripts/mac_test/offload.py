@@ -8,8 +8,8 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Event, Lock
 import time
 import traceback
 import uuid
@@ -86,6 +87,7 @@ from scripts.mac_test.eligibility import (
     step_kind as step_kind,
 )
 from scripts.lib import build_folders
+from scripts.lib import free_space
 
 
 # Version the mirrored repository's development shell exports on the Mac.
@@ -1015,8 +1017,8 @@ class RunningProcess:
         self.process.kill()
 
 
-class RunningReleaseGroup(RunningProcess):
-    """The release helper leads a process group that includes its SSH child."""
+class RunningProcessGroup(RunningProcess):
+    """The child leads its own process group."""
 
     @override
     def kill(self) -> None:
@@ -1348,11 +1350,63 @@ def bounded_output_lines(output: BinaryIO | TextIO, remaining: Callable[[], floa
                 partial[fd] = bytearray(last)
 
 
+class CaptureStopped(RuntimeError):
+    """The owner stopped the background command."""
+
+
+class CaptureLaunchGate:
+    """Allow controllers to share one boundary for process launch."""
+
+    def __init__(self) -> None:
+        self.closed: Event = Event()
+        self._lock: Lock = Lock()
+
+    @contextmanager
+    def starting(self) -> Generator[None]:
+        with self._lock:
+            if self.closed.is_set():
+                raise CaptureStopped("The service is closing.")
+            yield
+
+    def close(self) -> None:
+        with self._lock:
+            self.closed.set()
+
+
+_CAPTURE_OWNER: ContextVar[ProcessController | None] = ContextVar("offload_capture_owner", default=None)
+
+
+class FloorLockMode(Enum):
+    WAIT = "wait"
+    RETURN_SHORT = "return short"
+
+
+def run_probe_ssh(arguments: Sequence[str], timeout: float, environment: Mapping[str, str] | None = None,
+                  *, errors: str = "strict") -> subprocess.CompletedProcess[str]:
+    """Use the background controller when a worker owns this SSH command."""
+    controller = _CAPTURE_OWNER.get()
+    if controller is None:
+        return subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=timeout, check=False, env=environment, errors=errors)
+    reply = controller.capture(arguments, CommandTimeLimit(timeout), stdin=subprocess.DEVNULL,
+                               environment=environment, errors=errors)
+    if isinstance(reply, CommandTimedOut):
+        raise subprocess.TimeoutExpired(arguments, timeout)
+    if isinstance(reply, CommandCouldNotStart):
+        raise OSError("The SSH probe could not start.")
+    return subprocess.CompletedProcess(arguments, reply.status, reply.stdout, reply.stderr)
+
+
 class ProcessController:
     """Starts one child at a time and exposes it to signal cleanup."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, floor_lock_mode: FloorLockMode = FloorLockMode.WAIT,
+                 launch_gate: CaptureLaunchGate | None = None) -> None:
         self.active: ActiveProcess = IDLE_PROCESS
+        self.floor_lock_mode: FloorLockMode = floor_lock_mode
+        self._capture_lock: Lock = Lock()
+        self._capture_closed: bool = False
+        self._launch_gate: CaptureLaunchGate | None = launch_gate
         self.attempt_evidence: AttemptEvidence = AttemptEvidence()
         self.copy_failure_detail: str = ""
         self.placement: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
@@ -1369,6 +1423,22 @@ class ProcessController:
         self.mac_machine_id: str = ""
         self.native_verdict: NativeMacVerdictChannel | None = None
 
+    @contextmanager
+    def own_captures(self) -> Generator[None]:
+        """Own commands started by the current background operation."""
+        token = _CAPTURE_OWNER.set(self)
+        try:
+            yield
+        finally:
+            _CAPTURE_OWNER.reset(token)
+
+    def close_captures(self) -> None:
+        """Stop the active group and prevent another command from starting."""
+        with self._capture_lock:
+            self._capture_closed = True
+            if isinstance(self.active, RunningProcessGroup):
+                process_group.stop_process_group(self.active.process)
+
     def stop(self) -> None:
         active = self.active
         if isinstance(active, LocalClaimAttempt):
@@ -1376,7 +1446,7 @@ class ProcessController:
         if not isinstance(active, RunningProcess):
             return
         process = active.process
-        if isinstance(active, RunningReleaseGroup):
+        if isinstance(active, RunningProcessGroup):
             active.kill()
             _ = process.wait()
         elif process.poll() is None:
@@ -1494,6 +1564,10 @@ class ProcessController:
         self,
         arguments: Sequence[str],
         deadline: CommandDeadline = NO_COMMAND_TIME_LIMIT,
+        *,
+        stdin: int | None = None,
+        environment: Mapping[str, str] | None = None,
+        errors: str = "strict",
     ) -> CapturedCommandResult:
         if arguments[0] == "rsync":
             # A copy that moves no data for the stall limit fails; a slow copy that still moves data goes on.
@@ -1502,17 +1576,25 @@ class ProcessController:
                          f"--timeout={stall_seconds}", *arguments[-2:]]
         if isinstance(deadline, ClaimReleaseDeadline) and deadline.remaining() <= 0:
             return COMMAND_TIMED_OUT
-        try:
-            process = subprocess.Popen(
-                arguments,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=isinstance(deadline, ClaimReleaseDeadline),
-            )
-        except OSError:
-            return COMMAND_COULD_NOT_START
-        active = RunningReleaseGroup(process) if isinstance(deadline, ClaimReleaseDeadline) else RunningProcess(process)
-        self.active = active
+        background = _CAPTURE_OWNER.get()
+        owner = background if background is not None else self
+        group = background is not None or isinstance(deadline, ClaimReleaseDeadline)
+        with owner._capture_lock, owner._launch_gate.starting() if owner._launch_gate is not None else nullcontext():
+            if owner._capture_closed:
+                raise CaptureStopped
+            try:
+                process = subprocess.Popen(
+                    arguments,
+                    stdin=stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=group,
+                    env=environment,
+                )
+            except OSError:
+                return COMMAND_COULD_NOT_START
+            active = RunningProcessGroup(process) if group else RunningProcess(process)
+            owner.active = active
         try:
             try:
                 timeout = (deadline.remaining() if isinstance(deadline, ClaimReleaseDeadline)
@@ -1531,10 +1613,13 @@ class ProcessController:
                 return COMMAND_TIMED_OUT
             self.observe_command(arguments, stdout, stderr)
             return CommandOutput(process.returncode,
-                stdout.decode().replace("\r\n", "\n").replace("\r", "\n"),
-                stderr.decode().replace("\r\n", "\n").replace("\r", "\n"))
+                stdout.decode(errors=errors).replace("\r\n", "\n").replace("\r", "\n"),
+                stderr.decode(errors=errors).replace("\r\n", "\n").replace("\r", "\n"))
         finally:
-            self.active = IDLE_PROCESS
+            with owner._capture_lock:
+                owner.active = IDLE_PROCESS
+                if owner._capture_closed:
+                    raise CaptureStopped
 
     def observe_command(self, arguments: Sequence[str], stdout: bytes, stderr: bytes) -> None:
         if arguments[0] not in ("ssh", "rsync"):
@@ -1967,8 +2052,9 @@ def mirror_target(repository: KnownRepository, target: str, slot: int) -> str:
 
 
 _MAC_DISK_PROBE = (
-    'free_gib=$(df -g "$HOME" | awk \'NR == 2 {print $4}\')\n'
-    'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
+    "free_bytes=$(" + free_space.important_usage_shell('"$HOME"') + ")\n"
+    + 'free_gib=$(awk -v bytes="$free_bytes" \'BEGIN { if (bytes ~ /^[0-9]+$/) print bytes / 1073741824 }\')\n'
+    + 'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
 )
 
 
@@ -2561,6 +2647,7 @@ def ensure_mac_disk_floor(
     disk = check_mac_disk_floor(probe, floor)
     if isinstance(disk, MacDiskReady):
         return disk
+    owner = _CAPTURE_OWNER.get() or controller
     try:
         directory = eligibility.state_directory()
         directory.mkdir(parents=True, exist_ok=True)
@@ -2570,6 +2657,8 @@ def ensure_mac_disk_floor(
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                if owner.floor_lock_mode is FloorLockMode.RETURN_SHORT:
+                    return SweepShort(disk.free_gib)
                 fcntl.flock(lock, fcntl.LOCK_EX)
             else:
                 _ = lock.seek(0)
@@ -3073,13 +3162,15 @@ def return_fix(
 def report_fix(result: FixResult) -> None:
     if isinstance(result, fix_return.FixApplied):
         count = len(result.changed) + len(result.removed)
-        print(f"mac_test: the Mac fix pass passed; wrote {count} file{'s' if count != 1 else ''} into the worktree")
+        files = f"{count} file{'s' if count != 1 else ''}"
+        print(f"mac_test: the Mac fix pass wrote {files} into the worktree and could not write the fixes below"
+              if result.withheld else f"mac_test: the Mac fix pass passed; wrote {files} into the worktree")
     elif isinstance(result, fix_return.FixNone):
         print("mac_test: the Mac fix pass passed and changed no file")
     elif isinstance(result, (fix_return.FixRefused, fix_return.FixFailed)):
         print(f"mac_test: the Mac fix pass passed, but no file was written: {result.reason}; natedev repairs the tree")
-    for line in fix_return.withheld_lines(result):
-        print(f"mac_test: {line}")
+    for line in fix_return.withheld_lines(result, "mac_test: "):
+        print(line)
 
 
 def extended_regex_literal(text: str) -> str:
@@ -3495,6 +3586,7 @@ def claimed_run(
     evidence.unresolved_count = UnresolvedLeftoverCount()
     evidence.evidence_at = 0.0
     try:
+        copies.precheck_copy_owner(request.owner)
         probe = probe_mac(controller, config, repository, request.target, request.slot)
         if isinstance(probe, (UnavailableProbe, UnresolvedSlotStartup)):
             write_backoff(time.time() + config.unreachable_backoff_s, request.target)
@@ -3509,6 +3601,7 @@ def claimed_run(
         if isinstance(copied, TreeCopyFailed):
             return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
         copy_seconds = elapsed_seconds(copy_started)
+        copies.register_remote(request_mirror(config, request, repository))
         identity = controller.claim_identity
         native_verdict = (NativeMacVerdictChannel(
             start_fence_relative(identity, request.target, scope_key=controller.claim_scope_key),
@@ -3529,7 +3622,6 @@ def claimed_run(
             else f"running on the Mac (macOS, host {probe.hostname})"
         )
         print(f"mac_test: {running}; tree copied in {copy_seconds:.1f} s", flush=True)
-        copies.register_remote(request_mirror(config, request, repository))
         routed_mac_command = isinstance(request.placement, AssignedOffloadRequest)
         if isinstance(request.placement, AssignedOffloadRequest):
             from scripts.build_queue import admission_client, admission_protocol as wire

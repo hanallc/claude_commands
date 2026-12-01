@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from scripts.lib.checkout_test_support import copy_startup
 
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime
 import errno
 import hashlib
@@ -177,7 +178,6 @@ ready=${FAST_TRACK_PAUSE_COMMIT:-}
 pause=
 if [ "$operation" = commit ] && [ -n "$ready" ] && [ ! -f "$ready" ]; then pause=yes; fi
 set -- "$FAST_TRACK_REAL_GIT" "$@"
-if [ -x "$FAST_TRACK_BOUND_GIT" ]; then set -- "$FAST_TRACK_BOUND_GIT" "$@"; fi
 if [ -z "$stop$pause" ]; then
     exec "$@"
 fi
@@ -196,9 +196,6 @@ if { [ "$checkout" = "$FAST_TRACK_FETCH_DIRECTOR" ] && [ "$operation" = fetch ] 
    { [ "$operation" = push ] && [ "$destination" = main ]; }; then
     exec "$FAST_TRACK_FETCH_LOGIC" "$@"
 fi
-if [ -x "$FAST_TRACK_BOUND_GIT" ]; then
-    exec "$FAST_TRACK_BOUND_GIT" "$FAST_TRACK_REAL_GIT" "$@"
-fi
 exec "$FAST_TRACK_REAL_GIT" "$@"
 '''
 
@@ -212,8 +209,6 @@ import sys
 
 args = sys.argv[1:]
 git = [os.environ["FAST_TRACK_REAL_GIT"]]
-if Path(os.environ["FAST_TRACK_BOUND_GIT"]).is_file():
-    git.insert(0, os.environ["FAST_TRACK_BOUND_GIT"])
 control = Path(os.environ["FAST_TRACK_TEST_CONTROL"])
 director = Path(os.environ["FAST_TRACK_FETCH_DIRECTOR"])
 lock = Path(os.environ["FAST_TRACK_FETCH_LOCK"])
@@ -251,6 +246,39 @@ sys.exit(result.returncode)
 '''.replace("__HANG_GUARD__", str(TEST_HANG_GUARD_SECS))
 
 
+def git_operation(command: Sequence[str]) -> str:
+    """Name the Git operation as GIT_ARGUMENTS does: the first word after the global options."""
+    skip = False
+    for argument in command[1:]:
+        if skip:
+            skip = False
+        elif argument in ("-C", "-c"):
+            skip = True
+        elif not argument.startswith("-"):
+            return argument
+    return ""
+
+
+@dataclass(frozen=True)
+class GitShim:
+    """A shell shim and the Git operations it can change. Every other Git call starts Git directly."""
+    path: Path
+    operations: frozenset[str]
+
+    @contextmanager
+    def routed(self) -> Generator[None]:
+        original = cast(Callable[..., object], subprocess.Popen)
+
+        def launch(command: object, *arguments: object, **options: object) -> object:
+            words = [str(word) for word in cast(list[object], command)] if isinstance(command, list) else []
+            if words[:1] == ["git"] and git_operation(words) in self.operations:
+                command = [str(self.path), *words[1:]]
+            return original(command, *arguments, **options)
+
+        with patch.object(subprocess, "Popen", side_effect=launch):
+            yield
+
+
 @final
 class FastTrackTests(MergeCheckpointFixture):
     production_name: str = "example"
@@ -266,6 +294,7 @@ class FastTrackTests(MergeCheckpointFixture):
         self.settings: dict[str, object] = {}
         self.common_directory: Path = Path()
         self.initial: str = ""
+        self.git_shim: GitShim | None = None
 
     @override
     def build_fixture(self) -> None:
@@ -309,8 +338,6 @@ class FastTrackTests(MergeCheckpointFixture):
         self.events_path = self.root / "fast-track-events.jsonl"
         self.control = self.root / "fast-track-control"
         self.control.mkdir()
-        bounded_git = self.bin / "bounded-git"
-        self.env["FAST_TRACK_BOUND_GIT"] = str(bounded_git)
         self.env.update({
             "GATE_BASEDPYRIGHT": "basedpyright",
             "FAST_TRACK_STATE_DIR": str(self.records_dir),
@@ -342,7 +369,6 @@ names.suffix_length=8
 names.repository_key_length=8
 names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_
 roots.system={self.root / 'system'}
-roots.gate={self.root / 'gates'}
 roots.build={self.root / 'build'}
 roots.temporary=${{TMPDIR}}/builds
 roots.scratch={self.root / 'scratch'}
@@ -434,7 +460,8 @@ owner.verify=verify
                 return invoke_cli(zone, lambda: zone.main(zone_args), zone_args, dict(os.environ), Path.cwd())
             return run_process(command, **options)
 
-        with LauncherHangGuard("fast-track CLI").protect(), patch.object(subprocess, "run", run):
+        routed = self.git_shim.routed() if self.git_shim is not None else nullcontext()
+        with LauncherHangGuard("fast-track CLI").protect(), patch.object(subprocess, "run", run), routed:
             return invoke_cli(fast_track, lambda: fast_track.main(args), args, self.env, self.unit)
 
     def fast_track(self, *paths: str) -> subprocess.CompletedProcess[str]:
@@ -476,7 +503,9 @@ owner.verify=verify
         real_git = shutil.which("git", path=self.env["PATH"])
         self.assertIsNotNone(real_git)
         self.env["FAST_TRACK_REAL_GIT"] = str(real_git)
-        self.executable(self.bin / "git", INTERRUPTED_GIT)
+        shim = self.bin / "interrupted-git"
+        self.executable(shim, INTERRUPTED_GIT)
+        self.git_shim = GitShim(shim, frozenset({"push", "restore"}))
         _ = (self.control / "stop-git").write_text(point)
 
     def arrange_fetch_failures(self, point: str, failures: list[str], *, persistent: bool = False) -> Path:
@@ -492,7 +521,9 @@ owner.verify=verify
         logic = self.bin / "fetch-race.py"
         self.executable(logic, FETCH_RACE_LOGIC)
         self.env["FAST_TRACK_FETCH_LOGIC"] = str(logic)
-        self.executable(self.bin / "git", FETCH_RACE_GIT)
+        shim = self.bin / "fetch-race-git"
+        self.executable(shim, FETCH_RACE_GIT)
+        self.git_shim = GitShim(shim, frozenset({"fetch", "push"}))
         return lock
 
     def director_fetches(self) -> list[dict[str, object]]:
@@ -672,8 +703,13 @@ owner.verify=verify
         ready = self.control / "beta-committed"
         release = self.control / "beta-release"
         os.mkfifo(release)
+        # B is a separate CLI process, so its commit pause needs the shim on its PATH.
+        pause_bin = self.control / "pause-bin"
+        pause_bin.mkdir()
+        self.executable(pause_bin / "git", INTERRUPTED_GIT)
         environment = {**self.env, "FAST_TRACK_PAUSE_COMMIT": str(ready),
-                       "FAST_TRACK_COMMIT_RELEASE": str(release)}
+                       "FAST_TRACK_COMMIT_RELEASE": str(release),
+                       "PATH": str(pause_bin) + os.pathsep + self.env["PATH"]}
         with subprocess.Popen([sys.executable, str(COMMAND), "--unit", "beta",
                                "--production", self.production_name, "--why", "repair the sample",
                                "scripts/sample/item.py"], cwd=self.unit, env=environment,

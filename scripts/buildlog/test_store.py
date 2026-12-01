@@ -53,6 +53,23 @@ class StoreTests(unittest.TestCase):
             with self.subTest(start=start):
                 self.assertEqual(list(store.locked_rows(path, start)), expected)
 
+    def test_streamed_rows_read_whole_objects_skip_rows_that_cannot_match_and_ignore_an_absent_file(self) -> None:
+        path = self.root / "history.jsonl"
+        self.assertEqual(list(store.streamed_rows(path)), [])
+        path.parent.mkdir(parents=True)
+        _ = path.write_bytes(b'{"id":"first"}\nbroken\nnull\n[]\n{"id":"\xff"}\n{"id":"last"}\n{"id":"unfinished"}')
+        self.assertEqual(list(store.streamed_rows(path)), [{"id": "first"}, {"id": "last"}])
+        self.assertEqual(list(store.streamed_rows(path, lambda line: b"last" in line)), [{"id": "last"}])
+
+    def test_streamed_rows_stop_at_the_row_end_captured_before_the_read(self) -> None:
+        path = self.root / "history.jsonl"
+        path.parent.mkdir(parents=True)
+        _ = path.write_bytes(b'{"id":"first"}\n{"id":"second"}\n')
+        rows = store.streamed_rows(path)
+        self.assertEqual(next(rows), {"id": "first"})
+        store.append_line(path, {"id": "appended"})
+        self.assertEqual(list(rows), [{"id": "second"}])
+
     def test_rows_in_order_start_at_the_first_reached_row_and_skip_rows_that_cannot_match(self) -> None:
         path = self.root / "history.jsonl"
         self.assertEqual(list(store.locked_rows_in_order(path, lambda _row: True, lambda _line: True)), [])

@@ -5,10 +5,12 @@ from __future__ import annotations
 import html
 import json
 import re
+import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import count
 from pathlib import Path
 
 from urllib.parse import urlencode
@@ -30,6 +32,18 @@ def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> 
     if only_item:
         fields["key"] = key
     return "#" + urlencode(fields)
+
+
+_snapshot_sequence = count(1)
+_snapshot_generation = secrets.token_hex(12)
+
+
+def next_snapshot_sequence() -> int:
+    return next(_snapshot_sequence)
+
+
+def snapshot_generation() -> str:
+    return _snapshot_generation
 
 
 OWNER_PAGES = frozenset(("accounts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
@@ -357,6 +371,8 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
                "renderLimit": settings.number("status.render_limit_seconds"),
                "readingDelay": settings.number("status.reading_delay_seconds"),
                "ageLimit": settings.number(f"status.{status_page}.age_limit_seconds"), "zone": str(user_zone())}
+    if status_page in {"list", "review", "accounts", "images"}:
+        options["typingQuietSeconds"] = typing_quiet_seconds()
     icons = ''.join(f'<span data-status-icon="{state}"' + ('' if state == 'Reading' else ' hidden')
                     + '>' + icon_svg(icon) + '</span>' for state, icon in (
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
@@ -375,9 +391,16 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
             + PAGE_TOP_SCRIPT + HEADING_MEASURE)
 
 
-def rendered(content: bytes, started: float, read_at: float) -> bytes:
+def typing_quiet_seconds() -> float:
+    return conf.read_or_repository("review_links").value(
+        "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+
+
+def rendered(content: bytes, started: float, read_at: float, *, sequence: int = 0) -> bytes:
     """Attach the measured server build time and the data read time."""
     facts = f'data-page-facts data-read-at="{read_at:.6f}" data-render-seconds="{time.perf_counter() - started:.6f}"'
+    if sequence:
+        facts += f' data-snapshot-sequence="{sequence}" data-snapshot-generation="{snapshot_generation()}"'
     return content.replace(b'data-page-facts', facts.encode(), 1)
 
 
@@ -393,13 +416,13 @@ def with_version_notice(content: bytes, endpoint: str) -> bytes:
               + '<header><h2 id="version-notice-title">New version loaded</h2>'
               + '<button type="submit" form="version-clear" name="clear" value="all">Clear all</button></header>'
               + f'<form id="version-clear" action="{html.escape(endpoint, quote=True)}" method="post">'
-              + action_failure("version-clear-failure") + '<ul></ul></form></section>')
+              + action_failure("version-clear-failure") + '<ul></ul><div data-version-cards></div></form></section>')
     return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
             .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
             .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
 
 
-_VERSION_STYLE = '<style>' + console_theme.TOKENS.replace(':root', '.workspace:has(>.version-notice:not([hidden]))') + '''
+_VERSION_STYLE = '<style>' + console_theme.scoped_tokens(' .workspace:has(>.version-notice:not([hidden]))') + '''
 .workspace:has(>.version-notice:not([hidden])){background:var(--bg)}
 .version-notice{flex:none;margin:16px auto 0;width:min(1060px,calc(100% - 48px));max-height:45dvh;overflow:auto;
 border:1px solid var(--line);border-inline-start:3px solid var(--accent);border-radius:12px;
@@ -415,7 +438,19 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/1
 .version-notice a{flex:none;color:var(--accent);font-weight:600;text-underline-offset:3px}
 .version-notice a[aria-expanded=true]{color:var(--ink)}
 .version-notice [role=alert]{color:var(--error)}
-.frame-area > iframe[data-version-card]{z-index:8;background:transparent}
+.version-notice form{display:flex;flex-direction:column}
+.version-notice :is(ul,[data-version-cards]){display:contents}
+.version-notice iframe[data-version-card]{display:block;width:100%;height:160px;border:0;border-top:1px solid var(--line);
+background:transparent}
+/* A hidden item keeps its document live for its save and Undo, out of view. */
+.version-notice iframe[data-version-card][hidden]{display:block!important;position:fixed;inset:0 auto auto 0;
+visibility:hidden;pointer-events:none}
+.version-notice[hidden]:has(iframe[data-version-card]){display:block!important;position:absolute;width:0;height:0;
+margin:0;padding:0;border:0;overflow:hidden;visibility:hidden}
+/* An open item shows whole: the notice has no height limit, and the page moves down below it. */
+.version-notice:has(iframe[data-version-card]:not([hidden])){max-height:none;overflow:visible}
+.workspace:has(>.version-notice iframe[data-version-card]:not([hidden])){overflow-y:auto;scrollbar-color:var(--ink-3) var(--bg)}
+.workspace:has(>.version-notice iframe[data-version-card]:not([hidden]))>.frame-area{flex:none;height:100%}
 @media(max-width:480px){.version-notice{width:calc(100% - 24px);padding-inline:10px}
 .version-notice li,.version-notice header{gap:8px}.version-notice button{min-height:40px}}
 </style>'''
@@ -423,10 +458,11 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/1
 _VERSION_SCRIPT = r'''(() => {
  const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
- const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
- const listDrafts=new Map(),hiddenCards=new Map();
+ const cards=form.querySelector('[data-version-cards]'),workspace=document.querySelector('.workspace');
+ const shell=document.querySelector('#console-shell');
+ const listDrafts=new Map(),hiddenCards=new Map(),heldKeys=new Set(),pendingClears=[];
  let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
- let refreshPending=false;
+ let refreshPending=false,revealKey='';
  const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
  const itemURL=key=>new URL('/console/studio.html?'+new URLSearchParams({item:key,reveal:'1'}),location.href);
  const cardBusy=()=>card?.contentDocument?.versionListBusy?.();
@@ -437,6 +473,7 @@ _VERSION_SCRIPT = r'''(() => {
   itemLink(selected)?.setAttribute('aria-expanded','true');
  }
  function closeCard(){
+  workspace.scrollTop=0;
   if(card?.contentDocument?.versionListHasWork?.()){
    card.hidden=true;
    hiddenCards.set(requested,card);
@@ -444,8 +481,33 @@ _VERSION_SCRIPT = r'''(() => {
   card=null;
   requested='';
   selectItem('');
-  itemLink(opener)?.focus({preventScroll:true});
+  const link=itemLink(opener);
+  if(link && !link.closest('li').hidden) link.focus({preventScroll:true});
   opener='';
+ }
+ // A held action hides its row until Undo, a failure or the row clear.
+ // An item shows under its row by the flex order, because a move of a frame loads its page again.
+ function syncRows(){
+  const keys=[...rows.children].map(row=>row.querySelector('a').dataset.versionItem);
+  keys.forEach((key,index)=>{
+   const row=rows.children[index];
+   row.hidden=heldKeys.has(key);
+   row.style.order=String(2*index+1);
+  });
+  for(const frame of cards.children){
+   const index=keys.indexOf(frame.dataset.versionRow);
+   if(index>=0) frame.style.order=String(2*index+2);
+  }
+  const anchor=keys.indexOf(card?.dataset.versionRow);
+  if(card && !card.hidden && (anchor<0 || rows.children[anchor].hidden)) closeCard();
+  notice.hidden=![...rows.children].some(row=>!row.hidden) && failure.hidden;
+ }
+ // Bring the open item into view down to its buttons, but keep its row in view.
+ function revealCard(frame){
+  const area=workspace.getBoundingClientRect(),box=frame.getBoundingClientRect();
+  const row=itemLink(frame.dataset.versionRow)?.closest('li') ?? frame;
+  const down=Math.min(box.bottom+16-area.bottom,row.getBoundingClientRect().top-area.top-8);
+  if(down>0) workspace.scrollBy({top:down,behavior:'instant'});
  }
  function render(data){
   current=data;
@@ -457,7 +519,7 @@ _VERSION_SCRIPT = r'''(() => {
    visible=signature;
    renderRows(data.changes);
   }
-  notice.hidden=!data.changes.length && failure.hidden;
+  syncRows();
   if(focused && position>=0){
    const target=rows.children[Math.min(position,rows.children.length-1)]?.querySelector('button');
    (target || document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
@@ -502,14 +564,12 @@ _VERSION_SCRIPT = r'''(() => {
    if(refreshPending) void refresh();
   }
  }
- form.addEventListener('submit',async event=>{
-  event.preventDefault();
-  if(clearing || !current) return;
+ async function clearChange(clear,heldKey=''){
   clearing=true;
   edit++;
   showActionFailure(failure);
   try{
-   const {revision,token}=current,clear=event.submitter.value;
+   const {revision,token}=current;
    const response=await fetch(form.action,{method:'POST',body:new URLSearchParams({revision,token,clear})});
    const data=await response.json();
    if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
@@ -518,10 +578,24 @@ _VERSION_SCRIPT = r'''(() => {
    reportFailure(error instanceof SyntaxError ? 'The change could not clear. Try again.' : error.message);
   }finally{
    clearing=false;
-   if(refreshPending && !reading) void refresh();
+   if(heldKey){heldKeys.delete(heldKey);syncRows();}
+   const next=pendingClears.shift();
+   if(next) void clearChange(...next);
+   else if(refreshPending && !reading) void refresh();
   }
+ }
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!clearing && current) void clearChange(event.submitter.value);
  });
- function openCard(key){
+ function clearHeldRow(key){
+  const change=current?.changes.find(change=>change.key===key);
+  if(!change){heldKeys.delete(key);syncRows();return;}
+  if(clearing) pendingClears.push([String(change.number),key]);
+  else void clearChange(String(change.number),key);
+ }
+ // A linked item opens in the same place, under the row of the item it replaces.
+ function openCard(key,anchor=key){
   if(cardBusy() || key===requested) return false;
   const hidden=hiddenCards.get(key);
   if(hidden){
@@ -529,13 +603,33 @@ _VERSION_SCRIPT = r'''(() => {
    hiddenCards.delete(key);
    card=hidden;requested=key;
    card.hidden=false;
-   card.dispatchEvent(new Event('version-card-shown'));
+   syncRows();
+   if(card===hidden) revealCard(card);
+   hidden.dispatchEvent(new Event('version-card-shown'));
    return true;
   }
   if(!card){
    const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
    frame.listDrafts=listDrafts;
    frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
+   frame.addEventListener('version-card-held',event=>{
+    const key=frame.dataset.versionKey;
+    if(event.detail){
+     heldKeys.add(key);
+     if(card===frame) closeCard();
+    }else{
+     heldKeys.delete(key);
+     if(hiddenCards.get(key)===frame && openCard(key)) opener=key;
+    }
+    syncRows();
+   });
+   frame.addEventListener('version-card-saved',()=>{
+    const key=frame.dataset.versionKey;
+    heldKeys.add(key);
+    syncRows();
+    if(card===frame) closeCard();
+    clearHeldRow(key);
+   });
    frame.addEventListener('version-card-idle',()=>{
     if(!frame.hidden) return;
     for(const [key,hidden] of hiddenCards){
@@ -549,7 +643,13 @@ _VERSION_SCRIPT = r'''(() => {
     if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
    });
    frame.addEventListener('version-card-target',event=>{
-    if(card===frame) openCard(event.detail);
+    if(card===frame) openCard(event.detail,frame.dataset.versionRow);
+   });
+   frame.addEventListener('version-card-height',event=>{
+    frame.style.height=event.detail+'px';
+    if(card!==frame || revealKey!==frame.dataset.versionKey) return;
+    revealKey='';
+    revealCard(frame);
    });
    frame.addEventListener('load',()=>{
     if(card!==frame || frame.contentDocument?.versionListBusy) return;
@@ -557,12 +657,15 @@ _VERSION_SCRIPT = r'''(() => {
     reportFailure('The List item could not open. Try again.');
    });
   }
-  requested=key;
+  requested=revealKey=key;
+  card.dataset.versionKey=key;
+  card.dataset.versionRow=anchor;
   selectItem('');
   const url=itemURL(key);
   url.searchParams.set('version-card','1');
   card.src=url;
-  if(!card.isConnected) frames.append(card);
+  if(!card.isConnected) cards.append(card);
+  syncRows();
   return true;
  }
  rows.addEventListener('click',event=>{
@@ -610,7 +713,32 @@ SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSec
  return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
 }
 '''
-REFRESH_SCRIPT = r'''// Only what the user can see now holds a script reload: a field with unsaved text, an open dialog, menu or picker, or a selection.
+TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
+ const quietTime=seconds*1000;
+ const textField=field=>field?.isContentEditable ||
+  (!field?.readOnly && !field?.disabled && (field?.tagName==='TEXTAREA' ||
+   field?.tagName==='INPUT' && /^(text|search|email|tel|url|password|number)$/.test(field.type)));
+ let lastLetter=-Infinity;
+ if(quietTime>0) document.addEventListener('input',event=>{
+  if(event.data && (event.inputType==='insertText' || event.inputType==='insertCompositionText') &&
+   textField(event.target)) lastLetter=performance.now();
+ },true);
+ const typingDelay=()=>textField(document.activeElement) ? quietTime-(performance.now()-lastLetter) : 0;
+ async function waitUntilQuiet(delay,current){
+  do{
+   await new Promise(resolve=>setTimeout(resolve,Math.ceil(delay)));
+   delay=typingDelay();
+  }while(delay>0 && current());
+ }
+ return (current=()=>true)=>{
+  const remaining=typingDelay();
+  if(remaining>0 && current()) return waitUntilQuiet(remaining,current);
+ };
+}
+'''
+
+
+REFRESH_SCRIPT = TYPING_QUIET_SCRIPT + r'''// Only what the user can see now holds a script reload: a field with unsaved text, an open dialog, menu or picker, or a selection.
 function pageHoldsInput(){
  const shown=node=>node.checkVisibility ? node.checkVisibility() : node.getClientRects().length>0;
  if([...document.querySelectorAll('dialog[open],[role=dialog],[role=menu]')].some(shown)) return true;
@@ -662,7 +790,22 @@ function pageRequestSignal(){
  const line=page.querySelector('[data-page-status]');
  if(!line || !line.dataset.readAt) throw new Error('The page has no data time.');
  return {readAt:Number(line.dataset.readAt),renderSeconds:Number(line.dataset.renderSeconds),
-  renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError};
+  renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError,
+  sequence:Number(line.dataset.snapshotSequence),generation:line.dataset.snapshotGeneration};
+}
+function snapshotOrder(){
+ let {sequence:newest,generation}=pageRefreshFacts();
+ const retired=new Set();
+ return facts=>{
+  if(!facts?.generation || !Number.isSafeInteger(facts.sequence) || facts.sequence<1) return false;
+  if(facts.generation!==generation){
+   if(retired.has(facts.generation)) return false;
+   retired.add(generation);generation=facts.generation;newest=0;
+  }
+  if(facts.sequence<newest) return false;
+  newest=facts.sequence;
+  return true;
+ };
 }
 function restoreFocusAfterRefresh(){
  const {id,selectionStart,selectionEnd,selectionDirection}=document.activeElement || {};
@@ -680,6 +823,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const typingPause=pageTypingPause(options.typingQuietSeconds || 0);
  let last=null,failure='',reading=false,busy='',heldBeforeData='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
@@ -730,15 +874,21 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  async function refresh(supersede=false){
   if(hidden()){draw();return;}
   if(active && !supersede) return;
-  const own=++request,began=performance.now();active=true;started=began;
-  clearTimeout(delay);if(!last) reading=true;
-  delay=setTimeout(()=>{if(own===request){reading=true;draw();}},options.readingDelay*1000);
-  draw();
+  const own=++request,current=()=>own===request;
+  const pauseForTyping=()=>typingPause(current);
+  active=true;clearTimeout(delay);
   try{
-   const value=await load(supersede,()=>own===request);
-   if(own===request && value) await present(value,began,own);
+   const pause=pauseForTyping();
+   if(pause) await pause;
+   if(!current() || hidden()) return;
+   const began=performance.now();started=began;
+   if(!last) reading=true;
+   delay=setTimeout(()=>{if(current()){reading=true;draw();}},options.readingDelay*1000);
+   draw();
+   const value=await load(supersede,current,pauseForTyping);
+   if(current() && value) await present(value,began,own);
   }catch(error){failed(error,own);}
-  finally{if(own===request){active=false;clearTimeout(delay);reading=false;draw();}}
+  finally{if(current()){active=false;clearTimeout(delay);reading=false;draw();}}
  }
  function abandon(){
   request++;active=false;clearTimeout(delay);reading=false;pending=null;draw();
@@ -1010,7 +1160,25 @@ CONSOLE_DIALOG_STYLE = '''
 '''
 
 
-CONSOLE_DIALOG_SCRIPT = '''
+DIALOG_ROOT_SCRIPT = '''
+var openDialogsByRootAttribute=openDialogsByRootAttribute ?? new Map();
+function trackDialogRoot(dialog,attribute,match='[open]',attributes=['open']){
+ let open=openDialogsByRootAttribute.get(attribute);
+ if(!open){open=new Set();openDialogsByRootAttribute.set(attribute,open);}
+ const root=dialog.ownerDocument.documentElement;
+ const sync=()=>{
+  if(dialog.isConnected && dialog.matches(match)) open.add(dialog);
+  else open.delete(dialog);
+  root.toggleAttribute(attribute,open.size>0);
+ };
+ new MutationObserver(sync).observe(dialog,{attributes:true,attributeFilter:attributes});
+ sync();
+ return sync;
+}
+'''
+
+
+CONSOLE_DIALOG_SCRIPT = DIALOG_ROOT_SCRIPT + '''
 // A dialog takes one binding. A second call for the same dialog does nothing.
 function bindConsoleDialog(dialog,close){
  if(dialog.dataset.consoleDialogBound) return;
@@ -1120,7 +1288,7 @@ document.addEventListener('click',async event=>{
 # A touch screen has no hover, so a tap only moves and never shows a tip that names a key.
 # The zoom keeps hrefs, not link nodes, so a page refresh while it is open changes nothing.
 ZOOM_STYLE = '''
-:root:has([data-image-zoom-dialog][open]){overflow:hidden;scrollbar-gutter:stable}
+:root[data-image-zoom-open]{overflow:hidden;scrollbar-gutter:stable}
 [data-image-zoom]{cursor:zoom-in}
 [data-image-zoom-dialog]{position:fixed;inset:0;box-sizing:border-box;width:100vw;height:100dvh;
 max-width:none;max-height:none;margin:0;padding:16px;border:0;background:#000d;outline:none;overflow:hidden}
@@ -1151,7 +1319,7 @@ max-height:calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
 border:0;border-radius:0;cursor:zoom-out}
 '''
 
-ZOOM_SCRIPT = r'''(() => {
+ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
 const dialog=document.createElement('dialog'), image=document.createElement('img'), badge=document.createElement('div');
 dialog.dataset.imageZoomDialog='';dialog.setAttribute('role','dialog');
 dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
@@ -1170,6 +1338,7 @@ const steps=[[-1,mac ? '◀' : '←','ArrowLeft',['m12 19-7-7 7-7','M19 12H5'],'
  tip.append('Press ',kbd,' to show ',name);button.append(tip);return {step,place,button,name};
 });
 dialog.append(badge,image,...steps.map(item=>item.button));document.body.append(dialog);
+const syncZoomOpen=trackDialogRoot(dialog,'data-image-zoom-open');
 let opener='', shown='', position=[0,0];
 const live=href=>[...document.querySelectorAll('a[data-image-zoom]')].find(link=>link.getAttribute('href')===href);
 function neighbor(step){
@@ -1199,6 +1368,7 @@ function move(step){
 function close(){
  if(!dialog.open) return;
  dialog.close();image.removeAttribute('src');
+ syncZoomOpen();
  live(opener)?.focus({preventScroll:true});
  window.scrollTo(...position);opener=shown='';
 }
@@ -1222,7 +1392,8 @@ document.addEventListener('click',event=>{
  if(!thumbnail) return;
  event.preventDefault();position=[window.scrollX,window.scrollY];
  opener=link.getAttribute('href');show(link);
- dialog.showModal();dialog.focus({preventScroll:true});
+ dialog.showModal();syncZoomOpen();
+ dialog.focus({preventScroll:true});
 });
 })();'''
 
@@ -1373,6 +1544,7 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
                     f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
+                    f'REPLAY_TIMEOUT_SECONDS={send_hold.REPLAY_TIMEOUT_SECONDS},'
                     f'SEND_UNDO_STACK_SCRIPT={json.dumps(SEND_UNDO_STACK_SCRIPT)};\n') + r'''class SendUndone extends Error{
  constructor(){super('Undone. Edit and send again.');this.name='SendUndone';}
 }
@@ -1387,6 +1559,7 @@ const pause=(ms,view=window,signal)=>new Promise((resolve,reject)=>{
 });
 const undoRequestSignal=()=>AbortSignal.timeout(30000);
 const releaseGraceEndsAt=()=>performance.now()+RELEASE_GRACE_SECONDS*1000;
+const COUNTDOWN_CLOCK_SLACK_MS=100;
 const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
@@ -1424,8 +1597,14 @@ function createSendToast(){
  toast.dataset.sendUndo='';toast.append(text);view.getSendUndoStack().append(toast);
  return {host,view,toast,text};
 }
+// The countdown starts now. A busy page can otherwise start it at an older frame time, so it ends early.
+function startSendCountdown(animation,view){
+ animation.startTime=view.performance.now();
+ return animation;
+}
 function fadeSendToast(toast,duration){
- return toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,easing:'linear',fill:'forwards'});
+ const view=toast.ownerDocument.defaultView;
+ return startSendCountdown(toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,easing:'linear',fill:'forwards'}),view);
 }
 function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
@@ -1443,7 +1622,7 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1454,12 +1633,16 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
- const removeUndo=()=>{button.remove();bar.remove();};
+ const removeUndo=()=>{
+  button.remove();bar.remove();
+  const ended=onEnd;onEnd=undefined;ended?.();
+ };
  return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
   const remove=()=>{
    view.clearTimeout(removalTimer);
    window.removeEventListener('pagehide',close);
+   removeUndo();
    toast.remove();
   };
   const finish=undone=>{
@@ -1481,9 +1664,12 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
     else remove();
     return;
    }
-   const summary=response?.ok && result && !result.send_failure
-    ? (result.no_message ? 'Saved.' : sent)
-    : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
+   const repair=result?.not_fixed_receipt;
+   const summary=repair?.state==='accepted' && !result.send_failure
+    ? (result.delivery_pending ? 'Saved. Delivery is pending.' : 'Saved. The sender has not confirmed delivery.')
+    : response?.ok && result && !result.send_failure
+     ? (result.no_message ? 'Saved.' : sent)
+     : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
    countdown.cancel();toast.hidden=false;
    removalTimer=view.setTimeout(remove,3000);
@@ -1503,7 +1689,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    resolve(reportResult);
   },()=>{});
   if(!canUndo) return;
-  const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
+  const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
   button.addEventListener('click',async()=>{
    button.disabled=true;countdown.pause();shrink.pause();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
@@ -1530,22 +1716,31 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    removeUndo();countdown.cancel();
    if(answer?.status===409){
     text.textContent='Too late to undo. Checking the result…';
-    resolve(response=>reportResult(response,true));
+    resolve((response,pending)=>{
+     if(pending){
+      if(!request.closed && toast.parentNode) text.textContent='Too late to undo. Saved. Delivery is pending.';
+      return;
+     }
+     return reportResult(response,true);
+    });
     return;
    }
    const failed='Undo failed. The send can still leave.';
    text.textContent=failed;
    const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
-   resolve(response=>reportResult(response,false,warning));
+   resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,...init}={},
+                          receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
- const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
+ const headers=new Headers(init.headers);
+ if(allowUndo) headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
+ onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
@@ -1571,34 +1766,46 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onExpiry:()=>{
+  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
-   request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
+   // The countdown runs on the animation clock, which can end a frame before the wall clock.
+   // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
+   request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
   }});
   onHold?.();
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
- const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired});
+ const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
  if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
  return result;
 }
-async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0}={}){
+async function readHeldResult(hold,request,undo,resumable,
+                              {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
  let signal=resumable ? undoRequestSignal() : undefined;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
   const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
   const remainingReleaseMs=request?.closed ? 0 : Math.max(0,Math.ceil(releaseDueAt-performance.now()));
   // Read at once if Undo was uncertain or the hold had no Undo time.
-  if(undoExpired && remainingReleaseMs>0) await pause(remainingReleaseMs);
+  // A timer can end up to a clock step early, so the wait repeats until the clock passes the release time.
+  if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
   signal=AbortSignal.timeout(requestTimeoutSeconds*1000+(undoExpired ? 0 : remainingReleaseMs));
  }
  try{
   for(let failures=0;;){
    signal?.throwIfAborted();
    try{
-    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal});
-    if(response.headers.get('X-Send-Hold')==='pending') continue;
+    const headers=onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
+    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal,headers});
+    if(response.headers.get('X-Send-Hold')==='pending'){
+     if(onPending && onPending(await response.json())){
+      onPending=undefined;
+      signal=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
+      if(typeof undo==='function') await undo(response,true);
+     }
+     continue;
+    }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
     if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
@@ -1664,9 +1871,9 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true}={}){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  let held=false,motion;
- function setHeld(value){
+ function setHeld(value,undoEnded=false){
   if(held===value) return false;
   held=value;
   if(held && card.hasAttribute('data-list-item')){
@@ -1676,11 +1883,13 @@ function holdCard(card,changed,{hideDuringUndo=true}={}){
   }
   card.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
-  changed?.(held);
+  changed?.(held,undoEnded);
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
+   releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
+  hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };
 }

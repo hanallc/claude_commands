@@ -600,7 +600,8 @@ pin_verify_scripts() {
         return 0
     fi
     trap 'finish_verify_script_pin' EXIT
-    if (verify_scripts_git -C "$repo" archive "$commit" scripts | tar -xf - -C "$VERIFY_OWNED_PIN") 2>/dev/null &&
+    # Use local timestamps so a future commit date does not trigger a helper reload.
+    if (verify_scripts_git -C "$repo" archive "$commit" scripts | tar -mxf - -C "$VERIFY_OWNED_PIN") 2>/dev/null &&
             [[ -x "$VERIFY_OWNED_PIN/scripts/direct/verify.sh" && -x "$VERIFY_OWNED_PIN/scripts/lib/py" ]] &&
             : > "$VERIFY_OWNED_PIN/.sweep-lock" &&
             printf '%s\0%s\0' "$repo" "$commit" > "$VERIFY_OWNED_PIN/.verify-source"; then
@@ -3842,7 +3843,8 @@ route_test() {
             printf "verify.sh: waiting for the Mac (%s) or natedev's release.\n" "$last_decline" >&2
             wait_reason=$last_decline
         fi
-        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed ]]; then
+        # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
+        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy ]]; then
@@ -5161,8 +5163,10 @@ fi
 # In a repository that cargo-berth configures, mend, clippy --fix, fmt and taplo
 # write a private copy of the worktree, never the worktree. A rewrite in place
 # can write a path that another reservation holds; berth records that as an
-# incursion. return-copy writes back only the paths that this worktree holds
-# and reports the others (fix_return.py). Other repositories fix in place.
+# incursion. return-copy writes back only the paths that this worktree holds.
+# Each other fixed path keeps its findings in the worktree, so return-copy
+# names it with its fix diff and fails the pass (fix_return.py). Other
+# repositories fix in place.
 lint_copy_begin() {
     lint_copy_drop
     [[ "${LINT_COPY_MODE:-}" != in-place ]] || return 0
@@ -5200,7 +5204,7 @@ lint_rewrite() {
 }
 
 # Write the held changes into the worktree and close the lint copy.
-# A fixed path that no reservation holds fails the pass.
+# A fixed path that is not written fails the pass.
 lint_copy_return() {
     [[ -n "${LINT_COPY_DIR:-}" ]] || return 0
     local folder="$LINT_COPY_DIR" allocation_id="$LINT_COPY_ALLOCATION" status
@@ -5299,9 +5303,9 @@ run_mac_lint_fix() {
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
     invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || fix_status=$?
     if [[ "$MAC_FIX_RESULT" == withheld ]]; then
-        # A fix that no reservation holds is withheld on natedev too.
+        # natedev would withhold the same paths, and the worktree keeps their findings.
         LINT_FIX_INCOMPLETE=1
-        echo 'verify.sh: the Mac fix pass fixed a path that no reservation holds; see above.' >&2
+        echo 'verify.sh: the Mac fix pass could not write every fix into the worktree; see above.' >&2
         exit 1
     fi
     if (( fix_status != 0 )) || [[ "$STEP_RAN_ON_MAC" != 1 \

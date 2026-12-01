@@ -126,7 +126,7 @@ Tree repair steps remain local.
 
 Lint during a hold keeps local `cargo fmt` and `taplo fmt`. It then runs `mend-check` (`mend --fail-on-warn`) and clippy judgment (`--workspace --all-targets --all-features -- -D warnings`) on the Mac. A lint can use this sequence when its first `mend --fix` waits for memory and a Mac becomes free. A clean judgment ends the call without local repairs. A busy Mac keeps the lint on natedev. Local formatting uses the protected `local_noncompiling` record state, including when a hold starts during formatting.
 
-A `mend-check` finding starts the Mac fix pass in the same Mac run. The `mend-fix` verb runs `mend --fix --fail-on-warn` on the Mac copy. clippy then judges the fixed copy with `--all-targets --all-features`. On a pass, `return_fix` lists the mirror files that differ from the worktree in content, under the run's claim. It skips the mirror mark, `/.git`, `/target` and git-ignored paths. It writes the changed files and removes the deleted files only when the worktree tree key still equals the sent key. The return is all or nothing, with a roll-forward record in the worktree git folder (`mac-fix.json`, held under `mac-fix.lock`). `fix_return.py` writes each fixed file to a temporary sibling under a `staging` record. It then writes a `commit` record that lists the renames and removals, and fsyncs it. It runs the renames and removals and then deletes the record. At its start, `verify.sh` finishes a left record before any step reads the tree. A `staging` record is rolled back, so the tree is unchanged. A `commit` record is rolled forward. So a stop or SIGKILL at any point leaves the old tree or the fixed tree after the next run. natedev then runs `cargo fmt` and records the verdict key on the fixed tree. The result file adds `fix=applied|none|refused|failed|not_run`. A failed fix pass, a refused or failed return, or any decline other than busy or blocked returns the lint to the natedev queue for `mend --fix`, as before. Other writing steps always run on natedev, and their leave hooks remain disabled while the commands run. A Linux-only lint error can appear later at the gate. A local step stopped for a new hold is routed again after the stop, rather than counted as a completed failure.
+A `mend-check` finding starts the Mac fix pass in the same Mac run. The `mend-fix` verb runs `mend --fix --fail-on-warn` on the Mac copy. clippy then judges the fixed copy with `--all-targets --all-features`. On a pass, `return_fix` lists the mirror files that differ from the worktree in content, under the run's claim. It skips the mirror mark, `/.git`, `/target` and git-ignored paths. It writes the changed files and removes the deleted files only when the worktree tree key still equals the sent key. The return is all or nothing, with a roll-forward record in the worktree git folder (`mac-fix.json`, held under `mac-fix.lock`). `fix_return.py` writes each fixed file to a temporary sibling under a `staging` record. It then writes a `commit` record that lists the renames and removals, and fsyncs it. It runs the renames and removals and then deletes the record. At its start, `verify.sh` finishes a left record before any step reads the tree. A `staging` record is rolled back, so the tree is unchanged. A `commit` record is rolled forward. So a stop or SIGKILL at any point leaves the old tree or the fixed tree after the next run. natedev then runs `cargo fmt` and records the verdict key on the fixed tree. The result file adds `fix=applied|none|withheld|refused|failed|not_run`. A fixed path that the worktree's reservations do not hold is not written, so its findings stay in the worktree. `withheld` names each such path with its holder and its fix diff, and the lint fails. The local fix pass on a private copy (`return-copy`) applies the same rule. A failed fix pass, a refused or failed return, or any decline other than busy or blocked returns the lint to the natedev queue for `mend --fix`, as before. Other writing steps always run on natedev, and their leave hooks remain disabled while the commands run. A Linux-only lint error can appear later at the gate. A local step stopped for a new hold is routed again after the stop, rather than counted as a completed failure.
 
 ## Mac Linux guest folders
 
@@ -209,8 +209,9 @@ The runner starts the sandbox, and `dbus-run-session` if the guest has it, for t
 Only the JSON reply line goes to the reply descriptor, so other output cannot come before it.
 It makes a per-run tool folder under the copy's `target` directory.
 Bubblewrap binds the tool folder's `tmp` directory to `/tmp` and mounts a private tmpfs at `/dev/shm`.
-The gate in the guest uses the configured gate root (`roots.gate`, `/dev/shm`), as natedev does.
-So test folders are outside the copy and outside the guest user's home.
+The guest gate puts suite folders in `<build root>/test-runs/<repo>/<unit>/<copy>`.
+The guest reads its account build root before it changes `HOME` for the tests.
+It resolves the build root from the guest account's home.
 The guest removes the tool folder when the suite returns.
 A forced stop can leave the tool folder in the numbered copy.
 On a later allocation, the shared build folder allocator removes the folder if its lease owner has ended and the locks permit removal.
@@ -227,7 +228,7 @@ If `bwrap` is missing, the route declines before it sends the source.
   Guest recovery and assigned GPU services use the same rule.
   `target_config` supplies the absolute root. The launchers pass it through `systemd-run --setenv`.
 - Four locks: `state.lock` covers `claim`, `release` and each claim watcher read and write, and never waits on `gh`, ssh or a message; `control.lock` covers `block`, `unblock`, `status` and each block watcher pass; `watch.lock` keeps one block watcher (a `systemd-run --user --collect` unit named `mac-test-watch-<pid>`) at a time; `claim_watch.lock` keeps one claim watcher (`mac-test-claim-watch-<pid>`) at a time.
-- **Claim files and scopes.** `claims/<repo>.json` holds one repository's claim; `run.json` holds a claim whose worktree is in no repository. `claim_scope(worktree)` names the repository through `offload.repository_identity` (`sweep.repo_name`, the folder holding the shared repository directory), else `WHOLE_MAC`: `ClaimScope = RepositoryScope(name) | WholeMacScope`, and `claim_path(paths, scope)` maps it to its file. `scopes_overlap` is true when either side is the whole Mac or both name the same repository. `read_claims(paths) -> tuple[HeldClaim(scope, path, record), ...]` reads every file, oldest `since` first; a `claims/<repo>.json` scope comes from its file name, a `run.json` scope from its worktree, so a machine-wide `run.json` from an older install covers the repository its worktree is in, or every repository when that worktree is in none. A file it cannot read raises `ClaimStateUnreadable(path)`, a `StateReadError`. `live_claims` removes each claim whose owner ended and returns the rest. A cleanup releases a claim only through `claim_state.cleanup_scope_matches`: a `run.json` claim with a relative worktree and no `repo_name` keeps its whole-Mac scope for admission but matches no cleanup. When the owner of such a kept claim ends, no tool releases it; a person releases it with `mac_test.py release --pid <pid> --claim-id <id> --episode <episode> --attempt <attempt>`, with the values from `run.json`.
+- **Claim files and scopes.** `claims/<repo>.json` holds one repository's claim; `run.json` holds a claim whose worktree is in no repository. `claim_scope(worktree)` names the repository through `offload.repository_identity` (`sweep.repo_name`, the folder holding the shared repository directory), else `WHOLE_MAC`: `ClaimScope = RepositoryScope(name) | WholeMacScope`, and `claim_path(paths, scope)` maps it to its file. `scopes_overlap` is true when either side is the whole Mac or both name the same repository. `read_claims(paths) -> tuple[HeldClaim(scope, path, record), ...]` reads every file, oldest `since` first; a `claims/<repo>.json` scope comes from its file name, a `run.json` scope from its worktree, so a machine-wide `run.json` from an older install covers the repository its worktree is in, or every repository when that worktree is in none. A file it cannot read raises `ClaimStateUnreadable(path)`, a `StateReadError`. `live_claims` removes each claim whose owner ended and returns the rest. A cleanup releases a claim only through `claim_state.cleanup_scope_matches`: a `run.json` claim with a relative worktree and no `repo_name` keeps its whole-Mac scope for admission but matches no cleanup. When the owner of such a kept claim ends, the claim watcher of a macOS target releases it after `claim_idle_minutes` with no run on the Mac (`test_idle_release_frees_a_kept_legacy_claim_with_a_relative_worktree`). On another target, a person releases it with `mac_test.py release --pid <pid> --claim-id <id> --episode <episode> --attempt <attempt>`, with the values from `run.json`.
 Each claim records `claim_id`, `episode`, `attempt`, `submitting_session`, `pid`, `proc_start`, job details, worktree, and queue time.
 A mac-linux guest claim id starts with `MAC_LINUX_CLAIM_ID_PREFIX` (`mac-linux-`). `mac_test.claim_kind` reads the kind from this prefix, and the record has no other kind marker.
 A remote-bound claim also records `remote_host` and its applicable host generation.
@@ -718,6 +719,13 @@ An interrupted run stops and reaps both log readers after recording its result. 
 ### Mac gate cleanup
 
 An active Mac gate uses the lifecycle script that started the run.
+Preparation prints `mac_gate_started=<attempt>` when the queue places the run.
+The gate time limit (`MAC_TIME_LIMIT_S`, 3600 s) starts at that line, so the queue wait does not count.
+At the limit, the gate sends SIGINT to the queue call, as a cancel does.
+The queue call then runs its cleanup, returns its place and removes its receipts.
+SIGKILL follows only if the queue call does not end within the same limit.
+A failed, stopped or lost Mac run writes its full queue output to stderr after `Mac queue output:`.
+The caller's run log keeps it under the detached run log rule; the returned reason keeps only the last line.
 Its close hook stops the attempt with the script uploaded to the Mac during preparation.
 Each preparation records its own Mac attempt directory.
 A retry uses a fresh directory even if cleanup retains the previous checkout.
@@ -969,10 +977,13 @@ A later publication removes temporary files from writers that have exited.
 Both scans report a temporary file removal error and continue with publication, including when the list path stays the same.
 If the rename succeeds and the directory sync fails, a later publication by the same list keeps that path. A new SSH attempt starts a new list with a new path.
 Floor rows require manual review. The removal command refuses those rows.
+If another process holds the floor lock, the service skips the sweep.
+Each key stays excluded until a new probe reads enough space for its disk floor.
 The evidence worker reads disk space and saved mirror processes in one SSH command per Mac probe cycle.
 The same command reports setup for each required mirror.
 Each step requires a successful setup result for its mirror.
-The worker reads local claims again after SSH.
+The worker reads local claims before and after SSH.
+If another process holds the claim lock, the worker skips the reading and retries on the next cycle.
 It attaches process evidence only to claims that match the records from before SSH.
 The keys that share the reading have the same observation time.
 The worker checks repository policy, session, and claim scope for each key.
@@ -994,6 +1005,23 @@ The sweep checks free space after each group or whole folder and succeeds when i
 After the sweep, the offload checks free space against its admission minimum.
 The SSH attempt record confirms cleanup only after a successful receiver check.
 `--dry-run` lists the candidates. The Natedev floor still publishes a manual review list.
+
+Before reload, the service stops its active probe and sweep SSH groups.
+This includes the Mac Linux guest probe and the SSH probe for a saved provider claim.
+The service closes the shared launch gate before it stops any process group.
+The gate prevents new SSH and rsync launches during shutdown.
+Short local reads, including Git, can finish under their own time limits.
+Short `systemd-run` launchers can submit recovery units that systemd owns.
+The detached `recover-probe` helper keeps its own time limits.
+Ordinary SSH and Hana evidence can wait for the claim lock.
+The claim lock protects a small local record update.
+The service stops the evidence controller without joining a thread that can wait on an outside lock.
+The stopped controller refuses new remote commands after the lock releases.
+The service joins the Mac, guest, local evidence, recovery, and priority roster threads.
+The service waits for active alert senders under the sender time limit.
+It can leave the later ledger update for the next service start to recover.
+The replacement process ends the old threads at `os.execv`.
+An interrupted sweep releases the natedev floor lock and leaves the interruption message.
 
 `floor_claims.serve()` reads claims and mirror leases under `state.lock`.
 It builds the reply under the lock and prints after the lock closes.

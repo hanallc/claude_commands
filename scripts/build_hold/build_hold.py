@@ -362,7 +362,7 @@ class Holder:
 
 
 @dataclass(frozen=True)
-class NatedevHolds:
+class HomeHolds:
     in_force: tuple[Holder, ...]
 
 
@@ -754,7 +754,7 @@ def audit_lines(builds: Sequence[AuditedBuild], *, beginning: bool = False) -> l
 
 def audit_hold(directory: Path, proc_root: Path) -> tuple[AuditedBuild, ...]:
     try:
-        holders = natedev_holds(directory).in_force
+        holders = home_holds(directory).in_force
     except ReleaseRecordReadError:
         state = read_holders(directory)
         holders = state.holders if isinstance(state, ActiveHolders) else ()
@@ -939,11 +939,11 @@ def holders_in_force(cycle: HoldCycle, directory: Path, holders: tuple[Holder, .
     return tuple(holder for holder in holders if holder_path(directory, holder.key).is_file())
 
 
-def natedev_holds(directory: Path) -> NatedevHolds:
+def home_holds(directory: Path) -> HomeHolds:
     holders = read_holders(directory)
     if isinstance(holders, NoHolders):
-        return NatedevHolds(())
-    return NatedevHolds(holders.holders)
+        return HomeHolds(())
+    return HomeHolds(holders.holders)
 
 
 def caller_processes(proc_root: Path, pid: int) -> frozenset[ProcessIdentity]:

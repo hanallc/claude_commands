@@ -33,7 +33,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, only_admitted
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders
 from scripts.lib.git_test_support import fixture_git_environment, write_fixture_git_config
 from scripts.lint import memory_admit, sweep
 from scripts.lint.memory_test_support import config_environment, fake_memory_readings, write_config_fixture
@@ -337,11 +337,6 @@ def suites_for_case(case: unittest.TestCase) -> tuple[str, ...]:
     return cast(tuple[str, ...], getattr(method, "gate_test_suites", ("hooks",)))
 
 
-def pin_gate_root(configuration: Path, root: Path) -> None:
-    """Keep the fixture gate in its private folder."""
-    _ = write_config_fixture(configuration, f"roots.gate={root}\nroots.gate.{conf.local_host_key_name()}={root}\n")
-
-
 def wait_for_file(path: Path) -> None:
     wait_until(path.exists, path.parent, timeout=TEST_HANG_GUARD_SECS)
 
@@ -420,23 +415,29 @@ class MergeGateFixture(unittest.TestCase):
 
     @classmethod
     def fixture_configuration(cls, directory: Path) -> dict[str, str]:
-        environment = config_environment(directory)
-        pin_gate_root(directory / "build_folders.conf", Path("/tmp").resolve())
-        return environment
+        return config_environment(directory)
+
+    @classmethod
+    def fixture_runs_parent(cls, _configuration: Path) -> Path:
+        return gate.gate_suite_parent(SCRIPT.parents[2], gate.CHECKOUT_TEST_RUNS)
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         configuration = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="gate-config-", dir="/tmp")))
+        test_runs = cls.fixture_runs_parent(configuration)
         environment = fixture_git_environment(configuration)
         # A test run inside copies.py run or a queue placement inherits that run's gate targets,
         # prepared copy and placement. A gate under test then asks the caller's queue for a placement.
-        for key in ("BASH_ENV", "STAFF_CONFIG", *CALLER_RUN_VARIABLES):
+        # A test run from a session also inherits that session's owner, which the fixture queue cannot resolve.
+        # The fixture gets the owner that a gate box gives a module.
+        for key in ("BASH_ENV", "STAFF_CONFIG", *CALLER_RUN_VARIABLES, *admission_records.OWNER_VARIABLES):
             _ = environment.pop(key, None)
+        environment.update(admission_records.named_owner(environment, gate.GATE_MODULE_OWNER))
         environment.update(cls.fixture_configuration(configuration))
         _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, environment, clear=True)))
-        tmpfs = build_folders.tmpfs_temporary_parent()
-        private = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="mg-", dir=tmpfs)))
+        private = cls.enterClassContext(build_folders.temporary_build_folder(
+            build_folders.UniqueBuildFolder("mg-", build_folders.ExplicitBuildParent(test_runs))))
         parent = gate.gate_test_parent(private)
         parent.mkdir(mode=0o700)
         directory = cls.enterClassContext(build_folders.temporary_build_folder(
@@ -470,18 +471,15 @@ class MergeGateFixture(unittest.TestCase):
             self.fixture_root.mkdir()
             self.build_fixture(self.fixture_root)
             snapshot = self.fixture_snapshot / str(len(self.fixture_seeds))
-            _ = shutil.copytree(self.fixture_root, snapshot)
-            seal_runtime(snapshot)
+            self.save_fixture_seed(snapshot)
             self.fixture_seeds[folders] = GateFixtureSeed(snapshot, self.base, self.checkpoint)
         else:
             # Git worktree metadata has absolute paths. Each copy must return
             # to the seed's original path, with its private origin and refs.
             restore_seed(self.fixture_seeds[folders].snapshot, self.fixture_root)
         self.bind_fixture(self.fixture_root)
-        pin_gate_root(Path(self.environment["CONF_DIR"]) / "build_folders.conf", self.fixture_root.parent)
-        pin_gate_root(self.root / "build_folders.conf", self.fixture_root.parent)
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
-                                 f"roots.gate={self.fixture_root.parent}\nroots.build={self.fixture_root / 'build'}\n"
+                                 f"roots.build={self.fixture_root / 'build'}\n"
                                  + f"roots.build.natedev={self.fixture_root / 'build'}\n")
         self.configure_gate("program_first_peak_gib.gate=4\n")
         # The fixture tree has few sources. Extraction in the gate process costs less than
@@ -548,7 +546,7 @@ class MergeGateFixture(unittest.TestCase):
         self.main = self.root / "main"
         self.bin = self.root / "tools/bin"
         self.state = self.root / "state"
-        self.quiet_production = self.root / "quiet-production.md"
+        self.quiet_production = self.checkout / "quiet-production.md"
         home = self.root / "home"
         git_config = write_fixture_git_config(root.parent)
         self.environment = {
@@ -560,6 +558,7 @@ class MergeGateFixture(unittest.TestCase):
             "GATE_TEST_STATE": str(self.state),
             # Children reuse dataclass code from a private root, never the shared /var/tmp cache.
             "CLAUDE_DATACLASS_CODE_ROOT": str(self.fixture_root.parent / "dataclass-code"),
+            "TMPDIR": str(self.fixture_root.parent),
             "GATE_FIXTURE_TMP": str(self.fixture_root.parent),
             "GATE_TEST_REPO": str(SCRIPT.parents[2]),
             "GATE_PYTHON": str(self.bin / "suite-python"),
@@ -684,9 +683,16 @@ class MergeGateFixture(unittest.TestCase):
     def install_fixture_runner(self) -> None:
         _ = install_test_runner(self.checkout)
 
+    def save_fixture_seed(self, snapshot: Path) -> None:
+        _ = shutil.copytree(self.fixture_root, snapshot)
+        seal_runtime(snapshot)
+
+    def install_tool_runtime(self) -> None:
+        copy_runtime(self.bin.parent)
+
     def build_fixture(self, root: Path) -> None:
         self.bind_fixture(root)
-        copy_runtime(self.bin.parent)
+        self.install_tool_runtime()
         self.bin.mkdir()
         self.state.mkdir()
         _ = write_config_fixture(self.root / "config/buildlog.conf")
@@ -706,12 +712,13 @@ class MergeGateFixture(unittest.TestCase):
                 [(f"fixture-normal-{jobs}", vcpus, jobs) for jobs in range(1, vcpus + 1)]).close()
         (self.root / "home").mkdir()
         # A production with no Change review line: a gate always names one, and these write no rows.
-        self.quiet_production = self.root / "quiet-production.md"
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `integration`\n")
+        self.write(self.quiet_production, "# Quiet production\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
         _ = self.git(self.root, "init", "--bare", str(self.origin))
         _ = self.git(self.root, "init", "-b", "main", str(self.checkout))
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{self.quiet_production.name}\n")
         _ = self.git(self.checkout, "config", "user.name", "Merge Gate Fixture")
         _ = self.git(self.checkout, "config", "user.email", "gate@example.invalid")
         _ = self.git(self.checkout, "remote", "add", "origin", str(self.origin))
@@ -938,9 +945,7 @@ class MergeGateFixture(unittest.TestCase):
         doc = self.checkout / "production.md"
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write(f"\n/{doc.name}\n")
-        self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n"
-                   + f"- **Repository:** `{self.checkout}`\n"
-                   + "- **Merge branch:** `integration`\n")
+        self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))
         return review, doc

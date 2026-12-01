@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ from unittest import mock
 from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
@@ -527,16 +530,19 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 _ = (library / 'cancellation.py').write_bytes((ROOT / 'scripts/lib/cancellation.py').read_bytes())
                 for name in ('conf.py', 'conf_reads.py'):
                     _ = (library / name).write_bytes((ROOT / 'scripts/lib' / name).read_bytes())
+                _ = (library / 'build_folders.py').write_text(
+                    'from pathlib import Path\ndef configured_gate_root(): return Path("/fixture/gate-root")\n')
                 _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
-                    + 'WholeMachine = lambda times: times\nSelectedModules = tuple\n'
+                    + 'WholeMachine = lambda times: times\nSelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
                     + 'def run_suites(*args, **kwargs):\n'
                     + '    if os.environ["FAIL_STAGE"] == "tests start": raise RuntimeError("fixture tests start failure")\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-limit", "w") as output: output.write(str(kwargs["time_limit"]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-mode", "w") as output: output.write(kwargs["mode"].value)\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-location", "w") as output: output.write(kwargs["suite_location"])\n'
                     + '    return SimpleNamespace(passed=True, jobs=(), seconds=1, peak_memory_mib=0)\n')
                 _ = (repo / 'scripts/aws_target/gate_box.py').write_text(
                     'import json\nfrom pathlib import Path\nfrom typing import cast\n'
@@ -867,6 +873,7 @@ elif name == 'runuser':
                     else:
                         self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
+                    self.assertEqual((root / 'received-location').read_text(), 'box /fixture/gate-root')
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
                     result = results[-1]
                     self.assertGreaterEqual(float(str(result['nix_ready_at'])), int(str(result['user_data_started_at'])))
@@ -1052,6 +1059,22 @@ elif name == 'runuser':
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
+    def test_a_production_box_writes_the_spot_notice_once(self) -> None:
+        self.assertNotIn('read_spot_notice', gate_box.log_push_loop({}, 5))
+        box = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = box / 'bin'
+        tools.mkdir()
+        curl = tools / 'curl'
+        _ = curl.write_text('#!/bin/sh\necho call >> "$box_dir/calls"\nprintf \'{"action": "terminate"}\'\n')
+        curl.chmod(0o700)
+        script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\n' + gate_box.spot_notice_read()
+                  + 'read_spot_notice\nread_spot_notice\n')
+        _ = subprocess.run(['bash', '-c', script], check=True, timeout=TEST_HANG_GUARD_SECS,
+                           env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual((box / 'timeline.log').read_text(), gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate"}\n')
+        self.assertEqual((box / 'calls').read_text().split(), ['call', 'call'])
+        self.assertIn('        read_spot_notice\n', gate_box.log_push_loop({'production': 'true'}, 5))
+
     def test_boot_failure_waits_for_the_log_upload_that_runs(self) -> None:
         # Before this wait, the log upload that ran at the failure lived on after the boot script ended.
         # It wrote into the box folder later, and a late log PUT could replace the final log.
@@ -1061,26 +1084,43 @@ elif name == 'runuser':
         curl = tools / 'curl'
         _ = curl.write_text('#!/bin/sh\ncat > /dev/null\nprintf 200\nif [ ! -e "$box_dir/upload-pid" ]; then\n'
                             + '    echo $$ > "$box_dir/upload-pid.new"\n    mv "$box_dir/upload-pid.new" "$box_dir/upload-pid"\n'
-                            + '    sleep 0.5\n    echo pusher >> "$box_dir/puts"\nelse\n    echo final >> "$box_dir/puts"\nfi\n')
+                            + '    read -r proceed <&3 || exit 1\n    sleep 0.5\n    echo pusher >> "$box_dir/puts"\n'
+                            + 'else\n    echo final >> "$box_dir/puts"\nfi\n')
         curl.chmod(0o700)
         _ = (box / 'boot.log').write_text('2026-11-29T00:00:00Z stage=boot\n')
-        # As in the boot, the output goes to the boot log, so no upload holds the test pipes open.
+        # Keep the log output in the boot log.
         script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\nexec >> "$box_dir/boot.log" 2>&1\n'
+                  + 'exec 3<&0 </dev/null\n'
+                  + 'kill() { builtin kill "$@" || return; touch "$box_dir/loop-stopped"; }\n'
                   + 'safe_gate_record() {\n    cat\n}\n' + gate_box.SHELL_CURL
                   + gate_box.boot_trap('boot-error', 'boot-error', production=False)
                   + gate_box.log_push_loop({}, 0.01)
-                  + 'until [ -e "$box_dir/upload-pid" ]; do sleep 0.01; done\nexit 1\n')
-        reply = subprocess.run(['bash', '-c', script], text=True, capture_output=True, check=False,
-                               timeout=TEST_HANG_GUARD_SECS, env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
-        self.assertEqual(reply.returncode, 1, (box / 'boot.log').read_text())
-        # The upload of the loop ends first; the final log PUT and the error record PUT follow it.
+                  + 'until [ -e "$box_dir/upload-owned" ]; do sleep 0.01; done\nexit 1\n')
+        process = subprocess.Popen(['bash', '-c', script], text=True, stdin=subprocess.PIPE,
+                                   env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        upload_fds: list[int] = []
+        try:
+            started = box / 'upload-pid'
+            wait_until(started.exists, box, timeout=10)
+            # Open the descriptor before the boot trap stops the upload's parent.
+            if sys.platform == 'linux':
+                upload_fd = open_descendant_pidfd(int(started.read_text()))
+                self.addCleanup(os.close, upload_fd)
+                upload_fds.append(upload_fd)
+            (box / 'upload-owned').touch()
+            wait_until((box / 'loop-stopped').exists, box, timeout=10)
+            _ = process.communicate('proceed\n', timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 1, (box / 'boot.log').read_text())
         puts = (box / 'puts').read_text().split()
         self.assertEqual(puts[0], 'pusher')
         self.assertEqual(set(puts[1:]), {'final'})
-        upload = Path('/proc') / (box / 'upload-pid').read_text().strip() / 'stat'
-        # An ended upload can stay a zombie until its new parent reaps it.
-        state = upload.read_text().rpartition(')')[2].split()[0] if upload.exists() else 'gone'
-        self.assertIn(state, ('gone', 'Z'))
+        for upload_fd in upload_fds:
+            self.assertEqual(select.select([upload_fd], [], [], 0)[0], [upload_fd],
+                             "The original upload process must have exited.")
 
 
 class GateResourcesTests(unittest.TestCase):

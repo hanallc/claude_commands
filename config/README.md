@@ -37,6 +37,9 @@
 6. **Comments and limits.** Put a comment above each key to describe what it controls.
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
    Use `# one of: a, b` for a closed text choice.
+   Use `# agent: claude` or `# agent: codex` to check an `agent[:effort]` value against that family in `config/models.conf`.
+   Use `# text: <form>` to state the form of a text value. Its reader checks the form; `conf.py` does not.
+   A text value that looks like a number, such as a color or an account ID, needs this line directly above it.
 7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
    Read values at use on each pass.
    Keep cached values within the pass and define defaults in config.
@@ -56,6 +59,7 @@
     Keep runtime state outside `config/`.
 11. **Model registry.** Keep the sections, parser, and `/default_models` for `config/models.conf`.
     The catalog sync and the publisher use the sections.
+    The CLI task rows live in `config/cli.conf`.
 12. **Blank lines.** Put one blank line between a key row and the next comment or `[section]` line.
 
 ## Live values
@@ -80,10 +84,18 @@ Recovery prefers a value that also passes the current setting's limit.
 With no usable value, it raises `conf.Unusable`.
 `ConfigRead.origin(key, convert)` distinguishes a usable live value, a recovered value and an unavailable value without a warning.
 
-`/tune` makes an approved value live on both machines.
-It commits the value on main and pulls main on the Mac.
+`/tune` and `/zone` make an approved value live on both machines at once.
+They do not push. The row waits for main: the next merge push adds it under
+the main push lock that the merge holds, and pulls main on the Mac. When no
+merge runs, the notes timer adds it. Main never moves under a running merge
+because of a Save.
 
 ## accounts.conf
+
+`trust.folders` lists the folders to trust in Claude homes.
+`accounts.py` reads the list before a trust or setup operation.
+Separate paths with a colon. Use absolute paths or paths that start with `~`.
+Leave the value empty for no folders.
 
 `login_sitting_first` sets the first sitting and its time zone offset.
 `login_sitting_interval_days` sets the number of days between sittings.
@@ -92,11 +104,38 @@ Each sitting selects the account with the earliest unreported login end.
 Only the safety reminder can name more than one account.
 `login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
 
+## session_retries.conf
+
+`registry_reads` counts the initial read and all retries.
+`registry_delay_seconds` sets the delay between reads.
+`scripts/message/session_records.py` reads both keys for each registry operation.
+
+## agent_notes.conf
+
+`job.interval_seconds` records the job interval. The systemd timer sets the schedule.
+`job.timeout_seconds` limits each job pass.
+The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
+The `mac_usage` keys set the Mac usage intervals.
+The `vault` and `watchdog` keys control the work inside those parts.
+The job reads the current settings on each pass.
+
+## herdr_upkeep.conf
+
+`job.interval_seconds` sets the minimum time after a successful run before the next run.
+`job.timeout_seconds` limits one upkeep run.
+`scripts/maintenance/herdr_upkeep.py` reads both keys on each pass.
+
 ## waits.conf
 
 Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
 Choose a kind or a size from the file.
-Use an `[own]` key only when its comment explains the separate limit.
+Use a key in the `# own` group only when its comment explains the separate limit.
+
+## design_roles.conf
+
+`host` selects the authority for design identities and checkout mappings.
+Both the request router and the local authority check ignore host overrides for this key.
+`new_open` accepts `true` or `false` and controls new role opens and adoptions.
 
 ## machines.conf
 
@@ -118,10 +157,15 @@ an agent family; `[<function>.<family>]` maps each subtask to an
 `agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
 allowed efforts. Omit `:effort` to use the agent CLI's default.
 
+Each `[section]` line comes before the comment of its first key block.
+A registry write adds the first row of a section below that comment.
+
 `config/models.conf` is the shared registry on both machines; there is no
 local override file. `/default_models` and `/showrunner:effort` write the edit live at once,
 then publish a `config(models): …` commit containing only this path to origin.
-A publication that fails keeps the edit live; the notes timer publishes it later.
+While a merge runs, the edit does not publish: the merge push adds it to main.
+A publication that fails keeps the edit live; the notes timer publishes it later
+when no merge runs.
 The publisher fetches and fast-forwards, and replays all pending
 local row changes on a newer remote tip if a push races another writer (three
 tries). Repeating an interrupted edit finishes its publication, even when the
@@ -147,6 +191,14 @@ For example, `opus=4.7:1m` sets a window of one million tokens for Opus 4.7 and 
 Use a finite positive window in tokens. The hook skips windows that it cannot parse.
 The hooks and stall watcher check the Claude process for an explicit window.
 The per-call message uses `context_usage.conf`.
+
+## cli.conf
+
+Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
+Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
+`[assignments]` in `models.conf` selects the active family.
+`/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
+Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
 ## codex_daemon.conf
 
@@ -186,22 +238,28 @@ Compaction runs by itself during work.
 
 ## context_deferral.conf
 
-The current hook still reads `kind: value` rows.
-`#` starts a comment.
 `window` sets the maximum region length in characters, after whitespace is collapsed.
-`action`, `marker`, `state`, `later`, and `exclude` hold case-insensitive regular expressions.
+The hook reads the positive whole number through `conf.read` at each stop.
+`context_deferral_patterns.txt` contains `kind: expression` rows.
+`#` starts a comment in the data file.
+The kinds are `action`, `marker`, `state`, `later`, and `exclude`.
+The regular expressions are case-insensitive.
 The hook joins the expressions of each kind with `|`.
 It blocks an `action` with a `marker`, or an `action` with both a `state` and a `later` phrase.
 Each region must fit the window and contain no `exclude` match.
-`window`, `action`, and `exclude` are required; absent `marker`, `state`, or `later` entries disable their rule.
-`stop-context-deferral.py` reads this file at each stop through the same `CONF_DIR` folder selection.
+`action` and `exclude` are required.
+A missing `marker`, `state`, or `later` entry disables its rule.
+Tests select the folder for both files with `CONF_DIR`.
 The hook removes code, paired quotations, and block quotes, including continuation lines, before it collapses whitespace.
 It blocks once with exit 2 and permits a stop with `stop_hook_active` set.
-A missing file, invalid entry, or hook error permits the stop without output.
+The hook uses a valid `window` recovered by the common reader.
+A repeated `window` row uses the first value, as in every `.conf` file.
+An unusable `window` permits the stop without output.
+A missing or invalid pattern file or a hook error permits the stop without output.
 
 ## lint.conf
 
-The current file still groups the lint switches under `[operations]`.
+The `# operations` group lists the lint switches.
 The switches are `cache`, `mend`, `style_review`, `clippy`, `doc`, and `fmt`.
 Each switch accepts `on` or `off`.
 The current reader uses `on` if the file or key is missing.
@@ -713,7 +771,10 @@ The scan runs in series if the setting is unusable.
 `slow_test_s` sets the minimum gate test time retained in the build log.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
-`top_runs` sets the number of recent gate runs used to rank each module by its median CPU time.
+`slowest.claude_commands.runs` limits the runs used to rank each gate module.
+`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
+`slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
 Callers read these settings through `scripts/lib/conf.py` at each use.
 `CONF_DIR` selects a fixture folder for tests.

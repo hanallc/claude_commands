@@ -93,28 +93,16 @@ STYLE = '''<style>
 [data-page-top-controls]{margin-top:8px}
 }
 .studio-tabs{margin-bottom:var(--studio-tab-bottom)}
-.studio-search{display:flow-root}
-.studio-search .record-filter-words{width:var(--studio-search-width)}
-.studio-search input{display:block}
-@media(max-width:640px){.studio-search .record-filter-words{width:100%}}
-[data-studio-inline-search]{
- --studio-search-space:calc(var(--studio-search-width) + var(--studio-search-gap));
- /* Include the tab margin and the frozen header's 8 px bottom padding. */
- --studio-tab-band:calc(var(--studio-tab-size) + var(--studio-tab-bottom) + 8px);
-}
-[data-studio-inline-search]>.page-top{
- background:linear-gradient(var(--bg),var(--bg)) top / 100% calc(100% - var(--studio-tab-band)) no-repeat,
- linear-gradient(var(--bg),var(--bg)) left bottom / calc(100% - var(--studio-search-space)) var(--studio-tab-band) no-repeat;
- pointer-events:none
-}
-[data-studio-inline-search]>.page-top>*{pointer-events:auto}
-[data-studio-inline-search] [data-page-top-controls]{margin-inline-end:var(--studio-search-space)}
-[data-studio-inline-search]>.studio-search{position:relative;height:0}
-[data-studio-inline-search]>.studio-search .record-filter-words{
- position:absolute;inset-inline-end:0;margin:0;
- /* Include the frozen header's 12 px bottom margin. */
- inset-block-end:calc(var(--studio-tab-band) - var(--studio-tab-size) / 2 + 12px);translate:0 50%
-}
+[data-page-top-controls]:has(>.studio-side){display:flex;flex-wrap:wrap;align-items:center;column-gap:var(--studio-search-gap)}
+/* The filter box and the count line stay in the frozen top, at the right of the picture tabs. */
+.studio-side{display:flex;flex-direction:column;align-items:flex-end;gap:10px;margin-inline-start:auto;
+ margin-bottom:var(--studio-tab-bottom)}
+.studio-side .record-filter-words{width:var(--studio-search-width);margin:0}
+.studio-side input{display:block}
+.studio-side [data-list-count]{margin:0}
+@media(max-width:640px){.studio-side{width:100%;align-items:stretch}.studio-side .record-filter-words{width:100%}}
+/* The Top priority box has the same space above and below. */
+[data-list]>[data-record-filters]{margin-bottom:20px}
 .studio-tabs .record-filter-row{display:block;margin-bottom:0}
 .studio-tabs .record-filter-row>span{display:none}
 .studio-tabs .record-filter-row>div{gap:10px}
@@ -131,13 +119,13 @@ font-size:20px;font-weight:600}
 .studio-tabs :is(.studio-name,b){position:absolute;bottom:4px;z-index:1;color:#fff;font-size:12px;line-height:16px}
 .studio-name{left:6px;right:24px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left}
 .studio-tabs b{right:6px}
-.list-top-band{gap:16px;align-items:center;flex-wrap:wrap;margin:0 0 12px;padding:10px 14px;border-radius:10px;
+.list-top-band{gap:16px;align-items:center;flex-wrap:wrap;margin:0 0 20px;padding:10px 14px;border-radius:10px;
 border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
 .list-top-label{display:flex;align-items:center;gap:6px;color:var(--warning);font-size:12px;font-weight:700;
 letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .list-top-what{flex:1 1 240px;min-width:0}
 .list-top-what b{display:block;font-size:16px}
-.list-top-link{font-size:16px;font-weight:700}
+.list-top-link,[data-list-linked-card]{font-size:16px;font-weight:700}
 .list-top-next{color:var(--ink-2);font-size:13.5px}.list-top-next p{margin:0}
 .list-top-meta{display:flex;flex-direction:column;align-items:flex-end;gap:4px;white-space:nowrap}
 .list-top-meta small{color:var(--ink-3);font-size:12px}

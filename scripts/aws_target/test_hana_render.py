@@ -46,6 +46,7 @@ UNSHIPPED_IMPORTS = {
     'lib/python_startup/sitecustomize.py': {'lib/testing_folders.py'},
     'lib/scratch.py': {'direct/phase_table.py', 'production/proposals_table.py', 'production/unit_lookup.py',
         'production/production_doc.py', 'direct/plan_history.py', 'accounts/__init__.py', 'accounts/accounts.py'},
+    'lib/session_folder.py': {'herdr/pane_launch.py'},
     'lib/unit_runs.py': {'direct/worker_state.py'},
     'lint/memory_admit.py': {'message/unit_labels.py'},
     'mac_test/claim_state.py': {'buildlog/transfer_bytes.py'},
@@ -313,7 +314,8 @@ class HanaRenderTests(unittest.TestCase):
                 + 'from scripts.build_queue import queue_wait; '
                 + 'from scripts.lib import build_copies, git_rescue; '
                 + 'assert not any(name in sys.modules for name in '
-                + '("scripts.aws_target.aws_cli", "scripts.aws_target.hana_provider", "scripts.aws_target.hana_box", '
+                + '("scripts.agents.remote", "scripts.aws_target.aws_cli", "scripts.aws_target.hana_provider", '
+                + '"scripts.aws_target.hana_box", '
                 + '"scripts.aws_target.hana_placement", "scripts.buildlog.transfer_bytes"))',
                 str(runtime)], cwd=runtime, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(imported.returncode, 0, imported.stdout + imported.stderr)

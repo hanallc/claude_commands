@@ -6,9 +6,10 @@
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 39
+    "daily_limit_usd": 48
   },
   "build_admission": {
+    "cloud_gate_slots": 49,
     "head_stall_alert_minutes": 9
   },
   "build_targets": {
@@ -42,12 +43,12 @@
     "probe_timeout_s": 26
   },
   "send": {
-    "review_hold": 16,
-    "review_hold_idle_minutes": 23
+    "producer_batch_minutes": 23
   },
   "statusline": {
     "account.claude2": 15,
     "account.claude6": 24,
+    "account.claude7": 46,
     "role.worker": 12
   },
   "user_zone": {

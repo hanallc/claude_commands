@@ -95,11 +95,36 @@ class WaitingRowsTests(unittest.TestCase):
         _ = (self.peer / waiting_rows.ORDER_PATH).write_text(json.dumps({stem: {key: order}}) + "\n")
         self.run_git(self.peer, "add", waiting_rows.ORDER_PATH)
 
+    def test_cli_tier_creation_and_removal_survive_a_checkout_move(self) -> None:
+        path = "config/cli.conf"
+        cli = self.checkout / path
+        _ = write_config_fixture(cli,
+            "merge_branch.codex.model=gpt-a:high\ninteractive.codex.model=gpt-a:high\nhand_made.claude.role=units")
+        removed = "interactive.codex.service_tier"
+        created = "merge_branch.codex.service_tier"
+        _ = cli.write_text(waiting_rows.cli_tier_text(cli.read_text(), removed, "fast", waiting_rows.SaveAction.SET))
+        self.run_git(self.checkout, "add", path)
+        self.run_git(self.checkout, "commit", "-qm", "Add the CLI configuration")
+        self.run_git(self.checkout, "push", "-q", "origin", "main")
+        self.run_git(self.peer, "pull", "-q", "--ff-only")
+        _ = live_settings.stage_save(waiting_rows.WaitingChange("cli", created, "flex", "tune(cli): Create a tier"))
+        _ = live_settings.stage_save(waiting_rows.WaitingChange(
+            "cli", removed, "", "tune(cli): Remove a tier", action=waiting_rows.SaveAction.INHERIT))
+        tip = self.peer_change(path, "hand_made.claude.role=units", "hand_made.claude.role=producers")
+        waiting_rows.move_to(self.checkout, tip, fast_forward=True)
+        text = cli.read_text()
+        self.assertIn(f"{created}=flex", text)
+        self.assertNotIn(removed, text)
+        self.assertIn("hand_made.claude.role=producers", text)
+        with mock.patch.object(live_settings, "pull_mac", return_value="mac: pulled"):
+            _ = live_settings.publish(self.checkout, wait=True)
+        self.assertEqual(self.output("show", f"origin/main:{path}"), text)
+
     def test_a_checkout_move_keeps_an_ignored_live_log_on_incoming_conflict(self) -> None:
         integration = self.root / "integration"
         self.run_git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, self.checkout, integration, "integration", log="live.log")
+        enrolled_document(doc, integration, log="live.log")
         log = self.checkout / "live.log"
         _ = log.write_text("live log\n")
         _ = (self.checkout / ".git/info/exclude").write_text("/live.log\n")

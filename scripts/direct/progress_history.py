@@ -1340,6 +1340,8 @@ def _start_phase(args: argparse.Namespace) -> None:
     record = staff.initial_snapshot()
     state = _read_state(session_dir, record=record)
     if unit_runs.terminal_run(state):
+        if getattr(args, "require_open_run", False) is True:
+            raise SystemExit(f"{session_dir}: the run has ended")
         if isinstance(_run_pointer(session_dir, record), staff.StaffRow):
             raise SystemExit(f"{session_dir}: complete the pending run end before reopening it")
         owner = unit_runs.run_owner(state, record)
@@ -7498,11 +7500,18 @@ def _finish_run(args: argparse.Namespace) -> None:
         raise SystemExit(f"{session_dir}: run end remains pending. {result.reason}.")
 
 
+def _open_run_record() -> staff.StaffSnapshot:
+    """Read the retained record; a Mac tick then sends no staff read to natedev. end_run reads the authority."""
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.initial_snapshot()
+
+
 def _recover_run_ends(args: argparse.Namespace) -> None:
-    record = staff.initial_snapshot()
     root = pass_recorder.arg_string(args, "root")
-    runs = (unit_runs.run_folders(root) if root else
-            list(dict.fromkeys(row.run.path for row in record.rows if isinstance(row.run, staff.OpenRun))))
+    runs = (unit_runs.run_folders(root) if root else list(dict.fromkeys(
+        row.run.path for row in _open_run_record().rows if isinstance(row.run, staff.OpenRun))))
     for run in runs:
         try:
             _ = end_run(run, RetryRunEnd.RECOVER)
@@ -7707,6 +7716,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start_phase.add_argument("--session-dir", required=True)
     _ = start_phase.add_argument("--phase-id", "--phase", required=True)
     _ = start_phase.add_argument("--phase-title", required=True)
+    _ = start_phase.add_argument("--require-open-run", action="store_true")
     _ = start_phase.add_argument("--work-order-file", default="")
     _ = start_phase.add_argument("--started-at", default="")
     start_phase.set_defaults(handler=_start_phase)

@@ -18,6 +18,7 @@ from typing import cast
 from scripts.lib.atomic_file import write_text_atomic
 
 STAFF_COMMAND = ["~/.claude/scripts/lib/py", "~/.claude/scripts/production/staff.py"]
+STAFF_SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "Compression=yes"]
 
 
 @dataclass(frozen=True)
@@ -50,9 +51,11 @@ def answer(arguments: list[str], environment: Mapping[str, str], directory: str,
     if environment.get("STAFF_TEST_SSH_FAIL"):
         reason = environment.get("STAFF_TEST_SSH_REASON", "ssh: connection refused")
         return SshReply(int(environment.get("STAFF_TEST_SSH_EXIT", "255")), stderr=f"{reason}\n" if reason else "")
-    if len(arguments) < 4 or arguments[:3] != ["-o", "BatchMode=yes", "natedev"]:
+    # An older caller sends no compression option.
+    target = 4 if arguments[:4] == STAFF_SSH_OPTIONS else 2
+    if len(arguments) < target + 2 or arguments[:2] != STAFF_SSH_OPTIONS[:2] or arguments[target] != "natedev":
         return SshReply(1, stderr="unexpected SSH target or options\n")
-    command = arguments[3:]
+    command = arguments[target + 1:]
     if len(command) == 1:
         command = shlex.split(command[0])
     if command[:2] != STAFF_COMMAND:

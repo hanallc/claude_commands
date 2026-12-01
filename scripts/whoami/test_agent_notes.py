@@ -17,11 +17,13 @@ from dataclasses import dataclass, field
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Self, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami.note_file import note_name
 
 
@@ -97,11 +99,9 @@ class AgentNotesTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.job_config = self.root / "agent_notes.toml"
-        _ = self.job_config.write_text("[mac_usage]\ninterval_seconds = 60\ncodex_interval_seconds = 1800\n")
         home_context = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root),
-            "XDG_STATE_HOME": str(self.root / "state"), "AGENT_NOTES_JOB_CONFIG": str(self.job_config),
+            "XDG_STATE_HOME": str(self.root / "state"),
         })))
         del home_context
         _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
@@ -109,6 +109,8 @@ class AgentNotesTests(unittest.TestCase):
         _ = os.environ.pop("CODEX_HOME", None)
         _ = self.enterContext(patch.object(note_file, "AGENTS_DIR", self.root))
         _ = self.enterContext(private_notes_state(self.root))
+        self.job_config = Path(os.environ["CONF_DIR"]) / "agent_notes.conf"
+        _ = write_config_fixture(self.job_config, "mac_usage.interval_seconds=60\nmac_usage.codex_interval_seconds=1800\n")
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         self.rows = cast(MagicMock, self.enterContext(patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset()))))
         _ = self.enterContext(patch("scripts.message.sessions.live_sessions", return_value=[]))
@@ -152,6 +154,34 @@ class AgentNotesTests(unittest.TestCase):
         self.assertFalse(usage_store.timer_file().exists())
         self.assertFalse((self.root / "readings.jsonl").exists())
         self.rows.assert_not_called()
+
+    def test_mac_usage_only_saves_the_reading_and_completes_groups(self) -> None:
+        note = self.note("claude2.md", "desktop@example.invalid")
+        before = note.path.read_bytes()
+        owner = agent_accounts.NumberedAccount(note.label, self.root / ".claude2", "desktop@example.invalid")
+        selection = agent_accounts.ClaudeAccountsInUse(owner, False, (), frozenset())
+        report = Report("Claude", email=owner.login, source=ClaudeDirectorySource(owner.home),
+            quotas=[Quota("Weekly", 100, self.future)], usage_read_outcome=agent_accounts.UsageReadOutcome.OK)
+
+        def complete_usage(*, poll_seconds: float, report_seconds: float) -> None:
+            del poll_seconds, report_seconds
+            weekly = usage_store.load()[owner.login].get("weekly")
+            assert weekly is not None
+            self.assertEqual(weekly["left"], 0)
+
+        with (patch.object(agent_notes, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(agent_notes, "_publish_mac_token", return_value=[]),
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
+              patch.object(agent_notes, "live_reports", return_value=[report]),
+              patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
+              patch.object(quota_alert, "enforce_claude_credit_use") as check,
+              patch.object(agent_notes, "complete_local_groups", side_effect=complete_usage) as complete):
+            agent_notes.usage_only()
+        check.assert_not_called()
+        complete.assert_called_once()
+        self.assertEqual(note.path.read_bytes(), before)
 
     @contextmanager
     def usage_only_renewal_read(self, outcome: agent_accounts.UsageReadOutcome) -> Generator[list[Report]]:
@@ -376,7 +406,7 @@ class AgentNotesTests(unittest.TestCase):
             clock.set_time(self.now + timedelta(seconds=150))
             agent_notes.usage_only()
             self.assertEqual(http.call_count, 1)
-            _ = self.job_config.write_text("[mac_usage]\ninterval_seconds = 30\ncodex_interval_seconds = 1800\n")
+            _ = write_config_fixture(self.job_config, "mac_usage.interval_seconds=30\n")
             agent_notes.usage_only()
         self.assertEqual(http.call_count, 2)
 
@@ -406,7 +436,7 @@ class AgentNotesTests(unittest.TestCase):
             self.assertEqual(http.call_count, 2)
 
     def test_usage_only_reads_a_codex_home_on_its_own_interval_less_the_poll_allowance(self) -> None:
-        _ = self.job_config.write_text("[mac_usage]\ninterval_seconds = 120\ncodex_interval_seconds = 600\n")
+        _ = write_config_fixture(self.job_config, "mac_usage.interval_seconds=120\nmac_usage.codex_interval_seconds=600\n")
         home = self.root / ".codex2"
         with (self.live_usage_reader() as (clock, http),
               patch.object(agent_accounts, "codex_homes", return_value=[home]),
@@ -598,11 +628,11 @@ class AgentNotesTests(unittest.TestCase):
 
     def test_usage_only_refuses_missing_or_invalid_interval_with_file_and_key(self) -> None:
         cases = [(text, "interval_seconds") for text in ("", "[mac_usage]\n", "mac_usage = 60", "[mac_usage")]
-        for key, valid in (("interval_seconds", "codex_interval_seconds = 1800"),
-                           ("codex_interval_seconds", "interval_seconds = 120")):
-            base = f"[mac_usage]\n{valid}\n"
+        for key, valid in (("interval_seconds", "mac_usage.codex_interval_seconds=1800"),
+                           ("codex_interval_seconds", "mac_usage.interval_seconds=120")):
+            base = f"# range: 5e-324..\n{valid}\n"
             cases.append((base, key))
-            cases.extend((f"{base}{key} = {value}", key)
+            cases.extend((f"{base}\n# range: 5e-324..\nmac_usage.{key}={value}\n", key)
                          for value in ("0", "-1", "true", '"60"', "nan", "inf", "9" * 400))
         for text, key in cases:
             with self.subTest(config=text):

@@ -336,7 +336,7 @@ class CiPointsTests(unittest.TestCase):
             "# Production — example", "", "> **Status: PRODUCTION — running.** Example production.",
             "", "## Production Context", "", "- **Merge branch:** `production`",
             "- **Showrunner session:** test-showrunner",
-            "- **Log:** `production.log`", "- **User zone:** America/Los_Angeles",
+            "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes", "- **Push:** git", "",
             "## Production rules", "", "- CI runs on the production branch.", "",
         )))
@@ -1321,7 +1321,7 @@ PY
 
     def test_collect_checks_required_jobs_on_the_production_tip(self) -> None:
         from scripts.agents.remote import local_machine
-        from scripts.production import staff
+        from scripts.production import showrunners, staff
         from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
         tip = self.merge(1)
@@ -1330,9 +1330,13 @@ PY
         _ = self.git("switch", "main")
         integration = self.root / "integration"
         _ = self.git("worktree", "add", str(integration), "production")
+        legacy = integration / self.doc.name
+        self.write(legacy, self.doc.read_text(encoding="utf-8"))
         document = self.checkout / "docs/plans/cargo-liner-production-live.md"
-        self.write(document, self.doc.read_text(encoding="utf-8") + f"- **Merge checkout:** `{self.checkout}`\n")
+        self.write(document, legacy.read_text(encoding="utf-8") + f"- **Merge checkout:** `{integration}`\n")
         with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+            owner = showrunners.owner_for("example")
+            _ = staff.set_doc(owner.id, staff.LiveDoc(local_machine(), legacy))
             _ = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc(local_machine(), document))
         cargo_state = self.state / "cargo-liner"
         self.write(cargo_state / "ci_run.json", json.dumps({"repo": "example/cargo-liner", "run_id": "123", "tip": tip}))

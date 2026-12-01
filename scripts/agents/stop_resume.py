@@ -42,7 +42,7 @@ from scripts.accounts import accounts, moves
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, lock_holder, models_registry, nix_env, operation_deadline
+from scripts.lib import agent_program, conf, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -53,6 +53,7 @@ from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
 from scripts.production import staff
+from scripts.production.staff import member_machine as member_machine
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.lib.resume_message import (
     AccountMove, NO_ACCOUNT_MOVE, BusyPass, NO_OWN_PASS, WorkersHeld, launcher_prompt, worker_mode,
@@ -187,6 +188,8 @@ def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", 
     prepared = herdr.prepare_agent_environment(str(request.folder), environment)
     if isinstance(prepared, nix_env.Refused):
         raise OSError(str(prepared))
+    if kind == "codex":
+        prepared = herdr.codex_environment(prepared)
     pane = client.open_tab(workspace, request.name, str(request.folder), prepared.env)
     row = client.pane_row(pane)
     if isinstance(row, herdr.NoPane):
@@ -638,10 +641,13 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
-            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind) + shell_setup], terminal=pending.terminal)
+            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind, {}) + shell_setup], terminal=pending.terminal)
+            folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
+                             else session_folder.FolderOwner.UNSTAFFED)
             outcome = herdr.start_agent(client.session, pending.pane, kind,
                 trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
-                int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name)
+                int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name,
+                claude_pane=herdr.ClaudePaneLaunch(folder_member, pending.terminal))
             if isinstance(outcome, herdr.PromptNotSubmitted):
                 raise OSError(outcome.reason)
         entry = client.producer_admission_launch(pending.pane, kind)
@@ -1288,7 +1294,8 @@ NO_WORKERS_TO_KEEP_RUNNING: frozenset[StaffId] = frozenset()
 def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
                       codex: herdr.CodexConversations | None = None,
                       keep_running: frozenset[StaffId] = NO_WORKERS_TO_KEEP_RUNNING,
-                      failures: dict[StaffId, str] | None = None) -> list[str]:
+                      failures: dict[StaffId, str] | None = None,
+                      report_read_failure: bool = True) -> list[str]:
     """Stop the selected workers concurrently and retain every staff row."""
     from scripts.herdr import worker_panes
     from scripts.agents import restart
@@ -1316,7 +1323,8 @@ def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
         reason = " ".join(str(error).splitlines())
         unresolved = [f"{unit}: {reason}"]
         failed = {row.id: reason for row in members}
-        print(f"anomaly: {unresolved[0]}", file=sys.stderr)
+        if report_read_failure:
+            print(f"anomaly: {unresolved[0]}", file=sys.stderr)
     if failures is not None:
         failures.update(failed)
     return unresolved
@@ -1407,7 +1415,7 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
 
 
 def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch,
-                      account: str, message: str, *, codex_prompt: bool = False,
+                      account: str, message: str, *,
                       configuration: models_registry.LaunchModelConfiguration | None = None) -> Never:
     """Replace the foreground command with the saved account launch."""
     kind = pane_launch.saved_kind(entry)
@@ -1437,10 +1445,11 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
     command = [program, *trust_arguments(kind, entry["cwd"], arguments)]
-    if message and (kind == "claude" or codex_prompt):
+    if message and kind == "claude":
         command.append(message)
     os.chdir(entry["cwd"])
-    row = staff.initial_snapshot().by_member_reference(entry["session_id"])
+    record = staff.initial_snapshot()
+    row = record.by_member_reference(entry["session_id"])
     if row is not None and isinstance(row.exited, staff.Exited):
         _ = staff.resume(str(row.id))
     selected_home = (staff.SessionHome(implicit.config_dir) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
@@ -1451,16 +1460,19 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         except (staff.StaffUnreadable, staff.StaffNotFound) as error:
             print(f"anomaly: {row.id}: pane home is unavailable: {error}", file=sys.stderr)
     try:
-        if codex_prompt and row is not None and isinstance(row.paused, staff.Paused):
-            _ = staff.resume(str(row.id))
-        os.execvpe(program, command, staff.child_environment(environment))
+        child_env = staff.child_environment(environment)
+        if kind == "claude":
+            member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
+            launch = session_folder.claude_launch(command[1:])
+            with session_folder.prepare_launch(launch, child_env, Path(entry["cwd"]), member=member) as folder:
+                os.execvpe(program, [program, *launch.arguments], folder)
+        else:
+            os.execvpe(program, command, child_env)
     except OSError:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
             _ = staff.set_home(row.id, row.home)
         if row is not None and isinstance(row.exited, staff.Exited):
             _ = staff.set_hold(str(row.id), row.exited)
-        if codex_prompt and row is not None and isinstance(row.paused, staff.Paused):
-            _ = staff.set_hold(str(row.id), row.paused)
         raise
 
 
@@ -1639,25 +1651,12 @@ def running_on_account(identity: str, pane_id: str, *, kind: str = "claude", cap
     return _observed_account(up, live.pid, started, capture_generation)
 
 
-def member_machine(member: StaffRow) -> str:
-    """Return the member's recorded machine, or an empty string when unknown."""
-    if isinstance(member.launch_folder, staff.SessionLaunchFolder):
-        return member.launch_folder.machine
-    location = member.worktree if isinstance(member.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else member.doc
-    if isinstance(location, (staff.PresentWorktree, staff.RemovedWorktree, staff.LiveDoc, staff.WrappedDoc)):
-        return location.machine
-    return ""
-
-
 def _nearby_resume_names(reference: str, names: LaunchNames) -> list[str]:
     """Select close names from local units and showrunners."""
     machine = remote.local_machine()
     return sorted({row.name for row in names.tab_record.rows
                    if row.kind in {"unit", "showrunner"} and member_machine(row) == machine
                    and reference.casefold() in row.name.casefold()})[:5]
-
-
-PAUSED_CONTINUATION = "Continue where you stopped."
 
 
 def resume(session: str, *, why: str = "resumed by name", to: str | None = None, requester: str = "",
@@ -1739,7 +1738,8 @@ def _resume(session: str, *, why: str = "resumed by name", to: str | None = None
             with staff.row_operation(str(member.id)):
                 if member.kind == "producer" and isinstance(member.exited, staff.Exited):
                     _ = staff.resume(str(member.id))
-                if not _move_resume.get():
+                if (not _move_resume.get() and not isinstance(member.paused, staff.Paused)
+                        and not isinstance(member.resume_pending, staff.ResumePending)):
                     shutdown_record.remove_started([str(member.id)])
     return result
 
@@ -1749,7 +1749,7 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
     record = names.tab_record
     retired = next((row for row in record.retired_producers if session in (row.name, row.id, row.current_session)), None)
     if retired is not None:
-        return ResumeFailed(session, f"{retired.name}: retired; use agents resume {retired.name} --retired")
+        return ResumeFailed(session, f"{retired.name}: old retirement record. Use agents retire {retired.id} to remove the record.")
     member = record.by_member_reference(session)
     matches = [row for row in record.rows if row.name == session or row == member]
     candidates = ", ".join(f"{row.name} ({row.id})" for row in matches[:5])
@@ -1757,6 +1757,8 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         return ResumeFailed(session, f"ambiguous name; candidates: {candidates}")
     if matches:
         member = matches[0]
+        if isinstance(member.worktree, staff.RemovedWorktree):
+            return ResumeFailed(session, f"{member.name} is retired. Use agents retire {member.id} to remove the record.")
         machine = member_machine(member)
         if machine and machine != remote.local_machine():
             route = remote.machine_alias(machine)
@@ -1877,6 +1879,12 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         tab = _tab_of(session, names=names)
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         row = names.tab_record.by_current_session(identity)
+        pause = row.paused if row is not None else staff.Active()
+        exit_continuation = row.resume_pending if row is not None and isinstance(row.exited, staff.Exited) else staff.NoPendingResume()
+        if ((isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending))
+                and isinstance(tab, herdr.TabSession)
+                and os.environ.get("HERDR_PANE_ID") == tab.pane_id):
+            return ResumeFailed(identity, "Resume the director from another pane to deliver its continuation.")
         if isinstance(tab, herdr.TabSession):
             identity = tab.session_id or identity
         original = pane_record.publication_for_session(identity, record=names.tab_record)
@@ -2066,7 +2074,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 workers = worker.resume_workers(row.id, names.tab_record)
         except (OSError, ValueError) as error:
             print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
-        if keep_workers:
+        if keep_workers or isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending):
             message = ""
         elif isinstance(own, worker.UnsubmittedAssignment):
             message = launcher_prompt(row.id, own.dispatch_id, own.command) if row is not None else ""
@@ -2091,9 +2099,6 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                     pane_record.save(client.session, entries)
             attempt_pane = tab.pane_id
             launch = configuration if kind == "claude" else None
-            if keep_workers:
-                _exec_in_own_pane(tab, entry, label, script_prompt(PAUSED_CONTINUATION), codex_prompt=True,
-                                  configuration=launch)
             _exec_in_own_pane(tab, entry, label, message, configuration=launch)
         started: herdr.AgentLaunched | sessions.LiveSessionProcess
         if kind == "codex":
@@ -2441,7 +2446,7 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
     notice = None
     if not _move_resume.get() and environment.get(PROBE_ENV) != "1":
         unique = bool(session_name) and len(pane_launch.named_references(session_name, record, entries)) == 1
-        reserved = any(session_name == producer.name for producer in record.retired_producers)
+        reserved = any(session_name == row.name for row in record.retired_producers)
         reference = session_name if unique and not reserved else identity
         notice = unit_watchdog.RestartFailureNotice(account=account, generation=generation,
                                                     session=session_name, reference=reference)

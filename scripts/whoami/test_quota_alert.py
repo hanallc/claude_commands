@@ -22,6 +22,7 @@ from typing import cast
 from unittest import mock
 
 from scripts.lib import conf
+from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
 from scripts.direct import progress_history
@@ -214,6 +215,18 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         killed_target["killed"] = True
         scope = f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}={account_home}"
         launch = self.broadcasts.record_command
+
+        def edit_fixture_assignments(editor: str, *arguments: str) -> None:
+            if editor == "agents_set_all_assignments":
+                family, = arguments
+                rows = dict.fromkeys(quota_alert.registry_assignments(), family)
+            elif editor == "agents_set_assignment":
+                key, family = arguments
+                rows = {key: family}
+            else:
+                self.fail(f"unexpected registry editor: {editor}")
+            _ = write_registry(conf.path("models"), {"assignments": rows}, update=True)
+
         for left, credits, spare, queued, stops, moves_started, exit_delayed, cleanup_failed in (
             (1, "off", 0, False, 0, 0, False, ""),
             (0, "on", 0, False, 0, 0, False, ""),
@@ -425,7 +438,11 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                         launches.append(len(attempts))
                     return launch(arguments, **options)
 
+                # Keep the shell editor for routing and recovery in the main cases.
+                use_shell = cleanup_failed in ("", "recovered")
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+                      nullcontext() if use_shell else
+                      mock.patch.object(quota_alert, "edit_registry", new=edit_fixture_assignments),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
                       mock.patch.object(herdr, "native_process", side_effect=native_process),
                       mock.patch.object(progress_history, "active_dispatch", side_effect=active_dispatch),
@@ -867,16 +884,15 @@ always=always-there
         owner = fixture_member("producer", name="boss of bosses")
         sessions = self.root / "sessions"
         sessions.mkdir()
-        parent = os.getppid()
-        grandparent = parent + 1000
-        with mock.patch.object(quota_alert, "SESSIONS", sessions), mock.patch.object(
-            subprocess, "run", side_effect=[
-                subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
-                subprocess.CompletedProcess(["ps"], 0, "1", ""),
-                subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
-                subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
-            ]
-        ):
+        parent, grandparent = 12001, 12002
+        with (mock.patch.object(quota_alert, "SESSIONS", sessions),
+              mock.patch.object(os, "getppid", return_value=parent),
+              mock.patch.object(subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
+                  subprocess.CompletedProcess(["ps"], 0, "1", ""),
+                  subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
+                  subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
+              ])):
             self.assertIsNone(quota_alert.current_session())
             # Two levels up, so the walk past a parent with no session file is exercised.
             _ = (sessions / f"{grandparent}.json").write_text(json.dumps({"name": "stale registry label", "sessionId": owner.current_session}))

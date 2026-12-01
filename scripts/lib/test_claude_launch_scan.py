@@ -320,6 +320,7 @@ class ClaudeLaunchScanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _ = (root / "guard.sh").write_text('exec python3 nix_env.py exec /absolute/claude --print prompt\n')
+            _ = (root / "guard_claude.sh").write_text('exec python3 nix_env.py exec-claude /absolute/claude --print prompt\n')
             _ = (root / "claude").write_text('#!/bin/sh\nexec py accounts.py exec --bare claude "$@"\n')
             _ = (root / "query.py").write_text('import subprocess\nsubprocess.run(["claude", "agents", "--json"])\n')
             _ = (root / "package.py").write_text('import subprocess\nsubprocess.run(["mac_queue_run.py", "--package=claude", "--", "zsh"])\n')

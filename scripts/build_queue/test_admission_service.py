@@ -12,13 +12,16 @@ from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, Sco
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission_configuration_fixture, admission_policy_fixture, fake_memory_readings, write_pressure_reading
 
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+import hashlib
 import io
 import json
 import math
 import errno
+import fcntl
 import os
 from pathlib import Path
 from queue import Queue
@@ -35,7 +38,7 @@ import time
 import types
 import subprocess
 import unittest
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, TextIO, cast, override
 from unittest import mock
 
 if TYPE_CHECKING:
@@ -46,7 +49,7 @@ from scripts.lint.memory_test_support import write_config_fixture, commit_config
 from scripts.lint import memory_admit as gate
 from scripts.accounts import outage_alerts
 
-from scripts.buildlog import store
+from scripts.buildlog import repository, store
 from scripts.buildlog import record as buildlog_record
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import OwningSession
@@ -81,6 +84,34 @@ TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
 
 def setUpModule() -> None:
     forbid_real_sender()
+
+
+@contextmanager
+def external_lock(path: Path) -> Generator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    program = ("import fcntl, signal, sys\n"
+        "with open(sys.argv[1], 'a') as lock:\n"
+        "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "    print('held', flush=True)\n"
+        "    signal.pause()\n")
+    guard = test_hang_guard.TEST_HANG_GUARD_SECS
+    with subprocess.Popen((sys.executable, "-c", program, str(path)), stdout=subprocess.PIPE) as holder:
+        try:
+            assert holder.stdout is not None
+            if not select.select([holder.stdout], [], [], guard)[0] or holder.stdout.readline() != b"held\n":
+                raise AssertionError(f"The fixture could not lock {path}.")
+            yield
+        finally:
+            holder.terminate()
+            _ = holder.wait(timeout=guard)
+
+
+def close_in_thread(server: service.AdmissionServer, closed: threading.Event) -> threading.Thread:
+    def close() -> None:
+        server.close()
+        closed.set()
+
+    return threading.Thread(target=close, daemon=True)
 
 
 class PlacementStatusTests(unittest.TestCase):
@@ -292,9 +323,12 @@ class PlacementStatusTests(unittest.TestCase):
                         account.assert_not_called()
 
     def test_identical_placement_poll_without_identity_uses_the_published_wait(self) -> None:
-        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+        from scripts.build_queue.placement_test_support import SUBMITTING_SESSION, PlacementFixture, local_candidate, placement_request
 
-        with PlacementFixture() as fixture:
+        member = staff.StaffRow(staff.StaffId("submitter"), "unit", "fixture submitter", staff.StaffRoot(),
+                                current_session=staff.StaffId(SUBMITTING_SESSION.session_id))
+        with (PlacementFixture() as fixture,
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,)))):
             _ = fixture.fixture_owner(os.getpid(), "fixture-peer")
             fixture.hold_starts()
             request = placement_request(fixture)
@@ -1125,6 +1159,102 @@ class PlacementStatusTests(unittest.TestCase):
             assert isinstance(replay, wire.DispatchStatus)
             self.assertEqual(replay.state, status.state)
 
+    def test_a_finished_mac_step_leaves_the_mac_free_during_the_next_local_wait(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, adopt_assignment, assignment_for, consume_permission, local_candidate, placement_request,
+            publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            mend = placement_request(fixture)
+            assert isinstance(mend.profile, records.StepProfile)
+            verify = records.VerifyCall("lint", "verify lint hana", 1, 2)
+            mend = replace(mend, profile=replace(mend.profile, step="mend"),
+                identity=replace(mend.identity, step="mend", verify=verify))
+            _ = publish_candidate(fixture, mend, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(mend)[0], wire.PlacementWait)
+            # The placement client fails before its next request. Verify judges clippy next.
+            clippy = replace(mend, episode="lint-clippy", profile=replace(mend.profile, step="clippy"),
+                identity=replace(mend.identity, step="clippy", verify=replace(verify, position=2)))
+            _ = publish_candidate(fixture, clippy)
+            remote = assignment_for(fixture, clippy)
+            claim = adopt_assignment(fixture, clippy, remote)
+            self.assertEqual(fixture.server.handle_request(consume_permission("lint-start", remote, claim)),
+                             [wire.FirstAuthorization(remote, claim)])
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, clippy)
+            _ = publish_candidate(fixture, mend)
+            completed, = fixture.server.handle_request(wire.ExecutionReport("lint-completed", remote, claim,
+                execution_identity.ExecutionEvidenceUnavailable("the Mac step ended", fixture.clock.now()),
+                placement.AttemptCompleted(0), placement.DispatchPathSettled()))
+            assert isinstance(completed, wire.DispatchStatus)
+            self.assertEqual(completed.state, placement.ClosedAssignment("completed"))
+            _ = fixture.run_pass()
+
+            repair = replace(mend, episode="lint-repair",
+                constraints=replace(mend.constraints, candidates=(local_candidate(fixture),)))
+            self.assertIsInstance(fixture.server.handle_request(repair)[0], wire.PlacementWait)
+            peer = placement_request(fixture)
+            _ = publish_candidate(fixture, peer)
+            granted, = fixture.server.handle_request(peer)
+            assert isinstance(granted, wire.Assignment), granted
+            self.assertEqual(granted.assignment.destination, remote.destination)
+
+    def test_a_copied_verify_step_ends_the_previous_wait_without_a_run_identity(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, placement_request, publish_candidate,
+        )
+
+        for copied_step in ("earlier", "next", "both"):
+            with self.subTest(copied_step=copied_step), PlacementFixture() as fixture:
+                fixture.free(0)
+                fixture.hold_starts()
+                request = placement_request(fixture)
+                verify = records.VerifyCall("lint", "verify lint hana", 1, 2)
+                earlier = replace(request, identity=replace(request.identity, verify=verify),
+                                  run=wire.NO_RUN if copied_step in ("earlier", "both") else request.run)
+                _ = publish_candidate(fixture, earlier, placement.TemporaryExclusion("busy"))
+                self.assertIsInstance(fixture.server.handle_request(earlier)[0], wire.PlacementWait)
+
+                next_step = replace(request, episode="lint-next",
+                    identity=replace(request.identity, verify=replace(verify, position=2)),
+                    run=wire.NO_RUN if copied_step in ("next", "both") else request.run,
+                    constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+                self.assertIsInstance(fixture.server.handle_request(next_step)[0], wire.PlacementWait)
+
+                _ = publish_candidate(fixture, earlier)
+                _ = fixture.run_pass()
+                self.assertNotIn(earlier.episode, fixture.server.current_assignments,
+                                 "the old wait took a Mac grant")
+                self.assertNotIn(earlier.episode, tuple(fixture.server.placement_requests),
+                                 "the old wait stayed in the queue")
+                peer = placement_request(fixture)
+                _ = publish_candidate(fixture, peer)
+                granted, = fixture.server.handle_request(peer)
+                self.assertIsInstance(granted, wire.Assignment)
+
+    def test_verify_steps_with_different_run_identities_keep_separate_waits(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            other_run = placement_request(fixture).run
+            assert isinstance(request.run, wire.RunIdentity)
+            assert isinstance(other_run, wire.RunIdentity)
+            self.assertNotEqual(request.run, other_run)
+            verify = records.VerifyCall("final", "verify final hana", 1, 2)
+            earlier = replace(request, identity=replace(request.identity, verify=verify))
+            _ = publish_candidate(fixture, earlier, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(earlier)[0], wire.PlacementWait)
+
+            next_step = replace(earlier, episode="final-next", run=other_run,
+                                identity=replace(earlier.identity, verify=replace(verify, position=2)))
+            self.assertIsInstance(fixture.server.handle_request(next_step)[0], wire.PlacementWait)
+            self.assertIn(earlier.episode, fixture.server.placement_requests)
+            self.assertIn(next_step.episode, fixture.server.placement_requests)
+
     def test_empty_provider_reading_keeps_a_live_holder_or_pending_start_current(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, placement_request, publish_candidate, assignment_for, adopt_assignment, consume_permission,
@@ -1892,6 +2022,44 @@ class StateCheckTests(unittest.TestCase):
             self.assertEqual(record.trace_sampling, wire.ScopeTraceSampling())
             self.assertEqual(record, fixture.server.reservations[request.episode])
 
+    def test_gate_targets_read_in_both_wire_and_state_versions(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        targets = placement.GateTargets(("natedev",), (("mac-linux", "off"), ("aws", "off")))
+        current_fields = codec.snapshot_fields
+
+        def fields_before_gate_targets(schema: type) -> dict[str, object]:
+            fields = current_fields(schema)
+            if schema is wire.Identity:
+                return {name: kind for name, kind in fields.items() if name != "gate_targets"}
+            return fields
+
+        with AdmissionFixture() as fixture:
+            plain = fixture.request()
+            placement_call = placement_request(fixture)
+            for old in (plain, placement_call):
+                new = replace(old, identity=replace(old.identity, gate_targets=targets))
+                legacy_message = wire.encode_request(old)
+                self.assertNotIn('"gate_targets"', legacy_message)
+                self.assertEqual(wire.parse_request(legacy_message), old)
+                new_message = wire.encode_request(new)
+                self.assertEqual(wire.parse_request(new_message), new)
+                with mock.patch.object(codec, "snapshot_fields", side_effect=fields_before_gate_targets):
+                    self.assertEqual(wire.parse_request(new_message), old)
+
+            old_state = service.ServiceState({}, {}, {}, records.ReadyToStart(),
+                placement_requests={placement_call.episode: placement_call})
+            new_call = replace(placement_call, identity=replace(placement_call.identity, gate_targets=targets))
+            new_state = replace(old_state, placement_requests={placement_call.episode: new_call})
+            path = fixture.state_dir / "state.json"
+            legacy_state = wire.encode_record(old_state).replace(',"gate_targets":null', "")
+            write_text_atomic(path, legacy_state)
+            self.assertEqual(service.read_state(fixture.state_dir), old_state)
+            write_text_atomic(path, wire.encode_record(new_state))
+            self.assertEqual(service.read_state(fixture.state_dir), new_state)
+            with mock.patch.object(codec, "snapshot_fields", side_effect=fields_before_gate_targets):
+                self.assertEqual(service.read_state(fixture.state_dir), old_state)
+
     def test_state_check_reads_current_state_and_refuses_an_old_placement_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1983,6 +2151,8 @@ class MacDiskSweepFixture:
     inline: threading.Event
     disk_ready: threading.Event
     readings: Queue[placement.HostEvidence]
+    recoveries: list[threading.Thread]
+    probe: MacProbe
 
     def subscribe(self, key: placement.HostEvidenceKey) -> service.HostEvidenceReader:
         reader = cast(Callable[[placement.HostEvidenceKey, float], service.HostEvidenceReader],
@@ -2002,9 +2172,10 @@ class ProbeBeforeRegistrationWorker(service.HostEvidenceWorker):
 
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
-                 clock: service.Clock, wake: int, interval: float) -> None:
+                 clock: service.Clock, wake: int, interval: float, *,
+                 launch_gate: offload.CaptureLaunchGate | None = None) -> None:
         self.first_probe_finished: threading.Event = threading.Event()
-        super().__init__(key, probe, clock, wake, interval)
+        super().__init__(key, probe, clock, wake, interval, launch_gate=launch_gate)
         if not self.first_probe_finished.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
             self.close()
             raise AssertionError("The first probe did not finish during registration.")
@@ -2020,6 +2191,401 @@ class LocalHoldPlacementTests(unittest.TestCase):
     def setUp(self) -> None:
         # The service applies natedev holds only on natedev; the guest has another host name.
         _ = self.enterContext(mock.patch.object(store, "host_name", return_value="natedev"))
+
+    def request_floor_sweep(self, fixture: AdmissionFixture, server: service.AdmissionServer) -> None:
+        from scripts.build_targets import build_targets, target_config
+        from scripts.mac_test import eligibility, offload
+
+        settings = fixture.root / "mac_test.conf"
+        _ = write_config_fixture(settings,
+            "host=fixture-mac\nfree_floor_gib=60\nfloor_sweep_timeout_s=60\n")
+        target = target_config.SshTarget("mac", "macos", settings)
+        config = eligibility.probe_settings(conf.read(settings))
+        answer = build_targets.mac_disk_recovery_eligibility(target, config,
+            eligibility.KnownRepository("hana"), offload.ProbeSnapshot(59, "fixture-mac"),
+            server._request_mac_disk_recovery)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsInstance(answer, build_targets.MacDiskRecoveryPending)
+
+    @contextmanager
+    def waiting_ssh(self, ready: Path) -> Generator[tuple[socket.socket, tuple[str, ...]]]:
+        command = (sys.executable, "-c",
+            "import os, signal, socket, sys\n"
+            + "with socket.socket(socket.AF_UNIX) as connection:\n"
+            + "    connection.connect(sys.argv[1])\n"
+            + "    connection.sendall(str(os.getpid()).encode())\n"
+            + "signal.pause()\n", str(ready))
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(ready))
+            listener.listen()
+            listener.settimeout(test_hang_guard.TEST_HANG_GUARD_SECS)
+            yield listener, command
+
+    @contextmanager
+    def ssh_child(self, listener: socket.socket) -> Generator[int]:
+        connection = listener.accept()[0]
+        with connection, connection.makefile("rb") as output:
+            connection.settimeout(test_hang_guard.TEST_HANG_GUARD_SECS)
+            pid = int(output.read())
+        descriptor = os.pidfd_open(pid)
+        try:
+            yield descriptor
+        finally:
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            os.close(descriptor)
+
+    @contextmanager
+    def live_floor_sweep(self, fixture: AdmissionFixture, server: service.AdmissionServer
+                         ) -> Generator[tuple[int, Path]]:
+        from scripts.mac_test import eligibility, offload
+
+        state = fixture.root / "mac-state"
+        lock_path = state / "floor-sweep-fixture-mac.lock"
+        with self.waiting_ssh(fixture.socket_dir / "sweep.sock") as (listener, command):
+            # The sweep starts "ssh" by name, so a fake on PATH stands in for it.
+            fake = fixture.root / "fake-ssh"
+            fake.mkdir()
+            ssh = fake / "ssh"
+            _ = ssh.write_text(f"#!/bin/sh\nexec {shlex.join(command)}\n")
+            ssh.chmod(0o755)
+            with (mock.patch.dict(os.environ, {"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}"}),
+                  mock.patch.object(eligibility, "state_directory", return_value=state),
+                  mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(60, "fixture-mac"))):
+                self.request_floor_sweep(fixture, server)
+                try:
+                    with self.ssh_child(listener) as descriptor:
+                        yield descriptor, lock_path
+                finally:
+                    with lock_path.open("r") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+
+    def test_close_does_not_wait_for_another_process_to_release_the_floor_lock(self) -> None:
+        from scripts.mac_test import eligibility, offload
+
+        with AdmissionFixture() as fixture:
+            state = fixture.root / "mac-state"
+            state.mkdir()
+            path = state / "floor-sweep-fixture-mac.lock"
+            guard = test_hang_guard.TEST_HANG_GUARD_SECS
+            contended, closed = threading.Event(), threading.Event()
+            flock = fcntl.flock
+
+            def observe_lock(file: TextIO, operation: int) -> None:
+                try:
+                    flock(file, operation)
+                except BlockingIOError:
+                    contended.set()
+                    raise
+
+            def close() -> None:
+                fixture.server.close()
+                closed.set()
+
+            command = (sys.executable, "-c", "import fcntl, signal, sys\n"
+                + "with open(sys.argv[1], 'a') as lock:\n"
+                + "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                + "    print('held', flush=True)\n"
+                + "    signal.pause()\n", str(path))
+            closer = threading.Thread(target=close, daemon=True)
+            with (subprocess.Popen(command, stdout=subprocess.PIPE) as holder,
+                  mock.patch.object(eligibility, "state_directory", return_value=state),
+                  mock.patch.object(fcntl, "flock", side_effect=observe_lock),
+                  mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(60, "fixture-mac"))):
+                try:
+                    assert holder.stdout is not None
+                    self.assertTrue(select.select([holder.stdout], [], [], guard)[0])
+                    self.assertEqual(holder.stdout.readline(), b"held\n")
+                    self.request_floor_sweep(fixture, fixture.server)
+                    self.assertTrue(contended.wait(guard), "The recovery missed the floor lock.")
+                    closer.start()
+                    self.assertTrue(closed.wait(2), "Close waited for the other sweep's lock.")
+                    self.assertIsNone(holder.poll())
+                finally:
+                    holder.terminate()
+                    _ = holder.wait(timeout=guard)
+                    if closer.ident is not None:
+                        closer.join(guard)
+
+    def test_close_ends_the_guest_probe_ssh_child(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, mac_linux_fixture, placement_request
+        from scripts.build_targets import mac_linux
+        from scripts.mac_test import mac_test
+
+        with AdmissionFixture() as fixture:
+            backoff = mac_linux_fixture(fixture)
+            candidate = mac_linux_candidate()
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(candidate,)))
+            server = fixture.server
+            server.host_probe = server.read_provider_evidence
+            with (self.waiting_ssh(fixture.socket_dir / "guest.sock") as (listener, command),
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(backoff.parents[1])}),
+                  mock.patch.object(mac_test, "blocking_claim_block", return_value=mac_test.NoMacBlock()),
+                  mock.patch.object(mac_linux.GuestSettings, "command", return_value=command)):
+                _ = server.handle_request(request)
+                with self.ssh_child(listener) as child:
+                    server.close()
+                    self.assertTrue(select.select([child], [], [], 0)[0], "The guest probe SSH child survived close.")
+                for worker in server.host_targets.values():
+                    worker.thread.join(test_hang_guard.TEST_HANG_GUARD_SECS)
+
+    def test_close_does_not_wait_for_the_mac_claim_lock(self) -> None:
+        from scripts.mac_test import claim_state
+
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            server = fixture.admission.server
+            server.host_probe = server.read_provider_evidence
+            path = claim_state.state_paths(fixture.key.destination.target).lock
+            path.parent.mkdir(parents=True, exist_ok=True)
+            guard = test_hang_guard.TEST_HANG_GUARD_SECS
+            attempted, closed = threading.Event(), threading.Event()
+            locked = claim_state.locked
+
+            @contextmanager
+            def observe_lock(lock_path: Path, *, wait: bool = True) -> Generator[None]:
+                if lock_path == path and threading.current_thread().name.startswith("placement-evidence-"):
+                    attempted.set()
+                with locked(lock_path, wait=wait):
+                    yield
+
+            def close() -> None:
+                server.close()
+                closed.set()
+
+            read = cast(Callable[[placement.HostEvidenceKey, float], service.HostEvidenceReader],
+                        getattr(server, "_host_evidence_reader"))
+            closer = threading.Thread(target=close, daemon=True)
+            program = ("import fcntl, signal, sys\n"
+                "with open(sys.argv[1], 'a') as lock:\n"
+                "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                "    print('held', flush=True)\n"
+                "    signal.pause()\n")
+            with (subprocess.Popen((sys.executable, "-c", program, str(path)), stdout=subprocess.PIPE) as holder,
+                  mock.patch.object(claim_state, "locked", side_effect=observe_lock)):
+                try:
+                    assert holder.stdout is not None
+                    self.assertTrue(select.select([holder.stdout], [], [], guard)[0])
+                    self.assertEqual(holder.stdout.readline(), b"held\n")
+                    _ = read(fixture.key, guard)
+                    self.assertTrue(attempted.wait(guard))
+                    closer.start()
+                    self.assertTrue(closed.wait(2), "Close waited for the Mac claim lock.")
+                    self.assertIsNone(holder.poll())
+                finally:
+                    holder.terminate()
+                    _ = holder.wait(timeout=guard)
+                    if closer.ident is not None:
+                        closer.join(guard)
+
+    def check_close_during_evidence_lock(self, server: service.AdmissionServer, key: placement.HostEvidenceKey,
+                                         path: Path) -> None:
+        from scripts.mac_test import claim_state
+
+        attempted, closed = threading.Event(), threading.Event()
+        guard = test_hang_guard.TEST_HANG_GUARD_SECS
+        locked = claim_state.locked
+
+        @contextmanager
+        def observe_lock(lock_path: Path, *, wait: bool = True) -> Generator[None]:
+            if lock_path == path:
+                attempted.set()
+            with locked(lock_path, wait=wait):
+                yield
+
+        server.host_probe = server.read_provider_evidence
+        closer = close_in_thread(server, closed)
+        reader: service.HostEvidenceReader | None = None
+        try:
+            with external_lock(path), mock.patch.object(claim_state, "locked", side_effect=observe_lock):
+                reader = server._host_evidence_reader(key, guard)  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(attempted.wait(guard), "The worker did not try the lock.")
+                closer.start()
+                self.assertTrue(closed.wait(2), f"Close waited for {path.name}.")
+        finally:
+            if closer.ident is not None:
+                closer.join(guard)
+            if reader is not None:
+                reader.thread.join(guard)
+                self.assertFalse(reader.thread.is_alive(), "The worker did not exit after the lock released.")
+
+    def test_close_does_not_wait_for_the_probe_result_lock(self) -> None:
+        from scripts.mac_test import offload
+
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            fixture.probe.reply(offload.CommandOutput(255, "", "unreachable"))
+            self.check_close_during_evidence_lock(fixture.admission.server, fixture.key,
+                fixture.backoff.parent / offload.PROBE_RESULT_LOCK_NAME)
+
+    def test_close_does_not_wait_for_the_ordinary_ssh_claim_lock(self) -> None:
+        from scripts.aws_target import cloud_gate
+        from scripts.build_queue.placement_test_support import placement_request
+        from scripts.build_targets import build_targets, target_config
+        from scripts.mac_test import claim_state, offload
+
+        with AdmissionFixture() as fixture:
+            settings = fixture.root / "linux.conf"
+            _ = write_config_fixture(settings, "probe_timeout_s=1\n", template="mac_test")
+            target = target_config.SshTarget("linux", "linux", settings)
+            request = placement_request(fixture)
+            destination = replace(request.constraints.candidates[0].destination,
+                                  provider="ssh", target="linux", host="private-linux")
+            request = replace(request, constraints=replace(request.constraints, candidates=(
+                placement.PlacementCandidate(destination, settings=placement.ExplicitProviderSettings(settings)),)))
+            paths = claim_state.StatePaths(fixture.root / "claims", platform="linux")
+            record: claim_state.RemoteJobClaim = {"claim_id": "retained", "episode": "old", "attempt": "old-attempt",
+                "submitting_session": "", "pid": request.owner.pid, "proc_start": request.owner.start_time,
+                "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "private"}
+            held = claim_state.HeldClaim(destination.scope, paths.run, record)
+            observe = fixture.server._observe_provider_execution  # pyright: ignore[reportPrivateUsage]
+            with (mock.patch.object(target_config, "read_targets", return_value=(target,)),
+                  mock.patch.object(build_targets, "ssh_target_eligibility",
+                                    return_value=target_config.ExcludedTarget(target, "busy")),
+                  mock.patch.object(claim_state, "state_paths", return_value=paths),
+                  mock.patch.object(claim_state, "read_claims", return_value=(held,)) as read,
+                  mock.patch.object(fixture.server, "_observe_provider_execution", wraps=observe) as execution,
+                  mock.patch.object(offload.ProcessController, "capture",
+                                    side_effect=AssertionError("Unexpected SSH or rsync")) as capture,
+                  mock.patch.object(cloud_gate, "start_reconcile_service",
+                                    side_effect=AssertionError("Unexpected launcher")) as launcher):
+                key = fixture.server.host_evidence_key(request, destination)
+                fixture.server.host_requests[key] = request
+                self.check_close_during_evidence_lock(fixture.server, key, paths.lock)
+                read.assert_called_once_with(paths)
+                execution.assert_called_once()
+                capture.assert_not_called()
+                launcher.assert_not_called()
+
+    def test_close_ends_the_live_floor_sweep_and_releases_its_lock(self) -> None:
+        from scripts.mac_test import offload
+
+        with AdmissionFixture() as fixture, self.live_floor_sweep(fixture, fixture.server) as (child, path):
+            with path.open("r") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fixture.server.close()
+                self.assertTrue(select.select([child], [], [], 0)[0], "The sweep SSH child survived close.")
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(lock.read(), f"floor sweep was interrupted. {offload.MAC_FLOOR_CLEANUP_UNCONFIRMED}")
+
+    def test_close_blocks_later_ssh_while_stopping_an_earlier_child(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+        from scripts.lib import process_group
+        from scripts.mac_test import offload
+
+        guard = test_hang_guard.TEST_HANG_GUARD_SECS
+        stopping, attempted = threading.Event(), threading.Event()
+        stop_group = process_group.stop_process_group
+
+        def stop(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+            stopping.set()
+            try:
+                self.assertTrue(attempted.wait(guard), "The later worker did not try SSH.")
+            finally:
+                stop_group(process)
+
+        with AdmissionFixture() as fixture, self.waiting_ssh(fixture.socket_dir / "first.sock") as (listener, command):
+            server = fixture.server
+            request = placement_request(fixture)
+            destination = replace(request.constraints.candidates[0].destination, provider="ssh", target="first")
+            first = server.host_evidence_key(request, destination)
+            later = replace(first, destination=replace(destination, target="later"))
+
+            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                if key == first:
+                    _ = offload.run_probe_ssh(command, guard)
+                else:
+                    self.assertTrue(stopping.wait(guard), "Close did not reach the first child.")
+                    try:
+                        _ = offload.run_probe_ssh(("ssh", "fixture-later", "true"), guard)
+                    finally:
+                        attempted.set()
+                return placement.HostEvidenceUnavailable(key, fixture.clock.now(), "fixture")
+
+            server.host_probe = probe
+            reader = server._host_evidence_reader  # pyright: ignore[reportPrivateUsage]
+            earlier_worker = reader(first, guard).worker
+            with self.ssh_child(listener) as child:
+                later_worker = reader(later, guard).worker
+                try:
+                    with (mock.patch.object(process_group, "stop_process_group", side_effect=stop),
+                          mock.patch.object(subprocess, "Popen", side_effect=OSError("fixture")) as launch):
+                        server.close()
+                        launch.assert_not_called()
+                    self.assertTrue(select.select([child], [], [], 0)[0], "The first SSH child survived close.")
+                finally:
+                    earlier_worker.thread.join(guard)
+                    later_worker.thread.join(guard)
+                    self.assertFalse(earlier_worker.thread.is_alive())
+                    self.assertFalse(later_worker.thread.is_alive())
+
+    def assert_reload_reaps_child_before_exec(
+            self, fixture: AdmissionFixture, name: str,
+            start_child: Callable[[service.AdmissionServer, ExitStack], int]) -> None:
+        """Run a reload and check at exec that the child exited and the old process reaped it."""
+        with socket.socket(socket.AF_UNIX) as listener:
+            fixture.server.close()
+            listener.bind(str(fixture.socket_path))
+            listener.listen()
+            descriptor = os.dup(listener.fileno())
+            with (ExitStack() as children,
+                  mock.patch.dict(os.environ, {"LISTEN_FDS": "1", "LISTEN_PID": str(os.getpid())}),
+                  mock.patch.object(service, "LISTEN_FD", descriptor),
+                  mock.patch.object(service, "SystemClock", return_value=fixture.clock),
+                  mock.patch.object(service, "SystemReadings", return_value=fixture.readings),
+                  mock.patch.object(service, "SystemProc", return_value=fixture.proc),
+                  mock.patch.object(sys, "argv", ["admission_service", "serve", "--state-dir", str(fixture.state_dir)])):
+                child = -1
+
+                def serve(server: service.AdmissionServer) -> None:
+                    nonlocal child
+                    server.start()
+                    child = start_child(server, children)
+                    server.replace_in_place = True
+
+                def execv(_program: str, _arguments: list[str]) -> None:
+                    self.assertGreater(child, 0)
+                    self.assertTrue(select.select([child], [], [], 0)[0], f"The {name} SSH child survived reload.")
+                    # A child that exits unreaped stays a zombie of the replacement process.
+                    with self.assertRaises(ChildProcessError, msg=f"The {name} SSH child was not reaped."):
+                        _ = os.waitid(os.P_PIDFD, child, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    raise OSError("stop before replacement")
+
+                try:
+                    with (mock.patch.object(service.AdmissionServer, "serve_forever", serve),
+                          mock.patch.object(os, "execv", side_effect=execv),
+                          self.assertRaisesRegex(OSError, "stop before replacement")):
+                        _ = service.main()
+                finally:
+                    os.close(descriptor)
+
+    def test_reload_ends_the_old_floor_sweep_before_exec(self) -> None:
+        def start_sweep(server: service.AdmissionServer, children: ExitStack) -> int:
+            child, _path = children.enter_context(self.live_floor_sweep(fixture, server))
+            return child
+
+        with AdmissionFixture() as fixture:
+            self.assert_reload_reaps_child_before_exec(fixture, "sweep", start_sweep)
+
+    def test_reload_ends_the_guest_probe_ssh_child_before_exec(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, mac_linux_fixture, placement_request
+        from scripts.build_targets import mac_linux
+        from scripts.mac_test import mac_test
+
+        with AdmissionFixture() as fixture:
+            backoff = mac_linux_fixture(fixture)
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(mac_linux_candidate(),)))
+
+            def start_probe(server: service.AdmissionServer, children: ExitStack) -> int:
+                server.host_probe = server.read_provider_evidence
+                _ = server.handle_request(request)
+                return children.enter_context(self.ssh_child(listener))
+
+            with (self.waiting_ssh(fixture.socket_dir / "guest.sock") as (listener, command),
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(backoff.parents[1])}),
+                  mock.patch.object(mac_test, "blocking_claim_block", return_value=mac_test.NoMacBlock()),
+                  mock.patch.object(mac_linux.GuestSettings, "command", return_value=command)):
+                self.assert_reload_reaps_child_before_exec(fixture, "guest probe", start_probe)
 
     def test_close_between_the_loop_check_and_clear_does_not_lose_its_wake(self) -> None:
         from queue import Queue
@@ -2578,7 +3144,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             runner.parent.mkdir(parents=True)
             _ = runner.write_text("#!/bin/sh\nexit 1\n")
             runner.chmod(0o700)
-            commands = "df() { printf 'header\\nfs a b 60\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
+            commands = "osascript() { printf '64424509440\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
 
             def capture(arguments: Sequence[str]) -> offload.CommandOutput:
                 result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
@@ -2639,7 +3205,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
             server = fixture.admission.server
             server.host_probe = server.read_provider_evidence
             try:
-                yield MacDiskSweepFixture(fixture.admission, fixture.key, started, release, inline, disk_ready, readings)
+                yield MacDiskSweepFixture(fixture.admission, fixture.key, started, release, inline, disk_ready,
+                                          readings, recoveries, fixture.probe)
             finally:
                 release.set()
                 server.close()
@@ -2739,6 +3306,75 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 fixture.key.destination, placement.TemporaryExclusion("disk")),))
             self.assertNotIn(request.episode, server.current_assignments)
             self.assertEqual(server.host_observations[fixture.key], cached)
+
+    def test_skipped_mac_sweep_excludes_cached_allowed_evidence(self) -> None:
+        from scripts.mac_test import eligibility
+
+        with self.mac_disk_sweep_fixture() as fixture:
+            server = fixture.admission.server
+            fixture.disk_ready.set()
+            cached = server.read_provider_evidence(fixture.key)
+            assert isinstance(cached, placement.FreshHostEvidence)
+            self.assertEqual(cached.eligibility, placement.AllowedHost())
+            server.publish_host_evidence(cached)
+            fixture.disk_ready.clear()
+            directory = eligibility.state_directory()
+            directory.mkdir(parents=True, exist_ok=True)
+            with (directory / "floor-sweep-fixture-mac.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                other = fixture.other_key()
+                self.assertIsInstance(server.read_provider_evidence(other), service.MacDiskRecoveryPendingEvidence)
+                recovery, = fixture.recoveries
+                recovery.join(test_hang_guard.TEST_HANG_GUARD_SECS)
+                self.assertFalse(recovery.is_alive())
+                self.assertFalse(fixture.started.is_set(), "The service started a second sweep.")
+
+            evidence = server.host_evidence(fixture.key)
+            assert isinstance(evidence, placement.FreshHostEvidence)
+            self.assertEqual(evidence.eligibility, placement.TemporaryExclusion("disk"))
+            _ = server.read_provider_evidence(other)
+            self.assertEqual(server.host_evidence(fixture.key), evidence)
+            fixture.disk_ready.set()
+            _ = fixture.subscribe(other)
+            fresh = fixture.readings.get(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            assert isinstance(fresh, placement.FreshHostEvidence)
+            self.assertEqual(fresh.eligibility, placement.AllowedHost())
+            self.assertEqual(server.host_evidence(fixture.key), cached)
+
+    def test_fresh_mac_disk_reading_uses_each_keys_floor(self) -> None:
+        from scripts.mac_test import eligibility, offload
+
+        with self.mac_disk_sweep_fixture() as fixture:
+            server = fixture.admission.server
+            fixture.disk_ready.set()
+            cached = server.read_provider_evidence(fixture.key)
+            assert isinstance(cached, placement.FreshHostEvidence)
+            self.assertEqual(cached.eligibility, placement.AllowedHost())
+            server.publish_host_evidence(cached)
+            fixture.disk_ready.clear()
+            directory = eligibility.state_directory()
+            directory.mkdir(parents=True, exist_ok=True)
+            with (directory / "floor-sweep-fixture-mac.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertIsInstance(server.read_provider_evidence(fixture.other_key()),
+                                      service.MacDiskRecoveryPendingEvidence)
+                recovery, = fixture.recoveries
+                recovery.join(test_hang_guard.TEST_HANG_GUARD_SECS)
+                self.assertFalse(recovery.is_alive())
+
+            settings = fixture.admission.root / "mac-low-floor.conf"
+            _ = write_config_fixture(settings, "offload=on\nhost=fixture-mac\nlinux_only.hana=\nfree_floor_gib=40\n",
+                                     template="mac_test")
+            low_floor = replace(fixture.other_key(), settings=placement.ExplicitProviderSettings(settings))
+            server.host_requests[low_floor] = server.host_requests[fixture.other_key()]
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=45\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", ""))
+            _ = fixture.subscribe(low_floor)
+            fresh = fixture.readings.get(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            assert isinstance(fresh, placement.FreshHostEvidence)
+            self.assertEqual(fresh.eligibility, placement.AllowedHost())
+            high = server.host_evidence(fixture.key)
+            assert isinstance(high, placement.FreshHostEvidence)
+            self.assertEqual(high.eligibility, placement.TemporaryExclusion("disk"))
 
     def test_mac_sweep_completion_refreshes_every_key_during_a_probe(self) -> None:
         with self.mac_disk_sweep_fixture() as fixture:
@@ -3546,6 +4182,84 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def test_the_parent_row_shows_nested_gate_targets_until_the_wrapper_closes(self) -> None:
+        with AdmissionFixture() as fixture:
+            owner = fixture.fixture_owner(4101, "123")
+            write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
+            request = fixture.request(need=0, owner=owner)
+            grant = only_admitted(fixture.server.handle_request(request))
+            parent_reason = "the gate uses its parent reservation"
+            targets = placement.GateTargets((), (("mac-linux", parent_reason), ("aws", parent_reason)))
+            report = status_wire.ParentGateTargets(grant.reservation, targets)
+
+            def selection() -> placement.GateTargets | None:
+                _ = fixture.server.run_pass()
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply)
+                row, = (row for row in reply.reading.view.running if row.pid == owner.pid)
+                self.assertEqual(row.step, request.identity.step)
+                return row.gate_targets
+
+            self.assertIsNone(selection())
+            peer = fixture.connect(report)
+            self.assertEqual(peer.replies(), [wire.Ok()])
+            self.assertEqual(selection(), targets)
+            peer.close()
+            fixture.server.run_once(0)
+            self.assertIsNone(selection())
+
+    def test_nested_gate_replaces_the_parent_placement_candidates_until_it_closes(self) -> None:
+        from scripts.build_queue import memory_feed
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, mac_linux_and_natedev_request, mac_linux_candidate, register_scaler,
+        )
+
+        with PlacementFixture() as fixture:
+            request = mac_linux_and_natedev_request(fixture)
+            owner = fixture.fixture_owner(4101, "123")
+            write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
+            candidates = (local_candidate(fixture), mac_linux_candidate(), register_scaler(fixture))
+            request = replace(request,
+                owner=placement.SubmittingOwner(fixture.server.host, owner.pid, owner.start_time),
+                run=wire.RunIdentity(owner.pid, owner.start_time),
+                constraints=replace(request.constraints, candidates=candidates),
+                identity=replace(request.identity,
+                    gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), ())))
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            key = fixture.server.current_assignments[request.episode]
+            saved = fixture.server.assignments[key]
+            parent_candidates = tuple(placement.CandidateEligibility(candidate.destination, placement.AllowedHost())
+                                      for candidate in candidates)
+            fixture.server.assignments[key] = replace(saved, placement_candidates=parent_candidates)
+            reason = "the gate uses its parent reservation"
+            targets = placement.GateTargets(("natedev",), (("mac-linux", reason), ("aws", reason)))
+
+            def row() -> records.RunningStep:
+                _ = fixture.server.run_pass()
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply)
+                running, = (step for step in reply.reading.view.running if step.pid == owner.pid)
+                explained, = (entry.step for entry in reply.reading.explanation.running if entry.step.pid == owner.pid)
+                self.assertEqual(running.gate_targets, explained.gate_targets)
+                self.assertEqual(running.placement_candidates, explained.placement_candidates)
+                return running
+
+            self.assertEqual(row().placement_candidates, parent_candidates)
+            peer = fixture.connect(status_wire.ParentGateTargets(granted.grant.reservation, targets))
+            self.assertEqual(peer.replies(), [wire.Ok()])
+            nested = row()
+            notes = memory_feed.gate_placement_notes(nested)
+            assert notes is not None
+            self.assertEqual(notes.get("because"), f"mac-linux: {reason} · aws: {reason}")
+            self.assertEqual(notes["targets"], ["natedev"])
+            self.assertEqual(nested.placement_candidates, ())
+            peer.close()
+            fixture.server.run_once(0)
+            restored = row()
+            self.assertEqual(restored.placement_candidates, parent_candidates)
+            self.assertEqual(restored.gate_targets, request.identity.gate_targets)
+
     def test_view_captures_granted_local_reservations_and_verify_owners(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(need=0, step="test")
@@ -3617,7 +4331,47 @@ class ReplyPublicationTests(unittest.TestCase):
             after = queue_snapshot.read_view_snapshot(fixture.state_dir)
             guest, = (row for row in after.reading.view.running if row.assignment_target == "mac-linux")
             self.assertEqual(guest.started_at, consumed_at)
-            self.assertIsNone(guest.confirmed_guest_run)
+            self.assertIsNone(guest.confirmed_guest)
+
+    def test_guest_memory_requires_a_confirmed_attempt_and_a_fresh_sample(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            request = mac_linux_and_natedev_request(fixture)
+            assert isinstance(request.local, wire.LocalAdmissionContext)
+            sidecar = fixture.root / "placement.cgroup"
+            request = replace(request, local=replace(request.local, sidecar=str(sidecar)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            holder = guest_gate(fixture, assignment)
+            granted, = consume_guest_permission(fixture, assignment, holder)
+            assert isinstance(granted, wire.FirstAuthorization)
+            path = records.guest_memory_path(sidecar)
+            now = fixture.clock.now()
+            sample = records.GuestMemorySample(attempt=assignment.attempt, resident_bytes=2 * GIB, read_at=now)
+
+            def published_memory(raw: object) -> records.ConfirmedGuestMemory | records.GuestMemoryUnavailable:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.write_text(json.dumps(raw))
+                _ = fixture.run_pass()
+                snapshot = queue_snapshot.read_view_snapshot(fixture.state_dir)
+                guest, = (row for row in snapshot.reading.view.running if row.assignment_target == "mac-linux")
+                self.assertIsInstance(guest.measured, records.RemoteMemoryUnavailable)
+                return guest.confirmed_guest.memory if guest.confirmed_guest else records.GuestMemoryUnavailable()
+
+            self.assertEqual(published_memory(sample), records.GuestMemoryUnavailable())
+            execution = execution_identity.ObservedExecution(execution_identity.CloudExecution(
+                "mac-linux", "fixture-boot", "fixture-machine", assignment.attempt))
+            _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, granted.claim, execution))
+            self.assertEqual(published_memory(sample), records.ConfirmedGuestMemory(**sample))
+            for invalid in ({**sample, "attempt": "old"}, {**sample, "resident_bytes": True},
+                            {**sample, "read_at": now + 60},
+                            {**sample, "read_at": now - records.GUEST_MEMORY_MAX_AGE_SECONDS}):
+                with self.subTest(sample=invalid):
+                    self.assertEqual(published_memory(invalid), records.GuestMemoryUnavailable())
 
     def test_a_run_with_a_guest_step_has_only_its_guest_row(self) -> None:
         # List 718: the natedev part of a run whose step runs on the guest showed as a second row.
@@ -4144,7 +4898,8 @@ class ReplyPublicationTests(unittest.TestCase):
             def assert_full_state() -> None:
                 expected = service.ServiceState(server.reservations, server.places, server.ledger,
                     server.spacing, server.priority, server.build_history_generation,
-                    server.run_places, server.caller_versions, server.lifecycle_outbox)
+                    server.run_places, server.caller_versions,
+                    (*server.lifecycle_outbox, *(job.entry for job in server.source_alert_jobs)))
                 self.assertEqual((fixture.state_dir / "state.json").read_text(), wire.encode_record(expected))
 
             assert_full_state()
@@ -4169,8 +4924,6 @@ class ReplyPublicationTests(unittest.TestCase):
 
     def test_unchanged_persist_does_not_encode_durable_records_again(self) -> None:
         with AdmissionFixture() as fixture:
-            _ = fixture.server.handle_request(fixture.request())
-            ledger = tuple(fixture.server.ledger.values())
             encode = wire.encode_record
             seen: list[object] = []
 
@@ -4178,10 +4931,18 @@ class ReplyPublicationTests(unittest.TestCase):
                 seen.append(value)
                 return encode(value)
 
-            with mock.patch.object(wire, "encode_record", side_effect=observe):
-                fixture.server.persist()
-            self.assertFalse(seen)
-            self.assertEqual(tuple(fixture.server.ledger.values()), ledger)
+            release = threading.Event()
+            _ = fixture.server.alerts.submit(lambda: release.wait(3))
+            try:
+                _ = fixture.server.handle_request(fixture.request())
+                ledger = tuple(fixture.server.ledger.values())
+                with mock.patch.object(wire, "encode_record", side_effect=observe):
+                    fixture.server.persist()
+                self.assertFalse(seen)
+                self.assertEqual(tuple(fixture.server.ledger.values()), ledger)
+            finally:
+                release.set()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
 
 class RunnerAuthorizationTests(unittest.TestCase):
@@ -4456,7 +5217,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
 
     def test_a_ci_step_waits_during_a_natedev_hold_and_starts_after_the_release(self) -> None:
         # CI run 43737288332 refused four steps 60 s into the fps hold on 2026-11-15.
-        held = records.NatedevHeld("fps", "Phase 3 timing")
+        held = records.HomeHeld("fps", "Phase 3 timing")
         for priority_source in ("existing", "request"):
             with self.subTest(priority_source=priority_source), mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
                 directory = fixture.root / "holders"
@@ -4516,7 +5277,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 self.assertEqual(set(fixture.server.reservations), {kept.episode})
                 view, = fixture.server.handle_request(wire.ViewRequest())
                 assert isinstance(view, wire.ViewReply)
-                held = records.NatedevHeld("fps", "a traced timeline")
+                held = records.HomeHeld("fps", "a traced timeline")
                 self.assertEqual([(step.pid, step.reason) for step in view.reading.view.waiting],
                                  [(older.owner.pid, held), (newer.owner.pid, held)])
                 fixture.release(kept_grant)
@@ -4601,7 +5362,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             step = replace(fixture.request(), session=OwningSession("fps-run"))
             reply, = fixture.server.handle_request(step)
             self.assertIsInstance(reply, wire.Wait)
-            self.assertEqual(fixture.server.local_holds[step.episode], records.NatedevHeld("fps-run", "a traced timeline"))
+            self.assertEqual(fixture.server.local_holds[step.episode], records.HomeHeld("fps-run", "a traced timeline"))
 
     def test_no_hold_in_force_reads_no_process_lineage(self) -> None:
         from scripts.build_targets import build_targets
@@ -4884,7 +5645,7 @@ class WaitHolderServiceTests(unittest.TestCase):
             run = fixture.run_owner()
             fixture.allow_next_start()
             request = fixture.request(need=12 * GIB, run=run)
-            request = replace(request, identity=replace(request.identity, session_id="", name="", unit="gap-unit"))
+            request = replace(request, identity=replace(request.identity, session_id="", name="named caller", unit="gap-unit"))
             with fixture.loop_turn():
                 granted = only_admitted(fixture.server.handle_request(request))
             fixture.restart()
@@ -4908,7 +5669,7 @@ class WaitHolderServiceTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             fixture.allow_next_start()
             request = fixture.request(need=12 * GIB)
-            request = replace(request, identity=replace(request.identity, session_id="", name="", unit="compile-unit"))
+            request = replace(request, identity=replace(request.identity, session_id="", name="named caller", unit="compile-unit"))
             with fixture.loop_turn():
                 _ = only_admitted(fixture.server.handle_request(request))
             fixture.allow_next_start()
@@ -4949,6 +5710,46 @@ class AdmissionCallerPersistenceTests(unittest.TestCase):
 
 
 class PendingPriorityTests(unittest.TestCase):
+    def test_priority_reload_keeps_later_changes_queued_without_replying(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            first = wire.PrioritySetRequest("set-before-reload", "chosen", "urgent", "director")
+            later = wire.PriorityClearRequest("clear-after-reload", "director", why="clear words")
+            connection_socket, peer = socket.socketpair()
+            with connection_socket, peer:
+                connection = service.Connection(connection_socket)
+                server.epoll.register(connection_socket.fileno(), select.EPOLLIN)
+                roster: Future[service.PriorityRosterRead] = Future()
+                roster.set_result(service.PriorityRosterRead({"worker": UnitLabels("worker", unit="chosen")},
+                                                             records.actor_asker("director", records.NO_STAFF_LOOKUP)))
+                reader = threading.Thread(target=lambda: None)
+                reader.start()
+                server.pending_priority = service.PendingPriorityRoster(
+                    service.OrderedQueueChange(first, [connection]), "urgent", roster, reader)
+                queued = service.OrderedQueueChange(later, [connection])
+                server.queue_changes.append(queued)
+
+                source = fixture.root / "loaded.py"
+                _ = source.write_text("old")
+                stamp = source.stat()
+                server.sources = {source: (stamp.st_ino, stamp.st_mtime_ns)}
+                source.unlink()
+                config = fixture.root / "build_admission.conf"
+                write_memory_config(config, estimate_refresh_seconds="invalid")
+                server.run_once()
+
+                self.assertTrue(server.stopped)
+                self.assertEqual(connection.sending, b"")
+                self.assertEqual(list(server.queue_changes), [queued])
+                saved = service.read_state(fixture.state_dir)
+                self.assertEqual(saved.ledger[first.request_id].reply, wire.Ok())
+                self.assertNotIn(later.request_id, saved.ledger)
+                self.assertIsInstance(saved.priority, records.QueuePriority)
+            write_memory_config(config)
+            fixture.restart()
+            self.assertEqual(fixture.server.handle_request(first), [wire.Ok()])
+            self.assertEqual(fixture.server.handle_request(later), [wire.Ok()])
+
     def test_priority_labels_use_recorded_units_without_reading_transcripts(self) -> None:
         from scripts.message import roster, unit_labels
         from scripts.production import staff
@@ -5126,7 +5927,17 @@ class PendingPriorityTests(unittest.TestCase):
                         assert not isinstance(saved.priority, records.NoQueuePriority)
                         self.assertEqual(saved.priority.entries[0]["unit"], "original")
                         self.assertNotIn(request.request_id, saved.ledger)
-                        fixture.restart()
+                        roster = fixture.server.pending_priority
+                        assert isinstance(roster, service.PendingPriorityRoster)
+                        join = roster.thread.join
+
+                        def finish_read() -> None:
+                            finish.set()
+                            join()
+
+                        with mock.patch.object(roster.thread, "join", side_effect=finish_read) as joined:
+                            fixture.restart()
+                        joined.assert_called_once_with()
                         restored = fixture.server.priority
                         assert not isinstance(restored, records.NoQueuePriority)
                         self.assertEqual(restored.entries[0]["unit"], "original")
@@ -5396,6 +6207,38 @@ class ReadingAlertTests(unittest.TestCase):
             if delivery.thread.is_alive():
                 raise AssertionError("the stub sender did not finish")
 
+    def test_reading_alert_sends_during_source_refusal_delivery(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reading_alert_seconds=1)
+            pressure = fixture.root / "pressure"
+            pressure.unlink()
+            bob_started, bob_release, health_sent = threading.Event(), threading.Event(), threading.Event()
+
+            def send(recipient: str, _: str) -> bool:
+                if recipient == "bob":
+                    bob_started.set()
+                    return bob_release.wait(3)
+                self.assertEqual(recipient, "natedev")
+                health_sent.set()
+                return True
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                try:
+                    request = fixture.request(need=GIB)
+                    refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+                    self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
+                    self.assertTrue(bob_started.wait(3))
+                    self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
+                    fixture.clock.advance(1)
+                    _ = fixture.run_pass()
+                    self.assertTrue(health_sent.wait(1))
+                finally:
+                    write_pressure_reading(pressure)
+                    _ = fixture.run_pass()
+                    bob_release.set()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.finish_delivery(fixture)
+
     def test_one_message_per_unreadable_stretch_and_another_after_recovery(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.clock.epoch = time.time()
@@ -5405,13 +6248,14 @@ class ReadingAlertTests(unittest.TestCase):
             path.unlink()
             messages: list[tuple[list[str], str]] = []
 
-            def send(command: list[str], **kwargs: str | bool | float) -> subprocess.CompletedProcess[str]:
+            def send(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
+                self.assertGreater(timeout, 0)
                 if any(part.endswith("message/send.py") for part in command):
-                    messages.append((command, str(kwargs["input"])))
+                    messages.append((command, message))
                     return subprocess.CompletedProcess(command, 0, "", "")
                 raise AssertionError(f"unexpected subprocess during alert delivery: {command}")
 
-            with mock.patch("scripts.build_queue.admission_service.subprocess.run", side_effect=send):
+            with mock.patch.object(service, "run_admission_sender", side_effect=send):
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
                 fixture.clock.advance(9)
                 _ = fixture.run_pass()
@@ -5439,6 +6283,126 @@ class ReadingAlertTests(unittest.TestCase):
                 self.finish_delivery(fixture)
                 self.assertEqual(len(messages), 2)
 
+    def test_close_waits_for_the_alert_sender_to_exit(self) -> None:
+        guard = test_hang_guard.TEST_HANG_GUARD_SECS
+        with AdmissionFixture() as fixture, socket.socket(socket.AF_UNIX) as listener:
+            fixture.configure(reading_alert_seconds=1)
+            (fixture.root / "pressure").unlink()
+            _ = fixture.server.handle_request(fixture.request())
+            fixture.clock.advance(1)
+            ready = fixture.socket_dir / "sender.sock"
+            listener.bind(str(ready))
+            listener.listen()
+            listener.settimeout(guard)
+            program = ("import os, socket, sys\n"
+                "with socket.socket(socket.AF_UNIX) as client:\n"
+                "    client.connect(sys.argv[1])\n"
+                "    client.sendall(str(os.getpid()).encode() + b'\\n')\n"
+                "    client.recv(1)\n")
+            command = [sys.executable, "-c", program, str(ready)]
+            closing, closed = threading.Event(), threading.Event()
+
+            def close() -> None:
+                closing.set()
+                fixture.server.close()
+                closed.set()
+
+            with mock.patch.object(session_send, "session_send_argv", return_value=command):
+                _ = fixture.run_pass()
+                connection = listener.accept()[0]
+                with connection, connection.makefile("rb") as output:
+                    connection.settimeout(guard)
+                    child = os.pidfd_open(int(output.readline()))
+                    closer = threading.Thread(target=close, daemon=True)
+                    try:
+                        closer.start()
+                        self.assertTrue(closing.wait(guard))
+                        self.assertFalse(closed.wait(0.2), "Close returned while the alert sender was active.")
+                        connection.sendall(b"x")
+                        self.assertTrue(closed.wait(guard))
+                        self.assertTrue(select.select([child], [], [], 0)[0], "The alert sender survived close.")
+                    finally:
+                        connection.shutdown(socket.SHUT_WR)
+                        closer.join(guard)
+                        self.finish_delivery(fixture)
+                        os.close(child)
+
+    def test_close_does_not_wait_for_the_alert_ledger_lock(self) -> None:
+        for status in (0, 2):
+            with self.subTest(status=status), AdmissionFixture() as fixture:
+                fixture.configure(reading_alert_seconds=1)
+                (fixture.root / "pressure").unlink()
+                _ = fixture.server.handle_request(fixture.request())
+                fixture.clock.advance(1)
+                guard = test_hang_guard.TEST_HANG_GUARD_SECS
+                sent, finish, update, closed = (threading.Event() for _ in range(4))
+                ledger = fixture.root / ".local/state/accounts/unit_outage_alerts.json"
+                closer = close_in_thread(fixture.server, closed)
+                flock = fcntl.flock
+
+                def send(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
+                    self.assertIn("unreadable", message)
+                    self.assertGreater(timeout, 0)
+                    sent.set()
+                    self.assertTrue(finish.wait(guard))
+                    return subprocess.CompletedProcess(command, status, "", "")
+
+                def observe_lock(file: int, operation: int) -> None:
+                    if threading.current_thread().name == "admission-reading-alert":
+                        update.set()
+                    flock(file, operation)
+
+                with mock.patch.object(service, "run_admission_sender", side_effect=send):
+                    try:
+                        _ = fixture.run_pass()
+                        self.assertTrue(sent.wait(guard))
+                        with (external_lock(ledger.with_suffix(".lock")),
+                              mock.patch.object(fcntl, "flock", side_effect=observe_lock)):
+                            finish.set()
+                            self.assertTrue(update.wait(guard))
+                            closer.start()
+                            self.assertTrue(closed.wait(2), "Close waited for the alert ledger lock.")
+                            entries = cast(dict[str, outage_alerts.AlertLedgerEntry], json.loads(ledger.read_text()))
+                            self.assertEqual(entries[service.READING_ALERT_KEY]["state"], "claimed")
+                    finally:
+                        finish.set()
+                        if closer.ident is not None:
+                            closer.join(guard)
+                        self.finish_delivery(fixture)
+
+    def test_alert_worker_that_gets_its_lock_after_close_starts_no_child(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reading_alert_seconds=1)
+            (fixture.root / "pressure").unlink()
+            _ = fixture.server.handle_request(fixture.request())
+            fixture.clock.advance(1)
+            guard = test_hang_guard.TEST_HANG_GUARD_SECS
+            waiting, closed = threading.Event(), threading.Event()
+            late = fixture.root / "sender.lock"
+            started = fixture.root / "sender-started"
+            closer = close_in_thread(fixture.server, closed)
+
+            def command(*_args: object, **_kwargs: object) -> list[str]:
+                waiting.set()
+                with late.open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    return [sys.executable, "-c",
+                            "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(started)]
+
+            with mock.patch.object(session_send, "session_send_argv", side_effect=command):
+                try:
+                    with external_lock(late):
+                        _ = fixture.run_pass()
+                        self.assertTrue(waiting.wait(guard))
+                        closer.start()
+                        self.assertTrue(closed.wait(2), "Close waited for the late sender.")
+                    self.finish_delivery(fixture)
+                    self.assertFalse(started.exists(), "The alert sender started after close.")
+                finally:
+                    if closer.ident is not None:
+                        closer.join(guard)
+                    self.finish_delivery(fixture)
+
     def test_failed_delivery_releases_the_claim_for_retry(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(reading_alert_seconds=1)
@@ -5448,13 +6412,14 @@ class ReadingAlertTests(unittest.TestCase):
             fixture.clock.advance(1)
             attempts: list[str] = []
 
-            def send(command: list[str], **kwargs: str | bool | float) -> subprocess.CompletedProcess[str]:
+            def send(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
+                self.assertGreater(timeout, 0)
                 if any(part.endswith("message/send.py") for part in command):
-                    attempts.append(str(kwargs["input"]))
+                    attempts.append(message)
                     return subprocess.CompletedProcess(command, 2 if len(attempts) == 1 else 0, "", "stub failure")
                 raise AssertionError(f"unexpected subprocess during alert delivery: {command}")
 
-            with mock.patch("scripts.build_queue.admission_service.subprocess.run", side_effect=send):
+            with mock.patch.object(service, "run_admission_sender", side_effect=send):
                 _ = fixture.run_pass()
                 self.finish_delivery(fixture)
                 self.assertEqual(len(attempts), 1)
@@ -5475,16 +6440,17 @@ class ReadingAlertTests(unittest.TestCase):
             entered = threading.Event()
             release = threading.Event()
 
-            def send(command: list[str], **kwargs: str | bool | float) -> subprocess.CompletedProcess[str]:
+            def send(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
+                self.assertGreater(timeout, 0)
                 if any(part.endswith("message/send.py") for part in command):
-                    self.assertIn("unreadable", str(kwargs["input"]))
+                    self.assertIn("unreadable", message)
                     entered.set()
                     if not release.wait(timeout=3):
                         raise AssertionError("the admission pass waited for the sender")
                     return subprocess.CompletedProcess(command, 0, "", "")
                 raise AssertionError(f"unexpected subprocess during alert delivery: {command}")
 
-            with mock.patch("scripts.build_queue.admission_service.subprocess.run", side_effect=send):
+            with mock.patch.object(service, "run_admission_sender", side_effect=send):
                 try:
                     result = fixture.run_pass()
                     self.assertTrue(entered.wait(timeout=2))
@@ -5510,7 +6476,7 @@ class ReadingAlertTests(unittest.TestCase):
                         self.assertEqual(fixture.server.handle_request(wire.TokenWaitRequest("token", grant.reservation)), [wire.Ok()])
                     else:
                         self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("release", grant.reservation, 0)), [wire.Ok()])
-                _ = fixture.enter_context(mock.patch("scripts.build_queue.admission_service.subprocess.run",
+                _ = fixture.enter_context(mock.patch.object(service, "run_admission_sender",
                     return_value=subprocess.CompletedProcess(["stub"], 0, "", "")))
                 (fixture.root / "pressure").unlink()
                 if state == "slot":
@@ -5527,6 +6493,32 @@ class ReadingAlertTests(unittest.TestCase):
 
 
 class PlacementRestartTests(unittest.TestCase):
+    def test_plain_gate_targets_reach_waiting_and_running_rows_after_restart(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            plain = fixture.request()
+            targets = placement.GateTargets(("natedev",), (("mac-linux", "off"), ("aws", "off")))
+            request = replace(plain, identity=replace(plain.identity, job=StepJob("test-all"), gate_targets=targets))
+            self.assertIsInstance(fixture.connect(request).replies()[0], wire.Wait)
+
+            waiting, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(waiting, wire.ViewReply)
+            row, = waiting.reading.view.waiting
+            self.assertEqual(row.gate_targets, targets)
+
+            fixture.free(60 * GIB)
+            write_pressure_reading(fixture.root / "pressure")
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIsInstance(fixture.server.ledger[request.episode].reply, wire.Admitted)
+            fixture.restart()
+            _ = fixture.run_pass()
+            running, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(running, wire.ViewReply)
+            admitted, = (step for step in running.reading.view.running if step.pid == request.owner.pid)
+            self.assertEqual(admitted.gate_targets, targets)
+
     def test_first_view_after_restart_uses_the_snapshot_while_a_probe_succeeds_slowly(self) -> None:
         from scripts.build_queue import placement
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
@@ -5599,6 +6591,9 @@ class PlacementRestartTests(unittest.TestCase):
                     self.assertIsInstance(reply, wire.Wait)
                 pending = placement_request(fixture, since=fixture.clock.now() - 25)
                 consumed = placement_request(fixture, since=fixture.clock.now() - 10, scope=RepositoryScope("other"))
+                targets = placement.GateTargets(("mac",), tuple((machine, placement.GATE_CALLER_EXCLUSION)
+                    for machine in placement.GATE_MACHINES), caller_supplied=True)
+                consumed = replace(consumed, identity=replace(consumed.identity, gate_targets=targets))
                 _ = publish_candidate(fixture, pending)
                 pending_assignment = assignment_for(fixture, pending)
                 _ = publish_candidate(fixture, consumed)
@@ -5611,6 +6606,7 @@ class PlacementRestartTests(unittest.TestCase):
                 waiters = {episode: fixture.server.waiters[episode].request for episode in (local.episode, cloud.episode)}
                 fixture.restart()
                 self.assertEqual(fixture.server.places, positions)
+                self.assertEqual(fixture.server.placement_requests[consumed.episode].identity.gate_targets, targets)
                 for message in legacy_messages:
                     reply, = fixture.connect(message).replies()
                     self.assertIsInstance(reply, wire.Wait)
@@ -5623,6 +6619,10 @@ class PlacementRestartTests(unittest.TestCase):
                 self.assertEqual(saved.assignment, consumed_assignment)
                 self.assertIsInstance(saved.state, placement.CurrentAssignment)
                 self.assertIsInstance(saved.permission, placement.PermissionConsumed)
+                reply, = fixture.connect(wire.ViewRequest()).replies()
+                assert isinstance(reply, wire.ViewReply)
+                projected, = (step for step in reply.reading.view.running if step.assignment_target == "mac")
+                self.assertEqual(projected.gate_targets, targets)
                 status, = fixture.server.handle_request(consume)
                 self.assertIsInstance(status, wire.DispatchStatus)
                 assert isinstance(status, wire.DispatchStatus)
@@ -5645,6 +6645,9 @@ class CloudAdmissionTests(unittest.TestCase):
                     for _ in range(16):
                         _ = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
                 request = aws_gate_request(fixture, enabled=cause != "off", daily_room=cause != "daily")
+                targets = placement.GateTargets(("claude-aws",), (("natedev", placement.GATE_CALLER_EXCLUSION),
+                    ("mac-linux", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True)
+                request = replace(request, identity=replace(request.identity, gate_targets=targets))
                 if cause == "absent":
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev\n")
                 directory = fixture.root / "queue-target-state"
@@ -5658,6 +6661,10 @@ class CloudAdmissionTests(unittest.TestCase):
                         self.assertEqual(reply.assignment.destination.target, "claude-aws")
                         self.assertEqual(fixture.server.current_assignments[request.episode],
                             execution_identity.attempt_key(request.episode, reply.assignment.attempt))
+                        view, = fixture.connect(wire.ViewRequest()).replies()
+                        assert isinstance(view, wire.ViewReply)
+                        running, = (step for step in view.reading.view.running if step.assignment_target == "claude-aws")
+                        self.assertEqual(running.gate_targets, targets)
                     else:
                         self.assertNotIsInstance(reply, wire.Assignment)
                         self.assertNotIn(request.episode, fixture.server.current_assignments)
@@ -7404,14 +8411,676 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(saved.queue_waiter.get("session_name"), expected)
 
     def test_service_names_an_empty_admission(self) -> None:
+        with AdmissionFixture() as fixture, mock.patch.object(service, "deliver_source_refusal"):
+            request = fixture.request(need=GIB)
+            request = replace(request, identity=replace(request.identity, session_id="", name=""))
+            self.assertEqual(fixture.connect(request).replies(), [
+                wire.Refused("Refused: this request names no source. It gives no session id, staff id or name.")])
+            self.assertNotIn(request.episode, fixture.server.waiters)
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+    def test_held_alert_ledger_does_not_delay_refusal_or_grant(self) -> None:
+        for named in (False, True):
+            with self.subTest(named=named), AdmissionFixture() as fixture:
+                request = fixture.request(need=GIB)
+                if not named:
+                    request = replace(request, identity=replace(request.identity, name="", session_id=""))
+                ledger = fixture.root / "alerts.json"
+                released, completed = threading.Event(), threading.Event()
+
+                def claim(_: str) -> outage_alerts.AlertDelivered:
+                    with lock_path.open("a", encoding="utf-8") as other:
+                        fcntl.flock(other, fcntl.LOCK_EX)
+                    completed.set()
+                    return outage_alerts.AlertDelivered()
+
+                def clear(prefix: str, observed_at: float, *, delivered_only: bool) -> int:
+                    removed = clear_prefix(prefix, observed_at, delivered_only=delivered_only)
+                    completed.set()
+                    return removed
+
+                lock_path = ledger.with_suffix(".lock")
+                clear_prefix = outage_alerts.clear_prefix
+                with (lock_path.open("a", encoding="utf-8") as lock,
+                      mock.patch("scripts.accounts.outage_alerts._path", return_value=ledger),
+                      mock.patch.object(outage_alerts, "claim", side_effect=claim),
+                      mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear),
+                      mock.patch.object(service, "send_admission_alert") as send):
+                    def unlock() -> None:
+                        released.set()
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    timeout = threading.Timer(2, unlock)
+                    timeout.start()
+                    try:
+                        reply, = fixture.connect(request).replies()
+                        self.assertIsInstance(reply, wire.Admitted if named else wire.Refused)
+                        self.assertFalse(released.is_set())
+                    finally:
+                        timeout.cancel()
+                        timeout.join()
+                        unlock()
+                        self.assertTrue(completed.wait(3))
+                    send.assert_not_called()
+
+    def test_named_ci_grant_clears_a_refusal_from_the_same_resolved_folder(self) -> None:
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            fixture.clock.epoch = time.time()
+            checkout = fixture.root / "checkout"
+            checkout.mkdir()
+            alias = fixture.root / "alias"
+            alias.symlink_to(checkout, target_is_directory=True)
+            repository = records.RepositoryIdentity("fixture-repository", "fixture")
+            runner = replace(fixture.service_request(), cwd=str(alias), worktree=checkout.name, repository=repository)
+            refusal = fixture.request(need=GIB)
+            refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile, repository=repository),
+                identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
+            delivered, cleared = threading.Event(), threading.Event()
+            deliver_claim, clear_prefix = outage_alerts.delivered, outage_alerts.clear_prefix
+
+            def deliver(claim: outage_alerts.AlertClaim, *, sent_at: float) -> None:
+                deliver_claim(claim, sent_at=sent_at)
+                delivered.set()
+
+            def clear(prefix: str, observed_at: float, *, delivered_only: bool) -> int:
+                result = clear_prefix(prefix, observed_at, delivered_only=delivered_only)
+                cleared.set()
+                return result
+
+            with (mock.patch.object(service, "send_admission_alert", return_value=True),
+                  mock.patch.object(outage_alerts, "delivered", side_effect=deliver),
+                  mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear)):
+                self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
+                self.assertTrue(delivered.wait(3))
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.clock.advance(5)
+                _ = only_admitted(fixture.server.handle_request(runner))
+                self.assertTrue(cleared.wait(3))
+                key = service.SourceLocation(repository.key, str(checkout)).alert_key("", refusal.argv[0])
+                self.assertIsInstance(outage_alerts.claim(key), outage_alerts.AlertClaim)
+
+    def test_named_gate_clears_a_cargo_refusal_from_the_same_checkout(self) -> None:
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            checkout = fixture.root / "checkout"
+            checkout.mkdir()
+            alias = fixture.root / "alias"
+            alias.symlink_to(checkout, target_is_directory=True)
+            origin = "https://example.test/team/fixture"
+            _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+            _ = subprocess.run(["git", "-C", str(checkout), "config", "remote.origin.url", origin + ".git"],
+                               check=True)
+            refusal = fixture.request(need=GIB)
+            refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile,
+                repository=records.RepositoryIdentity(origin, "fixture")),
+                identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
+            launch = fixture.launch(need=GIB)
+            launch = replace(launch, identity=replace(launch.identity, step="gate", folder=str(alias)),
+                profile=records.ProgramProfile("gate", str(alias), str(alias),
+                    records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
+
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                fixture.clock.advance(5)
+                self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.LaunchAdmitted)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                again = replace(refusal, episode=refusal.episode + "-again")
+                self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+
+    def test_named_gate_clear_reuses_the_repository_lookup(self) -> None:
+        origin = "https://example.test/team/fixture"
+        for lookup_key in (origin, store.UNKNOWN_IDENTITY, None):
+            with self.subTest(lookup_key=lookup_key), AdmissionFixture() as fixture, fixture.loop_turn():
+                checkout = fixture.root / "checkout"
+                checkout.mkdir()
+                alias = fixture.root / "alias"
+                alias.symlink_to(checkout, target_is_directory=True)
+                _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+                refusal = fixture.request(need=GIB)
+                refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile,
+                    repository=records.RepositoryIdentity(origin, "fixture")),
+                    identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
+                launch = fixture.launch(need=GIB)
+                launch = replace(launch, identity=replace(launch.identity, step="gate", folder=str(alias)),
+                    profile=records.ProgramProfile("gate", str(alias), str(alias),
+                        records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
+
+                with (mock.patch.object(repository, "repository_key",
+                                        return_value=lookup_key or store.UNKNOWN_IDENTITY) as lookup,
+                      mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                      mock.patch.object(outage_alerts, "clear_prefix", wraps=outage_alerts.clear_prefix) as clear):
+                    if lookup_key is not None:
+                        expected_name = "fixture" if lookup_key == origin else str(alias)
+                        self.assertEqual(service.gate_repository_name("gate", str(alias), str(alias)), expected_name)
+                        lookup.assert_called_once()
+                        lookup.reset_mock()
+                    lookup.return_value = store.UNKNOWN_IDENTITY
+                    self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    send.assert_called_once()
+                    lookup.assert_not_called()
+                    fixture.clock.advance(5)
+                    self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.LaunchAdmitted)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+                    if lookup_key is None:
+                        lookup.assert_called_once_with(str(checkout))
+                    else:
+                        lookup.assert_not_called()
+                    clear.assert_called_once_with(service.source_location(refusal).alert_prefix,
+                                                  fixture.clock.now(), delivered_only=True)
+                    again = replace(refusal, episode=refusal.episode + "-again")
+                    self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(send.call_count, 2)
+
+    def test_reload_keeps_a_saved_refusal_under_its_old_key(self) -> None:
+        for delivered_before_restart, saved_clear in ((False, False), (True, False), (True, True)):
+            with (self.subTest(delivered_before_restart=delivered_before_restart, saved_clear=saved_clear),
+                  AdmissionFixture() as fixture):
+                fixture.clock.epoch = time.time()
+                checkout = fixture.root / "checkout"
+                checkout.mkdir()
+                origin = "https://example.test/team/fixture"
+                _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+                _ = subprocess.run(["git", "-C", str(checkout), "config", "remote.origin.url", origin], check=True)
+                source = service.SourceLocation(store.UNKNOWN_IDENTITY, str(checkout))
+                location = hashlib.sha256(json.dumps((source.repository, source.folder)).encode()).hexdigest()
+                cause = hashlib.sha256(json.dumps(("", "cargo")).encode()).hexdigest()
+                old_key = f"source-refused:{location}:{cause}"
+                alert = service.SourceAlert(old_key, service.source_refusal_message(source,
+                    observed_at=fixture.clock.now(), machine="fixture", command="cargo", process="cargo",
+                    parent="unavailable"))
+                if delivered_before_restart:
+                    claim = outage_alerts.claim(old_key)
+                    assert isinstance(claim, outage_alerts.AlertClaim)
+                    outage_alerts.delivered(claim, sent_at=fixture.clock.now())
+                if saved_clear:
+                    fixture.clock.advance(5)
+                outbox = (service.SourceAlertClear(alert.prefix, fixture.clock.now()), alert) if saved_clear else (alert,)
+                saved = replace(service.read_state(fixture.state_dir), lifecycle_outbox=outbox)
+                _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
+                admission_thread = threading.current_thread()
+
+                def repo_name(folder: str) -> str:
+                    self.assertIsNot(threading.current_thread(), admission_thread)
+                    self.assertEqual(folder, str(checkout))
+                    return "fixture"
+
+                with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                      mock.patch.object(repository, "repo_name", side_effect=repo_name) as name_lookup):
+                    fixture.restart()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    if saved_clear:
+                        fixture.server.persist()
+                        _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    previous_sends = 0 if delivered_before_restart and not saved_clear else 1
+                    self.assertEqual(send.call_count, previous_sends)
+                    self.assertEqual(name_lookup.call_count, previous_sends)
+                    fixture.clock.advance(5)
+                    launch = fixture.launch(need=GIB)
+                    launch = replace(launch, identity=replace(launch.identity, step="gate", folder=str(checkout)),
+                        profile=records.ProgramProfile("gate", str(checkout), str(checkout),
+                            records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
+                    self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.LaunchAdmitted)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertIsInstance(outage_alerts.claim(old_key), outage_alerts.AlertDelivered)
+                    refusal = fixture.request(need=GIB)
+                    refusal = replace(refusal, cwd=str(checkout), profile=replace(refusal.profile,
+                        repository=records.RepositoryIdentity(origin, "fixture")),
+                        identity=replace(refusal.identity, name="", session_id="", folder=str(checkout)))
+                    self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(send.call_count, previous_sends + 1)
+                    retry = replace(refusal, episode=refusal.episode + "-again")
+                    self.assertIsInstance(fixture.server.handle_request(retry)[0], wire.Refused)
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(send.call_count, previous_sends + 1)
+
+    def test_named_grant_clears_the_alert_when_a_folder_changes_repository(self) -> None:
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            checkout = fixture.root / "checkout"
+            checkout.mkdir()
+            _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
+
+            def use_repository(request: wire.AdmitRequest, name: str) -> wire.AdmitRequest:
+                origin = f"https://example.test/team/{name}"
+                _ = subprocess.run(["git", "-C", str(checkout), "config", "remote.origin.url", origin], check=True)
+                return replace(request, cwd=str(checkout), profile=replace(request.profile,
+                    repository=records.RepositoryIdentity(origin, name)),
+                    identity=replace(request.identity, folder=str(checkout)))
+
+            request = use_repository(fixture.request(need=GIB), "first-repository")
+            refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+            with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                  mock.patch.object(outage_alerts, "clear_prefix", wraps=outage_alerts.clear_prefix) as clear):
+                self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                fixture.clock.advance(5)
+                named = use_repository(fixture.request(need=GIB), "second-repository")
+                _ = only_admitted(fixture.server.handle_request(named))
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                clear.assert_called_once_with(service.source_location(refusal).alert_prefix,
+                                              fixture.clock.now(), delivered_only=True)
+                next_refusal = replace(named, episode=named.episode + "-unnamed", owner=refusal.owner,
+                    identity=replace(named.identity, name="", session_id=""))
+                self.assertIsInstance(fixture.server.handle_request(next_refusal)[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+                message = cast(str, send.call_args.args[1])
+                self.assertIn(f"Repository: second-repository. Folder: {checkout}.\n", message)
+
+    def test_source_refusal_alert_omits_command_and_process_credentials(self) -> None:
+        with AdmissionFixture(private=True) as fixture:
+            request = fixture.request(need=GIB)
+            parent = fixture.proc.spawn()
+            write_process(fixture.proc.path, request.owner.pid, parent=parent.pid, start=request.owner.start_time)
+            _ = (fixture.proc.path / str(request.owner.pid) / "cmdline").write_text(
+                "curl\0--api-key\0fixture-process-key\0")
+            _ = (fixture.proc.path / str(parent.pid) / "cmdline").write_text(
+                "/bin/bash\0--header\0X-Api-Key: fixture-parent-key\0")
+            request = replace(request, identity=replace(request.identity, name="", session_id=""),
+                argv=("sh", "-s", "/fixture/synthetic-private.sh", "--api-key", "fixture-command-key",
+                      "--header", "X-Api-Key: fixture-header-key"))
+            sent: Queue[str] = Queue()
+            delivered = threading.Event()
+            deliver_claim = outage_alerts.delivered
+
+            def send(recipient: str, message: str) -> bool:
+                self.assertEqual(recipient, "bob")
+                sent.put(message)
+                return True
+
+            def deliver(claim: outage_alerts.AlertClaim, *, sent_at: float) -> None:
+                deliver_claim(claim, sent_at=sent_at)
+                delivered.set()
+
+            with (mock.patch.object(service, "send_admission_alert", side_effect=send),
+                  mock.patch.object(outage_alerts, "delivered", side_effect=deliver)):
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                self.assertTrue(delivered.wait(3))
+                message = sent.get_nowait()
+            self.assertIn("Command: sh.\n", message)
+            self.assertEqual(service.source_command_text(("python3", "/fixture/build.py")), "python3")
+            self.assertEqual(service.source_command_text("sh -s /fixture/synthetic-private.sh"), "sh")
+            self.assertIn(f"Process: {request.owner.pid} curl. Parent: {parent.pid} bash.\n", message)
+            for text in ("fixture-command-key", "fixture-header-key", "fixture-process-key", "fixture-parent-key",
+                         "--api-key", "X-Api-Key", "/fixture/synthetic-private.sh"):
+                self.assertNotIn(text, message)
+
+    def test_named_grant_keeps_the_first_queued_refusal(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.clock.epoch = time.time()
+            release = threading.Event()
+            _ = fixture.server.alerts.submit(lambda: release.wait(3))
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                try:
+                    for _ in range(2):
+                        request = fixture.request(need=GIB)
+                        refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+                        self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
+                    fixture.clock.advance(5)
+                    _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                    send.assert_not_called()
+                finally:
+                    release.set()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.clock.advance(5)
+                request = fixture.request(need=GIB)
+                refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+                self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+
+    def test_reload_sends_the_saved_first_refusal_without_a_retry(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(need=GIB)
-            request = replace(request, identity=replace(request.identity, name=""))
+            refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+            prior_sender = fixture.server.alerts
+            entered, release = threading.Event(), threading.Event()
+
+            def pause() -> None:
+                entered.set()
+                self.assertTrue(release.wait(3))
+
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                _ = prior_sender.submit(pause)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    reply, = fixture.connect(refusal).replies()
+                    self.assertIsInstance(reply, wire.Refused)
+                    send.assert_not_called()
+                    fixture.restart()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    send.assert_called_once()
+                    self.assertEqual(fixture.connect(refusal).replies(), [reply])
+                    fixture.restart()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    send.assert_called_once()
+                finally:
+                    release.set()
+                    thread = prior_sender.thread
+                    assert thread is not None
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+    def test_source_refusal_alert_omits_unusable_environment_values(self) -> None:
+        cases = (("CLAUDE_SESSION_NAME", "$fixture-private-name"),
+                 ("BUILDLOG_OWNER_STAFF_ID", "fixture-private-staff-id"))
+        for key, value in cases:
+            with (self.subTest(key=key), AdmissionFixture(private=True) as fixture,
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                request = fixture.request(need=GIB)
+                request = replace(request, identity=replace(request.identity, name="", session_id=""))
+                _ = (fixture.proc.path / str(request.owner.pid) / "environ").write_text(f"{key}={value}\0")
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                message = cast(str, send.call_args.args[1])
+                self.assertIn("Command: cargo.", message)
+                self.assertIn(f"Repository: fixture. Folder: {fixture.root}.", message)
+                self.assertNotIn(value, message)
+
+    def test_source_refusal_alert_omits_exported_session_ids(self) -> None:
+        for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+            with (self.subTest(key=key), AdmissionFixture(private=True) as fixture,
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                value = "fixture-private-session-id"
+                environment = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "BUILDLOG_OWNER_STAFF_ID": "",
+                               "CLAUDE_SESSION_NAME": "", "CLAUDE_SESSION_FOLDER": ""}
+                environment[key] = value
+                request = fixture.request(need=GIB)
+                with mock.patch.dict(os.environ, environment):
+                    identity = client.step_identity(request.identity.step, request.cwd)
+                self.assertEqual(identity.session_id, value)
+                self.assertIsInstance(fixture.connect(replace(request, identity=identity)).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                message = cast(str, send.call_args.args[1])
+                self.assertNotIn(value, message)
+                self.assertIn("\nGiven: not resolved.\n", message)
+
+    def test_reload_omits_the_given_value_in_an_older_saved_alert(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request(need=GIB)
+            source = service.source_location(request)
+            value = "fixture-private-session-id"
+            alert = service.SourceAlert(source.alert_key(value, request.argv[0]),
+                f"Build queue refused a run with no named source.\nGiven: session id {value!r} (resolves to nothing).\n"
+                + f"Repository: {source.repository}. Folder: {source.folder}.\n")
+            saved = service.read_state(fixture.state_dir)
+            saved = replace(saved, lifecycle_outbox=(alert,))
+            _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
+
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                fixture.restart()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                message = cast(str, send.call_args.args[1])
+                self.assertNotIn(value, message)
+                self.assertIn("\nGiven: not resolved.\n", message)
+                self.assertNotIn(value, fixture.state_text())
+
+    def test_refusal_after_a_failed_clear_sends_when_the_clear_recovers(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.clock.epoch = time.time()
+            clear_ready = threading.Event()
+            clear_prefix = outage_alerts.clear_prefix
+
+            def clear(prefix: str, at: float, *, delivered_only: bool) -> int:
+                if not clear_ready.is_set():
+                    raise OSError("fixture clear failed")
+                return clear_prefix(prefix, at, delivered_only=delivered_only)
+
+            def refuse() -> None:
+                request = fixture.request(need=GIB)
+                request = replace(request, identity=replace(request.identity, name="", session_id=""))
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+            with (mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear) as clear_calls,
+                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                refuse()
+                send.assert_called_once()
+                fixture.clock.advance(5)
+                _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertGreaterEqual(clear_calls.call_count, 1)
+                refuse()
+                send.assert_called_once()
+
+                clear_ready.set()
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+
+    def test_identical_refusal_after_a_queued_clear_sends_again(self) -> None:
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            fixture.clock.epoch = int(time.time()) // 60 * 60 + 10
+            request = fixture.request(need=GIB)
+            refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+            again = replace(refusal, episode=refusal.episode + "-again")
+            recorded, release = threading.Event(), threading.Event()
+            deliver_claim = outage_alerts.delivered
+
+            def deliver(claim: outage_alerts.AlertClaim, *, sent_at: float) -> None:
+                deliver_claim(claim, sent_at=sent_at)
+                recorded.set()
+                self.assertTrue(release.wait(3))
+
+            with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                  mock.patch.object(outage_alerts, "delivered", side_effect=deliver)):
+                try:
+                    self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
+                    self.assertTrue(recorded.wait(3))
+                    fixture.clock.advance(5)
+                    _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+                    self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
+                    saved = service.read_state(fixture.state_dir)
+                    send.assert_called_once()
+                finally:
+                    release.set()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                fixture.server.persist()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+                pending = [entry for entry in saved.lifecycle_outbox
+                           if isinstance(entry, (service.SourceAlert, service.SourceAlertClear))]
+                first, clear, later = pending
+                self.assertIsInstance(first, service.SourceAlert)
+                self.assertIsInstance(clear, service.SourceAlertClear)
+                self.assertEqual(first, later)
+
+    def test_failed_refusal_and_its_clear_do_not_block_another_folder(self) -> None:
+        with AdmissionFixture() as fixture:
+            other = fixture.root / "other checkout"
+            other.mkdir()
+            sent: list[str] = []
+
+            def send(recipient: str, message: str) -> bool:
+                self.assertEqual(recipient, "bob")
+                sent.append(message)
+                return f"Folder: {other}.\n" in message
+
+            def refuse(folder: Path) -> None:
+                request = fixture.request(need=GIB)
+                request = replace(request, cwd=str(folder),
+                    identity=replace(request.identity, name="", session_id="", folder=str(folder)))
+                self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                refuse(fixture.root)
+                self.assertTrue(any(f"Folder: {fixture.root}.\n" in message for message in sent))
+                fixture.clock.advance(5)
+                _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                refuse(other)
+                self.assertEqual(sum(f"Folder: {other}.\n" in message for message in sent), 1)
+
+    def test_pending_source_clear_does_not_replay_as_a_client_reply(self) -> None:
+        with AdmissionFixture() as fixture:
+            release = threading.Event()
+            sender = fixture.server.alerts
+            _ = sender.submit(lambda: release.wait(3))
+            try:
+                first = fixture.request(need=GIB)
+                _ = only_admitted(fixture.connect(first).replies())
+                episode = service.source_location(first).alert_prefix
+                second = fixture.request(need=GIB, episode=episode)
+                fixture.allow_next_start()
+                grant = only_admitted(fixture.connect(second).replies())
+                self.assertEqual(fixture.connect(second).replies(), [grant])
+            finally:
+                release.set()
+                _ = sender.submit(lambda: None).result(timeout=3)
+
+    def test_legacy_source_clear_moves_out_of_client_replay_on_reload(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.clock.epoch = time.time()
+            request = fixture.request(need=GIB)
+            source = service.source_location(request)
+            claimed = outage_alerts.claim(source.alert_key("", request.argv[0]))
+            assert isinstance(claimed, outage_alerts.AlertClaim)
+            outage_alerts.delivered(claimed)
+            fixture.clock.advance(5)
+            saved = service.read_state(fixture.state_dir)
+            saved.ledger[source.alert_prefix] = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
+
+            fixture.restart()
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+            self.assertNotIn(source.alert_prefix, fixture.server.ledger)
+            self.assertIsInstance(outage_alerts.claim(claimed.session_id), outage_alerts.AlertClaim)
+
+            mutation = wire.ReleaseRequest(source.alert_prefix, "absent", 0)
+            self.assertEqual(fixture.server.handle_request(mutation), [wire.Ok()])
+            fixture.restart()
+            self.assertEqual(fixture.server.ledger[source.alert_prefix].reply, wire.Ok())
+
+    def test_reload_replays_a_named_grant_clear_before_the_next_refusal(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.clock.epoch = time.time()
+
+            def refuse() -> None:
+                request = fixture.request(need=GIB)
+                refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
+                self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
+
+            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+                refuse()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                send.assert_called_once()
+                fixture.clock.advance(5)
+                prior_sender = fixture.server.alerts
+                release = threading.Event()
+                entered = threading.Event()
+
+                def pause() -> None:
+                    entered.set()
+                    self.assertTrue(release.wait(3))
+
+                _ = prior_sender.submit(pause)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                    fixture.restart()
+                    fixture.clock.advance(5)
+                    refuse()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    fixture.server.persist()
+                    _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                    self.assertEqual(send.call_count, 2)
+                finally:
+                    release.set()
+                    thread = prior_sender.thread
+                    assert thread is not None
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+    def test_service_refuses_and_reports_an_unresolved_source_until_admitted(self) -> None:
+        with AdmissionFixture() as fixture, \
+                mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())):
+            fixture.clock.epoch = time.time()
+            messages: list[tuple[str, str]] = []
+
+            def send(recipient: str, message: str) -> bool:
+                messages.append((recipient, message))
+                return True
+
+            def refuse(request: wire.AdmitRequest, given: str) -> None:
+                request = replace(request, identity=replace(request.identity, session_id=given, name=""))
+                self.assertEqual(fixture.connect(request).replies(), [wire.Refused(
+                    f"Refused: this request names no source. The session id '{given}' resolves to no staff row "
+                    + "and no session name. Run it from a named session, or set CLAUDE_SESSION_NAME.")])
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                causes = (("missing-session", "cargo"), ("another-session", "cargo"), ("missing-session", "rustc"))
+
+                def refuse_causes() -> None:
+                    for given, program in causes:
+                        refuse(replace(fixture.request(need=GIB), argv=(program, "build")), given)
+
+                refuse_causes()
+                self.assertEqual(len(messages), 3)
+                for (given, program), (recipient, message) in zip(causes, messages, strict=True):
+                    self.assertEqual(recipient, "bob")
+                    self.assertIn("\nGiven: not resolved.\n", message)
+                    self.assertNotIn(given, message)
+                    self.assertIn(f"Command: {program}.", message)
+                    self.assertIn(f"Repository: fixture. Folder: {fixture.root}.", message)
+                refuse(replace(fixture.request(need=GIB), argv=("cargo", "check")), "missing-session")
+                self.assertEqual(len(messages), 3)
+
+                fixture.clock.advance(5)
+                _ = only_admitted(fixture.connect(fixture.request(need=GIB)).replies())
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+                refuse_causes()
+                self.assertEqual(len(messages), 6)
+
+    def test_service_admits_a_showrunner_without_a_unit(self) -> None:
+        member = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "cargo-liner", staff.StaffRoot(),
+                                current_session=staff.StaffId("4dbdb78e-a83b-4248-b8f9-ff278dcbc60c"))
+        with AdmissionFixture() as fixture, \
+                mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))), \
+                mock.patch.object(service, "send_admission_alert") as send:
+            request = fixture.request(need=GIB)
+            request = replace(request, identity=replace(request.identity, session_id=member.current_session, name=""))
             _ = only_admitted(fixture.connect(request).replies())
-            reply, = fixture.connect(wire.ViewRequest()).replies()
-            assert isinstance(reply, wire.ViewReply)
-            row, = [step for step in reply.reading.view.running if step.pid == request.owner.pid]
-            self.assertEqual(row.session_name, "unregistered session")
+            row = fixture.server.reservations[request.episode].queue_waiter
+            self.assertEqual((row.get("session_name"), row.get("unit")), ("cargo-liner", ""))
+            send.assert_not_called()
+
+    def test_service_admits_named_sources_without_a_staff_row(self) -> None:
+        for name, session in (("terminal", ""), ("nightly", ""), ("manual session", "missing-session")):
+            with self.subTest(name=name), AdmissionFixture() as fixture, \
+                    mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())), \
+                    mock.patch.object(service, "send_admission_alert") as send:
+                request = fixture.request(need=GIB)
+                request = replace(request, identity=replace(request.identity, session_id=session, name=name))
+                _ = only_admitted(fixture.connect(request).replies())
+                row = fixture.server.reservations[request.episode].queue_waiter
+                self.assertEqual(row.get("session_name"), name)
+                send.assert_not_called()
 
     def test_service_restores_an_empty_saved_name(self) -> None:
         with AdmissionFixture() as fixture:
@@ -7450,14 +9119,16 @@ class ServiceTests(unittest.TestCase):
                              ["fixture unit", "fixture unit"])
 
     def test_service_names_placement_without_an_identity(self) -> None:
+        from scripts.build_hold.owning_session import NoOwningSession
         from scripts.build_queue.placement_test_support import placement_request
 
-        with AdmissionFixture() as fixture:
-            request = replace(placement_request(fixture), identity=wire.Identity("", "", "", ""))
-            _ = fixture.server.handle_request(request)
-            saved = fixture.server.placement_requests[request.episode]
-            self.assertEqual(saved.identity.name, "unregistered session")
-            self.assertEqual(saved.identity.step, request.profile.step)
+        with AdmissionFixture() as fixture, mock.patch.object(service, "deliver_source_refusal"):
+            request = replace(placement_request(fixture, session=NoOwningSession()),
+                              identity=wire.Identity("", "", "", ""))
+            self.assertEqual(fixture.server.handle_request(request), [
+                wire.Refused("Refused: this request names no source. It gives no session id, staff id or name.")])
+            self.assertNotIn(request.episode, fixture.server.placement_requests)
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
     def assert_reload_hash_journal(self, journal: str, next_check: float) -> str:
         provision, schedule, ready, revision = journal.splitlines()
@@ -8488,9 +10159,19 @@ class ServiceTests(unittest.TestCase):
                     head = replace(request, identity=replace(request.identity, unit="compiler"))
                     label = "compiler: nextest"
                 elif owner_name in ("folder", "pid"):
-                    head = replace(request, identity=replace(request.identity, session_id="", name="",
-                        folder="/builds/hana" if owner_name == "folder" else "/"))
+                    folder = "/builds/hana" if owner_name == "folder" else "/"
                     label = "hana: nextest" if owner_name == "folder" else "unregistered session: nextest"
+                    row_for_request = fixture.server._row  # pyright: ignore[reportPrivateUsage]
+
+                    def legacy_row(submitted: wire.AdmitRequest | wire.LaunchRequest,
+                                   saved: service.WaiterPlace | records.NoWaiter) -> records.Waiter:
+                        row = row_for_request(submitted, saved)
+                        if submitted.episode == request.episode:
+                            self.assertEqual(submitted.identity.name, "fixture")
+                            return {**row, "session_name": "", "session_id": "", "folder": folder}
+                        return row
+
+                    _ = fixture.enter_context(mock.patch.object(fixture.server, "_row", side_effect=legacy_row))
                 if owner_name == "continuation":
                     head = replace(request, identity=replace(request.identity, name="continuation"))
                     label = "ordinary: nextest"
@@ -9099,6 +10780,149 @@ class ServiceTests(unittest.TestCase):
                                 for entry in entries))
             self.assertIn("memory admission: source watch will stop after the changes settled", entries)
             self.assertEqual(entries[-1], f"memory admission: ready with git revision {revision}")
+
+    def test_unusable_configuration_reloads_changed_source_without_refusing_waiter(self) -> None:
+        for already_detected in (False, True):
+            with self.subTest(already_detected=already_detected), AdmissionFixture() as fixture:
+                server = fixture.server
+                fixture.hold_starts()
+                request = fixture.request()
+                peer = fixture.connect(request)
+                waiting, = peer.replies()
+                self.assertIsInstance(waiting, wire.Wait)
+                connection = server.waiters[request.episode].connection
+                assert isinstance(connection, service.Connection)
+                source = fixture.root / "loaded.py"
+                _ = source.write_text("old")
+                stamp = source.stat()
+                server.sources = {source: (stamp.st_ino, stamp.st_mtime_ns)}
+                source.unlink()
+                if already_detected:
+                    fixture.clock.advance(1)
+                    server.run_once()
+                    self.assertEqual(server.changed_sources, {source})
+                    self.assertFalse(server.stopped)
+
+                write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")
+                server.inherited_listener = True
+                notices: list[str] = []
+                with (mock.patch.object(service, "_notify", side_effect=notices.append),
+                      redirect_stderr(io.StringIO()) as journal):
+                    server.run_once()
+                self.assertIsInstance(server.configuration, gate.UnusableAdmissionConfiguration)
+                self.assertTrue(server.stopped)
+                self.assertTrue(server.replace_in_place)
+                self.assertEqual(server.changed_sources, {source})
+                self.assertIn(request.episode, server.waiters)
+                self.assertFalse(connection.finished)
+                self.assertEqual(connection.sending, b"")
+                self.assertFalse(select.select([peer.socket], [], [], 0)[0])
+                self.assertIn("source watch will reload without waiting for changes to settle because the configuration is unusable",
+                              journal.getvalue())
+                reload_notice, = [notice for notice in notices if notice.startswith("RELOADING=")]
+                self.assertRegex(reload_notice, r"^RELOADING=1\nMONOTONIC_USEC=\d+$")
+
+    def test_unusable_configuration_refuses_waiter_when_sources_are_unchanged(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.hold_starts()
+            peer = fixture.connect(fixture.request())
+            waiting, = peer.replies()
+            self.assertIsInstance(waiting, wire.Wait)
+            config = fixture.root / "build_admission.conf"
+            write_memory_config(config, estimate_refresh_seconds="invalid")
+            refused, = peer.replies()
+            assert isinstance(refused, wire.Refused)
+            self.assertIn(str(config), refused.reason)
+            self.assertIn("estimate_refresh_seconds", refused.reason)
+            self.assertFalse(fixture.server.waiters)
+            self.assertFalse(fixture.server.stopped)
+
+    def test_cached_configuration_queries_check_sources_before_refusing(self) -> None:
+        for request in (wire.ViewRequest(), wire.ExplainRequest(), wire.MineRequest("fixture")):
+            with self.subTest(request=type(request).__name__), AdmissionFixture() as fixture:
+                server = fixture.server
+                source = fixture.root / "loaded.py"
+                _ = source.write_text("old")
+                stamp = source.stat()
+                server.sources = {source: (stamp.st_ino, stamp.st_mtime_ns)}
+                write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")
+                server.run_once()
+                self.assertIsInstance(server.pending_configuration, service.NoPass)
+                refusal, = server.handle_request(request)
+                self.assertIsInstance(refusal, wire.Refused)
+                self.assertFalse(server.stopped)
+
+                source.unlink()
+                self.assertEqual(server.handle_request(request), [])
+                self.assertTrue(server.stopped)
+                self.assertEqual(server.changed_sources, {source})
+
+    def test_connection_reload_keeps_buffered_reply_and_waiter_until_close(self) -> None:
+        for peer_reads in (True, False):
+            with self.subTest(peer_reads=peer_reads), AdmissionFixture() as fixture:
+                server = fixture.server
+                fixture.hold_starts()
+                request = fixture.request()
+                peer = fixture.connect(request)
+                waiting, = peer.replies()
+                self.assertIsInstance(waiting, wire.Wait)
+                connection = server.waiters[request.episode].connection
+                assert isinstance(connection, service.Connection)
+                buffered = server.reply_bytes(waiting, version=connection.version)
+                connection.sending = buffered
+                source = fixture.root / "loaded.py"
+                _ = source.write_text("old")
+                stamp = source.stat()
+                server.sources = {source: (stamp.st_ino, stamp.st_mtime_ns)}
+                source.unlink()
+                write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")
+                peer.socket.sendall(wire.encode_request(request).encode())
+                if not peer_reads:
+                    peer.socket.shutdown(socket.SHUT_RD)
+
+                server.run_once()
+
+                self.assertTrue(server.stopped)
+                self.assertEqual(connection.sending, buffered)
+                if peer_reads:
+                    self.assertFalse(select.select([peer.socket], [], [], 0)[0])
+                self.assertIn(request.episode, server.waiters)
+                self.assertEqual(len(service.read_state(fixture.state_dir).places), 1)
+
+    def test_source_watch_stops_during_repeated_unusable_configuration_passes(self) -> None:
+        with AdmissionFixture() as fixture:
+            check_seconds = 1
+            settle_seconds = 2
+            pass_seconds = 0.25
+            fixture.configure(source_check_seconds=check_seconds, source_settle_seconds=settle_seconds,
+                              min_pass_gap_seconds=pass_seconds)
+            fixture.restart()
+            server = fixture.server
+            self.assertIsInstance(server.configuration, gate.UsableAdmissionConfiguration)
+            source = fixture.root / "loaded.py"
+            _ = source.write_text("old")
+            stamp = source.stat()
+            server.sources = {source: (stamp.st_ino, stamp.st_mtime_ns)}
+
+            write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")
+            deadline = server.next_source_check
+            for _turn in range(int(check_seconds / pass_seconds) - 1):
+                fixture.clock.advance(pass_seconds)
+                server.next_pass = fixture.clock.monotonic()
+                server.run_once(0)
+                self.assertEqual(server.last_pass_started, fixture.clock.monotonic())
+                self.assertIsInstance(server.configuration, gate.UnusableAdmissionConfiguration)
+                self.assertEqual(server.next_source_check, deadline)
+                self.assertFalse(server.stopped)
+
+            source.unlink()
+            for _turn in range(int((check_seconds + settle_seconds) / pass_seconds)):
+                fixture.clock.advance(pass_seconds)
+                server.run_once(0)
+                if server.stopped:
+                    break
+
+            self.assertTrue(server.stopped)
 
     def test_a_module_loaded_after_start_stops_the_service_when_it_changes(self) -> None:
         from scripts.mac_test import eligibility
@@ -10742,6 +12566,12 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.verify_run_slots)
 
 
+def run_place_of(run: wire.RunIdentity, request: wire.AdmitRequest) -> wire.RunPlace:
+    """The run place that a request's first step records, with the caller's session and folder."""
+    return wire.RunPlace(run, request.since, request.owner,
+                         session_id=request.identity.session_id, folder=request.identity.folder)
+
+
 class RunPlaceTests(unittest.TestCase):
     def reading(self, fixture: AdmissionFixture) -> records.QueueRead:
         reply, = fixture.server.handle_request(wire.ViewRequest())
@@ -10977,7 +12807,7 @@ class RunPlaceTests(unittest.TestCase):
             _ = fixture.finish_step(first, end_owner=True)
             fixture.clock.advance(2)
             state = service.read_state(fixture.state_dir)
-            self.assertEqual(list(state.run_places.values()), [wire.RunPlace(run, first.since, first.owner)])
+            self.assertEqual(list(state.run_places.values()), [run_place_of(run, first)])
             self.assertFalse(state.reservations)
             self.assertFalse(state.places)
             fixture.restart()
@@ -11271,7 +13101,7 @@ assert not hasattr(place, 'repository')
                 self.assertEqual(row["order_since"], request.since)
             self.assertEqual(fixture.queue_pids(), [ordinary.owner.pid, *(request.owner.pid for request in requests)])
             self.assertEqual(list(service.read_state(fixture.state_dir).run_places.values()),
-                             [wire.RunPlace(run, first.since, first.owner)])
+                             [run_place_of(run, first)])
 
     def test_restart_drops_a_run_that_ended_while_the_service_was_stopped(self) -> None:
         with AdmissionFixture() as fixture:
@@ -11306,10 +13136,10 @@ assert not hasattr(place, 'repository')
                     self.assertEqual(wire.parse_request(wire.encode_request(message)), message)
             _ = fixture.server.handle_request(request)
             state = service.read_state(fixture.state_dir)
-            self.assertEqual(list(state.run_places.values()), [wire.RunPlace(run, request.since, request.owner)])
+            self.assertEqual(list(state.run_places.values()), [run_place_of(run, request)])
             self.assertEqual(wire.parse_record(wire.encode_record(state), service.ServiceState), state)
             for value, schema in ((run, wire.RunIdentity), (wire.NoRun(), wire.NoRun),
-                                  (wire.RunPlace(run, request.since, request.owner), wire.RunPlace)):
+                                  (run_place_of(run, request), wire.RunPlace)):
                 self.assertEqual(codec.parse_snapshot_value(codec.snapshot_value(value), schema), value)
             fixture.restart()
             self.assertEqual(service.read_state(fixture.state_dir), state)

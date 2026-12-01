@@ -206,7 +206,7 @@ ShowrunnerLookup = ShowrunnersFound | ShowrunnerLookupFailed
 
 
 def registered_showrunners(*, resolver: session_staff.RowResolver | None = None) -> ShowrunnerLookup:
-    """Every registered showrunner with its production doc's units, as the production tooling finds them."""
+    """Read registered showrunners and their unit rows from staff."""
     from scripts.message import unit_labels
 
     try:
@@ -370,7 +370,8 @@ def default_store(db: Path) -> bool:
     return db.absolute() == collect.store_path().absolute()
 
 
-def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_run: bool | None = None) -> None:
+def watch(db: Path, production_docs: outcomes.ProductionScope, *,
+          now: datetime | None = None, dry_run: bool | None = None) -> None:
     """Alert each unit over a threshold in the last 2 hours, at most once per unit per 6 hours.
 
     `dry_run` None sends only for the default store; dry runs print, write no state and ignore the 6 hours.

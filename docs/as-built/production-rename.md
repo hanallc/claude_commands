@@ -16,9 +16,16 @@ An unavailable display produces an anomaly line and a successful exit.
 
 ## Optional document and branch move
 
-Showrunners require the paired `--to-doc <path>` and `--to-branch <name>` options.
+Use `--to-doc <path>` and `--to-branch <name>` to confirm a showrunner document and branch move.
+Without these options, the command checks the document file name and merge branch for the current showrunner name.
+It replaces whole name parts bounded by the start, the end, `-`, `_`, or `.`.
+A match prints the suggested document path, branch, and command. Exit 3 means the command made no changes.
+Without a match, the command renames the showrunner and keeps both names.
+Run the printed command on the document's machine after the user confirms with `yes`.
+On `no`, stop without changes.
 The target document must remain inside the current Git checkout.
-The command reads the checkout and current branch from Git.
+The command reads the current branch from the checkout that holds a legacy document.
+For an enrolled document, it reads the merge branch from the production document and checks the integration checkout.
 It reads the document path from staff.
 It creates no rename journal.
 It does not read or change legacy `rename.json` or `rename_unit.json` files.

@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
 from typing import Self, cast, override
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
@@ -199,6 +199,39 @@ class RoleMapTests(unittest.TestCase):
         self.assertEqual(str(error.exception), "fixture cannot connect")
         transport.assert_called_once()
 
+    def test_request_channel_stays_open_until_ssh_is_killed_and_reaped(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
+        communicate = Mock(side_effect=subprocess.TimeoutExpired("fixture ssh", 3))
+        descriptors: list[int] = []
+        cleanup: list[str] = []
+
+        def kill() -> None:
+            cleanup.append("kill")
+
+        def reap() -> int:
+            with self.assertRaises(BlockingIOError):
+                _ = os.read(descriptors[0], 1)
+            cleanup.append("reap")
+            return -9
+
+        process = MagicMock(communicate=communicate, kill=kill, wait=reap)
+        cast(Mock, process.__enter__).return_value = process
+
+        def launch(command: tuple[str, ...], *, stdin: int, **_options: object) -> MagicMock:
+            self.assertEqual(command[:7], ("ssh", "-o", "BatchMode=yes", "-T", "-S", "none", "mac"))
+            descriptors.append(stdin)
+            os.set_blocking(stdin, False)
+            return process
+
+        with patch.object(subprocess, "Popen", side_effect=launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = send_role_map_command(("claude-stop-local", "{}"), machine="mac",
+                    lease=role_map.RequestChannelLease(3))
+        communicate.assert_called_once_with(None, timeout=3)
+        self.assertEqual(cleanup, ["kill", "reap"])
+        with self.assertRaises(OSError):
+            _ = os.fstat(descriptors[0])
+
     def test_role_history_append_is_one_whole_line_write(self) -> None:
         self.seed(self.home, groups={"units": "claude1"})
         with (patch.object(socket, "gethostname", return_value="natedev"),
@@ -291,6 +324,30 @@ class RoleMapTests(unittest.TestCase):
                     self.assertEqual(json.loads(state.file.read_text()), {"workers": label, **evidence})
             self.assertEqual(self.cli("migrate-accounts-state"), (0, f"{migrated.file}\n", ""))
         self.assertFalse(legacy.lock.exists())
+
+    def test_the_workers_route_writes_the_accounts_file_only_when_a_value_changes(self) -> None:
+        config = worker_names.migrated_accounts_state(self.home).file
+        config.parent.mkdir(parents=True)
+        original = b'{"workers": "codex1", "home_cutovers": [{"label": "codex1", "at": "2026-10-16T12:00:00Z"}]}'
+        _ = config.write_bytes(original)
+        stamp = RoleMapReadTime.now(timezone.utc).isoformat()
+        named = role_map.NamedWorkersClaudeAccount("claude3", RoleMapReadTime.now(timezone.utc) + timedelta(days=2))
+        write = role_map._atomic_write  # pyright: ignore[reportPrivateUsage]
+
+        with (patch.object(socket, "gethostname", return_value="natedev"),
+              patch.object(role_map, "_atomic_write", side_effect=write) as write_state):
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Codex refused work for quota", stamp))
+            write_state.assert_not_called()
+            self.assertEqual(config.read_bytes(), original)
+            for expected_writes in (1, 1):
+                role_map.write_role_map(role_map.WorkersClaudeRouteChange(named, "queued workers route", stamp))
+                self.assertEqual(write_state.call_count, expected_writes)
+            self.assertEqual(role_map.read_role_map().workers_claude, named)
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Claude switch did not move work", stamp))
+            self.assertEqual(write_state.call_count, 2)
+        self.assertNotIn("workers_claude", cast(dict[str, object], json.loads(config.read_text())))
 
     def test_a_migration_retry_syncs_the_destination_after_a_rename(self) -> None:
         legacy = worker_names.legacy_accounts_state(self.home)

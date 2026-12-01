@@ -82,7 +82,7 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
         if isinstance(request.promotion, production_doc.PromoteTo):
             production = request.production
             policy = ("cargo-liner" if production.name == CARGO_LINER_PRODUCTION
-                      and isinstance(production.merge_checkout, Path) else "standard")
+                      and isinstance(production.enrolled_main, Path) else "standard")
             _ = save_promotion_verdict(Path(environment["SHOWRUNNER_STATE_DIR"]), production.doc, tip, policy)
         return promote_request(request, tip, local_only=local_only)
 
@@ -468,7 +468,6 @@ class MergeCheckpointFixture(unittest.TestCase):
             "- **Merge branch:** `production`",
             *([f"- **Change review:** `{change_review}`"] if change_review else []),
             "- **Showrunner session:** test-showrunner",
-            "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
         ]
         if merge_tests_line is not None:
@@ -815,7 +814,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = doc.write_text("\n".join([
             "# Style production", "- **Kind:** style", "- **Branch point:** production",
             "- **Merge branch:** alpha-branch",
-            "- **Log:** style.log", "",
+            "",
         ]))
         _ = (self.state / "child-parent").write_text(parent)
         registry = self.bin / "showrunners.py"

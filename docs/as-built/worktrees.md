@@ -4,6 +4,9 @@
 The checkout's `target` link points to that output folder.
 The worktree record stores the unit, short name, and output path.
 See [Build folders](build-folders.md) for the paths, name rules, and move commands.
+A make of a removed checkout with a saved record uses the recorded branch.
+If that local branch exists, the checkout starts at its current tip and keeps its work.
+A make from a fixed commit refuses a branch that moved after the saved make.
 
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
 The move journal stores this requirement for recovery.

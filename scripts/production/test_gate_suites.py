@@ -13,6 +13,7 @@ import resource
 import time
 import subprocess
 import select
+import shutil
 from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
@@ -32,13 +33,30 @@ from scripts.lib import git_index, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, wait_for_file
+from scripts.lib.checkout_test_support import copy_runtime
+from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.test_gate_default_placement import placed
 
 
 @final
 class MergeGateSuitesTests(GateSuitesFixture):
+    @override
+    def install_tool_runtime(self) -> None:
+        shared = self.fixture_snapshot / "runtime"
+        if not shared.is_dir():
+            copy_runtime(shared / "tools")
+            seal_runtime(shared)
+        tools = self.bin.parent
+        tools.mkdir()
+        for folder in ("scripts", "config"):
+            (tools / folder).symlink_to(shared / "tools" / folder, target_is_directory=True)
+
+    @override
+    def save_fixture_seed(self, snapshot: Path) -> None:
+        # Retain the links to the read-only runtime when the fixture takes a snapshot.
+        _ = shutil.copytree(self.fixture_root, snapshot, symlinks=True)
+
     @override
     def setUp(self) -> None:
         environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
@@ -673,7 +691,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         from scripts.aws_target import cloud_gate
 
         added = "ignored.txt"
-        self.write(self.checkout / ".git/info/exclude", f"/{added}\n")
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excludes:
+            _ = excludes.write(f"\n/{added}\n")
         self.write(self.checkout / added, "ignored until staged\n")
         private_copy = git_index.private_copy
 
@@ -989,8 +1008,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(self.gate_run_records(), [])
         self.assertFalse(Path(self.environment["GATE_PASSED_DIR"], "passed-trees.jsonl").exists())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib", "hooks")
@@ -1009,8 +1030,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
                               "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
         self.assertEqual(code, 1, output.getvalue())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib")
@@ -1152,6 +1175,8 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 _ = os.waitpid(launched[0], os.WNOHANG)
         finally:
             for pid in launched:
+                if pid <= 0:
+                    continue
                 with contextlib.suppress(ChildProcessError):
                     if os.waitpid(pid, os.WNOHANG)[0] == 0:
                         process_group.send_process_group(pid, signal.SIGKILL)
@@ -1322,8 +1347,15 @@ class ChildImports(unittest.TestCase):
         gate_records = [cast(dict[str, object], json.loads(line))
                         for path in caller_log.rglob("*")
                         if path.is_file() and path != caller_log / "keep"
+                        and gate_record.READ_SETS_FOLDER not in path.relative_to(caller_log).parts
                         for line in path.read_text().splitlines()]
         self.assertEqual([record.get("kind") for record in gate_records], ["gate_folder_start", "gate_run"])
+        # Each read set that the gate run row names is readable from its host folder.
+        host_folder = caller_log / str(gate_records[1]["host"])
+        for module in cast(list[dict[str, object]], gate_records[1]["modules"]):
+            for field, set_field in gate_record.READ_SET_FIELDS:
+                if set_field in module:
+                    self.assertIsNotNone(gate_record.kept_read_set_text(host_folder, field, module[set_field]))
         self.assertEqual((caller_log / "keep").read_text(), "caller log")
         self.assertEqual(list((caller_log / "admission").glob("*.reservation")), [])
         self.assertEqual(list((caller_log / "admission").glob("*.waiting")), [])
