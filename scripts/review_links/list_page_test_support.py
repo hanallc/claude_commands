@@ -3299,10 +3299,14 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
+ // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
+ const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
+ ownerPicker.click();
  const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
  check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
   Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
   'The zero staff chips stay visible, enabled and dimmed.');
+ ownerPicker.click();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,
