@@ -3439,6 +3439,30 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual({command.why for command in self.moves.calls}, {"claude1 at 1%", "claude3 at 1%"})
         self.assertEqual(self.notifications, [])
 
+    def test_next_pass_moves_a_member_that_another_task_held_during_an_automatic_move(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.owner("held", host="unit")
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 50)
+        self.next_entries(self.low_rule())
+        member = self.membership().by_current_session("held")
+        assert member is not None
+        self.moves.failures["held"] = "Another task held its row. Try again when it ends."
+        with staff.slot_operation(member.id, member.name):
+            _ = self.cli()
+            self.assertEqual(stored_group_labels(path)["units"], "claude2")
+            self.assertEqual(sorted((call.session_id, call.target) for call in self.moves.calls),
+                             [("held", "claude2"), ("unit", "claude2")])
+            # The next pass skips the member while the other task still holds its row.
+            _ = refusal_watch.run(NOW + timedelta(minutes=1))
+            self.assertEqual(len(self.moves.calls), 2)
+        del self.moves.failures["held"]
+        _ = refusal_watch.run(NOW + timedelta(minutes=2))
+        self.assertEqual([(call.session_id, call.target) for call in self.moves.calls[2:]], [("held", "claude2")])
+        _ = refusal_watch.run(NOW + timedelta(minutes=3))
+        self.assertEqual(len(self.moves.calls), 3)
+
     def test_automatic_move_commits_while_the_refusal_watch_lock_is_held(self) -> None:
         _ = self.groups()
         self.next_entries(self.low_rule())
