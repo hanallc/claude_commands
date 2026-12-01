@@ -3129,11 +3129,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.fake.billing_pages = [account_reply(commands[0], '-0.0000036')]
         hourly(int(self.now) + 86400)
         self.assertLess(min(row.usd for row in self.book.read_snapshot().reconciliations), Decimal(0))
-        # A failed hourly read keeps the last good bill and records the failure.
+        # A failed hourly read raises after it saves the failure with its fee; the saved bill stays.
         self.fake.billing_pages = [{'ResultsByTime': []}]
-        hourly(int(self.now) + 172800)
+        with self.assertRaisesRegex(ledger.ChargeReadError, 'daily reply is unavailable'):
+            hourly(int(self.now) + 172800)
         failure, = self.book.read_snapshot().charge_read_failures
-        self.assertIn('daily reply is unavailable', failure.reason)
+        self.assertEqual((failure.reason, failure.query_usd), ('Cost Explorer daily reply is unavailable', Decimal('0.01')))
 
     def test_remote_failure_remains_red_without_fallback(self) -> None:
         self.fake.result = self.result(1)

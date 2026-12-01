@@ -26,7 +26,7 @@ from typing import Literal, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf
+from scripts.lib import conf, user_zone
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
@@ -872,6 +872,8 @@ class LedgerEvidence:
     gate_quota_refusals: list[GateQuotaRefusal] = field(default_factory=list)
     unstarted_hana_generations: frozenset[int] = frozenset()
     charge_read_failures: list[ChargeReadFailure] = field(default_factory=list)
+    # The start time of each Cost Explorer read in the current UTC day, good or failed.
+    cost_explorer_reads: list[int] = field(default_factory=list)
 
     def builder_observations(self) -> list[InstanceObservation]:
         return sorted((row for row in self.observations if row.state != 'unknown'), key=lambda row: row.at)
@@ -1198,6 +1200,11 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
     if 'charge_read_failures' in row:
         evidence.charge_read_failures = [ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')))
                                          for item in rows(row, 'charge_read_failures')]
+    if 'cost_explorer_reads' in row:
+        reads = row['cost_explorer_reads']
+        if not isinstance(reads, list) or any(type(at) is not int or at < 0 for at in cast(list[object], reads)):
+            raise LedgerUnavailable('cost_explorer_reads: expected nonnegative integer seconds')
+        evidence.cost_explorer_reads = cast(list[int], reads)
     for inventory in evidence.inventories:
         names = [resource.name for resource in inventory.resources]
         if not names and not inventory.builder_removed or len(set(names)) != len(names):
@@ -1277,6 +1284,7 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
         **({'charge_read_failures': [{'at': row.at, 'reason': row.reason, 'query_usd': str(row.query_usd)}
                                      for row in state.charge_read_failures]}
            if state.charge_read_failures else {}),
+        **({'cost_explorer_reads': list(state.cost_explorer_reads)} if state.cost_explorer_reads else {}),
         'gate_reservations': [
             {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
@@ -1793,6 +1801,28 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
         result = subprocess.run(session_send.send_argv(
             '--to', settings.cost_explorer_change_recipient, '--from', 'aws-settled-watch',
             '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', message),
+            capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.startswith(('SENT:', 'SKIPPED:'))
+
+
+def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
+                           last_good: ChargeRead | MeasurementUnavailable) -> bool:
+    """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
+    day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
+    repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
+    message = (f'AWS paid calls: get-cost-and-usage made {reads} calls today (UTC), at the limit of '
+               f'{settings.cost_explorer_daily_limit}. Later calls today are refused')
+    if isinstance(last_good, ChargeRead):
+        read_at = datetime.fromtimestamp(last_good.at, user_zone.user_zone())
+        message += f'; gate starts use the costs read at {read_at:%H:%M %Z}.'
+    else:
+        message += '.'
+    try:
+        result = subprocess.run(session_send.send_argv(
+            '--to', settings.cost_explorer_change_recipient, '--from', 'aws-paid-calls',
+            '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes), '--text', message),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -3142,7 +3172,8 @@ class CostLedger:
                         fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
         """Refresh recent account bills through the shared schedule and recovery lock.
 
-        Only the hourly account refresh calls this. A failed read keeps the last good bill, and the next hour reads again.
+        Only the hourly account refresh calls this. A failed read is saved with its fee, and the caller gets the error,
+        so a refused key still stops every later call. The saved bills stay the last good bill.
         """
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
@@ -3155,14 +3186,27 @@ class CostLedger:
             last_good, complete = self._recover_saved_bills(state, settings)
             if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
                 return last_good
+            # Each read today counts, good or failed, and a read past the daily limit is refused.
+            state.cost_explorer_reads = [at for at in state.cost_explorer_reads if at >= now - now % 86400]
+            if len(state.cost_explorer_reads) >= settings.cost_explorer_daily_limit:
+                return last_good
+            state.cost_explorer_reads.append(now)
+            try:
+                # Save the count before the read, so a read that stops before its end still counts.
+                self._save(state)
+            except OSError as error:
+                print(f'aws_target: cannot save the Cost Explorer read count: {error!r}', file=sys.stderr)
+            if len(state.cost_explorer_reads) == settings.cost_explorer_daily_limit and not send_read_limit_notice(
+                    settings, now, len(state.cost_explorer_reads), last_good):
+                print('aws_target: the Cost Explorer read limit notice is not sent', file=sys.stderr)
             try:
                 readings = fetch(start, end)
-            except Exception as error:  # Any failed read keeps the last good bill; the hourly refresh reads again.
+            except Exception as error:  # Each failed read is saved with its fee.
                 query_usd = error.query_usd if isinstance(error, ChargeReadError) else Decimal(0)
                 state.charge_read_failures.append(ChargeReadFailure(now, str(error) or type(error).__name__, query_usd))
                 self._save(state)
-                print(f'aws_target: Cost Explorer read failed: {error!r}', file=sys.stderr)
-                return last_good
+                # The account refresh reports the error itself, so a refused key still stops every later call.
+                raise
             estimate_state = replace(state)
             saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                             for reading in readings if reading.day >= lookback_day]

@@ -1848,7 +1848,8 @@ class LedgerTests(CostFixture):
         self.write_complete_bill_fixture(bill)
         at = end + 61
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
-        self.assertEqual(self.book.refresh_charges(self.settings, at, failing), bill)
+        with self.assertRaises(ledger.ChargeReadError):
+            _ = self.book.refresh_charges(self.settings, at, failing)
         failure = ledger.ChargeReadFailure(at, 'Unit: expected nonempty text', Decimal('0.01'))
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
         costs = ledger.costs_from_evidence(self.book.read_snapshot(), config.read_settings(self.settings), at + 1)
@@ -1865,6 +1866,48 @@ class LedgerTests(CostFixture):
         _ = self.book.refresh_charges(self.settings, at + 300, good)
         self.assertEqual(good.call_count, 2)
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
+
+    def test_cost_explorer_reads_stop_at_the_daily_limit_and_send_one_notice(self) -> None:
+        """List 947: each read in a UTC day counts, good or failed; a read past the limit is refused."""
+        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
+                    'cost_explorer_interval_seconds': '60', 'paid_calls.cost_explorer.daily_limit': '3'})
+        start = self.start
+        end = start + 86400
+        self.inventory(start)
+        self.observe(start, 'stopped')
+        bill = ledger.ChargeRead('2026-01-15', end + 1, start, end, Decimal(2), Decimal(0), Decimal(0))
+        self.write_complete_bill_fixture(bill)
+        at = end + 61
+        self.assertLess(at + 15, at - at % 86400 + 86400)
+        failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
+        with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
+            for offset in (0, 5, 10):
+                with self.assertRaises(ledger.ChargeReadError):
+                    _ = self.book.refresh_charges(self.settings, at + offset, failing)
+            self.assertEqual(self.book.refresh_charges(self.settings, at + 15, failing), bill)
+        self.assertEqual(failing.call_count, 3)
+        notice.assert_called_once_with(config.read_settings(self.settings), at + 10, 3, bill)
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at, at + 5, at + 10])
+
+        # A new UTC day counts from zero.
+        tomorrow = at - at % 86400 + 86400
+        good = mock.Mock(return_value=(bill,))
+        _ = self.book.refresh_charges(self.settings, tomorrow, good)
+        good.assert_called_once()
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [tomorrow])
+
+    def test_the_read_limit_notice_names_the_count_the_limit_and_the_last_good_read(self) -> None:
+        settings = config.read_settings(self.settings)
+        bill = ledger.ChargeRead('2026-01-15', 1768500000, 1768435200, 1768521600, Decimal(2), Decimal(0), Decimal(0))
+        sent = subprocess.CompletedProcess[str]([], 0, 'SENT: ok', '')
+        with mock.patch('scripts.aws_target.ledger.subprocess.run', return_value=sent) as run, \
+                mock.patch('scripts.lib.user_zone.user_zone', return_value=ZoneInfo('America/New_York')):
+            self.assertTrue(ledger.send_read_limit_notice(settings, 1768521600 + 60, 24, bill))
+        argv = cast(list[str], run.call_args.args[0])
+        self.assertEqual(argv[argv.index('--key') + 1], 'aws-paid-calls-limit:2026-01-16')
+        expected = ('AWS paid calls: get-cost-and-usage made 24 calls today (UTC), at the limit of 24. '
+                    + 'Later calls today are refused; gate starts use the costs read at 13:00 EST.')
+        self.assertEqual(argv[argv.index('--text') + 1], expected)
 
     def test_bill_settlement_requires_a_positive_whole_live_setting(self) -> None:
         key = 'cost_explorer_unchanged_reads'
