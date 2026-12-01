@@ -31,7 +31,8 @@ def main() -> None:
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": (f"Refused: {reason}. No agent writes, edits, moves or removes a conversation file. "
-                                     + "To save a result read from one, print it and redirect the output to another file."
+                                     + "To save a result read from one, print it and redirect the output to another file. "
+                                     + "Or copy the file out with cp, then work on the copy."
                                      + note),
     }}))
 

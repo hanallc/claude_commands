@@ -155,6 +155,7 @@ class TranscriptGuardTests(unittest.TestCase):
     def test_each_refusal_writes_one_record_line_with_no_file_content(self) -> None:
         output, lines = self.run_hook("Write", "on", file_path=str(self.conversation), content="SECRET-CONTENT")
         self.assertIn('"deny"', output)
+        self.assertIn("Or copy the file out with cp, then work on the copy.", output)
         self.assertEqual(len(lines), 1)
         time, session, tool, reason = lines[0].split("\t")
         self.assertRegex(time, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
