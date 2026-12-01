@@ -1425,12 +1425,15 @@ The item gets the tag `efficiency` or `proposal`.
 The item holds an Efficiency or Proposal report with the Review key, so the Review page shows no card for it.
 An open record becomes a Working item; a closed record becomes a Closed item that names its outcome.
 Each run also tags each List item that an earlier move filed without the tag.
-Each run also closes the open List item of each closed record.
+Each run also closes the open List item of each record closed without an approval.
 A rerun files only the records that still have no item.
-An open item shows the proposal in the Studio, and the inline Review card adds Approve and Decline.
-These two buttons act as they do on the Review card.
-A final ledger outcome closes an efficiency item, so Decline and a recorded `accepted` close it at once.
-Approve and Decline on a proposal close its item at once.
+The item has the standard item buttons and no Approve or Decline.
+While the record is open, a close of the item records the decline.
+An efficiency line becomes `declined` in the ledger; a proposal gets the answer `declined` with the closing words.
+While the record is open, a new owner of the item records Approve with the owner's name in the Review log.
+A proposal assigned to a unit director is approved for that unit, as Approve on the Review card does.
+An approved record keeps its item open, and a later close keeps the approval.
+A final ledger outcome closes an efficiency item, so a recorded `accepted` closes it at once.
 A proposal closed in another way, such as `/close_issue`, keeps its item open until the next move run.
 The ledger line or the proposal issue stays the record and its outcome.
 The mark is `waiting` after Ask question and `done` after Approve or Send feedback.

@@ -2504,11 +2504,13 @@ function installCardTransport(view){
         revision = re.search(rb'name="revision" value="([^"]+)"', snapshot.body(key))
         return fields+'&'+urlencode({'revision':revision[1].decode()}) if revision else fields
 
-    def test_efficiency_lines_become_tagged_list_items_with_approve_and_decline(self) -> None:
+    def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
+        unit = fixture_member("producer", name="ledger-owner")
         ledger = self.fixture.temporary / 'efficiency.md'
         _ = ledger.write_text('- 2026-11-01 tests: Faster checks — proposed\n'
-                              + '- 2026-11-02 tests: An old change — declined\n')
+                              + '- 2026-11-02 tests: An old change — declined\n'
+                              + '- 2026-11-03 tests: Fewer builds — proposed\n')
         doc = self.fixture.production
         _ = doc.write_text(doc.read_text() + f'- **Efficiency ledger:** {ledger}\n')
         open_key, closed_key = f'efficiency/{ledger}/0', f'efficiency/{ledger}/1'
@@ -2516,11 +2518,12 @@ function installCardTransport(view){
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
         self.assertEqual(output.getvalue().splitlines(),
-                         ['2 efficiencies move: 1 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
+                         ['3 efficiencies move: 2 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
                           '0 List items of closed efficiencies close.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2',
+                          'page-owner/E3: List item 3',
                           '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
                           '0 List items of closed efficiencies close.'])
-        opened, closed = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         efficiency = the_list.Tag('efficiency')
         self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.WORKING, (efficiency,)))
         self.assertEqual((closed.state, closed.tags, closed.closing_words),
@@ -2530,67 +2533,81 @@ function installCardTransport(view){
                           for key, title in ((open_key, 'tests: Faster checks'), (closed_key, 'tests: An old change'))])
         snapshot = review_page.build_snapshot(self.root)
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
-        section = list_page.decision_report(opened)
-        self.assertIn(f'data-studio-question-card="{html.escape(open_key, quote=True)}"><h3>Proposal</h3>', section)
-        self.assertEqual(list_page.decision_report(closed), '')
-        inline = review_page.ReviewBodyView.STUDIO_INLINE
-        card = snapshot.body(open_key, view=inline, studio_item=f'{keeper.id}/L1').decode()
-        self.assertIn('<h3>Proposal</h3>', card)
-        self.assertEqual(re.findall(r'name="outcome" value="([a-z]+)"', card), ['approve', 'decline'])
-        with self.assertRaisesRegex(LookupError, 'no longer open on this item'):
-            _ = snapshot.body(open_key, view=inline, studio_item=f'{keeper.id}/L2')
-        with self.assertRaisesRegex(LookupError, 'not in the current snapshot'):
-            _ = snapshot.body(closed_key, view=inline, studio_item=f'{keeper.id}/L2')
-        delivery, result = review_page.submit(self.root, self.body(open_key, 'decline', 'Not now.'), self.status)
-        self.assertEqual(result, 'declined')
-        assert isinstance(delivery, change_page.MessageDelivery)
-        self.assertEqual(delivery.recipients, (doc_owner := opened.owner,))
-        self.assertTrue(doc_owner)
+        with self.assertRaisesRegex(LookupError, 'no longer open'):
+            _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
+        detail = list_page.render(self.root, include_counts=False).decode()
+        self.assertIn('value="top">Make top priority</button>', detail)
+        self.assertNotIn('value="approve"', detail)
+        self.assertNotIn('value="decline"', detail)
+        _ = the_list.update(keeper.id, 'L3', {'owner': unit.id}, source='morty')
+        lines = ledger.read_text().splitlines()
+        self.assertTrue(lines[2].endswith(' — proposed'))
+        self.assertEqual([(event.words, event.who) for event in efficiency_reviews.read(ledger)['E3'].log],
+                         [('moved to List item 3', 'nate'), ('Approve: List item 3 assigned to ledger-owner', 'nate')])
+        self.assertIs(efficiency_reviews.read(ledger)['E3'].mark, review_events.ReviewMark.DONE)
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+        self.assertIn('0 List items of closed efficiencies close.', output.getvalue().splitlines())
+        self.assertIs(the_list.load(keeper.id, 'L3').state, the_list.ItemState.WORKING)
+        _ = the_list.close(keeper.id, 'L3', 'Done with it.', source='morty')
+        self.assertTrue(ledger.read_text().splitlines()[2].endswith(' — proposed'))
+        _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
         self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
+        self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E1'].log],
+                         ['moved to List item 1', 'Decline: List item 1 closed'])
         done = the_list.load(keeper.id, 'L1')
-        self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'The efficiency ledger records: declined.'))
-        self.assertEqual(list_page.decision_report(done), '')
+        self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
 
-    def test_proposals_become_tagged_list_items_with_approve_and_decline(self) -> None:
+    def test_proposals_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
         folder = self.fixture.temporary / 'moved-proposals'
         folder.mkdir()
         head = f'---\ntags: [proposal]\nstage: backlog\nproposed_by: {self.fixture.unit.id}\ndate_created: 2026-11-01\n'
         for number, extra, title in ((1, 'status: open\n', 'Fewer checks'),
                                      (2, 'status: open\nstyle_answer: declined\n', 'Old idea'),
-                                     (3, 'status: open\n', 'Some later idea')):
+                                     (3, 'status: open\n', 'Some later idea'),
+                                     (4, 'status: open\n', 'Tidy logs')):
             _ = (folder / f'{title}.md').write_text(f'{head}{extra}proposal_id: P{number}\n---\n# {title}\n\nRun fewer checks.\n')
         doc = self.fixture.production
         _ = doc.write_text(doc.read_text() + f'- **Proposals:** {folder}\n')
-        open_key, declined_key, later_key = (f'proposal/{folder}/{title}.md' for title in ('Fewer checks', 'Old idea', 'Some later idea'))
+        open_key, declined_key, later_key, logs_key = (f'proposal/{folder}/{title}.md' for title in
+                                                       ('Fewer checks', 'Old idea', 'Some later idea', 'Tidy logs'))
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('proposal', write=True), 0)
         lines = output.getvalue().splitlines()
-        self.assertEqual(lines[:3], ['3 proposals move: 2 open, 1 closed.', '0 List items of proposals get the tag proposal.',
+        self.assertEqual(lines[:3], ['4 proposals move: 3 open, 1 closed.', '0 List items of proposals get the tag proposal.',
                                      '0 List items of closed proposals close.'])
-        opened, declined, later = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         proposal = the_list.Tag('proposal')
-        self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later)],
+        self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
                          [('Fewer checks', the_list.ItemState.WORKING, (proposal,)),
                           ('Old idea', the_list.ItemState.CLOSED, (proposal,)),
-                          ('Some later idea', the_list.ItemState.WORKING, (proposal,))])
+                          ('Some later idea', the_list.ItemState.WORKING, (proposal,)),
+                          ('Tidy logs', the_list.ItemState.WORKING, (proposal,))])
         self.assertEqual(declined.closing_words, 'You declined the proposal.')
-        self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later)
+        self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later, logs)
                           if isinstance(row.report, the_list.ListReport)],
-                         [(the_list.ReportKind.PROPOSAL, key) for key in (open_key, declined_key, later_key)])
+                         [(the_list.ReportKind.PROPOSAL, key) for key in (open_key, declined_key, later_key, logs_key)])
         snapshot = review_page.build_snapshot(self.root)
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('proposal/')])
-        section = list_page.decision_report(opened)
-        self.assertIn(f'data-studio-question-card="{html.escape(open_key, quote=True)}"><h3>Proposal</h3>', section)
-        self.assertIn('Run fewer checks.', section)
-        self.assertEqual(list_page.decision_report(declined), '')
-        card = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1').decode()
-        self.assertEqual(re.findall(r'name="outcome" value="([a-z]+)"', card), ['approve', 'decline'])
-        delivery, result = review_page.submit(self.root, self.card_body(snapshot, open_key, 'approve'), self.status)
-        self.assertTrue(result.startswith('approved'))
-        assert isinstance(delivery, change_page.MessageDelivery)
-        approved = the_list.load(keeper.id, 'L1')
-        self.assertEqual((approved.state, approved.closing_words), (the_list.ItemState.CLOSED, 'You approved the proposal.'))
+        with self.assertRaisesRegex(LookupError, 'no longer open'):
+            _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
+        detail = list_page.render(self.root, include_counts=False).decode()
+        self.assertIn('Run fewer checks.', detail)
+        self.assertIn('value="top">Make top priority</button>', detail)
+        self.assertNotIn('value="approve"', detail)
+        self.assertNotIn('value="decline"', detail)
+        _ = the_list.update(keeper.id, 'L1', {'owner': self.fixture.unit.id}, source='morty')
+        issue = Issue(folder / 'Fewer checks.md', issue_store.frontmatter(folder / 'Fewer checks.md'))
+        self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
+        self.assertEqual(issue.value('unit'), self.fixture.unit.id)
+        self.assertIn('Approve: List item 1 assigned to', proposal_issue.review_log(issue)[-1].words)
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.WORKING)
+        _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
+        logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
+        self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
+        self.assertEqual(logs_issue.value('style_answer_words'), 'Not now.')
+        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: List item 4 closed')
         later_issue = folder / 'Some later idea.md'
         _ = later_issue.write_text(later_issue.read_text().replace('status: open', 'status: closed', 1))
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
@@ -2599,6 +2616,7 @@ function installCardTransport(view){
                          ['0 proposals move: 0 open, 0 closed.', '0 List items of proposals get the tag proposal.',
                           '1 List items of closed proposals close.', 'List item 3: closed'])
         self.assertEqual(the_list.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.WORKING)
 
     def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
         issue, efficiency = self.decisions()

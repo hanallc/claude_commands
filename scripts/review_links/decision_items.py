@@ -5,9 +5,10 @@ Usage: decision_items.py move <efficiency|proposal>           print what moves; 
        decision_items.py move <efficiency|proposal> --write   file, tag and close the List items
 
 The ledger line or the proposal issue stays the record and its outcome. The List item holds it as a
-report and links back to it, so the Review page shows no card for it. While it is open, the Studio
-shows it with Approve and Decline. A closed one becomes a closed item. Each run also tags List items
-that an earlier move filed, and closes the open List item of each closed record.
+report and links back to it, so the Review page shows no card for it. The item has the standard item
+buttons. While the record is open, a close of the item records a decline, and a new owner records an
+approval. A closed record becomes a closed item. Each run also tags List items that an earlier move
+filed, and closes the open List item of each record closed without an approval.
 """
 from __future__ import annotations
 try:
@@ -18,12 +19,16 @@ except FileNotFoundError:
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
+from scripts.lib.user_zone import user_zone
+from scripts.nightly_review import candidates
 from scripts.production import investigation, proposal_issue, staff, the_list
 from scripts.production import issues
 from scripts.production.issues import Issue
-from scripts.review_links import review_actions, review_items, review_link
+from scripts.review_links import efficiency_reviews, review_actions, review_items, review_link
+from scripts.review_links.review_events import NoMark, ReviewMark
 
 USAGE = "usage: decision_items.py move <efficiency|proposal> [--write]"
 
@@ -47,6 +52,15 @@ def proposal_words(issue: Issue) -> str:
 def closing_words(item: review_items.ReviewItem) -> str:
     source = item.source
     return proposal_words(source.record) if isinstance(source, review_items.ProposalSource) else efficiency_words(item.text)
+
+
+def approved(item: review_items.ReviewItem) -> bool:
+    """An approved record that is not yet done keeps its List item open for the work."""
+    source = item.source
+    if isinstance(source, review_items.ProposalSource):
+        return (source.record.value("status") == "open"
+                and isinstance(proposal_issue.proposal_progress(source.record), proposal_issue.InProgress))
+    return candidates.open_candidate(item.text) is not None
 
 
 @dataclass(frozen=True)
@@ -118,7 +132,8 @@ def plan(decision: Decision, members: staff.StaffSnapshot) -> MovePlan:
         saved = the_list.load(destination.keeper, f"L{destination.number}")
         if decision.tag not in saved.tags:
             moving.tag.append(destination)
-        if item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED:
+        if (item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED
+                and not approved(item)):
             moving.close.append((destination, closing_words(item)))
     if decision.report is the_list.ReportKind.PROPOSAL:
         moving.close.extend(closed_proposals({item.key for item in items}))
@@ -179,6 +194,66 @@ def move(kind: str, *, write: bool) -> int:
     print(f"{len(moving.tag)} List items of {decision.plural} get the tag {decision.tag.text}.")
     print(f"{len(moving.close)} List items of closed {decision.plural} close.")
     return apply(decision, moving, members) if write else 0
+
+
+def record_decision(item: the_list.ListItem, decision: the_list.ListDecision) -> None:
+    """Write a close of the item as a decline, and a new owner as an approval, while the record is open.
+
+    A record with an outcome, or one already approved, keeps its record.
+    """
+    report = item.report
+    assert isinstance(report, the_list.ListReport)
+    if report.kind is the_list.ReportKind.PROPOSAL:
+        record_proposal_decision(item, Path(report.evidence_key.removeprefix("proposal/")), decision)
+    else:
+        record_efficiency_decision(item, report.evidence_key, decision)
+
+
+def record_efficiency_decision(item: the_list.ListItem, evidence_key: str, decision: the_list.ListDecision) -> None:
+    ledger_text, _, number = evidence_key.removeprefix("efficiency/").rpartition("/")
+    ledger, index = Path(ledger_text), int(number)
+    identity = f"E{index + 1}"
+    with efficiency_reviews.ledger_lock(ledger):
+        lines = candidates.read_lines(ledger)
+        review = efficiency_reviews.read(ledger).get(identity, efficiency_reviews.EfficiencyReview())
+        if index >= len(lines) or candidates.open_candidate(lines[index]) is None or review.mark is ReviewMark.DONE:
+            return
+        if decision is the_list.ListDecision.DECLINED:
+            _ = candidates.record_outcome(identity, "declined", "", ledger)
+            _ = efficiency_reviews.record(ledger, identity, f"Decline: List item {item.number} closed", NoMark())
+        elif not isinstance(item.owner, the_list.UnassignedOwner):
+            owner = staff.snapshot().page_name(item.owner)
+            _ = efficiency_reviews.record(ledger, identity, f"Approve: List item {item.number} assigned to {owner}",
+                                          ReviewMark.DONE)
+
+
+class ProposalAnswered(ValueError):
+    """The proposal got an answer or closed after the List write read it."""
+
+
+def record_proposal_decision(item: the_list.ListItem, path: Path, decision: the_list.ListDecision) -> None:
+    def unanswered(issue: Issue) -> bool:
+        return (issue.value("status") == "open"
+                and isinstance(proposal_issue.decision_answer(issue), proposal_issue.UnansweredDecision))
+
+    def check() -> None:
+        if not unanswered(Issue(path, issues.frontmatter(path))):
+            raise ProposalAnswered(f"{path.name} already has an answer")
+
+    if not unanswered(Issue(path, issues.frontmatter(path))):
+        return
+    day = datetime.now(user_zone()).date()
+    if decision is the_list.ListDecision.DECLINED:
+        _ = proposal_issue.edit(path, {"style_answer": "declined", "style_answer_words": item.closing_words}, day, check=check)
+        _ = proposal_issue.record_review(path, (f"Decline: List item {item.number} closed",), NoMark(), day)
+        return
+    if isinstance(item.owner, the_list.UnassignedOwner):
+        return
+    events = (f"Approve: List item {item.number} assigned to {staff.snapshot().page_name(item.owner)}",)
+    try:
+        proposal_issue.approve_from_review(path, item.owner, day, events, check=check)
+    except proposal_issue.Refusal:
+        _ = proposal_issue.record_review(path, events, ReviewMark.DONE, day, check=check)
 
 
 def close_ledger_line(ledger: Path, index: int, line: str) -> None:
