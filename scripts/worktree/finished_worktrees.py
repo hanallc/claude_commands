@@ -1,6 +1,6 @@
 """Make a worktree after checking for finished worktrees."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -132,32 +132,20 @@ def matches_repository(path: Path, common_dir: Path) -> bool:
         return False
 
 
-def unstarted(path: Path, newest: str) -> bool:
-    """Check from the worktree record that this is the unit's newest worktree with no commit yet.
+# HEAD reflog actions that make a commit in the worktree.
+COMMIT_ACTIONS = ("commit", "cherry-pick", "revert", "rebase (pick)")
 
-    A worktree with no record, or with a record that cannot be read, counts as unstarted.
+
+def unstarted(path: Path) -> bool:
+    """Check from the HEAD reflog of the worktree that no commit was made in it.
+
+    A unit makes a worktree for its next work. Before its first commit, a fast-forward to main can put
+    HEAD on main, but the worktree is not finished. A reflog that cannot be read counts as unstarted.
     """
-    try:
-        record = worktree_records.checkout_record(path)
-    except (OSError, ValueError):
+    log = worktree_records.git(path, "reflog", "--format=%gs", "HEAD", check=False)
+    if log.returncode:
         return True
-    if record is None:
-        return True
-    head = worktree_records.git(path, "rev-parse", "HEAD", check=False).stdout.strip()
-    return not head or head == record.base and record.made_at >= newest
-
-
-def newest_made_at(paths: Iterable[Path]) -> str:
-    """Give the latest make time among the worktree records, as ISO text, which sorts in time order."""
-    times: list[str] = []
-    for path in paths:
-        try:
-            record = worktree_records.checkout_record(path)
-        except (OSError, ValueError):
-            continue
-        if record is not None:
-            times.append(record.made_at)
-    return max(times, default="")
+    return not any(line.startswith(COMMIT_ACTIONS) or "Merge made by" in line for line in log.stdout.splitlines())
 
 
 def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: staff.StaffSnapshot, *,
@@ -181,8 +169,7 @@ def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot
                             keep_unstarted: bool = False) -> tuple[Path, ...]:
     """Return each finished worktree of the unit.
 
-    With keep_unstarted, the unit's newest worktree stays while HEAD is still the commit it was made at.
-    The unit makes it for its next work and has not committed yet.
+    With keep_unstarted, a worktree with no commit made in it stays.
     """
     if paths is None:
         paths = tuple(tree.path for tree in worktrees.linked_trees(source))
@@ -194,10 +181,9 @@ def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot
              and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
     own = [path for path in paths if path not in homes and matches_repository(path, common_dir)
            and belongs_to_unit(path, unit_folder, unit, snapshot)]
-    newest = newest_made_at(own) if keep_unstarted else ""
     clean_landed: list[Path] = []
     for path in own:
-        if keep_unstarted and unstarted(path, newest):
+        if keep_unstarted and unstarted(path):
             continue
         ancestor = worktree_records.git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main",
                                  check=False)

@@ -306,9 +306,8 @@ A worktree is finished when all of these are true:
 1. It is not a unit home in staff, and it belongs to the unit.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
 3. No process has its working folder in it.
-4. It is not unstarted. A worktree is unstarted when it has no `make_worktree` record, or when HEAD equals the record `base`
-   and no other worktree of the unit has a newer `made_at`. This keeps the worktree that a unit made for its next work.
-   An older worktree still at its base is abandoned, and it is finished.
+4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
+   This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.

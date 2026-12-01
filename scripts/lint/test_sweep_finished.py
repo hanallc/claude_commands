@@ -13,7 +13,6 @@ import time
 import unittest
 from collections.abc import Mapping
 from contextlib import redirect_stdout
-from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -99,12 +98,9 @@ GIT_ENVIRONMENT = {
     "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_NAME": "Fixture",
     "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
 }
-# Each worktree and the time its record says it was made. The newest worktree of the unit is "fresh".
-MADE = {"home": "2026-01-01T00:00:00+00:00", "landed": "2026-01-02T00:00:00+00:00",
-        "abandoned": "2026-01-03T00:00:00+00:00", "changed": "2026-01-04T00:00:00+00:00",
-        "ahead": "2026-01-05T00:00:00+00:00", "fresh": "2026-01-06T00:00:00+00:00"}
-FINISHED = ("landed", "abandoned")
-KEPT = ("home", "changed", "ahead", "fresh", "legacy")
+FINISHED = ("landed",)
+# synced is a worktree with no commit that a fast-forward put on main.
+KEPT = ("home", "fresh", "synced", "changed", "ahead")
 
 
 class FinishedWorktreeTests(unittest.TestCase):
@@ -115,8 +111,6 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        from scripts.worktree import worktrees
-
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktrees-"))).resolve()
         self.workspace = self.base / "worktrees"
         self.source = self.base / "source"
@@ -132,21 +126,19 @@ class FinishedWorktreeTests(unittest.TestCase):
         ]}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, **GIT_ENVIRONMENT, "HOME": str(self.base), "STAFF_FILE": str(staff),
-            "WORKTREES_STATE_DIR": str(self.base / "records"), "BUILDLOG_DIR": str(self.base / "buildlog"),
+            "BUILDLOG_DIR": str(self.base / "buildlog"),
         })))
         origin = self.base / "proof.git"
         self.git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(origin))
         self.git(self.base, "clone", "-q", str(origin), str(self.source))
         self.git(self.source, "commit", "-q", "--allow-empty", "-m", "Create the fixture")
         self.git(self.source, "push", "-q", "origin", "main")
-        made = self.head(self.source)
-        for name in (*MADE, "legacy"):
-            self.git(self.source, "worktree", "add", "-q", "--detach", str(units / name), made)
-            if name in MADE:
-                record = worktrees.new_record(units / name, "", self.source, made, "unit", "main")
-                worktrees.write_record(replace(record, made_at=MADE[name]))
+        for name in (*FINISHED, *KEPT):
+            self.git(self.source, "worktree", "add", "-q", "--detach", str(units / name), "origin/main")
         self.git(units / "landed", "commit", "-q", "--allow-empty", "-m", "Land the work")
         self.git(units / "landed", "push", "-q", "origin", "HEAD:main")
+        self.git(units / "synced", "fetch", "-q", "origin")
+        self.git(units / "synced", "merge", "-q", "--ff-only", "origin/main")
         _ = (units / "changed/new.txt").write_text(CANARY)
         self.git(units / "ahead", "commit", "-q", "--allow-empty", "-m", "Keep a local commit")
 
@@ -154,10 +146,6 @@ class FinishedWorktreeTests(unittest.TestCase):
         result = subprocess.run(["git", "-C", str(path), *arguments], capture_output=True, text=True, timeout=30,
                                 check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-
-    def head(self, path: Path) -> str:
-        return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True,
-                              check=True).stdout.strip()
 
     def sweep(self, mode: str) -> str:
         settings = (f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n",
@@ -169,7 +157,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(status, 0, text.getvalue())
         return text.getvalue()
 
-    def test_report_mode_lists_landed_and_left_worktrees_only(self) -> None:
+    def test_report_mode_lists_only_a_landed_worktree(self) -> None:
         printed = self.sweep("report")
         units = self.workspace / "proof/unit"
         for name in FINISHED:
@@ -179,7 +167,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         for name in (*FINISHED, *KEPT):
             self.assertTrue((units / name / ".git").exists(), name)
 
-    def test_remove_mode_removes_only_the_finished_worktrees_and_records_them(self) -> None:
+    def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
         printed = self.sweep("remove")
         units = self.workspace / "proof/unit"
         for name in FINISHED:
@@ -293,15 +281,11 @@ class FinishedFolderProofTests(unittest.TestCase):
 
 WORKTREE_PROOF = """
 import os
-from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
 
 checkout, tools = sys.argv[1:]
-sys.path.insert(0, checkout)
-from scripts.worktree import worktrees
-
 os.environ["PATH"] = tools + ":" + os.environ["PATH"]
 os.environ.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Proof",
                    "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_NAME": "Proof",
@@ -321,12 +305,9 @@ git(home, "clone", "-q", str(home / "proof.git"), str(source))
 git(source, "add", "escape")
 git(source, "commit", "-q", "-m", "Link outside the worktree")
 git(source, "push", "-q", "origin", "main")
-made = git(source, "rev-parse", "HEAD")
 units = home / "worktrees/proof/unit"
-for number, name in enumerate(("landed", "changed", "fresh")):
-    git(source, "worktree", "add", "-q", "--detach", str(units / name), made)
-    record = worktrees.new_record(units / name, "", source, made, "unit", "main")
-    worktrees.write_record(replace(record, made_at=f"2026-01-0{number + 1}T00:00:00+00:00"))
+for name in ("landed", "changed", "fresh"):
+    git(source, "worktree", "add", "-q", "--detach", str(units / name), "origin/main")
 git(units / "landed", "commit", "-q", "--allow-empty", "-m", "Land the work")
 git(units / "landed", "push", "-q", "origin", "HEAD:main")
 (units / "changed/new.txt").write_text("keep")
