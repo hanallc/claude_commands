@@ -193,7 +193,13 @@ class MergeRequest(NamedTuple):
 
     @property
     def parent_production(self) -> Production:
-        return self.production if isinstance(self.staff_parent, StaffParentIsDestination) else self.staff_parent
+        """Resolve the parent at the time of use, so a moved parent document reads at its new path."""
+        if isinstance(self.staff_parent, StaffParentIsDestination):
+            return self.production
+        try:
+            return production_doc.current_production(self.staff_parent)
+        except Refusal as error:
+            raise OSError(str(error)) from error
 
 
 def report_worktree_result(result: worktrees.Ended | worktrees.Kept) -> None:
