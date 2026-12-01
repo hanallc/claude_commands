@@ -2814,8 +2814,15 @@ The Builds page uses the same staff colors in the row and its hover.
 Rows without a unit show their plain name and leave the small text and `Step` empty.
 The small text is empty when the showrunner is the same name as the unit.
 `Step` shows the step only when the feed's `title.unit` names a unit. When the step text is the unit, the feed sends an empty `title.unit`, so `Step` stays empty and the unit does not show twice.
-`queueRowLabels` gives the row start, the small text, and the `Step` and `Verify` cells from one place.
-For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Machine`, `vCPU`, `CPU`, and `Tokens`, then the Kill control at the row end (List 1076).
+`queueRowLabels` gives the row start, the small text, the `Step` cell and the step command from one place.
+For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `vCPU`, `CPU`, and `Tokens`, then the Kill control at the row end (List 1076).
+The table has no `Verify` column (List 1093).
+The `Machine` header shows a server icon. Its `title` and `aria-label` are `Machine` (List 1080).
+The `Machine` icons of running and waiting rows have the same box: a 7% ink background and a 16% ink ring.
+In a running row, the `Stage` value uses the stage color: blue for `building` and orange for `testing`.
+The `Done` value goes from 30% of the stage color at 0% done to the full stage color at 100% done.
+The `Dur` value is green under 20 minutes, yellow from 20 to 40 minutes and red from 40 minutes. The red is full at 60 minutes or more.
+`runningRowLook` sets these colors as `data-stage`, `--done-mix` and `--dur-h`, `--dur-s` and `--dur-l`. Light mode makes `Dur` darker by `--dur-shift`.
 The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (List 1060).
 The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
@@ -2884,7 +2891,13 @@ The `.machine` rules in `memory_live.html` are the one machine color map. `confi
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so the hover words `Mac` and `AWS` match their machines.
 The queued heading row has no bar. When the walk has room to the right of the table, the table moves right until the heading shows in full. The label column does not get wider for the heading. The `--queue-heading-gap` CSS property holds the gap between the heading and the table, and `fitWalkDetails` reads it. With no room, the heading ends in an ellipsis and its hover gives the full text.
-`Verify` shows the Rust verify verb when the feed records a Verify call.
+A `Step` cell with a recorded command has the tooltip key `call:<row key>` (List 1093).
+The feed sends the command in parts as `command`: `program`, `verb`, `packages`, `options` and `lists`.
+`memory_feed.command_parts` makes the parts. `--filter`, `--module` and `--skip` values, and the values of a repeated flag, go to `lists`.
+A repeated flag with no value shows once as `<flag> ×<count>`. After `--`, list options still go to `lists`.
+`callTooltipHtml` shows the step and its state, then a `Command` section with `Program`, `Verb`, `Package` and `Current step`.
+Then it shows each option: a flag with no value is a `Flag` line, and a word with no flag is an `Argument` line.
+Each list shows as its own section, such as `Filters 5 tests`. Names with a shared start show under that start, and the other names follow.
 `Step` shows the feed's `title.step`, which uses the build step names from `config/build_steps.conf`.
 The hover shows the starting session under `Caller` and the running row's detail under `Detail`.
 The first line of the name, the progress bar, and the first line of each column share one center line.
@@ -2911,7 +2924,7 @@ A pane still too narrow for the chart and the table scrolls the Running and Queu
 The card never scrolls down, and its axis labels fit their 16 px row.
 The fit measures and places the table half the cap line plus a gap after the cap.
 The gap starts at 12 px and can decrease to 4 px before the card needs to scroll.
-The label column is as wide as the widest row title or small line, running or waiting, with the reorder handle space of its row. The Free row also counts.
+The label column is as wide as the widest row title or small line, running or waiting, with the reorder handle space of its row.
 When the queue shows reorder handles, every waiting row keeps the handle space, so the title of a fixed row lines up with the others.
 A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives the full text.
 A small line under a title shows the showrunner, the repository, or a waiting note. The line stays on one line and ends in an ellipsis when space is short.
@@ -2921,7 +2934,7 @@ Each larger layout must fit the minimum chart width and preserve the Step width.
 The Machine column reserves one icon per machine family and space for the last badge.
 This fits a gate wait with natedev, mac-linux, and hana-aws.
 The chart, the top bar and the axis start one even gap after the label column.
-The table room row is empty and only keeps the rows aligned.
+The Waiting title row shows the free room as a bar and a `Free <amount>` label at the bar end (List 1092). There is no separate room row.
 `memory_page_proof.mjs` fails when the table leaves the chart's side, a Stage or Step cell is cut, or the label column is wider than its labels.
 It also fails when a `Machine` icon has no machine color, or the `mac-linux` icon does not show the `mac` color.
 It checks the queued rows at 1440 px, at 900 px, and in a tight pane at 800 px.
@@ -2952,7 +2965,7 @@ At 1440 px and at 900 px, dark, it fails when one of these is false:
 `test_memory_feed.PageTextTests.test_the_page_and_its_fixtures_use_only_configured_job_names` fails when `memory_live.html`, the page fixtures or the page tests show the retired job name "merge gate". Job names come from `config/build_steps.conf`.
 The red cap line in the Running chart stops at each line of chart text that it would cross, so no text shows on it.
 `cutCapLine` draws the line as parts after the bar labels are placed; text clipped by an ellipsis does not count.
-`memory_page_proof.mjs` fails when chart text shows on the cap line or the table room row shows text.
+`memory_page_proof.mjs` fails when chart text shows on the cap line, a room row shows, or the Waiting title row has no `Free <amount>` label.
 The Mac reader reads process data and cargo tile registrations in one SSH call per refresh.
 It uses cargo tile's `/tmp/cargo-tile/<uid>/state/pids` records and their named log files.
 A v3 registration must match the current boot, process start time, uid, PID, and generation.

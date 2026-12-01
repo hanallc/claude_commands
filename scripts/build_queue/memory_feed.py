@@ -445,9 +445,26 @@ class PageVerifyCall(TypedDict):
     step: str
 
 
+class PageCommandList(TypedDict):
+    """The values of one option that names many items, such as each --filter."""
+    flag: str
+    values: list[str]
+
+
+class PageCommand(TypedDict):
+    """The command of a step, in parts for the Step tooltip (nate, 12-01, List 1093)."""
+    program: str
+    verb: str
+    packages: list[str]
+    # Each other option with its value; the value is empty for a flag alone, and the flag is empty for a bare word.
+    options: list[tuple[str, str]]
+    lists: list[PageCommandList]
+
+
 class CallNotes(TypedDict, total=False):
     verify: PageVerifyCall
     call: str
+    command: PageCommand
 
 
 CALL_VALUE_OPTIONS = parse.CARGO_VALUE_OPTIONS | frozenset({
@@ -458,6 +475,9 @@ CALL_VALUE_OPTIONS = parse.CARGO_VALUE_OPTIONS | frozenset({
     "--unit", "--unit-branch",
 })
 CALL_ID_OPTIONS = frozenset({"--run-id"})
+# These options name many items; the Step tooltip shows their values as a list, also for one value.
+CALL_LIST_OPTIONS = frozenset({"--filter", "--module", "--skip"})
+CALL_PACKAGE_OPTIONS = frozenset({"-p", "--package"})
 CALL_FLAG = re.compile(r"-{1,2}[a-zA-Z][\w-]*")
 CALL_ID_FLAG = re.compile(r"(?:^|-)(?:ids?|uuids?|hash(?:es)?|sha(?:1|256)?)(?:-|$)")
 CALL_ID_VALUE = re.compile(
@@ -520,31 +540,86 @@ def short_call_arguments(words: Sequence[str]) -> str:
     return " · ".join(part for part in (base, *counts.values()) if part)
 
 
-def build_command_call(argv: Sequence[str]) -> str:
-    """Format the first Cargo or gate call in the recorded command."""
+def command_parts(words: Sequence[str]) -> PageCommand:
+    """Split a call into its program, verb, packages, options and lists of items."""
+    program = Path(words[0]).name if words else ""
+    rest = list(words[1:])
+    verb = rest.pop(0) if rest and not rest[0].startswith("-") else ""
+    value_options = verify_value_options() if program == "verify" else CALL_VALUE_OPTIONS
+    pairs: list[tuple[str, str]] = []
+    arguments = iter(rest)
+    for word in arguments:
+        if word == "--":
+            # After "--" the list options still make lists; the other words stay together as one value.
+            tail: list[str] = []
+            for after in arguments:
+                if after in CALL_LIST_OPTIONS:
+                    pairs.append((after, next(arguments, "")))
+                else:
+                    tail.append(after)
+            if tail:
+                pairs.append(("--", shlex.join(tail)))
+            break
+        flag, equals, value = word.partition("=")
+        if CALL_FLAG.fullmatch(flag):
+            takes_value = flag in value_options or flag in CALL_ID_OPTIONS
+            pairs.append((flag, value if equals else next(arguments, "") if takes_value else ""))
+        else:
+            pairs.append(("", word))
+    counts = Counter(flag for flag, _ in pairs if flag)
+    packages: list[str] = []
+    options: list[tuple[str, str]] = []
+    lists: dict[str, list[str]] = {}
+    for flag, value in pairs:
+        if flag in CALL_PACKAGE_OPTIONS or not flag and program == "verify":
+            packages.append(value)
+        elif flag in CALL_LIST_OPTIONS or counts[flag] > 1 and value:
+            lists.setdefault(flag, []).append(value)
+        elif counts[flag] > 1:
+            # A repeated flag with no value shows once with its count.
+            if (repeated := (f"{flag} ×{counts[flag]}", "")) not in options:
+                options.append(repeated)
+        else:
+            options.append((flag, value))
+    return {"program": program, "verb": verb, "packages": packages, "options": options,
+            "lists": [{"flag": flag, "values": values} for flag, values in lists.items()]}
+
+
+def build_command_words(argv: Sequence[str]) -> Sequence[str]:
+    """Read the first Cargo or gate call in the recorded command."""
     copies = copies_run_command(argv)
     command = copies.arguments if isinstance(copies, CopiesRunCommand) else argv
     try:
         for program in command_programs(command):
             if arguments := build_call_arguments(program):
-                return short_call_arguments(arguments)
+                return arguments
     except (ValueError, RecursionError):
         pass
-    return ""
+    return ()
 
 
-def recorded_process_call(pid: int, start: str) -> str:
+def build_command_call(argv: Sequence[str]) -> str:
+    """Format the first Cargo or gate call in the recorded command."""
+    return short_call_arguments(words) if (words := build_command_words(argv)) else ""
+
+
+def recorded_process_words(pid: int, start: str) -> Sequence[str]:
     """Read the call only from the recorded process lifetime."""
     argv = live_process_arguments(PROC / str(pid), start)
-    return build_command_call(argv) if isinstance(argv, list) else ""
+    return build_command_words(argv) if isinstance(argv, list) else ()
 
 
-def call_notes(verify: admission_records.VerifyStep, step: str, call: str = "") -> CallNotes:
+def call_notes(verify: admission_records.VerifyStep, step: str, words: Sequence[str] = ()) -> CallNotes:
     """Use the recorded Verify call when it exists."""
     if isinstance(verify, admission_records.VerifyCall):
-        return {"verify": {"verb": verify.verb, "call": short_call(verify.call), "position": verify.position,
-                           "total": verify.total, "step": step}}
-    return {"call": call} if call else {}
+        notes: CallNotes = {"verify": {"verb": verify.verb, "call": short_call(verify.call),
+                                       "position": verify.position, "total": verify.total, "step": step}}
+        try:
+            notes["command"] = command_parts(shlex.split(verify.call))
+        except ValueError:
+            pass
+        return notes
+    return {"call": short_call_arguments(words), "command": command_parts(words)} if words else {}
 
 
 class ConfirmedGuestRun(TypedDict):
@@ -1892,15 +1967,15 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
     parts.extend(staff_names.text_parts(" · " + shown_gate if shown_gate else ""))
     verify = placed_step.verify if placed_step is not None else admission_records.NotVerifyCall()
     placement_notes = gate_placement_notes(placed_step) if placed_step is not None else None
-    call = ""
+    words: Sequence[str] = ()
     if not isinstance(verify, admission_records.VerifyCall):
         try:
-            call = build_command_call(shlex.split(build.command))
+            words = build_command_words(shlex.split(build.command))
         except ValueError:
             pass
     row: MacBuildRow = {"kind": "mac-build", "row_owner": QueueRowName.owner_only(who), "row_step": row_step,
             **queue_row_labels(title_step, display_name, unit=unit, ci_label=label, caller=caller),
-            **call_notes(verify, placed_step.step if placed_step is not None else verb, call),
+            **call_notes(verify, placed_step.step if placed_step is not None else verb, words),
             **job_notes(NotGateStep(), names, step=verb, verify=verify, ci=ci),
             "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
             **page_owner_labels(identity, ci_label=label, unit=unit, caller=caller), "gate_label": gate, "repository": build.repository,
@@ -3916,17 +3991,17 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return call_notes(step.verify, step.step)
         if not isinstance(step.pid, int) or not (start := process_starts.get(step.pid)):
             return {}
-        call = recorded_process_call(step.pid, start)
+        words = recorded_process_words(step.pid, start)
         verb = step.step.partition(" ")[0]
-        if not call and (verb in parse.CARGO_BUILD_VERBS or verb in ("cargo", "cargo-nextest", "fmt")):
+        if not words and (verb in parse.CARGO_BUILD_VERBS or verb in ("cargo", "cargo-nextest", "fmt")):
             if processes is None:
                 processes = gate.process_table(PROC)
             children = gate.process_tree({step.pid: start}, processes) - {step.pid}
             for pid in sorted(children):
-                call = recorded_process_call(pid, processes[pid].start)
-                if call:
+                words = recorded_process_words(pid, processes[pid].start)
+                if words:
                     break
-        return call_notes(step.verify, step.step, call)
+        return call_notes(step.verify, step.step, words)
 
     builds = gate.builds_slice_cgroup()
     leftovers: list[LeftoverScope] = []
@@ -4410,8 +4485,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                 **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,
-                             "" if isinstance(cloud.identity.verify, admission_records.VerifyCall)
-                             or not isinstance(owner_arguments, list) else build_command_call(owner_arguments)),
+                             () if isinstance(cloud.identity.verify, admission_records.VerifyCall)
+                             or not isinstance(owner_arguments, list) else build_command_words(owner_arguments)),
                 "detail": identity.unit, "machine": "" if isinstance(cloud.wait, wire.CloudSlotWait) else "aws",
                 "vcpus": information.vcpus,
                 "state": information.state, "status": status, "chart_status": chart_status,

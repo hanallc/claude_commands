@@ -5108,6 +5108,26 @@ const refresh = createPageRefresh(tick);
             with self.subTest(arguments=arguments):
                 self.assertEqual(memory_feed.build_command_call(arguments), expected)
 
+    def test_the_step_tooltip_command_splits_into_parts(self) -> None:
+        cases: tuple[tuple[tuple[str, ...], memory_feed.PageCommand], ...] = (
+            (("/nix/store/cargo", "nextest", "run", "-p", "a", "--package=b", "--filter", "x::y", "--filter", "x::z",
+              "--", "--nocapture"),
+             {"program": "cargo", "verb": "nextest", "packages": ["a", "b"], "options": [("", "run"), ("--", "--nocapture")],
+              "lists": [{"flag": "--filter", "values": ["x::y", "x::z"]}]}),
+            (("cargo", "test", "-v", "-v", "--", "--skip", "first", "--skip", "second", "hana"),
+             {"program": "cargo", "verb": "test", "packages": [], "options": [("-v ×2", ""), ("--", "hana")],
+              "lists": [{"flag": "--skip", "values": ["first", "second"]}]}),
+            (("gate.py", "--tests-only", "--module", "one", "--module=two"),
+             {"program": "gate.py", "verb": "", "packages": [], "options": [("--tests-only", "")],
+              "lists": [{"flag": "--module", "values": ["one", "two"]}]}),
+            (("verify", "final", "sample", "--local", "creates a Linux install"),
+             {"program": "verify", "verb": "final", "packages": ["sample"],
+              "options": [("--local", "creates a Linux install")], "lists": []}),
+        )
+        for words, expected in cases:
+            with self.subTest(words=words):
+                self.assertEqual(memory_feed.command_parts(words), expected)
+
     def test_queued_cargo_keeps_the_command_from_the_admission_child(self) -> None:
         base = with_wait_reason(reservation_reading(), admission_records.NeedsMemory())
         waiter, = base.view.waiting

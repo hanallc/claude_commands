@@ -10,7 +10,7 @@
 // Add --identity as the fourth argument for the row hover identity block images.
 // Add --wait-tip as the fourth argument for the waiting step hover images.
 // Add --macroute as the fourth argument for the Mac route and width images.
-// Use --verify-call as the third argument for the Verify column proof.
+// Use --step-call as the third argument for the Step cell command tooltip proof.
 // Use --headcount to compare the Running and Queued headers.
 // Use --build-tools as the third argument for the Build tools proof.
 // Use --ci-services with a private memory.json copy for the CI service proof.
@@ -80,7 +80,7 @@ const liveAwsCostSource = awsCostShots ? comparisonArgs[1] : undefined;
 const approvedAwsCostShot = awsCostShots && !liveAwsCostSource;
 const [previousPage, comparison] = tipDesignComparison || awsCostShots ? [] : comparisonArgs;
 const requestedShot = gateMode ? undefined : process.env.MEMORY_PAGE_SHOT;
-const verifyCallProof = previousPage === '--verify-call';
+const stepCallProof = previousPage === '--step-call';
 const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
@@ -105,15 +105,17 @@ const killBothShot = previousPage === '--kill-both-shot';
 const killEveryRow = previousPage === '--kill-every-row';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
   || killEveryRow;
-const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
+const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
   || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
 // nate, 12-01 (List 1076): the Pid column is removed; the Kill tip names the pid.
-const runningHeaders = ['Stage','Done','Dur','Verify','Step','Machine','vCPU','CPU','Tokens'];
-const queuedHeaders = ['#','Done','Waiting','Verify','Step','Machine'];
+const runningHeaders = ['Stage','Done','Dur','Step','Machine','vCPU','CPU','Tokens'];
+const queuedHeaders = ['#','Done','Waiting','Step','Machine'];
+// The Machine header shows an icon; its name is the aria-label.
+const headerName = "cell => cell.getAttribute('aria-label') || cell.textContent";
 
 function waitForMoveHandle(evaluate, rowId) {
   return evaluate(`new Promise((resolve, reject) => {
@@ -1076,7 +1078,7 @@ try {
           })()`);
           assert.equal(result.width,1440);
           assert.equal(result.dark,true);
-          assert.ok(result.verify.includes(local.verify.verb));
+          assert.ok(result.verify.includes('nextest'));
           assert.ok(result.gate.includes('test affected'));
           assert.equal(result.button,'Kill this run');
           assert.equal(result.gateButton,false);
@@ -1920,7 +1922,8 @@ try {
           console.log(JSON.stringify({pass:true,views}));
           break browserProof;
         }
-        if (verifyCallProof) {
+        if (stepCallProof) {
+          // nate, L1093: the Verify column is gone; the Step cell shows the command in parts in its tooltip.
           servedReading = readings.verify_calls;
           const views = [];
           for (const theme of ['dark', 'light']) {
@@ -1930,72 +1933,84 @@ try {
               await navigate('memory_live.html');
               const result = await evaluate(`(() => {
                 const waiting = latest.waiters.find(row => row.verify);
-                const running = latest.walk.find(row => row.queued && row.verify);
                 const mac = latest.walk.find(row => row.kind === 'mac-build' && row.verify);
-                const direct = latest.waiters.find(row => !row.verify);
                 const key = 'wait:' + waiting.key;
                 const chart = document.querySelector('.wrow[data-tip="' + key + '"]');
-                const cell = (kind, row) => document.querySelector('tr[data-tip="' + kind + ':' + row.key + '"] .verify');
-                const waiterCell = cell('wait', waiting);
-                if (innerWidth < 900) waiterCell.scrollIntoView({block:'nearest',inline:'center'});
-                const position = waiterCell.getBoundingClientRect();
-                const rowBounds = waiterCell.closest('tr').getBoundingClientRect();
+                const stepCell = document.querySelector('tr[data-tip="' + key + '"] th.step');
+                if (innerWidth < 900) stepCell.scrollIntoView({block:'nearest',inline:'center'});
+                const position = stepCell.getBoundingClientRect();
+                const rowBounds = stepCell.closest('tr').getBoundingClientRect();
                 const x = innerWidth >= 900 ? Math.min(innerWidth-200, rowBounds.right+220) : position.left+position.width/2;
+                const read = selector => {
+                  const tooltip = document.querySelector('#tip');
+                  const tipBounds = tooltip.getBoundingClientRect();
+                  const fields = Array.from(tooltip.querySelectorAll(selector)).map(label => {
+                    const value = label.nextElementSibling;
+                    const bounds = value.getBoundingClientRect();
+                    return {label:label.textContent,value:value.textContent,align:getComputedStyle(value).textAlign,
+                            right:bounds.right,group:value.classList.contains('group')};
+                  });
+                  const visible = tipBounds.left >= 0 && tipBounds.right <= innerWidth &&
+                    tipBounds.top >= 0 && tipBounds.bottom <= innerHeight;
+                  return {fields, visible, tipBounds};
+                };
                 showTip(key, x, position.top+15);
                 const tooltip = document.querySelector('#tip');
-                const tipBounds = tooltip.getBoundingClientRect();
                 const role = '[data-color-text="role.unit-director"]';
                 const titleStaff = tooltip.querySelector(role);
                 const unitStaff = chart.querySelector('.name ' + role);
                 const staffBounds = titleStaff?.getBoundingClientRect();
                 const staffColor = titleStaff && getComputedStyle(titleStaff).color;
-                const fields = Array.from(tooltip.querySelectorAll('dt')).map(label => {
-                  const value = label.nextElementSibling;
-                  const bounds = value.getBoundingClientRect();
-                  return {label:label.textContent,value:value.textContent,align:getComputedStyle(value).textAlign,
-                          right:bounds.right,group:value.classList.contains('group')};
-                });
-                const headers = Array.from(document.querySelectorAll('th.verify'));
-                const bounds = headers.map(header => header.getBoundingClientRect());
+                const row = read('dt');
+                const rowCaption = tooltip.querySelector('.caption')?.textContent;
+                const staff = {title:titleStaff?.textContent,unit:unitStaff?.textContent,color:staffColor,
+                  visible:staffBounds && staffBounds.width > 0 && staffBounds.left >= row.tipBounds.left
+                    && staffBounds.right <= row.tipBounds.right && staffColor !== getComputedStyle(tooltip).color};
+                showTip(stepCell.dataset.tip, x, position.top+15);
+                const command = read('dt:not(.title, .section)');
+                const commandTitle = tooltip.querySelector('dt.title')?.textContent;
+                const sections = Array.from(tooltip.querySelectorAll('dt.section'), section => section.textContent);
+                const bounds = command.tipBounds;
                 const left = Math.max(0, chart.getBoundingClientRect().left-8);
-                const top = Math.max(0, Math.min(tipBounds.top,...bounds.map(box => box.top))-8);
-                const right = Math.min(innerWidth, Math.max(tipBounds.right,position.right)+8);
-                const bottom = Math.min(innerHeight, Math.max(tipBounds.bottom,rowBounds.bottom)+8);
-                const visible = tipBounds.left >= 0 && tipBounds.right <= innerWidth &&
-                  tipBounds.top >= 0 && tipBounds.bottom <= innerHeight &&
-                  position.left >= 0 && position.right <= innerWidth;
-                return {fields,visible,headers:headers.map(header => header.textContent),
-                  staff:{title:titleStaff?.textContent,unit:unitStaff?.textContent,color:staffColor,
-                    visible:staffBounds && staffBounds.width > 0 && staffBounds.left >= tipBounds.left
-                      && staffBounds.right <= tipBounds.right && staffColor !== getComputedStyle(tooltip).color},
-                  verbs:[cell('row',running).textContent,cell('row',mac).textContent,
-                    waiterCell.textContent,cell('wait',direct).textContent],
-                  waitingAbout:waiting.about, waitingCaption:tooltip.querySelector('.caption')?.textContent,
+                const top = Math.max(0, Math.min(bounds.top, rowBounds.top)-8);
+                const right = Math.min(innerWidth, Math.max(bounds.right, rowBounds.right)+8);
+                const bottom = Math.min(innerHeight, Math.max(bounds.bottom, rowBounds.bottom)+8);
+                return {row:row.fields, rowVisible:row.visible, staff, rowCaption, stepTip:stepCell.dataset.tip,
+                  verifyCells:document.querySelectorAll('.walk-table .verify').length,
+                  command:command.fields, commandVisible:command.visible && position.left >= 0 && position.right <= innerWidth,
+                  commandTitle, sections, waitingAbout:waiting.about,
                   macAbout:mac.about,
                   macFields:tooltipRows('row:' + mac.key, latest).map(({label,value}) => [label,value]),
                   facts:waiting.verify,clip:{x:left+scrollX,y:top+scrollY,width:right-left,height:bottom-top,scale:1}};
               })()`);
-              assert.deepEqual(result.headers, ['Verify','Verify']);
-              assert.deepEqual(result.verbs, ['final','test','final','']);
+              assert.equal(result.verifyCells, 0, 'A Verify cell is still shown.');
               assert.equal(result.waitingAbout, 'Checks the workspace targets and runs the selected tests');
               assert.equal(result.macAbout, 'Runs the selected tests');
-              assert.equal(result.waitingCaption, result.waitingAbout);
+              assert.equal(result.rowCaption, result.waitingAbout);
               assert.deepEqual(result.macFields.slice(1), [
                 ['',result.macAbout],['Step','nextest'],['Call','verify test sample --no-cache']]);
-              const {fields, facts, staff} = result;
+              const {row, facts, staff} = result;
               assert.deepEqual([staff.title, staff.unit, staff.visible], ['builder', 'builder', true]);
-              assert.equal(fields.find(field => field.label === 'Runs on').value, 'natedev only');
-              assert.equal(fields.find(field => field.label === 'Because').value, 'creates a Linux install');
-              assert.equal(fields.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
+              assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev only');
+              assert.equal(row.find(field => field.label === 'Because').value, 'creates a Linux install');
+              assert.equal(row.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
               assert.equal(facts.call, "verify final sample --local 'creates a Linux install'");
-              const last = fields.at(-1);
+              const last = row.at(-1);
               assert.deepEqual([last.label,last.value,last.group], ['Call',facts.call,true]);
-              assert.ok(result.visible && fields.every(field => field.align === 'right'
-                && Math.abs(field.right-fields[0].right) < 1), JSON.stringify({theme,width,result}));
+              assert.ok(result.rowVisible && row.every(field => field.align === 'right'
+                && Math.abs(field.right-row[0].right) < 1), JSON.stringify({theme,width,result}));
+              assert.equal(result.stepTip, 'call:wait:' + readings.verify_calls.waiters.find(row => row.verify).key);
+              assert.equal(result.commandTitle, facts.step);
+              assert.deepEqual(result.sections, ['Command']);
+              assert.deepEqual(result.command.map(({label, value}) => [label, value]), [
+                ['Program','verify'],['Verb','final'],['Package','sample'],
+                ['Current step',`${facts.step} (${facts.position} of ${facts.total})`],
+                ['--local','creates a Linux install']]);
+              assert.ok(result.commandVisible, JSON.stringify({theme,width,command:result.command}));
               views.push({theme,width,staffColor:staff.color});
               if (theme === 'dark' && width === 1600) {
                 const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:result.clip});
-                await writeFile(join(folder,'builds-verify-column-dark.png'),Buffer.from(shot.data,'base64'));
+                await writeFile(join(folder,'builds-step-call-dark.png'),Buffer.from(shot.data,'base64'));
               }
             }
           }
@@ -2111,15 +2126,14 @@ try {
                 const {width, height} = icon.getBoundingClientRect();
                 return [width, height];
               });
-              return {headers:[...walk.querySelectorAll('thead th:not(.row-action, .kill)')].map(cell => cell.textContent),
+              return {headers:[...walk.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                 tight:walk.classList.contains('tight'),
                 keptDeadline:keptDeadline?.textContent,
                 keptStep:table('held:proof-kept')?.querySelector('.step')?.textContent,
                 keptNote:chart('held:proof-kept')?.textContent,
                 runAge:table(keys[0]).querySelector('.duration').textContent,
                 heading:walk.querySelector('.walk-chart .queue-title').firstElementChild.textContent,
-                names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.verify').textContent,
-                  table(key).querySelector('.step').textContent]),
+                names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.step').textContent]),
                 icons:keys.map(rowIcons),
                 cloudIcons:rowIcons('wait:shot-aws-wait'),
                 iconSizes:sizes('td.machine .machine-icon'),
@@ -2140,9 +2154,9 @@ try {
             if (!shootBefore) {
               await assertRowCenters(evaluate);
               assert.deepEqual(rows.headers, runningHeaders);
-              assert.deepEqual(rows.names, [['natest','builds',rust.verify.verb,'nextest'],
-                ['queue','builds','','test all'],['trunk','hana','','nextest'],['hana CI','','',''],
-                ['admin-console','builds','','test affected']]);
+              assert.deepEqual(rows.names, [['natest','builds','nextest'],
+                ['queue','builds','test all'],['trunk','hana','nextest'],['hana CI','',''],
+                ['admin-console','builds','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
                 [runningIcon('natedev')],waitingIcons(waiting.targets)]);
               if (queueRowsProof && width === 1440) assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
@@ -3527,24 +3541,21 @@ try {
               const owner = row.querySelector('.owner');
               const card = document.querySelector('#walk').closest('.card');
               const metrics = {
-                headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(e=>e.textContent),
+                headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                 slotCells:table.querySelectorAll('.slot').length,
                 answer:text('#answer'),
-                queueHeaders:[...table.querySelectorAll('tbody tr.queue-head th:not(.row-action, .kill)')].map(e=>e.textContent),
+                queueHeaders:[...table.querySelectorAll('tbody tr.queue-head th:not(.row-action, .kill)')].map(${headerName}),
                 queueHeaderHeight:table.querySelector('tr.queue-head')?.getBoundingClientRect().height,
                 queueSpacerHeight:document.querySelector('.walk-chart .queue-head')?.getBoundingClientRect().height,
                 stages:[...table.querySelectorAll('tbody tr[data-tip^="row:"] .place')].map(e=>e.textContent),
                 layout:document.querySelector('#walk').classList.contains('beside')?'beside':'stacked',
                 rowOffsets:[...table.querySelectorAll('tbody tr[data-tip]')].map(metadata=>{
-                  const chart=document.querySelector('.wrow[data-tip="'+metadata.dataset.tip+'"]') ||
-                    document.querySelector('.wrow.room');
+                  const chart=document.querySelector('.wrow[data-tip="'+metadata.dataset.tip+'"]');
                   return {chart:rect(chart).top-rect(document.querySelector('.walk-chart-head')).bottom,
                     table:rect(metadata).top-rect(table.querySelector('thead tr')).bottom};
                 }),
-                roomRow:(() => {
-                  const room=table.querySelector('tr.room');
-                  return room.getClientRects().length?room.textContent:null;
-                })(),
+                roomRow:!!(table.querySelector('tr.room') || document.querySelector('.wrow.room')),
+                freeTitle:document.querySelector('.walk-chart .queue-head .free-amount')?.textContent ?? null,
                 machine:table.querySelector('td.machine')?.textContent,
                 capValue:!!document.querySelector('#cap-value'), capBrace:text('#bv-cap'), legendCap:text('#v-cap'), room:text('#v-room'),
                 roomBar:rect(document.querySelector('#s-room')), roomColor:color('--room'),
@@ -3585,7 +3596,9 @@ try {
             for(const offsets of proof.rowOffsets)
               assert.ok(Math.abs(offsets.chart-offsets.table)<=1,'The chart and table rows differ. '+JSON.stringify({theme,width,offsets,all:proof.rowOffsets}));
             await assertRowCenters(evaluate);
-            assert.equal(proof.roomRow,'','The table room row is empty beside the chart.');
+            // nate, L1092: the free room shows in the Waiting title row, so no room row is left.
+            assert.equal(proof.roomRow,false,'A room row is still shown.');
+            assert.match(proof.freeTitle ?? '',/^Free .*GiB$/);
             assert.equal(proof.machine, 'fixture');
             assert.match(proof.room, /GiB/);
             for (const age of ['45m','19h','2d']) assert.ok(proof.leftover.includes(age), age);
@@ -3899,7 +3912,7 @@ try {
               const cloudText=(running?.textContent || '')+' '+(runningDetails?.textContent || '');
               const stale=[...(runningDetails?.querySelectorAll('*') || [])].find(element=>
                 element.childElementCount===0 && element.textContent.includes('no update for'));
-              return {headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(e=>e.textContent),
+              return {headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                 running:cloudText,waiting:(waiting?.textContent || '')+' '+(waitingDetails?.textContent || ''),
                 stage:running?.querySelector('.place')?.textContent,
                 moduleCount:tooltipRows(running.dataset.tip,latest).find(row=>row.label==='Testing')?.value,
@@ -4352,10 +4365,10 @@ try {
             assert.equal(failedMac.unknown,'—');
             await show(base);
 
-            // Waiting step names must leave Duration and Verify in place.
+            // Waiting step names must leave Duration and Step in place.
             const positions=()=>evaluate(`(() => {
               const row=document.querySelector('.walk-table tr[data-tip^="row:"]');
-              return ['.duration','.verify'].map(selector=>{
+              return ['.duration','.step'].map(selector=>{
                 const r=row.querySelector(selector).getBoundingClientRect(); return {left:r.left,width:r.width};
               });
             })()`);
@@ -4402,7 +4415,7 @@ try {
               const waitingLayout = () => evaluate(`(() => {
                 const table = document.querySelector('.walk-table');
                 const text = table.querySelector('tr.wait .step .cell-text');
-                const columns = ['.duration','.verify','.step'].map(selector => {
+                const columns = ['.duration','.step'].map(selector => {
                   const {left, width} = table.querySelector('thead ' + selector).getBoundingClientRect();
                   return {left, width};
                 });
@@ -4444,7 +4457,7 @@ try {
                   column.left === withIcons[index].left && column.width === withIcons[index].width);
                 const twoStay = columnsStay(twoIcons);
                 const threeStay = columnsStay(threeIcons);
-                assert.ok(twoStay && threeStay, 'A waiting row moves Duration or Verify. ' +
+                assert.ok(twoStay && threeStay, 'A waiting row moves Duration or Step. ' +
                   JSON.stringify({theme, emptyQueue, twoIcons, threeIcons, twoStay, threeStay}));
                 await setWidth(width);
               }
@@ -4682,7 +4695,7 @@ try {
           const snapshot=name=>states.push({name,state:line.dataset.state,
             reason:part('reason').textContent,age:part('age').textContent,ageHidden:part('age').hidden,
             cards:[...document.querySelectorAll('.card')].map(card=>card.innerHTML).join('')
-              .replace(/<div class="last-reading"[^>]*>[^<]*<.div>/,'').replace(/--divider-top: [^;]*;/g,''),
+              .replace(/<div class="last-reading"[^>]*>[^<]*<.div>/,''),
             cardsVisible:[...document.querySelectorAll('.card')].map(card=>card.checkVisibility({checkVisibilityCSS:true,checkOpacity:true})),
             lastReading:document.querySelector('#last-reading').hidden?'':document.querySelector('#last-reading').textContent,
             rows:document.querySelectorAll('.wrow').length,
@@ -4800,7 +4813,7 @@ try {
             const state=await evaluate(`(() => {
               const index=latest.walk.findIndex(row=>row.kind==='mac-build');
               const chart=document.querySelector('.wrow[data-run="'+proofRun(index)+'"]');
-              const headers=[...document.querySelectorAll('.walk-table thead th:not(.row-action, .kill)')].map(cell=>cell.textContent);
+              const headers=[...document.querySelectorAll('.walk-table thead th:not(.row-action, .kill)')].map(${headerName});
               const waiting=[...document.querySelectorAll('.walk-table tr.queue-head th:not(.row-action, .kill)')].map(cell=>cell.textContent);
               const spacings=[...document.querySelectorAll('.walk-table thead th,.walk-table tr.queue-head th')]
                 .filter(cell=>getComputedStyle(cell).display!=='none' && cell.nextElementSibling &&
@@ -5280,7 +5293,7 @@ try {
                 const mac=document.querySelector('.wrow[data-run="' + proofRun(1) + '"]');
                 const macBar=mac.querySelector('.seg-remote,.seg-used');
                 const awsBar=document.querySelector('.wrow[data-run="' + proofRun(2) + '"] .seg-remote');
-                return {headers:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(cell=>cell.textContent),
+                return {headers:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                   done:table.querySelector('tr[data-tip="' + proofTip('row', 1) + '"] .done')?.textContent,
                   underBar:!!mac.querySelector('.progress-amount'),
                   remoteColor:getComputedStyle(macBar).backgroundColor,

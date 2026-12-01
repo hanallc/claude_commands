@@ -54,6 +54,11 @@ SWAP_FIXTURE: dict[str, object] = {"used_bytes": 3 * GIB, "capacity_bytes": 8 * 
                                    "outside_bytes": 2 * GIB, "reserve_share_percent": 50}
 
 
+def header_name(cell: ElementTree.Element) -> str | None:
+    """Return the name of a column header; the Machine header is an icon with the name as its label (List 1080)."""
+    return cell.get("aria-label") or cell.text
+
+
 def step_text(element: ElementTree.Element, path: str) -> str:
     """Return the whole text of the Step cell at path; a waiting step keeps each word in its own span."""
     cell = element.find(path)
@@ -714,24 +719,26 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Machine", "vCPU", "CPU", "Tokens"]),
-            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Machine"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "vCPU", "CPU", "Tokens"]),
+            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Step", "Machine"]),
         ):
             headers = root.findall(selector)
-            self.assertEqual([cell.text for cell in headers[:-2]], labels)
+            self.assertEqual([header_name(cell) for cell in headers[:-2]], labels)
+            machine = next(cell for cell in headers if cell.get("class") == "machine")
+            self.assertEqual((machine.get("title"), machine.text, [child.tag for child in machine]), ("Machine", None, ["svg"]))
             self.assertEqual([(cell.get("class"), cell.text) for cell in headers[-2:]], [("row-action", None), ("kill", None)])
         # List 1076: the PID has no column.
         self.assertEqual(root.findall(".//*[@class='pid']"), [])
         self.assertEqual(root.findall(".//*[@class='unit']") + root.findall(".//*[@class='slot']"), [])
-        for key, verify, step in (("row:fixture-run-0", "test", "nextest hana"), ("row:fixture-run-2", "", "gate"),
-                                  ("wait:fixture-wait-0", "", "test affected")):
+        for key, step in (("row:fixture-run-0", "nextest hana"), ("row:fixture-run-2", "gate"),
+                          ("wait:fixture-wait-0", "test affected")):
             with self.subTest(key=key):
                 chart = root.find(f".//div[@data-tip='{key}']")
                 table = root.find(f".//tr[@data-tip='{key}']")
                 assert chart is not None and table is not None
                 self.assertEqual(chart.findtext(".//span[@class='name']/span[@data-color-text='role.unit-director']"), "builder")
                 self.assertEqual(chart.findtext(".//span[@class='owner']/span[@data-color-text='role.showrunner']"), "builds")
-                self.assertEqual(table.findtext("td[@class='verify']"), verify)
+                self.assertIsNone(table.find("td[@class='verify']"))
                 self.assertEqual(step_text(table, "th[@class='step']"), step)
         for key, machine in (("row:fixture-run-0", "natedev"), ("row:fixture-run-2", "mac-linux"),
                              ("row:fixture-run-3", "mac")):
@@ -988,7 +995,7 @@ class MemoryHoverTests(unittest.TestCase):
                         + f"return tooltipRows('{kind}:same-step',data)[0].label;}})()", data)
                     self.assertEqual(moved, "running" if kind == "row" else "queued")
 
-    def test_queued_titles_share_the_header_row_without_moving_the_room_row(self) -> None:
+    def test_queued_titles_share_the_header_row_and_free_shows_in_the_waiting_title(self) -> None:
         for units, expected in (([], "Queued, in order of submission"),
                                 (["research"], "Queued, research first, then in submission order"),
                                 (["research", "cables"], "Queued, research followed by cables and then in submission order"),
@@ -1009,14 +1016,17 @@ class MemoryHoverTests(unittest.TestCase):
                 assert title is not None
                 self.assertEqual("".join(title.itertext()), f"{expected} (1)")
                 self.assertEqual(title.get("data-tip"), "queuehead")
-                room = chart.find("./div[@class='wrow room']")
-                assert room is not None
+                # List 1092: Free shows in the Waiting title row; no Free row exists.
+                self.assertIsNone(chart.find("./div[@class='wrow room']"))
+                free = header.find("./div[@class='row-memory']")
+                assert free is not None
+                self.assertEqual(free.get("data-tip"), "room")
                 children = list(chart)
-                self.assertEqual(children.index(room) + 1, children.index(header))
+                self.assertEqual(children[children.index(header) - 1].get("data-run"), "fixture-run-1")
                 self.assertEqual(children[children.index(header) + 1].get("data-tip"), "wait:fixture-wait-0")
                 table_rows = root.findall(".//tbody/tr")
                 self.assertEqual([row.get("class") for row in table_rows],
-                                 ["", "", "room", "queue-head", "wait wait-first"])
+                                 ["", "", "queue-head", "wait wait-first"])
                 self.assertEqual(root.findtext(".//tr[@data-tip='wait:fixture-wait-0']/td[@class='place']"), "1")
                 self.assertEqual(root.findtext(".//div[@data-tip='wait:fixture-wait-0']//span[@class='name']"), "first")
                 self.assertEqual(step_text(root, ".//tr[@data-tip='wait:fixture-wait-0']/th[@class='step']"), "")
@@ -1061,7 +1071,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(len(name), 0)
         self.assertEqual(name.text, "builder builds")
 
-    def test_verify_column_and_tooltip_use_the_recorded_call(self) -> None:
+    def test_row_tooltip_uses_the_recorded_verify_call(self) -> None:
         data: dict[str, object] = {"total": 64, "cap": 48, "taken": 4, "read_at": 200,
             "walk": [{"name": "demo nextest", "queued": True, "started_at": 100, "used": 1,
                       "reserved": 0, "counted": 1, "verify": {"verb": "final", "step": "nextest",
@@ -1084,7 +1094,8 @@ class MemoryHoverTests(unittest.TestCase):
                                     "call": "verify build demo"}}]}
         rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
         root = ElementTree.fromstring(f"<root>{rendered}</root>")
-        self.assertEqual([cell.text for cell in root.findall(".//th[@class='verify']")], ["Verify", "Verify"])
+        # List 1093: the table has no Verify column; the row tooltip keeps the Step and Call lines.
+        self.assertEqual(root.findall(".//*[@class='verify']"), [])
         for key, verb, step, call in (
             ("row:fixture-run-0", "final", "nextest (2 of 2)", "verify final demo"),
             ("wait:fixture-wait-0", "example", "clippy", "verify example demo · 14 filters"),
@@ -1093,7 +1104,6 @@ class MemoryHoverTests(unittest.TestCase):
             ("wait:fixture-wait-3", "build", "build", "verify build demo"),
         ):
             with self.subTest(key=key):
-                self.assertEqual(root.findtext(f".//tr[@data-tip='{key}']/td[@class='verify']"), verb)
                 tip = str(self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True))
                 grid = ElementTree.fromstring(tip)
                 labels = {cell.text: "".join(grid[index + 1].itertext()) for index, cell in enumerate(grid) if cell.tag == "dt"}
@@ -1112,6 +1122,71 @@ class MemoryHoverTests(unittest.TestCase):
             assert row is not None
             self.assertEqual(step_text(row, "th[@class='step']"), name)
             self.assertEqual(root.findtext(f".//div[@data-tip='{key}']//span[@class='name']"), "builder")
+
+    def test_step_cell_tooltip_shows_the_command_in_parts_and_groups_the_filters(self) -> None:
+        filters = ["panel_frame_short_end", "panel_frame_new_card", "panel_frame_startup", "wake_counts", "text_feed"]
+        command = {"program": "verify", "verb": "lint", "packages": ["hana"], "options": [["--mac", "screenshots"], ["--no-cache", ""]],
+                   "lists": [{"flag": "--filter", "values": filters}]}
+        data: dict[str, object] = {"total": 64, "cap": 48, "taken": 4, "read_at": 200,
+            "walk": [{"name": "hana lint", "queued": True, "started_at": 100, "used": 1, "reserved": 0, "counted": 1,
+                      "command": command, "verify": {"verb": "lint", "step": "mend", "call": "verify lint hana",
+                                                     "position": 1, "total": 2}}],
+            "waiters": [{"name": "hana test", "since": 100, "need": 1, "reason": "free memory",
+                         "command": {**command, "verb": "test", "options": []},
+                         "verify": {"verb": "test", "step": "nextest", "call": "verify test hana",
+                                    "position": 1, "total": 1}},
+                        {"name": "rust-analyzer", "since": 100, "need": 1, "reason": "free memory"}]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        root = ElementTree.fromstring(f"<root>{rendered}</root>")
+        for key, tip in (("row:fixture-run-0", "call:row:fixture-run-0"), ("wait:fixture-wait-0", "call:wait:fixture-wait-0"),
+                         ("wait:fixture-wait-1", None)):
+            with self.subTest(key=key):
+                cell = root.find(f".//tr[@data-tip='{key}']/th[@class='step']")
+                assert cell is not None
+                self.assertEqual(cell.get("data-tip"), tip)
+        for key, title, fields in (
+            ("row:fixture-run-0", ["mend", "running"],
+             [("Program", "verify"), ("Verb", "lint"), ("Package", "hana"), ("Current step", "mend (1 of 2)"),
+              ("--mac", "screenshots"), ("Flag", "--no-cache")]),
+            ("wait:fixture-wait-0", ["nextest", "waiting"], [("Program", "verify"), ("Verb", "test"), ("Package", "hana")]),
+        ):
+            with self.subTest(tip=key):
+                html = str(self.page_expression(f"pageTooltipHtml('call:{key}', data)", data, walk=True))
+                grid = ElementTree.fromstring(html.replace("<wbr>", ""))
+                self.assertEqual(grid.get("class"), "tip call-tip")
+                self.assertEqual([grid[0].text, grid[1].text], title)
+                self.assertEqual(["".join(cell.itertext()) for cell in grid if cell.get("class") == "section"],
+                                 ["Command", "Filters 5 tests"])
+                self.assertEqual([(cell.text, grid[index + 1].text) for index, cell in enumerate(grid)
+                                  if cell.tag == "dt" and not cell.get("class")], fields)
+                items = grid.find("./dd[@class='items']")
+                assert items is not None
+                self.assertEqual([(line.get("class"), "".join(line.itertext())) for line in items], [
+                    ("stem", "panel_frame_… 3"), ("leaf", "…short_end"), ("leaf", "…new_card"), ("leaf", "…startup"),
+                    ("one", "wake_counts"), ("one", "text_feed")])
+        self.assertEqual(self.page_expression("pageTooltipHtml('call:wait:fixture-wait-1', data)", data, walk=True), "")
+
+    def test_running_rows_color_the_stage_done_and_duration(self) -> None:
+        data: dict[str, object] = {"total": 64, "cap": 48, "taken": 4, "read_at": 3700, "waiters": [],
+            "walk": [{"name": "build", "queued": True, "started_at": 3700 - 300, "used": 1, "reserved": 0, "counted": 1,
+                      "progress": {"kind": "RowProgress", "phase": "building", "done": 1, "total": 4, "unit": "crates"}},
+                     {"name": "test", "queued": True, "started_at": 100, "used": 1, "reserved": 0, "counted": 1,
+                      "progress": {"kind": "RowProgress", "phase": "testing", "done": 4, "total": 4, "unit": "tests"}},
+                     {"name": "other", "queued": True, "used": 1, "reserved": 0, "counted": 1}]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        root = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = {key: {cell.get("class"): cell for cell in row} for key in ("row:fixture-run-0", "row:fixture-run-1", "row:fixture-run-2")
+                 if (row := root.find(f".//tr[@data-tip='{key}']")) is not None}
+        building, testing, other = (cells[f"row:fixture-run-{index}"] for index in range(3))
+        self.assertEqual([building["place"].get("data-stage"), testing["place"].get("data-stage"), other["place"].get("data-stage")],
+                         ["building", "testing", None])
+        # Done goes from 30% of the stage color at 0% done to the full color at 100% done.
+        self.assertEqual([building["done"].get("style"), testing["done"].get("style"), other["done"].get("style")],
+                         ["--done-mix:47.5%", "--done-mix:100.0%", None])
+        # Dur is green at 5 minutes and full red at 60 minutes or more.
+        self.assertEqual(building["duration"].get("style"), "--dur-h:127.5;--dur-s:60.0%;--dur-l:55.0%")
+        self.assertEqual(testing["duration"].get("style"), "--dur-h:4.0;--dur-s:92.0%;--dur-l:56.0%")
+        self.assertIsNone(other["duration"].get("data-dur"))
 
     def test_a_waiting_row_note_shows_only_its_reason_and_the_hover_shows_the_job_start(self) -> None:
         started = "10:14 PST · 1h 10m ago"
@@ -1820,8 +1895,8 @@ document.querySelector('#result').textContent = JSON.stringify({
                 table = root.find(".//table")
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") not in ("row-action", "kill")]
-                self.assertEqual([cell.text for cell in headers],
-                                 ["Stage", "Done", "Dur", "Verify", "Step", "Machine", "vCPU", "CPU", "Tokens"])
+                self.assertEqual([header_name(cell) for cell in headers],
+                                 ["Stage", "Done", "Dur", "Step", "Machine", "vCPU", "CPU", "Tokens"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
@@ -1838,8 +1913,8 @@ document.querySelector('#result').textContent = JSON.stringify({
                 if waiting:
                     columns = [cell for cell in queue_headers[0]
                                if cell.tag == "th" and cell.get("class") not in ("row-action", "kill")]
-                    self.assertEqual([cell.text for cell in columns],
-                                     ["#", "Done", "Waiting", "Verify", "Step", "Machine"])
+                    self.assertEqual([header_name(cell) for cell in columns],
+                                     ["#", "Done", "Waiting", "Step", "Machine"])
                     self.assertEqual([cell.get("class") for cell in queue_headers[0][-2:]], ["row-action", "kill"])
                     self.assertTrue(all(cell.get("scope") == "col" for cell in queue_headers[0]))
                     for index, expected in enumerate(("1", "cloud", "2")):
