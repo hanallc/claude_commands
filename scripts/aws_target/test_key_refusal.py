@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -89,6 +89,24 @@ class KeyRefusalTests(CostFixture):
         self.assertEqual(arguments[arguments.index('--key') + 1], 'aws-key-refused:1000')
         text = arguments[arguments.index('--text') + 1]
         self.assertTrue(text.startswith(key_refusal.REFUSED_REASON + ' (AuthFailure, '), text)
+
+    def test_build_status_shows_a_recorded_refusal(self) -> None:
+        from scripts.build_targets import build_targets
+        from scripts.buildlog import mac_idle
+
+        self.assertIsNone(key_refusal.status_line(self.state))
+        key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+        line = key_refusal.status_line(self.state)
+        assert line is not None
+        self.assertTrue(line.startswith(f'aws: {key_refusal.REFUSED_REASON} (AuthFailure, since '), line)
+        output = StringIO()
+        with mock.patch.object(build_targets, 'read_targets', return_value=()), \
+                mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state), \
+                mock.patch.object(mac_idle, 'view_alert_line', return_value=None), redirect_stdout(output):
+            self.assertEqual(build_targets.command_status(), 0)
+        self.assertEqual(output.getvalue(), line + '\n')
+        _ = (self.state / key_refusal.RECORD_NAME).write_text('{')
+        self.assertEqual(key_refusal.status_line(self.state), f'aws: {key_refusal.REFUSED_REASON} ({key_refusal.UNREADABLE_CODE})')
 
     def test_a_refused_key_in_the_account_refresh_stops_every_later_call(self) -> None:
         calls: list[str] = []

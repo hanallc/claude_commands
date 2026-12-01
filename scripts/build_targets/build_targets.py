@@ -339,9 +339,12 @@ def command_status(probe: bool = False) -> int:
     except Exception:
         identities = {}
     labels = {state: identities[session_id] for state, session_id in holders.items() if session_id in identities}
-    alert = mac_idle.view_alert_line(time.time(), user_zone())
-    if alert is not None:
-        print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
+    from scripts.aws_target import key_refusal
+    from scripts.build_targets.target_config import ssh_target_state_directory
+
+    for alert in (mac_idle.view_alert_line(time.time(), user_zone()), key_refusal.status_line(ssh_target_state_directory("aws"))):
+        if alert is not None:
+            print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
     for name, state in states:
         print(format_state(name, state, labels))
     return 0

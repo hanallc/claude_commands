@@ -62,6 +62,16 @@ def clear(directory: Path) -> None:
     (directory / RECORD_NAME).unlink(missing_ok=True)
 
 
+def status_line(directory: Path) -> str | None:
+    """Give the /build:status line of a recorded refusal, or None while AWS calls run."""
+    refusal = read(directory)
+    if isinstance(refusal, NoKeyRefusal):
+        return None
+    if refusal.at == 0:
+        return f'aws: {REFUSED_REASON} ({refusal.code})'
+    return f'aws: {REFUSED_REASON} ({refusal.code}, since {datetime.fromtimestamp(refusal.at, user_zone.user_zone()):%H:%M %Z})'
+
+
 def send_notice(settings_path: Path, refusal: KeyRefused) -> bool:
     """Send one message for this refusal to the cost recipient; the key keeps it to one for each refusal."""
     from scripts.aws_target.config import read_settings
