@@ -21,6 +21,7 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
@@ -897,6 +898,77 @@ class LedgerTests(CostFixture):
         request = ledger.GateReservation('open', self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
                                          instance_type='m7a.8xlarge', region='us-east-2')
         self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+
+    def test_run_outside_the_daily_limit_starts_at_the_daily_limit_and_keeps_the_words(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '.28', 'monthly_limit_usd': '400', 'limit_reserve_usd': '0'})
+        _ = self.rate_bill('2026-01-14', '.8')
+        outside = OutsideDailyLimit('run the ten box trials')
+        request = ledger.GateReservation('open', self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                                         instance_type='m7a.8xlarge', region='us-east-2', daily_limit=outside)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, request), ledger.GateReserved)
+        saved, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(saved.daily_limit, outside)
+
+    def test_monthly_limit_counts_a_run_outside_the_daily_limit(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '.28', 'monthly_limit_usd': '.28', 'limit_reserve_usd': '0'})
+        _ = self.rate_bill('2026-01-14', '.8')
+        request = ledger.GateReservation('open', self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                                         instance_type='m7a.8xlarge', region='us-east-2',
+                                         daily_limit=OutsideDailyLimit('run the ten box trials'))
+        self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('monthly_limit'))
+
+    def daily_booking_after(self, first: DailyLimitScope) -> ledger.GateReserved | ledger.GateCapReached | ledger.GateAttemptEnded:
+        """Book a counted run after a first run of the given scope; each run alone fits the daily limit."""
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '.5', 'monthly_limit_usd': '400', 'limit_reserve_usd': '0'})
+        booking = ledger.GateReservation('first', self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                                         instance_type='m7a.8xlarge', region='us-east-2', daily_limit=first)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+        return self.book.reserve_gate(self.settings, replace(booking, attempt='second', daily_limit=COUNTED_IN_DAILY_LIMIT))
+
+    def test_daily_limit_counts_a_counted_run(self) -> None:
+        self.assertEqual(self.daily_booking_after(COUNTED_IN_DAILY_LIMIT), ledger.GateCapReached('daily_limit'))
+
+    def test_daily_limit_leaves_out_a_run_outside_it(self) -> None:
+        self.assertIsInstance(self.daily_booking_after(OutsideDailyLimit('run the ten box trials')), ledger.GateReserved)
+
+    def test_guard_day_count_leaves_out_the_open_run_outside_the_daily_limit(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '20', 'monthly_limit_usd': '400', 'limit_reserve_usd': '0'})
+        booking = ledger.GateReservation('open', self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                                         instance_type='m7a.8xlarge', region='us-east-2')
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+        now = self.start + 60
+        counted = self.book.accrued_cost(self.settings, now, window='day')
+        self.assertGreater(counted.reserves, Decimal(0))
+        with self.book.transaction() as state:
+            state.gate_reservations[0] = replace(state.gate_reservations[0],
+                                                 daily_limit=OutsideDailyLimit('run the ten box trials'))
+        self.assertEqual(self.book.accrued_cost(self.settings, now, window='day').reserves, Decimal(0))
+        self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').reserves, counted.reserves)
+
+    def test_spend_day_shows_the_runs_outside_the_daily_limit_with_their_words(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '20', 'monthly_limit_usd': '400', 'limit_reserve_usd': '0'})
+        words = 'run the ten box trials'
+        for attempt, scope in (('counted', COUNTED_IN_DAILY_LIMIT), ('outside', OutsideDailyLimit(words)),
+                               ('outside-2', OutsideDailyLimit(words))):
+            booking = ledger.GateReservation(attempt, self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                                             instance_type='m7a.8xlarge', region='us-east-2', daily_limit=scope)
+            self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+            self.book.resolve_gate(attempt, ledger.GateTerminated(self.start + 600, 'i-' + attempt))
+        day = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), self.start + 900)}
+        outside = day['2026-01-15'].outside_daily_limit
+        self.assertEqual((day['2026-01-15'].runs, outside.runs, outside.words), (3, 2, (words,)))
+        self.assertGreater(outside.usd, Decimal(0))
+        self.assertLess(outside.usd, day['2026-01-15'].usd)
 
     def test_reservation_rejects_closed_attempt_ids(self) -> None:
         request = self.allowance_gate()

@@ -369,6 +369,24 @@ class FirstStepTests(unittest.TestCase):
             self.assertEqual(dict(inherited.exclusions), {
                 "aws": placement.GATE_CALLER_EXCLUSION, "natedev": placement.GATE_CALLER_EXCLUSION})
 
+    def test_pinned_gate_keeps_only_aws_and_refuses_a_pin_that_aws_cannot_take(self) -> None:
+        # List 931: a pinned run never runs on another machine.
+        command = (*GATE_COMMAND, "--box-type", "c7a.8xlarge")
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            with mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value=None):
+                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,claude-aws"}):
+                    pinned = first_step.gate_targets(command, source=source)
+                with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+                      self.assertRaisesRegex(first_step.FirstStepRefused, "^gate.py --box-type c7a.8xlarge runs only on AWS: ")):
+                    _ = first_step.gate_targets(command, source=source)
+            self.assertEqual(pinned.names, ("claude-aws",))
+            self.assertEqual(dict(pinned.exclusions)["natedev"], "gate.py --box-type c7a.8xlarge runs only on AWS")
+            with (mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value="--box-type c7a.8xlarge is not a deployed gate type"),
+                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "claude-aws"}),
+                  self.assertRaisesRegex(first_step.FirstStepRefused, "not a deployed gate type")):
+                _ = first_step.gate_targets(command, source=source)
+
     def test_copies_run_nested_named_gate_reuses_the_parent_with_target_overrides(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
