@@ -4262,8 +4262,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
+                        # The walk's own room check decides "fits", so the page agrees with admission (List 1027).
                         "fits": not targets and not isinstance(cause, admission_records.HomeHeld)
-                                and need <= captured.signed_room, "place": waiting_position,
+                                and (check.passes if check is not None else need <= captured.signed_room),
+                        "place": waiting_position,
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
                         "why": "target" if targets and not isinstance(cause, admission_records.HomeHeld)

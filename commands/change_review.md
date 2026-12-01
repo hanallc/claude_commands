@@ -26,6 +26,7 @@ A showrunner answer, feedback action or fault returns the change to Open.
 A works result moves the change to Done without a notice.
 Ask question sends the words to the owner and returns the item after the owner answers.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 Use the question ID from the request message.
 Later keeps the state and hides the item from Review, the For you count and `/next` until its time.
 A change hand-off clears the saved Later time.
