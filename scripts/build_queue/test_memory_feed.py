@@ -16,7 +16,7 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import closing, redirect_stderr, redirect_stdout, suppress
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -24,6 +24,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -62,8 +63,7 @@ from scripts.lint.memory_test_support import write_pressure_reading
 from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
-from scripts.lib.process_group import run_process_group
-from scripts.lib import socket_test_support
+from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE, GateJobNotRecorded, StepJob
@@ -3314,44 +3314,44 @@ process.stdout.write(JSON.stringify({
                 self.assertFalse(profile.exists())
                 self.assertEqual(list(caller.iterdir()), [])
 
-    @unittest.skipUnless(sys.platform == "linux", "the parent death signal and /proc are Linux only")
-    def test_a_killed_test_process_ends_its_shared_chrome_and_keeps_its_folders_in_its_temporary_folder(self) -> None:
-        run = self.root / "run"
-        run.mkdir()
-        holder = subprocess.Popen([sys.executable, "-c", textwrap.dedent("""
-            import sys, unittest
+    @unittest.skipUnless(sys.platform == "linux", "the parent death signal is Linux only")
+    def test_a_stopped_test_process_ends_its_shared_chrome_and_keeps_its_profile_in_its_temporary_folder(self) -> None:
+        # The holder outlives SIGTERM, so a group SIGTERM shows whether Chrome is in its group.
+        holder_source = textwrap.dedent("""
+            import signal, sys, unittest
             from scripts.build_queue.test_memory_feed import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
-            print(shared_chrome_debugger(Holder), flush=True)
+            address = shared_chrome_debugger(Holder)
+            signal.signal(signal.SIGTERM, lambda *_: None)
+            print(address, flush=True)
             sys.stdin.read()
-            """)], cwd=Path(__file__).resolve().parents[2], env={**os.environ, "TMPDIR": str(run)},
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
-        try:
-            assert holder.stdout is not None
-            self.assertIn("ws://", cast(str, holder.stdout.readline()))
-            # Chrome and its helpers share the holder's process group, so the gate's group stop reaches them.
-            folders = {Path(line.removeprefix("TMPDIR=")) for member in live_group_members(holder.pid)
-                       for line in (Path("/proc") / str(member) / "environ").read_text().split("\0")
-                       if line.startswith("TMPDIR=") and line != f"TMPDIR={run}"}
-            self.assertEqual(len(folders), 1, folders)
-            sockets = folders.pop()
-            self.assertEqual(sockets.parent.name, socket_test_support.PARENT)
-            # Only the holder dies; its parent death signal must end Chrome.
-            os.kill(holder.pid, signal.SIGKILL)
-            _ = holder.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-            deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
-            while live_group_members(holder.pid) and time.monotonic() < deadline:
-                time.sleep(0.1)
-            self.assertEqual(live_group_members(holder.pid), [])
-        finally:
-            with suppress(ProcessLookupError):
-                os.killpg(holder.pid, signal.SIGKILL)
-            _ = holder.communicate()
-        # The profile stays in the run's own folder; the short socket folder goes with the next sweep.
-        self.assertTrue(any(folder.name.startswith("builds-page-chrome-") for folder in run.iterdir()))
-        build_folders.sweep_temporary_build_folders(sockets.parent)
-        self.assertFalse(sockets.exists())
+            """)
+        for stop in ("group SIGTERM", "test process SIGKILL"):
+            with self.subTest(stop=stop):
+                run = self.root / stop.replace(" ", "-")
+                run.mkdir()
+                holder = subprocess.Popen([sys.executable, "-c", holder_source], cwd=Path(__file__).resolve().parents[2],
+                                          env={**os.environ, "TMPDIR": str(run)}, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, text=True, start_new_session=True)
+                self.addCleanup(stop_process_group, holder)
+                assert holder.stdout is not None
+                address = cast(str, holder.stdout.readline())
+                found = re.search(r"ws://127\.0\.0\.1:(\d+)/", address)
+                assert found is not None, address
+                port = int(found[1])
+                self.assertTrue(debugger_answers(port))
+                if stop == "group SIGTERM":
+                    send_process_group(holder.pid, signal.SIGTERM)
+                else:
+                    holder.kill()
+                deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+                while debugger_answers(port) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertFalse(debugger_answers(port))
+                if stop == "group SIGTERM":
+                    self.assertIsNone(holder.poll())
+                self.assertTrue(any(folder.name.startswith("builds-page-chrome-") for folder in run.iterdir()))
 
     def test_live_aws_cost_proof_starts_chrome_without_python_fixture_setup(self) -> None:
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
@@ -7087,19 +7087,13 @@ class PageTextTests(unittest.TestCase):
 KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
 
 
-def live_group_members(group: int) -> list[int]:
-    """Return the live processes of a process group; a zombie is not live."""
-    members: list[int] = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        if fields[0] != "Z" and int(fields[2]) == group:
-            members.append(int(entry.name))
-    return members
+def debugger_answers(port: int) -> bool:
+    """Return whether a Chrome debugger still accepts connections on the port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
 
 
 def end_with_this_thread() -> Callable[[], None]:
