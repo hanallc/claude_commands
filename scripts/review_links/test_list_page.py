@@ -3467,13 +3467,13 @@ window.fetch=()=>new Promise(resolve=>{
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] button[data-filter-value="'+value+'"]');
- for(const [chip,numbers] of [['needs-me',[1,3]],['working',[2]]]){
+ for(const [chip,numbers] of [['needs-me',[1]],['answered',[3]],['working',[2]]]){
   show(chip).click();await paint();
   check([1,2,3].filter(index=>!row(index).hidden).join()===numbers.join(),'Only the matching items appear under '+chip+'.');
  }
  for(const [number,label] of [[1,'Needs me'],[2,'Working'],[3,'Answered']])
   check(row(number).querySelector('[data-label="State"] .list-state').textContent===label,'Row '+number+' shows '+label+'.');
- show('needs-me').click();await paint();
+ show('answered').click();await paint();
  const item=row(3);
  check(item.querySelector('[data-new-answer]'),'The answer is unread.');
  const form=(await openRow(item)).querySelector('[data-question-read]'),words=form.elements.words;
@@ -3512,8 +3512,8 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  const count=name=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+name+'"]').dataset.filterCount;
  const total=document.querySelector('[data-list-count]');
- check(count('needs-me')==='2','Needs me holds the question and the answer.');
- check(total.textContent.endsWith(' · 2 need you'),'The total uses the Needs me count.');
+ check(count('needs-me')==='1' && count('answered')==='1','Needs me holds the question and Answered holds the answer.');
+ check(total.textContent.endsWith(' · 2 need you'),'The total adds the Needs me and Answered counts.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -3658,7 +3658,7 @@ window.fetch=()=>new Promise(resolve=>{
         with the_list.lock_exchange_source(key) as source:
             self.assertEqual(the_list.file_exchanges(source, (reply,), reply.question, linked=row,
                                                       owner=OWNER.id, members=members), row)
-        page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False, query="show=needs-me").decode())
+        page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False, query="show=answered").decode())
         summary = re.search(r'<tbody data-list-item[^>]+data-number="1"[^>]*>', page)
         assert summary is not None
         self.assertNotIn(" hidden", summary[0])
@@ -3666,9 +3666,9 @@ window.fetch=()=>new Promise(resolve=>{
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- const answers=document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]');
+ const answers=document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  answers.click();await paint();
- check(!row(1).hidden && row(1).dataset.parked==='true','Answers includes the parked question.');
+ check(!row(1).hidden && row(1).dataset.parked==='true','Answered includes the parked question.');
  check(row(1).querySelector('[data-new-answer]'),'The parked question shows the new answer.');
 """)
 
@@ -3759,7 +3759,7 @@ window.fetch=()=>new Promise(resolve=>{
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
  const count=value=>show(value).dataset.filterCount;
  const item=row(1);
- check(count('needs-me')==='1' && count('working')==='0','Start with one answer.');
+ check(count('answered')==='1' && count('working')==='0','Start with one answer.');
  const form=(await openRow(item)).querySelector('[data-question-read]');
  const fetchPage=window.fetch.bind(window);
  window.fetch=(url,options)=>{
@@ -3773,7 +3773,7 @@ window.fetch=()=>new Promise(resolve=>{
  form.querySelector('[value="question"]').click();
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
- check(count('needs-me')==='0','Remove the row from the Needs me count.');
+ check(count('answered')==='0','Remove the row from the Answered count.');
  check(count('working')==='1','Count the row under Working.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
   'Show the Producer answering note after the save.');
@@ -3957,10 +3957,10 @@ window.fetch=()=>new Promise(resolve=>{
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]').click();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
  await paint();
  const item=row(1);
- check(!item.hidden && item.dataset.state==='Working','Answers shows the Working item.');
+ check(!item.hidden && item.dataset.state==='Working','Answered shows the Working item.');
  const form=(await openRow(item)).querySelector('[data-feedback-form]');
  check(form.querySelector('[value="read"]'),'The linked reply has a Mark read button.');
  form.querySelector('[data-later-toggle]').click();
@@ -4004,10 +4004,10 @@ window.fetch=()=>new Promise(resolve=>{
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]').click();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
  await paint();
  const item=row(1);
- check(!item.hidden && item.dataset.state==='Needs me','Answers shows the Waiting item.');
+ check(!item.hidden && item.dataset.state==='Needs me','Answered shows the Waiting item.');
  const detail=await openRow(item);
  check(detail.querySelector('[value="read"]'),'The Waiting item has Mark read.');
 """)
@@ -4018,11 +4018,11 @@ window.fetch=()=>new Promise(resolve=>{
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
- document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]').click();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
  await paint();
  for(const [number,state] of [[1,'Working'],[2,'Closed']]){
   const item=row(number);
-  check(!item.hidden && item.dataset.state===state,'Answers shows the '+state+' item.');
+  check(!item.hidden && item.dataset.state===state,'Answered shows the '+state+' item.');
   check(item.querySelector('[data-new-answer]'),'The '+state+' item has an unread reply.');
   item.querySelector('.list-toggle').click();
   const read=()=>recordDetails(item).querySelector('[value="read"]');
@@ -5110,7 +5110,7 @@ document.body.append(result);
                          ['owner', 'type', 'show'])
         shows = controls.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', shows),
-                         [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"),
+                         [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"), ("answered", "Answered"),
                           ("blocked", "Blocked"), ("paused", "Paused"), ("delivered", "Delivered"),
                           ("closed", "Closed"), ("parked", "Parked")])
         self.assertNotIn('list-unread', body)
@@ -5640,7 +5640,7 @@ document.body.append(result);
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "2", "1", "1", "2", "2", "7"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "2", "0", "1", "1", "2", "2", "7"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
@@ -5649,7 +5649,7 @@ const total=document.querySelector('[data-list-count]');
 // The static page cannot read the Closed rows, so All and Closed count items 8 and 16 and show no row for them.
 const entries=[
  ['all',[1,2,3,4,5,7,9,10,11,12,13,15,17,18,19,20,21,22,23],21],
- ['new',[1,22,23],3],['working',[2,18,19],3],['needs-me',[4,20],2],['blocked',[3],1],['paused',[7],1],
+ ['new',[1,22,23],3],['working',[2,18,19],3],['needs-me',[4,20],2],['answered',[],0],['blocked',[3],1],['paused',[7],1],
  ['delivered',[5,17],2],['closed',[],2],['parked',[9,10,11,12,13,15,21],7],
 ];
 const count=button=>Number(button.dataset.filterCount);
@@ -5657,7 +5657,8 @@ const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])'
  .map(row=>Number(row.dataset.number)).sort((a,b)=>a-b);
 check(count(chips[0])===chips.slice(1).reduce((sum,button)=>sum+count(button),0),
  'The status counts sum to All.');
-check(total.textContent.endsWith(' · '+count(chip('needs-me'))+' need you'),'The total ends with the Needs me count and has no unread count.');
+check(total.textContent.endsWith(' · '+(count(chip('needs-me'))+count(chip('answered')))+' need you'),
+ 'The total adds the Needs me and Answered counts and has no unread count.');
 entries.forEach(([name,shown,counted],index)=>{
  const button=chips[index];
  button.click();
@@ -5717,7 +5718,7 @@ document.body.append(result);
         def check_counts(page: str, needs_me: int, working: int, parked: int) -> None:
             controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls),
-                             ["2", "0", str(working), str(needs_me), "0", "0", "0", "0", str(parked)])
+                             ["2", "0", str(working), str(needs_me), "0", "0", "0", "0", "0", str(parked)])
 
         check_counts(initial, 0, 2, 0)
         answered = self.render_card_fixture(root, include_counts=False).decode()
@@ -5795,7 +5796,7 @@ document.body.append(result);
                 self.assertEqual((state["parked"], state.get("unread_answer")), ("true", "false"))
             parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
             controls = parked.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
-            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "2"])
+            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
             self.assertNotIn("<small data-new-answer>New answer</small>", parked)
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                 answer("Q2")

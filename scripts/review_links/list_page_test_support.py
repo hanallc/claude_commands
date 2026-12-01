@@ -56,7 +56,7 @@ NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
     the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
