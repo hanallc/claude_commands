@@ -512,7 +512,8 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                         saved["holder"] = label.session if label is not None else reading.holder
                     write_record(idle_file, {"since": since, "owner": owner})
         if any(call.local_reason == "disk" for call in calls):
-            if saved["cause"] == "free":
+            # Disk is the cause only when no other step waits for the free Mac.
+            if saved["cause"] == "free" and all(call.local_reason == "disk" for call in calls):
                 saved["cause"] = "disk"
             saved["detail"] = (saved["detail"] + "; " if saved["detail"] else "") + "Mac disk exclusion"
         saved["changed"] = saved["since"]

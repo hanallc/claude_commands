@@ -19,6 +19,7 @@ import tempfile
 import time
 from typing import BinaryIO, Literal, Unpack, cast, final, override
 import unittest
+from uuid import UUID
 from unittest import mock
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -29,7 +30,7 @@ from scripts.build_targets import mac_linux
 from scripts.buildlog import record, treekey
 from scripts.lib import build_steps, conf, conf_reads, models_registry, nix_env
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
-from scripts.lint.memory_test_support import shifted_config_lines
+from scripts.lint.memory_test_support import config_environment, shifted_config_lines
 from scripts.notify import review
 from scripts.mac_test.claim_state import WholeMacScope
 from scripts.production import hand_made, hand_made_limit
@@ -37,18 +38,36 @@ from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, Machine
                                                 ProgramPlace, Refused)
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-REGISTRY_TEXT = """\
-[cli.hand_made]
-claude.model=opus:high
-claude.role=units
+OUTPUT_TAIL_FIXTURE_BYTES = 128
+CLI_TEXT = f"""\
+# agent: claude
+hand_made.claude.model=opus:high
+
+# one of: units, showrunners, producers
+hand_made.claude.role=units
+
 # range: 5e-324..
-check_time_limit_seconds=90
+hand_made.check_time_limit_seconds=90
+
 # whole: 1..
-max_script_bytes=65536
+hand_made.max_script_bytes=65536
+
+# whole: 1..
+hand_made.output_tail_bytes={OUTPUT_TAIL_FIXTURE_BYTES}
 """
+EARLY_OFFLINE_OUTPUT = "error: failed to download\n  but --offline was specified\n" + "x" * OUTPUT_TAIL_FIXTURE_BYTES
 SCRIPT = 'print("hand made ran")\n'
 YES = {"verdict": "yes", "reason": "The script only prints a line."}
 NO = {"verdict": "no", "reason": "The script removes a folder outside the checkout."}
+
+
+def write_hand_made_fixture(directory: Path) -> Path:
+    """Write the hand made settings and their Claude catalog."""
+    directory.mkdir(parents=True, exist_ok=True)
+    _ = (directory / "models.conf").write_text("[claude.agents]\nopus=high\n", encoding="utf-8")
+    cli = directory / "cli.conf"
+    _ = cli.write_text(CLI_TEXT, encoding="utf-8")
+    return cli
 
 
 def envelope(value: object) -> str:
@@ -192,7 +211,8 @@ class AttemptCase(unittest.TestCase):
         self.timeouts: list[float] = []
         self.reply: Reply = self.answer(YES)
         self.line: FakeLine = FakeLine(Path())
-        self.routes: dict[str, Machine] = dict(hand_made.ROUTES)
+        self.routes: dict[str, Machine] = {}
+        self.cli: Path = Path()
         self.output: io.BytesIO = io.BytesIO()
         self.caller: BinaryIO | None = None
 
@@ -207,7 +227,9 @@ class AttemptCase(unittest.TestCase):
                          "commit", "-q", "-m", "fixture"]):
             _ = subprocess.run(["git", "-C", str(self.repo), *command], check=True, capture_output=True)
         clear_build_variables(self)
+        self.cli = write_hand_made_fixture(self.root / "config")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **config_environment(self.cli.parent),
             "BUILDLOG_DIR": str(self.root / "buildlog"), "BUILDLOG_TARGET": "natedev"})))
         _ = self.enterContext(mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")))
         _ = self.enterContext(mock.patch.object(
@@ -218,7 +240,6 @@ class AttemptCase(unittest.TestCase):
         self.reply = self.answer(YES)
         (self.root / "place").mkdir()
         self.line = FakeLine(self.root / "place")
-        self.routes = dict(hand_made.ROUTES)
         self.output = io.BytesIO()
 
     def answer(self, value: object) -> Reply:
@@ -230,18 +251,17 @@ class AttemptCase(unittest.TestCase):
         self.timeouts.append(timeout)
         return self.reply(argv)
 
-    def services(self, registry: str = REGISTRY_TEXT) -> hand_made.Services:
-        return hand_made.Services(registry_text=lambda: registry, runner=self.runner,
-                                  routes=self.routes, line=self.line,
+    def services(self) -> hand_made.Services:
+        return hand_made.Services(runner=self.runner, line=self.line,
+                                  routes=lambda limit: {**hand_made.machine_routes(limit), **self.routes},
                                   output=lambda: self.output if self.caller is None else self.caller)
 
-    def attempt(self, argv: Sequence[str] = (), registry: str = REGISTRY_TEXT,
-                machines: tuple[str, ...] = ("natedev",)) -> tuple[int, str]:
+    def attempt(self, argv: Sequence[str] = (), machines: tuple[str, ...] = ("natedev",)) -> tuple[int, str]:
         command = tuple(argv) or (sys.executable, "check.py")
         request = hand_made.Request("trial of the hand made job", machines, self.repo, command)
         errors = io.StringIO()
         with redirect_stderr(errors):
-            status = hand_made.attempt(request, self.services(registry))
+            status = hand_made.attempt(request, self.services())
         return status, errors.getvalue()
 
     def rows(self) -> list[dict[str, object]]:
@@ -268,6 +288,21 @@ class AttemptCase(unittest.TestCase):
 
 @final
 class HandMadeTests(AttemptCase):
+    def test_natedev_uses_the_output_limit_read_before_the_model_call(self) -> None:
+        cargo = self.repo / "cargo"
+        _ = cargo.write_text(f"#!/bin/sh\nprintf '%s' '{EARLY_OFFLINE_OUTPUT}'\nexit 101\n", encoding="utf-8")
+        cargo.chmod(0o755)
+
+        def change_limit(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            _ = self.cli.write_text(CLI_TEXT.replace(f"output_tail_bytes={OUTPUT_TAIL_FIXTURE_BYTES}",
+                                                      "output_tail_bytes=65536"), encoding="utf-8")
+            return self.answer(YES)(argv)
+
+        self.reply = change_limit
+        status, errors = self.attempt(("./cargo", "metadata"))
+        self.assertEqual(status, 101, errors)
+        self.assertEqual(self.output.getvalue(), EARLY_OFFLINE_OUTPUT.encode())
+
     def test_yes_runs_the_command_in_its_place_and_records_the_attempt(self) -> None:
         status, errors = self.attempt()
         self.assertEqual(status, 0)
@@ -277,7 +312,8 @@ class HandMadeTests(AttemptCase):
         self.assertEqual(self.line.place.programs(), [[sys.executable, "check.py"]])
         self.assertEqual(self.line.closed, [("natedev", 0, "")])
         command = self.calls[0]
-        self.assertEqual(command[:2], [str(self.root / "claude"), "-p"])
+        self.assertEqual(command[:4], [str(self.root / "claude"), "--session-id", command[2], "-p"])
+        self.assertEqual(UUID(command[2]).version, 4)
         self.assertEqual(command[command.index("--model") + 1:command.index("--model") + 4],
                          ["opus", "--effort", "high"])
         self.assertEqual(command[command.index("--tools") + 1], "")
@@ -366,8 +402,9 @@ class HandMadeTests(AttemptCase):
 
     def test_program_files_over_the_size_limit_together_are_refused_before_the_model_call(self) -> None:
         _ = (self.repo / "data.txt").write_text("12345\n")
-        registry = REGISTRY_TEXT.replace("max_script_bytes=65536", f"max_script_bytes={len(SCRIPT) + 5}")
-        status, _ = self.attempt((sys.executable, "check.py", "data.txt"), registry=registry)
+        _ = self.cli.write_text(CLI_TEXT.replace("max_script_bytes=65536", f"max_script_bytes={len(SCRIPT) + 5}"),
+                                encoding="utf-8")
+        status, _ = self.attempt((sys.executable, "check.py", "data.txt"))
         _ = self.assert_no_run(status, f"the program files have {len(SCRIPT) + 6} bytes together, "
                                + f"more than the limit of {len(SCRIPT) + 5} bytes")
         self.assertEqual(self.calls, [])
@@ -1154,43 +1191,52 @@ class ProgramFileTests(unittest.TestCase):
 
 @final
 class SettingsTests(unittest.TestCase):
-    def test_repository_registry_section_has_the_four_keys(self) -> None:
-        text = models_registry.registry_text(REPOSITORY / "config/models.conf")
-        section = models_registry.parse_registry(text)[hand_made.SECTION]
-        self.assertEqual(set(section), {"claude.model", "claude.role", "check_time_limit_seconds", "max_script_bytes"})
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.cli = Path()
 
-    def test_read_settings_uses_the_pinned_registry(self) -> None:
-        self.assertEqual(hand_made.read_settings(REGISTRY_TEXT),
-                         hand_made.CheckSettings("opus", "high", "units", 90.0, 65536))
+    @override
+    def setUp(self) -> None:
+        self.cli = write_hand_made_fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(self.cli.parent), "MODELS_CONFIG_FILE": ""})))
 
-    def test_read_settings_records_both_shifted_values(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        registry = root / "models.conf"
-        _ = registry.write_text("\n".join(shifted_config_lines(REGISTRY_TEXT)) + "\n", encoding="utf-8")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(registry.parent)})))
-        log = root / "shifts.log"
+    def test_read_settings_uses_the_active_config_directory(self) -> None:
+        self.assertEqual(hand_made.read_settings(),
+                         hand_made.AttemptSettings("opus", "high", "units", 90.0, 65536, OUTPUT_TAIL_FIXTURE_BYTES))
+
+    def test_read_settings_records_all_shifted_limits(self) -> None:
+        _ = self.cli.write_text("\n".join(shifted_config_lines(CLI_TEXT)) + "\n", encoding="utf-8")
+        log = self.cli.parent / "shifts.log"
         self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
 
-        self.assertEqual(hand_made.read_settings(models_registry.registry_text()),
-                         hand_made.CheckSettings("opus", "high", "units", 112.5, 65537))
+        self.assertEqual(hand_made.read_settings(),
+                         hand_made.AttemptSettings("opus", "high", "units", 112.5, 65537, OUTPUT_TAIL_FIXTURE_BYTES + 1))
         self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [
-            "models.conf:check_time_limit_seconds: 90 -> 112.50",
-            "models.conf:max_script_bytes: 65536 -> 65537",
+            "cli.conf:hand_made.check_time_limit_seconds: 90 -> 112.50",
+            "cli.conf:hand_made.max_script_bytes: 65536 -> 65537",
+            f"cli.conf:hand_made.output_tail_bytes: {OUTPUT_TAIL_FIXTURE_BYTES} -> {OUTPUT_TAIL_FIXTURE_BYTES + 1}",
         ])
 
+    def test_model_without_effort_is_a_refusal(self) -> None:
+        _ = self.cli.write_text(CLI_TEXT.replace("claude.model=opus:high", "claude.model=opus"), encoding="utf-8")
+        with self.assertRaisesRegex(Refused, r"^cli\.hand_made\.claude\.model must be model:effort$"):
+            _ = hand_made.read_settings()
+
     def test_bad_settings_are_refusals(self) -> None:
-        cases = {
-            "claude.model=opus:high": ("claude.model=opus", "must be model:effort"),
-            "claude.role=units": ("claude.role=workers", "must be one of units, showrunners, producers"),
-            "check_time_limit_seconds=90": ("check_time_limit_seconds=0", "must be more than 0"),
-            "max_script_bytes=65536": ("max_script_bytes=many", "not a number"),
-        }
-        for old, (new, message) in cases.items():
-            with self.subTest(key=new):
-                with self.assertRaisesRegex(Refused, message):
-                    _ = hand_made.read_settings(REGISTRY_TEXT.replace(old, new))
-        with self.assertRaisesRegex(Refused, r"no \[cli.hand_made\] section"):
-            _ = hand_made.read_settings("[cli.claude]\ninteractive=opus:max\n")
+        for key, old, new, reason in (
+                ("claude.model", "opus:high", "unknown:high", "is not allowed"),
+                ("claude.role", "units", "workers", "expected one of units, showrunners, producers"),
+                ("check_time_limit_seconds", "90", "0", "outside range"),
+                ("max_script_bytes", "65536", "many", "expected a whole number"),
+                ("output_tail_bytes", str(OUTPUT_TAIL_FIXTURE_BYTES), "0", "outside range")):
+            with self.subTest(key=key):
+                _ = self.cli.write_text(CLI_TEXT.replace(f"{key}={old}", f"{key}={new}"), encoding="utf-8")
+                with self.assertRaisesRegex(Refused, rf"hand_made\.{re.escape(key)}=.*{reason}"):
+                    _ = hand_made.read_settings()
+        _ = self.cli.write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(Refused, r"hand_made\.claude\.model='<missing>'"):
+            _ = hand_made.read_settings()
 
 
 @final

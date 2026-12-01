@@ -41,7 +41,7 @@ The prefix also applies after leading spaces. Generated stamp lines keep their o
 Queue records and logs keep the raw caller text.
 These fields do not change the recipient, reply name, or message key.
 
-### Messages during an ad hoc review
+### Shared ad hoc reviews
 
 `/adhoc_review join <staff name>` opens the owner's review on the same machine.
 The owner keeps the decision document from the solo workflow.
@@ -60,29 +60,46 @@ Joined sessions can claim items, save decisions, and release claims while the ow
 The owner's claim stays with the owner.
 The owner's `end` freezes the shared record and returns the final decisions.
 Only the owner's `end --finish` removes the shared record. The owner saves the decisions first.
-Each session keeps its own message hold and item count.
+Each session has an item count for the statusline.
 Joined sessions apply the count after `join`, `next`, and `record`.
 
-`review_hold=off` in `config/send.conf` disables message holding for all sessions.
-The next prompt or session start delivers any messages still held.
-Use `/tune` to set `review_hold=on` when message holding can resume.
+### Producer and showrunner message batches
 
-`send.py` keeps local messages during an open review and returns `KEPT` with the held messages file path.
-The hold ends when the review ends (count 0), or after `review_hold_idle_minutes` with no user prompt.
-Each user prompt restarts that time.
-`scripts/message/review_hold.py end-now` ends the current session's hold and uses the idle release.
-The command keeps the review item count.
-The next user prompt delivers any pending messages and starts the hold again while the review has open items.
-A release appends the held messages to `~/.local/state/adhoc_review/.holds/<session>.held.md` (mode 0600).
-Each release starts with a `Released at HH:MM:SS <zone>` line, and its entries start again at 1, oldest first.
-Each entry keeps the sender, the Sent line, the `Sender native id:` line and the text.
-The session then gets one short notice: `N held messages from the review in <path>, under "Released at HH:MM:SS <zone>". Read them at your own pace.` (`Read it` for one message.)
-A send that ends a hold puts the notice above the new message.
-A failed append keeps the messages held. A send that carries a new message fails; other paths print one stderr line.
-When an urgent message replaces every held message by its key, nothing is filed and the urgent message goes plain.
-An unconfirmed delivery cuts the file back to its size before the append and keeps the messages held.
-If the file changed after the append, the file stays as it is and stderr gets one line.
-No code deletes the file; the agent reads it.
+`send.py` saves normal messages to staff members with the producer role.
+`KEPT` confirms storage.
+The stable staff ID identifies the batch when the producer's session changes.
+The release delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
+The delay starts at the first saved message or nate's last typed input in the producer's tab, whichever is later.
+Prompts from peers leave the release time unchanged.
+The same timing applies during an ad hoc review.
+
+A staff member with the showrunner role gets a group only while nate types in its tab.
+A normal message waits when nate's last typed input there is less than `producer_batch_minutes` old.
+Its group goes out `producer_batch_minutes` after that input; a saved message does not move the time.
+With no recent input, a message to a showrunner goes at once.
+An urgent message goes at once with any saved group.
+`review_hold.batch_wait()` names the rule for each role: `GROUP` for a producer, `WHILE_TYPING` for a showrunner.
+The batch state saves the rule in its `wait` field.
+
+A transient systemd user timer runs `send.py release-producer-batch STAFF_ID` for both roles.
+An early timer schedules the current release time when necessary.
+After a timer start fails, a send or typed input can release a due group.
+The session-start hook also requests release of a due group.
+A normal send checks for a due group before it saves the new message.
+
+An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
+The delivery includes any saved group.
+A paused producer receives the messages with the pause continuation.
+The pause lock protects the transfer.
+
+A release files the saved messages in `~/.local/state/adhoc_review/.holds/<staff-id>.held.md` with mode `0600`.
+The delivery notice names the file and the release section.
+Each section lists the messages in sent order with the sender, sent time, and native ID.
+The urgent text appears in the delivery.
+A delivery retry uses the same release section and receipt.
+A normal send with a key already in the batch reports `SKIPPED`.
+The repeat window starts when the group reaches the producer.
+
 The sender hook refuses native `SendMessage` calls to other sessions, including urgent calls.
 It matches bare socket paths, `uds:` addresses, `session:` addresses, and live local registry names.
 It ignores case and differences in spacing when it compares names.
@@ -91,12 +108,6 @@ For multiple matches, it lists the session IDs so the sender can choose one.
 The hook allows names with no live local match, including remote session names and local helpers.
 Use `send.py` for messages to other sessions. Add `--urgent` for an URGENT message.
 The hook works only after its `PreToolUse` entry is in `settings.json`.
-
-When the receiver keeps a native prompt, it blocks the prompt with "Kept for the end of the review."
-The block tells Claude Code to omit the original prompt text.
-A release batch passes an open hold: a line that starts with this session's held messages notice marks it.
-The session-start hook preserves the state and pending messages while the review hold is open.
-It delivers pending messages after the hold ends.
 
 ### Replies to relay sockets
 
@@ -168,6 +179,7 @@ The drain prints and flushes each completed result before it removes the entry.
 - `commands/message_style.md` runs the loader on the whole guide and confirms the rule count. `/alert_user`, `/message`, `/message_review` and the `<Notify>` section of `commands/showrunner/produce.md` load it before their first message to the user in a session.
 - Push form:
   - The header starts with `Session: <name>` when a session is present. It includes `Action: <what the user does>` when there is an action. Every order rule in the guide applies to the body.
+  - On the phone, one empty line separates the header from the body. The phone post, its log line and the length checks use the empty line. Kept and held messages keep one line break. A reader of a saved header drops the empty line.
   - The title is under 45 characters, names what is at stake and has no fixed prefix.
   - The first 150 characters make sense on their own.
   - The header plus body is under 500 characters.
@@ -310,7 +322,9 @@ The gate permits only an exact match. A missing template id or failed gate check
 | `HELD: <pushover message>` | 4 | pushover 4 (no marker) |
 | `HELD: not sent: this push reports an auto-mode refusal. Send it with the auto_mode.refused template: <call>` | 4 | `send()`, before the claim and pushover (no marker) |
 | `HELD: not sent: this push reports paid credit use. Send it with the quota.paid_credits template: <call>` | 4 | `send()`, before the claim and pushover (no marker) |
-| `HELD: not sent: this push asks the user to type a go. Send it with the session.needs_go template: <call>` | 4 | `send()`, before the claim and pushover (no marker) |
+| `HELD: not sent: this push asks for a Go.` followed by the ask and send commands | 4 | Before the claim and pushover |
+| `REFUSED: <reason>. Open the ask first with <command>` | 2 | `pushover.py` finds no Go box on the List item |
+| `REFUSED: ... Cannot read List record <path>: <error>` | 2 | `pushover.py` cannot read the List item |
 | `REPLACED: a newer version replaced this push; nothing was sent` | 0 | pushover 5 (no marker) |
 | `REFUSED: <why>` | 2 | pushover 2 with `refused before sending:` (no marker) |
 | `FAILED: the user was not reached: <why>` | 3 | A channel error, missing keys, or a timeout; report the failure. |
@@ -356,7 +370,20 @@ Legacy failure records remain readable by the existing tools.
   The help for `auto_mode.refused` gives the send rule.
   Apply that rule before sending.
 - After `parse()` renders a registered text, it refuses the run when `action_conflicts()` gives a reason: `<id> gives a second action: <reasons>`. A template value cannot add a second action. Registered texts other than agent-written ids are sent as rendered and skip live review when approved (2026-10-23: a `waits` value told the user to type `! kill …` in a second session).
-- `--text-id session.needs_go`: the session gives `session`, `machine`, `go`, `why` and `does`. `needs_go_values()` fills `sender` from the session's own record and drops a final period from `why` and `does`. It refuses the same things as `auto_mode.refused`. A free-text or agent-written push (`nate.adhoc`) whose title, text or action has `type: Go:`, `until you allow`, `until you type` or `waits for your go` is held (`wrong_template()`).
+- For a Go request, the item's producer first runs
+  `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  Then the session sends `send.py --to user --text-id session.needs_go
+  --value "session=<session>" --value "item=N"`.
+  Use the number in place of `N`.
+  If the item has several Go boxes, add `--value "ask=<ask id>"`.
+  `needs_go_values()` takes the sender from the session's record for the footer.
+  `pushover.py` forwards Mac requests to natedev before it reads the List or renders the push.
+  On natedev, it finds the box with `the_list.answerable_asks` and uses the box's What text on one line.
+  It saves the selected ask ID in the kept push detail.
+  Silence release drops the push if that Go box has closed and logs one line.
+  Silence release also drops older Go pushes without an ask ID.
+  A List read failure shows the record path and leaves a kept push available for retry.
+  `wrong_template()` holds free-text Go requests and gives both commands.
 - `user()` passes the message's `--key` to `pushover.py`, in the free-text and the `--text-id` forms, so a kept push with the same key from the same sender replaces the older kept one, and a `--need blocked` push carries the key's tag. `remote()` forwards `--key` to the far `send.py`. `push_texts.user_send_argv(…, key=)` adds `--key`.
 - `send.py retire --to user --from SENDER --key KEY` stops the emergency push sent with KEY, once its reason has ended. It prints `retired N queued messages`, then `dropped N kept pushes` (`silence.drop()`: the pushes kept during silence with KEY from SENDER). Then it runs `pushover.py cancel --source SENDER KEY` (`cancel_user_push()`, through `run()` like `user()`, 30 s limit) and prints one line: `cancelled: the emergency push for KEY stopped` (exit 0), `nothing to cancel: no emergency push for KEY is repeating` (exit 0), or `FAILED: the emergency push for KEY may still repeat: <why>` (exit 3). The cancel is by tag with the app token, so it reaches a push sent from either machine that uses the same token. `escalate.py close KEY` calls it for a sent `--need blocked` hold; its pushes carry `--key escalate-KEY`.
 - One event sends one emergency push (2026-10-27: two `--key github-cold` sends 23 s apart reached the phone twice). A `--need blocked` send with no `--key` gets `user-emergency:<sender>:<first 12 hex of the title's sha256>` (`user_emergency_key()`). With no `--repeat-minutes`, its window is `pushover.EXPIRE_S` (`emergency_lifetime()`), and `claim(…, live=True)` skips a repeat: `SKIPPED: an emergency push with key K went to the user at T and is still live until E; to send a new one, retire it first: send.py retire --to user --from S --key K`, exit 0. A push that is not `sent` releases its claim (`forget_sent()`), and `retire --to user` forgets the key's last send to the user. An emergency claim saves the owner pid and process start. Only a gone or replaced owner releases an unfinished claim, and a live owner or an unknown result keeps it, so only delivery starts the live window. `remote()` forwards `--repeat-minutes 0`, so only the sending host holds the window. An explicit `--repeat-minutes` wins; note and decision have no window without it.
@@ -452,7 +479,9 @@ New escalate holds retain their registered template and values.
   Each refused command has its own line. Two paragraphs follow:
   `Go: the session runs {this} {noun} now, and auto mode can refuse {this} {noun} again.`
   `Allow rule: auto mode lets {this} {noun} run from then on.{rule_line}`.
-- `session.needs_go` (user approved 2026-10-21, need `decision`): title `{sender}: {session} waits for your go`, `Session: {session}`, Action `On {machine}, in the {session} pane, type: {go}`, then `{why}.` and `Your go {does}.`
+- The user approved `session.needs_go` on 2026-11-24. Its need is `decision`.
+  The title is `{session} waits for your go`.
+  The text shows `Session: {session}` and `Action: Press Go on List item {item}: {what}` above the standard footer.
 - `quota.codex_workers_moved` has only a title. It names the exhausted account and the account that takes the work.
   The title says when the target spends paid credits.
 - `quota.paid_credits` shows `<account> now spends paid credits: <balance> left` for a known balance.
@@ -644,19 +673,6 @@ The `start` and `fixed` commands send no follow-up push.
 - `update_registration.read_open_items()` reads typed questions and reminders from the production question store.
   Timing uses `DueNow` or `DeferredUntil`.
   `open_items()` prints each stored full question.
-
-### Nightly `messages` mode
-
-- `scripts/nightly_review/nightly_review.py`: the modes are `MODES = ("config", "rust", "messages")`. A run on demand does them in that order on natedev; no timer runs them since /etc/nixos cc9a0e9 (2026-10-19). The command scope is `<Scope mode="messages">` in `commands/nightly_review.md`; its one write outside DIR is the `review.jsonl` sample lines.
-- `live_message_counts(review.jsonl, since)` counts the live verdicts: messages, failures (`rewrite|ask|failed|withhold`), failures by rule, and `Unreviewed` (`unreviewed:` or `review: off`). It also counts registry templates sent despite a failed review. It skips `replay`, `dry` and `sample` lines and `kind: "question"` lines.
-- `showrunner_transcripts(since)` finds transcripts. It maps each `~/.claude/sessions/*.json` record that belongs to a registered showrunner, a production session, or `natedev` to its transcript in that session's own account home. A recorded transcript path is used first. A transcript counts only if it has an assistant reply since the cutoff.
-- `messages(since)` runs `review.py sample <transcripts> --limit 20 --since <iso>` with timeout `20 * review.user_send_seconds() + 15`.
-- `sample()`:
-  - It reads final, non-sidechain `end_turn` replies with `transcript_replies(path, since)`. Replies are filtered by their own timestamp, not file modification time, and each carries `ReplyContext(transcript, date, previous_reply)`.
-  - Replies with asks are not reviewed. They count as having an unregistered question when any sentence matches nothing in `registered_questions(since)` (current outstanding plus history lines after the cutoff, fields `text`, `reviewed` and `question`), or when a choices-only reply contains no registered item.
-  - It dry-reviews up to `limit` of the newest remaining replies with `reply,all`, logs `sample: true` and posts and holds nothing.
-  - It prints `sample: N replies; passed; failed; unreviewed; replies with unregistered questions; unreadable transcripts` and `sample failed rules: …`. It exits 1 only when a transcript was unreadable.
-- The nightly pass proposes at most one new guide rule, through `DIR/messages.md` and the ledger, which leads to `/next efficiency`.
 
 ### State and config
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,8 @@ from unittest.mock import patch
 
 # Hang guards allow for load 136 on natedev (2026-10-29).
 
-from scripts.lib.process_group import send_process_group, stop_process_group
+from scripts.lib.process_group import send_process_group
+from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -112,24 +115,25 @@ class RelaunchTests(ShutdownTestCase):
         self.state = self.root / "state"
         (self.state / "relaunch").mkdir(parents=True)
 
-    def start(self, child: str) -> subprocess.Popen[str]:
-        def restore_sigint() -> None:
-            _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
-
-        process = subprocess.Popen(
-            [sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child],
+    def start(self, child: str) -> ManagedProcess[str]:
+        process = self.enterContext(launch_process(
+            with_default_sigint([sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child]),
             cwd=self.root, env={"PATH": os.defpath, "HOME": str(self.root),
                 "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True, restore_signals=False, preexec_fn=restore_sigint,
-        )
+            text=True,
+        ))
         self.addCleanup(self.reap, process)
         return process
 
-    def reap(self, process: subprocess.Popen[str]) -> None:
-        stop_process_group(process)
+    def reap(self, process: ManagedProcess[str]) -> None:
+        try:
+            send_process_group(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def wait_for_file(self, path: Path, process: subprocess.Popen[str], *, deadline: float | None = None) -> None:
+    def wait_for_file(self, path: Path, process: ManagedProcess[str], *, deadline: float | None = None) -> None:
         if deadline is None:
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while not path.exists():
@@ -172,7 +176,7 @@ class RelaunchTests(ShutdownTestCase):
             "note": "restarting fixture on its target account"}), encoding="utf-8")
         return request
 
-    def assert_relaunched(self, process: subprocess.Popen[str], request: Path, *, deadline: float | None = None) -> None:
+    def assert_relaunched(self, process: ManagedProcess[str], request: Path, *, deadline: float | None = None) -> None:
         timeout = TEST_HANG_GUARD_SECS if deadline is None else max(0, deadline - time.monotonic())
         stdout, stderr = process.communicate(timeout=timeout)
         self.assertEqual(process.returncode, 11, stderr)
@@ -275,8 +279,11 @@ class RelaunchTests(ShutdownTestCase):
         program.parent.mkdir(parents=True)
         _ = program.write_text("#!/bin/sh\nexit 99\n")
         program.chmod(0o700)
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
         with (patch.dict(os.environ, {"HOME": str(self.root),
-                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep"}, clear=True),
+                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep",
+                  "SESSION_TEMP_ROOT": str(session_root)}, clear=True),
               patch.object(subprocess, "Popen", return_value=FinishedChild()) as launch):
             self.assertEqual(relaunch.run(["claude", "--resume", "conversation-id"]), 23)
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)
@@ -285,6 +292,10 @@ class RelaunchTests(ShutdownTestCase):
         environment = cast(dict[str, str], launch.call_args.kwargs["env"])
         self.assertEqual(environment["RELAUNCH_SUPERVISED"], "1")
         self.assertEqual(environment["PRESERVED_MARKER"], "keep")
+        folder = session_root / Path.cwd().name
+        self.assertEqual(environment["TMPDIR"], str(folder))
+        self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
+        self.assertEqual(os.readlink(session_root / ".id" / "conversation-id"), folder.name)
 
     def test_agent_launch_inside_a_staff_operation_removes_its_descriptor(self) -> None:
         from scripts.production import staff

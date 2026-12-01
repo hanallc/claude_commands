@@ -18,6 +18,7 @@ from typing import TextIO, cast
 import unittest
 from unittest import mock
 
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.build_queue import admission_client, admission_protocol as wire
 from scripts.build_queue import queue_place
 from scripts.build_targets import target_config
@@ -202,9 +203,8 @@ class CargoLifetimeTests(unittest.TestCase):
                     "PYTHONPATH": "job-module-path", "TMPDIR": str(job_temporary),
                     "PATH": os.pathsep.join((str(front_dir), str(devshell_dir), str(shim_dir),
                                               str(cargo_dir), os.environ["PATH"]))}
-                child = subprocess.Popen([str(wrapper), "build"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, env=environment, cwd=fixture.root)
-                self.addCleanup(self.stop_front, child)
+                child = self.enterContext(launch([str(wrapper), "build"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=environment, cwd=fixture.root))
                 data = self.started(child)
                 self.supply_front_memory(fixture, child)
                 with fixture.loop_turn():
@@ -255,7 +255,7 @@ class CargoLifetimeTests(unittest.TestCase):
                     os.close(descriptor)
 
     def start_front(self, fixture: AdmissionFixture, *arguments: str,
-                    cargo_script: str = FAKE_CARGO) -> subprocess.Popen[str]:
+                    cargo_script: str = FAKE_CARGO) -> ManagedProcess[str]:
         cargo = fixture.root / "fake-cargo"
         _ = cargo.write_text(cargo_script)
         cargo.chmod(0o755)
@@ -263,14 +263,11 @@ class CargoLifetimeTests(unittest.TestCase):
             "HOME": str(fixture.root / "runner-home"), "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": str(fixture.root),
             "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile", "GITHUB_ACTIONS": ""}
-        child = subprocess.Popen([sys.executable, "-c", DENIED_HOME_FRONT,
+        return self.enterContext(launch([sys.executable, "-c", DENIED_HOME_FRONT,
             "--cargo", str(cargo), "--", *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True, env=environment, cwd=fixture.root)
-        self.addCleanup(self.stop_front, child)
-        return child
+            stderr=subprocess.PIPE, text=True, env=environment, cwd=fixture.root))
 
-    def stop_front(self, child: subprocess.Popen[str]) -> None:
+    def stop_front(self, child: ManagedProcess[str]) -> None:
         if child.poll() is None:
             child.terminate()
         try:
@@ -279,13 +276,13 @@ class CargoLifetimeTests(unittest.TestCase):
             child.kill()
             _ = child.communicate(timeout=3)
 
-    def started(self, child: subprocess.Popen[str]) -> dict[str, object]:
+    def started(self, child: ManagedProcess[str]) -> dict[str, object]:
         stream = cast(TextIO, child.stdout)
         self.assertTrue(select.select([stream], [], [], TEST_HANG_GUARD_SECS)[0],
                         "the Cargo wrapper did not report startup")
         return cast(dict[str, object], json.loads(stream.readline()))
 
-    def supply_front_memory(self, fixture: AdmissionFixture, child: subprocess.Popen[str]) -> None:
+    def supply_front_memory(self, fixture: AdmissionFixture, child: ManagedProcess[str]) -> None:
         with fixture.loop_turn():
             record, = [record for record in fixture.server.reservations.values() if record.owner.pid == child.pid]
             write_process(fixture.proc.path, child.pid, GIB, start=record.owner.start_time)

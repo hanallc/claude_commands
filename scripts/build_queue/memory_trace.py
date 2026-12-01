@@ -1265,6 +1265,9 @@ class TraceCapture:
         try:
             if self._scope_populated(scope):
                 memory = gate.slice_working_set(scope.open_directory)
+                # The step row also counts the compilers that sccache runs for the scope; the chart shows the same use.
+                compilers = gate.scope_compiler_use(scope.directory, self.proc)
+                memory = replace(memory, anonymous=gate.sum_swap_backed_use((memory.anonymous, compilers)))
                 sampled_at = self.clock.monotonic()
                 if self._scope_populated(scope):
                     reading = memory, sampled_at

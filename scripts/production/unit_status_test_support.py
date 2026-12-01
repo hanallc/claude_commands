@@ -1,7 +1,6 @@
-"""Seeded unit-status shell fixtures with static fake-host responses."""
+"""Run the unit-status shell with a shared checkout and private state for each test."""
 from __future__ import annotations
 
-from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.lib.checkout_test_support import copy_runtime
 
 from scripts.agents import remote
@@ -25,7 +24,6 @@ from unittest import mock
 
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.message.sessions_test_support import copy_session_modules
 from scripts.production import staff
 from scripts.production.staff_test_support import (
     fixture_member, isolated_staff_file, showrunner_relationship, unit_membership,
@@ -81,61 +79,34 @@ def publish_host(environment: dict[str, str], units: list[HostedUnit], pids: dic
 
 class UnitStatusFixture(unittest.TestCase):
     fixture_parent: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
-    fixture_case: ClassVar[Path]
+    fixture_checkout: ClassVar[Path]
     unit_ids: dict[str, staff.StaffId] = {}
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         cls.fixture_parent = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="unit-status-test-")))
-        cls.fixture_seed = cls.fixture_parent / "seed"
-        cls.fixture_case = cls.fixture_parent / "case"
-        root = cls.fixture_case
-        script = root / "scripts/production/unit_status.sh"
-        script.parent.mkdir(parents=True)
-        _ = shutil.copy2(SCRIPT, script)
+        cls.fixture_checkout = cls.fixture_parent / "checkout"
+        root = cls.fixture_checkout
         message = root / "scripts/message"
-        copy_session_modules(message)
-        _ = shutil.copy2(SCRIPT.parents[1] / "message/process_table.py", message / "process_table.py")
-        (root / "config").mkdir()
-        _ = shutil.copy2(SCRIPT.parents[2] / "config/session_retries.toml", root / "config/session_retries.toml")
-        _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/staff.conf", root / "config/staff.conf")
         _write_executable(message / "notifier.sh", 'print -r -- "$*" >> "$NOTIFIER_CALL_LOG"\nprint -r -- "$NOTIFIER_HEALTH_TEXT"\nexit "$NOTIFIER_HEALTH_EXIT"\n')
         hooks = root / "scripts/hooks"
         hooks.mkdir()
         _ = (hooks / "direct_run.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
-        for name in ("production_doc.py", "live_units.py", "showrunners.py", "unit_lookup.py", "session_staff.py", "session_labels.py", "unit_names.py", "staff.py", "session_pane.py", "unit_config.py", "store_owner.py"):
-            _ = shutil.copy2(SCRIPT.with_name(name), script.with_name(name))
-        (root / "scripts/agents").mkdir()
-        _ = shutil.copy2(SCRIPT.parents[1] / "agents/worker_lifecycle.py", root / "scripts/agents/worker_lifecycle.py")
-        (root / "scripts/herdr").mkdir()
-        for name in ("herdr.py", "herdr_types.py", "place.py", "pane_launch.py"):
-            _ = shutil.copy2(SCRIPT.parents[1] / "herdr" / name, root / "scripts/herdr" / name)
-        for name in ("pane_record.py", "remote.py"):
-            _ = shutil.copy2(SCRIPT.parents[1] / "agents" / name, root / "scripts/agents" / name)
-        _ = shutil.copytree(SCRIPT.parents[1] / "lib", root / "scripts/lib", dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns("__pycache__", "test_*"))
-        # Each case is a new copy at the same path, so the children of all tests share one bytecode folder.
         bytecode = cls.fixture_parent / "bytecode"
+        python = shlex.quote(sys.executable)
+        # The inline commands use private files and need no process patches.
         _write_executable(root / "scripts/lib/py",
-                          f"#!/bin/sh\nPYTHONDONTWRITEBYTECODE= PYTHONPYCACHEPREFIX={shlex.quote(str(bytecode))} "
-                          + f"PYTHONPATH={shlex.quote(str(root))} exec {shlex.quote(sys.executable)} "
-                          + '-PS -m scripts.production.unit_status_fixture_child "$@"\n')
-        for name in ("sessions",):
-            (root / name).mkdir()
-        _ = (root / "herdr-responses.json").write_text(json.dumps({"default": {"code": 0, "stdout": ""}}))
+                          f"#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE= PYTHONPYCACHEPREFIX={shlex.quote(str(bytecode))}\n"
+                          + f"export PYTHONPATH={shlex.quote(str(root))}\n"
+                          + f'if [ "$1" = - ]; then exec {python} -PS "$@"; fi\n'
+                          + f'exec {python} -PS -m scripts.production.unit_status_fixture_child "$@"\n')
         copy_runtime(root)
-        _ = shutil.copytree(root, cls.fixture_seed)
-        shutil.rmtree(root)
 
     @contextmanager
     def case_directory(self) -> Generator[Path]:
-        _ = shutil.copytree(self.fixture_seed, self.fixture_case)
-        try:
-            yield self.fixture_case
-        finally:
-            shutil.rmtree(self.fixture_case)
+        with tempfile.TemporaryDirectory(prefix="case-", dir=self.fixture_parent) as directory:
+            yield Path(directory)
 
     def run_statuses(
         self, marker: str | None, health_text: str, health_exit: int, *,
@@ -148,11 +119,13 @@ class UnitStatusFixture(unittest.TestCase):
         unreadable_registry: bool = False,
     ) -> tuple[tuple[str, ...], str | None, str]:
         with self.case_directory() as root, isolated_staff_file(
-            root / "staff.json", environment := {**os.environ, "XDG_CONFIG_HOME": str(root / "xdg-config")},
+            root / "staff.json", environment := {**os.environ, "XDG_CONFIG_HOME": str(root / "xdg-config"),
+                                                "CONF_DIR": str(self.fixture_checkout / "config")},
         ):
-            script = root / "scripts/production/unit_status.sh"
+            script = self.fixture_checkout / "scripts/production" / SCRIPT.name
             call_log = root / "notifier_calls"
             records = root / "sessions"
+            records.mkdir()
             responses_file = root / "herdr-responses.json"
             environment.update({
                 "HOME": str(root),

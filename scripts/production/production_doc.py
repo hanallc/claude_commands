@@ -8,6 +8,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import Enum
 from importlib import import_module
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
@@ -63,6 +64,10 @@ class LegacyProduction:
     """The document has no Merge checkout field."""
 
 
+class DefaultShowrunnerLog(Enum):
+    NEW_PRODUCTION = "use the default log path"
+
+
 @dataclass(frozen=True)
 class EnrolledPaths:
     main: Path
@@ -110,6 +115,11 @@ class ProductionDocument:
     def repository_checkout(self) -> Path:
         """Return the repository's main checkout."""
         return _showrunner_git(self.doc).repository
+
+    @property
+    def log_binding(self) -> staff.ShowrunnerLog:
+        folder = self.enrolled_main if isinstance(self.enrolled_main, Path) else self.checkout
+        return staff.ShowrunnerLog(self.log.relative_to(folder))
 
     def for_owner(self, owner: staff.StaffRow) -> Production:
         return Production(self.doc, self.name, self.merge_branch, self.checkout, self.log, self.zone, owner,
@@ -176,16 +186,37 @@ def without_retired_checkout_fields(lines: list[str]) -> list[str]:
     return [line for line in lines if not line.startswith(prefixes)]
 
 
+def with_merge_checkout(lines: list[str], checkout: Path, *, newline: str = "") -> list[str]:
+    """Replace the retired checkout fields with the merge checkout."""
+    from scripts.production.production_names import MERGE_CHECKOUT_FIELD
+
+    lines = without_retired_checkout_fields(lines)
+    context = next((i + 1 for i, line in enumerate(lines) if line.rstrip() == "## Production Context"), 0)
+    index = next((i for i in range(context, len(lines)) if lines[i].startswith(("- **", "## "))), len(lines))
+    if index and not lines[index - 1].endswith(("\n", "\r")) and newline:
+        lines[index - 1] += newline
+    lines.insert(index, f"- **{MERGE_CHECKOUT_FIELD}:** `{checkout}`{newline}")
+    return lines
+
+
 def read_production(reference: str | staff.StaffRow, record: staff.StaffSnapshot | None = None) -> Production:
     """Read the document from the showrunner row."""
     try:
         row = reference if isinstance(reference, staff.StaffRow) else showrunners.owner_for(reference, record)
         if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
             raise Refusal(f"{row.name}: no production document")
-        document = read_new_production(row.doc.path, row.name)
+        document = read_new_production(row.doc.path, row.name, log=row.showrunner_log)
         return document.for_owner(row)
     except (OSError, UnicodeError, KeyError, ValueError) as error:
         raise Refusal(f"cannot read production doc: {error}") from error
+
+
+def current_production(production: Production) -> Production:
+    """Read the production again when its owner's document moved after the first read."""
+    row = staff.snapshot().by_id(production.owner.id)
+    if row is None or row.doc == production.owner.doc:
+        return production
+    return read_production(row)
 
 
 def _showrunner_folder(doc: Path) -> Path:
@@ -205,36 +236,45 @@ def _production_merge_git(doc: Path, lines: list[str]) -> CheckoutGit:
     return locate(doc, lines)
 
 
-def read_new_production(doc: Path, name: str) -> ProductionDocument:
+type LogBinding = staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled
+type ProductionLog = LogBinding | DefaultShowrunnerLog
+
+
+def read_new_production(doc: Path, name: str, *, log: ProductionLog = DefaultShowrunnerLog.NEW_PRODUCTION) -> ProductionDocument:
     """Read a new production document with its specified staff name."""
     try:
         doc = doc.expanduser().resolve(strict=True)
         lines = doc.read_text(encoding="utf-8").splitlines()
         if staff.declares_merge_checkout(lines):
-            return _read_enrolled(doc, name, lines)
+            return _read_enrolled(doc, name, lines, log)
         location = _production_merge_git(doc, lines)
         checkout, merge_branch = location.folder, location.branch
-        log = Path(production_field(lines, "Log"))
-        if log.is_absolute():
-            raise Refusal("production Log must be relative to the showrunner folder")
-        return ProductionDocument(doc, name, merge_branch, checkout, checkout / log, user_zone())
+        return ProductionDocument(doc, name, merge_branch, checkout, _log_path(doc, name, checkout, log), user_zone())
     except (OSError, UnicodeError, KeyError, ValueError) as error:
         raise Refusal(f"cannot read production doc: {error}") from error
 
 
-def _read_enrolled(doc: Path, name: str, lines: list[str]) -> ProductionDocument:
+def _log_path(doc: Path, name: str, folder: Path, binding: ProductionLog) -> Path:
+    locate = cast(Callable[[Path, LogBinding, Path, LogBinding], Path],
+                  import_module("scripts.production.session_staff").showrunner_log)
+    default: LogBinding = staff.SHOWRUNNER_LOG_UNFILLED
+    if isinstance(binding, DefaultShowrunnerLog):
+        default = staff.ShowrunnerLog(doc.with_name(f"{name}-log.md").relative_to(folder))
+        binding = staff.SHOWRUNNER_LOG_UNFILLED
+    return locate(doc, binding, folder, default)
+
+
+def _read_enrolled(doc: Path, name: str, lines: list[str], log: ProductionLog) -> ProductionDocument:
     try:
-        return _enrolled_document(doc, name, lines, _enrolled_checkout_identity(doc, lines))
+        return _enrolled_document(doc, name, _enrolled_checkout_identity(doc, lines), log)
     except (Refusal, OSError, UnicodeError, RuntimeError, ValueError) as error:
         raise ProductionPathsError(f"{doc}: {error}") from error
 
 
-def _enrolled_document(doc: Path, name: str, lines: list[str], enrolled: _EnrolledGitCheckouts) -> ProductionDocument:
+def _enrolled_document(doc: Path, name: str, enrolled: _EnrolledGitCheckouts,
+                       binding: ProductionLog) -> ProductionDocument:
     main = enrolled.main.toplevel
-    relative_log = Path(production_field(lines, "Log"))
-    log = (main / relative_log).resolve()
-    if relative_log.is_absolute() or not log.is_relative_to(main) or log == main or log == doc:
-        raise Refusal("Log must name a separate file below the main checkout")
+    log = _log_path(doc, name, main, binding)
     return ProductionDocument(doc, name, enrolled.branch, enrolled.integration.toplevel, log, user_zone(),
                               enrolled_main=main)
 
@@ -315,16 +355,15 @@ def _bound_owner(doc: Path, *previous: Path) -> staff.StaffRow:
 
 
 def _resolve_enrolled_paths(doc: Path, lines: list[str]) -> EnrolledPaths:
-    document = _read_enrolled(doc, doc.stem, lines)
-    main = document.enrolled_main
-    assert isinstance(main, Path)
+    enrolled = _enrolled_checkout_identity(doc, lines)
+    main = enrolled.main.toplevel
     if doc.name.endswith(LIVE_DOCUMENT_SUFFIX):
         # The move writes the live document before it updates the staff binding.
         old = legacy_document_path(doc).relative_to(main)
-        owner = _bound_owner(doc, main / old, document.checkout / old)
+        owner = _bound_owner(doc, main / old, enrolled.integration.toplevel / old)
     else:
         owner = _bound_owner(doc)
-    return _enrolled_paths(document, main, owner)
+    return _enrolled_paths(_enrolled_document(doc, owner.name, enrolled, owner.showrunner_log), main, owner)
 
 
 def resolve_production_paths(doc: Path) -> EnrolledPaths | LegacyProduction:
@@ -335,7 +374,9 @@ def resolve_production_paths(doc: Path) -> EnrolledPaths | LegacyProduction:
         if not staff.declares_merge_checkout(lines):
             return LegacyProduction()
         return _resolve_enrolled_paths(live_doc, lines)
-    except (OSError, UnicodeError, RuntimeError, ValueError) as error:
+    except ProductionPathsError:
+        raise
+    except (OSError, UnicodeError, RuntimeError, ValueError, Refusal) as error:
         raise ProductionPathsError(f"{doc}: {error}") from error
 
 
@@ -386,7 +427,7 @@ def _repository_live_paths(checkout: git_files.Checkout) -> dict[Path, Path]:
         except git_files.NotACheckout:
             continue
         if staff.declares_merge_checkout(lines):
-            production = _read_enrolled(doc, row.name, lines)
+            production = _read_enrolled(doc, row.name, lines, row.showrunner_log)
             main = production.enrolled_main
             assert isinstance(main, Path)
             enrolled = _enrolled_paths(production, main, row)
@@ -510,7 +551,7 @@ def _local_protected_checkouts(
                 for identity in (main, integration)
             ) and not _overlaps(doc, removal.path):
                 return ()
-            document = _enrolled_document(doc, row.name, lines, enrolled)
+            document = _enrolled_document(doc, row.name, enrolled, row.showrunner_log)
             return (ProtectedCheckout(main.toplevel, main.common_dir, "main"),
                     ProtectedCheckout(document.checkout, main.common_dir, document.merge_branch))
         return _legacy_checkouts(row)

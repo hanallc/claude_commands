@@ -204,9 +204,18 @@ def watch_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen[by
     """
     if process.returncode is not None:
         raise ChildProcessError("the group leader was reaped")
+    with watch_process_exit(process.pid, process.args) as wait_for_exit:
+        yield wait_for_exit
+
+
+@contextmanager
+def watch_process_exit(pid: int, command: str | bytes | os.PathLike[str] | os.PathLike[bytes]
+                       | Sequence[str | bytes | os.PathLike[str] | os.PathLike[bytes]]
+                       ) -> Generator[Callable[[float], None]]:
+    """Open an exit watch on a live process. The caller keeps its PID from reuse until the watch opens."""
     if sys.platform == "darwin":
         with closing(select.kqueue()) as queue:
-            event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
+            event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
                                  flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
             try:
                 _ = queue.control([event], 0, 0)
@@ -216,18 +225,18 @@ def watch_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen[by
 
             def wait_on_queue(timeout: float) -> None:
                 if registered and not queue.control(None, 1, None if timeout == inf else timeout):
-                    raise subprocess.TimeoutExpired(process.args, timeout)
+                    raise subprocess.TimeoutExpired(command, timeout)
 
             yield wait_on_queue
         return
-    descriptor = os.pidfd_open(process.pid)
+    descriptor = os.pidfd_open(pid)
     try:
         events = select.poll()
         events.register(descriptor, select.POLLIN)
 
         def wait_on_pidfd(timeout: float) -> None:
             if not events.poll(None if timeout == inf else timeout * 1000):
-                raise subprocess.TimeoutExpired(process.args, timeout)
+                raise subprocess.TimeoutExpired(command, timeout)
 
         yield wait_on_pidfd
     finally:

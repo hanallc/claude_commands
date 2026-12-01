@@ -33,10 +33,11 @@ UNROUTED_FOLDER = ".review-link-unrouted"
 
 def routing_setting(file: str, key: str, *, sources: list[Path] | None = None) -> str:
     """Read a routing setting. A collector rejects recovery from an unreadable or invalid source."""
+    if sources is not None:
+        sources.append(conf.path(file))
     settings = conf.read(file)
     if sources is None:
         return settings.text(key)
-    sources.append(settings.source)
     result = settings.origin(key, str)
     if isinstance(result, conf.UsableLiveValue):
         return result.value
@@ -113,7 +114,7 @@ ChangeOwner = StaffRoutedChange | ShowrunnerOwnChange | UnroutedChange
 def producer_row(record: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | UnroutedChange:
     """Find the unit or showrunner that a Producer cell names.
 
-    The staff record keeps retired producers, so a retired unit still gives its row.
+    An old row with a removed worktree still gives its parent.
     """
     producer = record.by_id(identity)
     if producer is None:
@@ -286,11 +287,11 @@ class StaffRouting:
 
     @cached_property
     def _configured_folder(self) -> Path:
-        return configured_lists_directory().resolve()
+        return configured_lists_directory(sources=self.sources).resolve()
 
     @cached_property
     def _review_root(self) -> Path:
-        return review_root()
+        return review_root(sources=self.sources)
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:

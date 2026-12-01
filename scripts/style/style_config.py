@@ -20,17 +20,31 @@ class StyleConfigError(ValueError):
 
 
 class ReaderSource(StrEnum):
-    """The reader that supplies tree inventories and name searches."""
+    """The code that supplies one style refill input: Python or the installed cargo-style."""
 
     PYTHON = "python"
     RUST = "rust"
 
 
-def refill_reader() -> ReaderSource:
-    """Read the configured reader for the next operation."""
-    if source := os.environ.get("STYLE_TEST_READER_SOURCE"):
+def _configured_source(key: str, override: str) -> ReaderSource:
+    if source := os.environ.get(override):
         return ReaderSource(source)
-    return ReaderSource(conf.read_or_repository("style_reader").text("reader"))
+    return ReaderSource(conf.read_or_repository("style_reader").text(key))
+
+
+def refill_reader() -> ReaderSource:
+    """Read the source of tree inventories and name searches."""
+    return _configured_source("reader", "STYLE_TEST_READER_SOURCE")
+
+
+def refill_selection() -> ReaderSource:
+    """Read the source that selects the next ticket and lists the queue."""
+    return _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE")
+
+
+def refill_membership() -> ReaderSource:
+    """Read the source of the listed sites that the refill stores for each candidate rule."""
+    return _configured_source("membership", "STYLE_TEST_MEMBERSHIP_SOURCE")
 
 
 def reader_protocol() -> int:
@@ -149,12 +163,8 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
     try:
         lines = doc.read_text(encoding="utf-8").splitlines()
         assignments = _assignments(lines)
-        if staff.declares_merge_checkout(lines):
-            production = production_doc.read_new_production(doc, doc.stem)
-            checkout, receiving_branch = production.checkout, production.merge_branch
-        else:
-            location = session_staff.production_merge_git(doc, lines)
-            checkout, receiving_branch = location.folder, location.branch
+        location = session_staff.production_merge_git(doc, lines)
+        checkout, receiving_branch = location.folder, location.branch
         if production_doc.optional_field(lines, "Kind") == production_doc.FieldPresent("style"):
             branch_point = production_doc.production_field(lines, "Branch point").removeprefix("refs/heads/")
             route = StyleShowrunnerRoute(receiving_branch, branch_point, doc, checkout)
