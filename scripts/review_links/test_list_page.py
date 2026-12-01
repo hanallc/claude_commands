@@ -15284,6 +15284,30 @@ document.body.append(result);
         self.assertEqual(path.read_text(), stored)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_reads_the_closed_rows_only_when_one_can_show(self) -> None:
+        for number in range(1, 41):
+            _ = self.add(f"Open item {number}", number=number)
+        item = self.add("A closed item", number=41)
+        _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="nate")
+        closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
+        self.browser_action_sequence(r'''
+ const closedRow=()=>document.querySelector('[data-list-item][data-number="41"]');
+ const count=()=>document.querySelector('[data-list-count]').textContent;
+ const settle=async()=>{for(let tries=0;tries<10;tries++) await new Promise(resolve=>setTimeout(resolve,20));};
+ await settle();
+ check(closedRowReads===0 && !closedRow(),'A load under All reads no Closed rows: '+closedRowReads);
+ check(count()==='40 of 41 items shown · 0 need you','The total counts the Closed item: '+count());
+ show('working');await settle();
+ check(closedRowReads===0,'The Working chip reads no Closed rows.');
+ show('all');await settle();
+ check(closedRowReads===0,'All reads no Closed rows before the reader reaches the end.');
+ document.querySelector('[data-closed-rows-end]').scrollIntoView();
+ for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
+ check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The end of the open rows reads the Closed rows under All.');
+ check(count()==='41 of 41 items shown · 0 need you','All shows every item after the read: '+count());
+''', add_item=False, closed_rows=closed_rows)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_refusal_restores_unread_after_a_lost_remove(self) -> None:
         self.browser_action_sequence("""
  const original=JSON.parse(row.dataset.sortValues)[7];

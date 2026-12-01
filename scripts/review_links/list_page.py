@@ -5044,6 +5044,8 @@ const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
 let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
+// Item 713: the page reads the Closed rows only when one can show; the last table filter tells which.
+let closedRowsSelection=null,closedRowsLoaded=false,closedRowsEndSeen=false;
 function pendingClosedRows(list){
  return closedFilterRows(list).filter(row=>!rowIn(list,row.key)).map(dataset=>({dataset}));
 }
@@ -5099,7 +5101,7 @@ function loadClosedRows(){
    if(!existing) table.append(row);
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
   }
-  closedPending=[];
+  closedPending=[];closedRowsLoaded=true;
   closedRowsVersion=list.dataset.closedVersion;
   const linked=tableView.linkedItem;
   // A link that named a closed item before its row loaded opens the item now.
@@ -5107,6 +5109,35 @@ function loadClosedRows(){
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
  })().finally(()=>{closedRowsRead=null;});
  return closedRowsRead;
+}
+// A Closed row can show under the Closed chip, for a search or a link, when no open row matches,
+// or under All when the reader reaches the end of the open rows.
+function closedRowsShown(){
+ if(!closedRowsSelection || !closedPending.length) return false;
+ const {active,matches,count}=closedRowsSelection;
+ if(closedKeys.has(tableView.linkedItem) || [...active.keys].some(key=>closedKeys.has(key))) return true;
+ if(!closedPending.some(entry=>matches(entry,active))) return false;
+ return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
+}
+// Rows that the page read once stay current on each new version.
+function loadClosedRowsWhenShown(){
+ if(closedRowsLoaded || closedRowsShown()) void loadClosedRows();
+}
+const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
+ if(!entries.some(entry=>entry.isIntersecting)) return;
+ closedRowsEndSeen=true;
+ loadClosedRowsWhenShown();
+},{rootMargin:'0px 0px 100% 0px'}) : null;
+if(!closedRowsEnd) closedRowsEndSeen=true;
+// Watch a mark after the table, so the rows read before the reader sees the end.
+function watchClosedRowsEnd(){
+ const table=content.querySelector('.list-table');
+ if(!closedRowsEnd || !table) return;
+ closedRowsEnd.disconnect();
+ const end=document.createElement('div');
+ end.dataset.closedRowsEnd='';
+ table.after(end);
+ closedRowsEnd.observe(end);
 }
 // A refresh keeps each Closed row it already has, also a row that just closed; a new version reads them again.
 function keepClosedRows(fresh){
@@ -6075,7 +6106,9 @@ const tableView=createRecordTable({content:()=>content,
   if(closedKeys.has(key)) return closedRowsFailed ? 'Item #'+number+' is closed' : '';
   return 'Item #'+number+' is not on the List';
  },
- applied:(_items,active,{rows,matches})=>{
+ applied:(_items,active,{rows,matches,count})=>{
+  closedRowsSelection={active,matches,count};
+  queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
   showListTagSelection(active,[...rows,...closedPending],matches);
   mountTitleControls(tableView.openItem);
@@ -7851,7 +7884,7 @@ function applyListSnapshot(fresh){
   (button || row?.querySelector('.list-toggle') || content.querySelector('#list-search')).focus({preventScroll:true});
  }
  void loadListCounts();
- void loadClosedRows();
+ watchClosedRowsEnd();loadClosedRowsWhenShown();
 }
 const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
@@ -8629,7 +8662,7 @@ document.addEventListener('review-item-saved',refreshAfterNewItem);
 document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 void loadListCounts();
-void loadClosedRows();
+watchClosedRowsEnd();loadClosedRowsWhenShown();
 })();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

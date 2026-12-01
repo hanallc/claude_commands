@@ -1895,7 +1895,10 @@ Saved links with the retired Show values still open: `questions` and `answers` s
 `scheduled` selects New.
 `done` selects Closed.
 All includes every item, including parked and Closed items.
-The Closed rows load after the first paint (`?closed-rows=1`), so they do not slow the first paint.
+The page reads the Closed rows (`?closed-rows=1`) only when one can show (item 713).
+That is the Closed chip, a search, a link to a closed item, or no open row for the filters.
+Under All, the rows load when the reader comes near the end of the open rows.
+So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
