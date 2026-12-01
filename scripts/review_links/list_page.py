@@ -291,11 +291,13 @@ class TopPriorityMark(Enum):
     MAKE_TOP = "the Make top priority button"
 
 
-STATE_TONES = {the_list.ItemState.NEEDS_ME: "warning", the_list.ItemState.BLOCKED: "error",
-               the_list.ItemState.ANSWERED: "room",
-               the_list.ItemState.WORKING: "accent", the_list.ItemState.REPAIRED: "warning",
-               the_list.ItemState.DELIVERED: "room",
-               the_list.ItemState.DONE: "room", the_list.ItemState.SCHEDULED: "scheduled"}
+# Item 941: each state has its own pill color.
+STATE_TONES = {the_list.ItemState.NEW: "state-new", the_list.ItemState.WORKING: "state-working",
+               the_list.ItemState.NEEDS_ME: "state-needs-me", the_list.ItemState.BLOCKED: "state-blocked",
+               the_list.ItemState.PAUSED: "state-paused", the_list.ItemState.DELIVERED: "state-delivered",
+               the_list.ItemState.CLOSED: "state-closed", the_list.ItemState.ANSWERED: "room",
+               the_list.ItemState.REPAIRED: "state-delivered", the_list.ItemState.DONE: "state-closed",
+               the_list.ItemState.SCHEDULED: "scheduled"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
 TOP_ITEM_MARK_LABEL = 'role="img" aria-label="Top priority" title="Top priority"'
@@ -657,6 +659,13 @@ class NoSignedPriority(Enum):
 
 
 type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSignedPriority
+
+
+def type_icon(kind: the_list.ItemType) -> str:
+    """Show the one type of an item as its icon before the title."""
+    icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
+    return (f'<span class="list-type" role="img" aria-label="{kind.value}" title="{kind.value}" '
+            + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>')
 
 
 def state_badge(state: the_list.ItemState) -> str:
@@ -2056,7 +2065,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
               + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>'
               + title_controls(entry, secret, row_id))
-    title = '<strong>' + html.escape(item.title) + '</strong>'
+    title = type_icon(the_list.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
     if item.unit:
@@ -3950,6 +3959,14 @@ font-weight:600;cursor:pointer}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
 .list-state.scheduled{color:light-dark(#12666d,#62d7dd);background:light-dark(#e7f7f8,#103238)}
+.list-type{display:inline-flex;vertical-align:-3px;margin-inline-end:6px}.list-type svg{width:16px;height:16px}
+.list-state.state-new{color:light-dark(#4f4f4f,#d2d2d2);background:light-dark(#f0f0f0,rgb(255 255 255/.06))}
+.list-state.state-working{color:light-dark(#1f5fae,#5aa8ff);background:light-dark(#e8f1fd,rgb(90 168 255/.13))}
+.list-state.state-needs-me{color:light-dark(#835600,#edc46d);background:light-dark(#fdf3dc,rgb(237 196 109/.15))}
+.list-state.state-blocked{color:light-dark(#b42323,#ff7070);background:light-dark(#fde8e8,rgb(255 112 112/.13))}
+.list-state.state-paused{color:light-dark(#5b3fb0,#b49cff);background:light-dark(#efeafd,rgb(180 156 255/.13))}
+.list-state.state-delivered{color:light-dark(#1d7a3c,#6fd08c);background:light-dark(#e5f6ea,rgb(111 208 140/.13))}
+.list-state.state-closed{color:light-dark(#767676,#8c8c8c);background:transparent}
 .list-park [data-later-menu]{max-height:calc(100dvh - 32px);overflow:auto;
  transform:translate(var(--list-picker-x,0px),var(--list-picker-y,0px))}
 .list-park [data-later-menu] [data-later-preset]{display:block;width:calc(100% - 12px);margin:6px 6px 4px}

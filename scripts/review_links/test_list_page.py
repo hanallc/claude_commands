@@ -2358,7 +2358,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn(f'<a class="list-top-link" data-record-jump href="{top_link}">#{status.number} {status.title}</a>',
                       dwight)
         self.assertIn("Read the result and check the page.", dwight)
-        self.assertIn('<span class="list-state accent">Working</span><small>ETA ', dwight)
+        self.assertIn('<span class="list-state state-working">Working</span><small>ETA ', dwight)
         self.assertNotIn(f'<section class="list-top-band" data-top-band="staff:{MORTY.id}"', bands)
         self.assertIn('<section class="list-top-band" data-top-band="none" aria-label="Top priority">', bands)
         self.assertIn('<b>No top priority item</b><div class="list-top-next">Open an item and click "Make top priority".',

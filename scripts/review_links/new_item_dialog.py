@@ -1094,17 +1094,6 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
                                _read_assignment(fields.get("assignee_id")))
 
 
-_SPARKLES = """<!-- @license lucide-static v0.468.0 - ISC -->
-<svg aria-hidden="true" focusable="false" class="lucide lucide-sparkles"
-    xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
-    fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
-  <path d="M20 3v4" />
-  <path d="M22 5h-4" />
-  <path d="M4 17v2" />
-  <path d="M5 18H3" />
-</svg>"""
-
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
          ("feedback", "Feedback", "message-circle-question"),
@@ -1119,7 +1108,7 @@ def render() -> str:
     settings = read_new_item_limits()
     chips = "".join(
         f'<label class="new-item-chip" data-kind="{kind}"><input type="radio" name="kind" value="{kind}">'
-        + f'<span data-button-face>{_SPARKLES if icon == "sparkles" else page_frame.icon_svg(icon)}'
+        + f'<span data-button-face>{page_frame.icon_svg(icon)}'
         + f'<span data-kind-label>{label}</span></span></label>'
         for kind, label, icon in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
@@ -1267,11 +1256,6 @@ STYLE = '''
  background: #2670c5; color: white; border-color: transparent;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="question"] { --item-icon: #af90ed; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="proposal"] { --item-icon: #ed7da9; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="investigation"] { --item-icon: #1cc1b5; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="bug"] { --item-icon: #ed876b; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="enhancement"] { --item-icon: #efbd63; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }
@@ -1417,7 +1401,8 @@ STYLE = '''
  :is(#review-new-item,[data-new-item-draft]) footer { padding-bottom: 14px; }
  :is(#review-new-item,[data-new-item-draft]) .new-item-body { gap: 14px; }
 }
-'''
+''' + "".join(f':is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="{kind}"] {{ --item-icon: {color}; }}\n'
+          for kind, (_, color) in page_frame.ITEM_TYPE_STYLES.items() if kind != "task")
 
 
 SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {

@@ -112,6 +112,24 @@ class ReportKind(StrEnum):
     EFFICIENCY = "Efficiency"
 
 
+class ItemType(StrEnum):
+    """Item 941: each item has exactly one type."""
+
+    BUG = "Bug"
+    ENHANCEMENT = "Enhancement"
+    INVESTIGATION = "Investigation"
+    PROPOSAL = "Proposal"
+    QUESTION = "Question"
+    TASK = "Task"
+
+
+# A failed change is a Bug and a validation is a Task (morty, item 941).
+TYPE_BY_REPORT = {ReportKind.BUG: ItemType.BUG, ReportKind.ENHANCEMENT: ItemType.ENHANCEMENT,
+                  ReportKind.INVESTIGATION: ItemType.INVESTIGATION, ReportKind.CHANGE: ItemType.BUG,
+                  ReportKind.VALIDATION: ItemType.TASK, ReportKind.QUESTION: ItemType.QUESTION,
+                  ReportKind.PROPOSAL: ItemType.PROPOSAL, ReportKind.EFFICIENCY: ItemType.PROPOSAL}
+
+
 class NoReportScope(StrEnum):
     NATIVE_RECORD = ""
 
@@ -2130,6 +2148,15 @@ def _review_keys(value: object) -> tuple[str, ...]:
     if any(not isinstance(entry, str) for entry in entries):
         raise ListError("reviews must be a list of keys")
     return tuple(cast(list[str], entries))
+
+
+def item_type(item: ListItem) -> ItemType:
+    """Read the one type of an item: its report kind, a question, or else a task."""
+    if isinstance(item.report, ListReport):
+        return TYPE_BY_REPORT[item.report.kind]
+    if item.question_kind is not NoQuestionItem.ORDINARY:
+        return ItemType.QUESTION
+    return ItemType.TASK
 
 
 def _validate_tags(tags: tuple[Tag, ...]) -> None:

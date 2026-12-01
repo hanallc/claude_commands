@@ -2647,6 +2647,13 @@ The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
+Each row shows the item type as one icon before the title (item 941).
+`the_list.item_type` reads the type: the report kind, a question, or else a Task.
+A failed change is a Bug and a validation is a Task.
+`page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
+Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
+Delivered green and Closed dim gray.
+
 An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.
 While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.

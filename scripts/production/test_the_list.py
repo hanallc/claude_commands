@@ -4195,6 +4195,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(the_list.unread_update(read), the_list.NoUnreadUpdate.ABSENT)
         self.assertIn('unread_since: ""\n', path.read_text())
 
+    def test_item_type_reads_the_report_kind_a_question_or_a_task(self) -> None:
+        item = self.add()
+        self.assertIs(the_list.item_type(item), the_list.ItemType.TASK)
+        expected = {the_list.ReportKind.BUG: the_list.ItemType.BUG, the_list.ReportKind.CHANGE: the_list.ItemType.BUG,
+                    the_list.ReportKind.ENHANCEMENT: the_list.ItemType.ENHANCEMENT,
+                    the_list.ReportKind.INVESTIGATION: the_list.ItemType.INVESTIGATION,
+                    the_list.ReportKind.VALIDATION: the_list.ItemType.TASK,
+                    the_list.ReportKind.QUESTION: the_list.ItemType.QUESTION,
+                    the_list.ReportKind.PROPOSAL: the_list.ItemType.PROPOSAL,
+                    the_list.ReportKind.EFFICIENCY: the_list.ItemType.PROPOSAL}
+        self.assertEqual(set(expected), set(the_list.ReportKind))
+        for kind, shown in expected.items():
+            report = the_list.ListReport(kind, "key", "words")
+            self.assertIs(the_list.item_type(replace(item, report=report)), shown)
+        question = the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, "key")
+        self.assertIs(the_list.item_type(replace(item, native_question=question)), the_list.ItemType.QUESTION)
+
     def test_load_reads_the_legacy_waiting_for_nate_state_as_needs_me(self) -> None:
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
