@@ -23,6 +23,7 @@ from typing import BinaryIO, ClassVar, Literal, cast, final, override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
+from xml.etree import ElementTree
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
@@ -71,6 +72,15 @@ LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",s
 
 def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
+
+
+FIXTURE_ETA = "Nov 16 15:00 EST"
+
+
+def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
+    """Read each linked item row as its item, on main, ETA and state cells."""
+    return [tuple(''.join(cell.itertext()) for cell in list(row)[:4])
+            for row in section.findall('ul/li') if row.get('data-link-head') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -568,6 +578,13 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
             "clickCount": 0 if kind == "mouseMoved" else 1,
         }, browser.session)
+
+    def add_after(self, item: the_list.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
+        """Make an item come After the named items, as the Order choice saves it."""
+        _ = the_list.update(MORTY.id, item.id, {
+            "related_to": related, "state": the_list.ItemState.BLOCKED,
+            "blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers),
+        }, source="morty")
 
     def linked_overlay_fixture(self) -> list_page.ListRecord:
         leaf = self.add("Publish the last result", number=1)
@@ -2014,12 +2031,12 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
   await flush();
  };
- const input=recordDetails(current()).querySelector('textarea');
+ const input=recordDetails(current()).querySelector('[data-feedback-form] textarea');
  input.value='Keep the words for this item.';
  input.dispatchEvent(new Event('input'));
  if(fixture.waiting) await refresh(fixture.waiting);
  const prior=current(),beforeOrder=numbers(),otherRow=other();
- const draft=recordDetails(otherRow).querySelector('textarea');
+ const draft=recordDetails(otherRow).querySelector('[data-feedback-form] textarea');
  const editOther=()=>{
   otherRow.querySelector('.list-toggle').click();
   draft.value='Keep the words for the other item.';
@@ -2036,13 +2053,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
- submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('form'));
+ submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('[data-feedback-form]'));
  if(parks) editOther();
  else recordDetails(prior).querySelector('.list-log-scroll').focus();
  finishPost(fixture.response);
  await flush();
  check(methods.join()==='POST,GET','The save makes one List GET while the item waits.');
- const refreshed=current(),freshDraft=recordDetails(other()).querySelector('textarea');
+ const refreshed=current(),freshDraft=recordDetails(other()).querySelector('[data-feedback-form] textarea');
  // The open row keeps its node; a closed row takes the fresh one.
  check((parks ? refreshed!==prior && other()===otherRow : refreshed===prior) && beforeOrder===(parks ? '3,2' : '2,3') &&
   numbers()===(parks ? '2,3' : '3,2'),'The refresh moves the waiting row to its new group.');
@@ -2059,11 +2076,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   recordDetails(refreshed).querySelector('[data-waiting-questions]').textContent.includes('Which check passed?'),
   'The open row shows the waiting question.');
  await refresh(fixture.answered);
- check(recordDetails(current()).querySelector('textarea').value==='Keep the words for this item.',
+ check(recordDetails(current()).querySelector('[data-feedback-form] textarea').value==='Keep the words for this item.',
   'The item draft returns after the producer answers.');
  if(!parks){
   other().querySelector('.list-toggle').click();
-  check(recordDetails(other()).querySelector('textarea').value==='Keep the words for the other item.',
+  check(recordDetails(other()).querySelector('[data-feedback-form] textarea').value==='Keep the words for the other item.',
    'The other draft returns when its item reopens.');
  }
 """.replace("FIXTURE", fixture), reduced_motion=True, add_item=False, markup=before, open_number=3)
@@ -2106,7 +2123,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             "AFTER_PAGE", json.dumps(after).replace("</", r"<\/"))
         for case, checks in enumerate(cases):
             with self.subTest(case=case):
-                height = 900 if scroll_start == "bottom" else 800
+                height = 1050 if scroll_start == "bottom" else 800
                 self.browser_action_sequence(steps + checks, add_item=False, markup=before, window_size=(1280, height))
 
     def save_attempt_before_the_keeper_flag(self, status: change_page.DeliveryStatus,
@@ -2659,7 +2676,7 @@ window.fetch=async(path,options={})=>{
    }
    observer.observe(row,{childList:true,subtree:true});ready();
   });
-  form=recordDetails(row)?.querySelector('form');
+  form=recordDetails(row)?.querySelector('[data-feedback-form]');
 ''' + steps + '''
  }catch(error){failures.push(String(error));}
  const result=parent.document.createElement('p');result.id='probe-results';
@@ -3278,7 +3295,7 @@ try{
  await search('console');
  const selected=visible().find(row=>row.dataset.number==='106');selected.querySelector('.list-toggle').click();
  check(recordIsOpen(selected),'a row opens');
- const words=recordDetails(selected).querySelector('textarea'),tell=recordDetails(selected).querySelector('[value="tell"]');
+ const words=recordDetails(selected).querySelector('[data-feedback-form] textarea'),tell=recordDetails(selected).querySelector('[value="tell"]');
  check(tell.textContent==='Tell morty','the button names its recipient');
  check(words.placeholder==='Your words for morty about this item' && words.getAttribute('aria-label')===words.placeholder,'the words box has its accessible name');
  check(!selected.querySelector('label[for="'+words.id+'"]'),'the words box has no repeated visible label');
@@ -3299,15 +3316,15 @@ try{
  const refreshed=rows().find(row=>row.dataset.number==='106');
  check(reads.length===3,'Each shared status event requests a fresh page.');
  check(document.querySelector('#list-search').value==='console','refresh keeps the query');
- check(document.activeElement===recordDetails(refreshed).querySelector('textarea'),'refresh keeps focus');
+ check(document.activeElement===recordDetails(refreshed).querySelector('[data-feedback-form] textarea'),'refresh keeps focus');
  check(document.activeElement.selectionStart===1 && document.activeElement.selectionEnd===3,'refresh keeps the selection');
  check(recordIsOpen(refreshed),'Refresh keeps the open row.');
- check(recordDetails(refreshed).querySelector('textarea').value==='Keep my draft','refresh keeps feedback words');
+ check(recordDetails(refreshed).querySelector('[data-feedback-form] textarea').value==='Keep my draft','refresh keeps feedback words');
  check(!recordDetails(refreshed).querySelector('[value="tell"]').disabled,'a restored draft enables Tell morty');
  check(scrollY===100,'refresh keeps scroll');
  check(refreshed===selected && rows().every(row=>row===selected || !before.includes(row)),
   'Refresh applies the snapshot and keeps the open row node.');
- const refusedForm=recordDetails(refreshed).querySelector('form');
+ const refusedForm=recordDetails(refreshed).querySelector('[data-feedback-form]');
  holdPost=true;
  const refused=submitted(refusedForm,refusedForm.querySelector('[value="tell"]'));
  // A refresh during a save checks the script version and keeps the current rows.
@@ -3326,22 +3343,22 @@ try{
  const tellRow=rows().find(row=>row.dataset.number==='105');tellRow.querySelector('.list-toggle').click();
  check(visible().length===2 && !recordIsOpen(refreshed) &&
   recordIsOpen(tellRow),'Opening the second List row closes the first row.');
- check(recordDetails(refreshed).querySelector('textarea').value==='Keep my draft','Closing the first row keeps its draft.');
+ check(recordDetails(refreshed).querySelector('[data-feedback-form] textarea').value==='Keep my draft','Closing the first row keeps its draft.');
  check(tellRow.dataset.unread==='true' && recordDetails(tellRow).querySelector('[value="read"]'),'Tell starts with a fresh unread row');
- let retryForm=recordDetails(tellRow).querySelector('form');
+ let retryForm=recordDetails(tellRow).querySelector('[data-feedback-form]');
  retryForm.elements.words.value='Deliver this feedback once';retryForm.elements.words.dispatchEvent(new Event('input'));
  const retryId=retryForm.elements.request.value,retryToken=retryForm.elements.token.value,startPosts=posts.length;
  await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
  const beforeRetryRefresh=document.querySelector('[data-list]');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await until(()=>!beforeRetryRefresh.isConnected,'the refreshed List after the lost response');
- retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('form');
+ retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');
  check(retryForm.elements.request.value===retryId && retryForm.elements.token.value===retryToken,'refresh keeps the failed request identity');
  await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
  check(posts.length===startPosts+3,'the lost response has one transport retry and one manual retry');
  check(posts.slice(startPosts).every(post=>post.get('request')===retryId && post.get('token')===retryToken),
        'each attempt uses the original signature');
- retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('form');
+ retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');
  check(retryForm.elements.request.value!==retryId,'success clears the saved retry identity');
  check(retryForm.elements.words.value==='' && retryForm.querySelector('[value="tell"]').disabled,'a successful send clears the box and disables Tell morty');
  realFeedback=false;failRefresh=true;
@@ -3350,7 +3367,7 @@ try{
  for(const action of ['read','park','tell','remove']){
   const row=rows().find(row=>row.dataset.number==='106');
   if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
-  const form=recordDetails(row).querySelector('form');
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
   form.elements.until.value='2026-12-03';form.elements.words.value='Explain this simply';
   requestIds.push(form.elements.request.value);
   holdPost=action==='tell';

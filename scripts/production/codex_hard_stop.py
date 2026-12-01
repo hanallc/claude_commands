@@ -245,8 +245,6 @@ class CodexSessionUnreadable(Enum):
 
 def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession | CodexSessionUnreadable:
     """Read the leader's writable rollout from the Linux process table."""
-    from scripts.production.staff_sources import codex_thread_host
-
     root = proc_root()
     started = process_start.Started(leader.start)
     try:
@@ -254,7 +252,7 @@ def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession 
     except OSError:
         return CodexSessionUnreadable.CURRENT
     if (not isinstance(observed, AccountProcess) or observed.lifetime != leader or not observed.runs_codex()
-            or not observed.arguments or codex_thread_host(list(observed.arguments))):
+            or not observed.arguments or agent_program.codex_thread_host(list(observed.arguments))):
         return CodexSessionUnreadable.CURRENT
     entry = root / str(leader.pid)
     sessions: set[str] = set()

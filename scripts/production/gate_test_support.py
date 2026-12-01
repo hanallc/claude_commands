@@ -61,6 +61,8 @@ memory_stop_reruns=1
 rerun.max_failed_modules=8
 # whole: 3..4096
 nightly.type_line_bytes=512
+# whole: 1..100
+time_limit_notice.names=10
 """
 # The fixture has no Mac placement. The client refuses it without contacting the queue.
 MAC_GATE_TEST_SETTINGS = (

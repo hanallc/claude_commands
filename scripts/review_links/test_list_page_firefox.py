@@ -106,7 +106,7 @@ class ListPageFirefoxTests(ListPageFixture):
             # The save has no visible edit, so only the save holds the reload.
             short = markup.replace('data-request-timeout-seconds="15"', 'data-request-timeout-seconds="5"', 1)
             self.assertNotEqual(short, markup)
-            save = (f"const form=recordDetails({row}).querySelector('form');"
+            save = (f"const form=recordDetails({row}).querySelector('[data-feedback-form]');"
                     + "form.requestSubmit(form.querySelector('[value=\"read\"]'));")
             self.assertEqual(newer_script_reload_results(
                 short, newer=newer, place=place, placed=opened, start=CONTROL_SAVE_TIMEOUT+save,
@@ -232,7 +232,7 @@ class ListPageFirefoxTests(ListPageFixture):
 
         self.check_list_browser_actions(r'''
  const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
- const lines=()=>[...links().querySelectorAll('li:not([hidden])')];
+ const lines=()=>[...links().querySelectorAll('li:not([hidden],[data-link-head])')];
  const heading=()=>links().querySelector('h3').textContent;
  const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
  check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
@@ -2035,7 +2035,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const row=document.querySelector('[data-list-item][data-number="1"]');
   row.querySelector('.list-toggle').click();
-  const form=recordDetails(row).querySelector('form');
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
   const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(item=>item.dataset.key).join(',');
   const state=()=>JSON.stringify([row.dataset.state,row.dataset.parked,row.dataset.unread,JSON.parse(row.dataset.sortValues)]);
   const before=order(),original=state();
@@ -2340,7 +2340,7 @@ const hasDot=()=>Boolean(row().querySelector('.list-dot'));
 const act=async (action,words='')=>{
  const win=frame.contentWindow, current=row();
  await openDetail(current);
- const form=recordDetails(current).querySelector('form'), input=form.elements.words;
+ const form=recordDetails(current).querySelector('[data-feedback-form]'), input=form.elements.words;
  const fetch=win.fetch.bind(win);
  let post, observer;
  const settled=new Promise(resolve=>{

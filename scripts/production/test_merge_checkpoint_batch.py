@@ -1219,7 +1219,7 @@ raise SystemExit(1)
             _ = self.land_batch(rows)
         self.assertEqual([self.git("rev-parse", "HEAD^1^2"), self.git("rev-parse", "HEAD^2")], [alpha, beta])
 
-        def stop(*_: object, **__: object) -> tuple[str, ...]:
+        def stop(*_: object, **_kwargs: object) -> tuple[str, ...]:
             # The stop of a detached run sends SIGTERM while the resumed rows wait for their gate.
             handler = signal.getsignal(signal.SIGTERM)
             if not callable(handler):

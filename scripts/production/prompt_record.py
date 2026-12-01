@@ -172,6 +172,19 @@ def _import(folder: Path, now: datetime, days: int) -> int:
     return len(entries)
 
 
+def wait_for_import(folder: Path) -> None:
+    """Wait for a running import to end when the record has no start, so a check reads its lines."""
+    if _state(folder) is not None:
+        return
+    try:
+        handle = (folder / IMPORT_LOCK_NAME).open("rb")
+    except OSError:
+        # No import has started, so there is nothing to wait for.
+        return
+    with handle:
+        fcntl.flock(handle, fcntl.LOCK_SH)
+
+
 def start_import_if_new() -> None:
     """Start the one import in its own process when the record has none, so the prompt does not wait."""
     if _state(prompt_ledger.directory()) is None:

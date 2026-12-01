@@ -637,6 +637,23 @@ class FirstStepTests(unittest.TestCase):
             cancel.assert_called_once()
             self.assertIsInstance(admitted.grant, first_step.HandedOff)
 
+    def test_a_source_mismatch_gives_both_keys_and_the_read_result(self) -> None:
+        def assignment(source_key: execution_identity.SourceIdentity) -> placement.PlacementAssignment:
+            return placement.PlacementAssignment("episode", "attempt",
+                placement.PlacementDestination("local", "natedev", "fixture-host", claim_state.WHOLE_MAC),
+                source_key, placement.SubmittingOwner("fixture-host", 1, "2"), NoOwningSession(), 0)
+
+        placed = assignment(execution_identity.SourceKeyKnown("placed"))
+        for read, expected in (("placed", None),
+                               ("changed", "placement key placed, checkout key changed"),
+                               (None, "placement key placed, checkout key read failed")):
+            with self.subTest(read=read), mock.patch.object(treekey, "tree_key", return_value=read):
+                self.assertEqual(first_step.source_mismatch(placed, Path("/fixture")), expected)
+        with mock.patch.object(treekey, "tree_key", return_value="placed"):
+            self.assertEqual(first_step.source_mismatch(
+                assignment(execution_identity.SourceKeyUnavailable("git failed")), Path("/fixture")),
+                "placement key unavailable (git failed), checkout key placed")
+
     def test_named_gate_places_one_request_and_exports_the_assignment(self) -> None:
         self.check_gate_placement((*GATE_COMMAND[:2], "--affected"),
                                   ("test-affected", "test-affected", "test affected"), use_default=False)
