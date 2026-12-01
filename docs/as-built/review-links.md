@@ -245,7 +245,6 @@ The AWS costs table colors the Unit header and recorded staff names in the Unit 
 The Unit group control uses the role color before selection.
 An open AWS day applies role and staff-name color changes on the next Builds data reading.
 The refresh keeps focus on the same control in the open day.
-The Builds page uses the saved staff ID to color the name in the bump mark and tooltip.
 Disks colors staff session names in the Sessions table and its tooltips.
 The page uses the saved owner to color a session folder with a generated name.
 Each page render reads the current role colors.

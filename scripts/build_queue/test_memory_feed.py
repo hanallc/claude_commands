@@ -4430,7 +4430,8 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(applied["bump_notices"], waiting[:1])
         self.assertEqual(applied["queued_priority_units"], ["report"])
 
-    def test_applied_bump_reaches_waiting_and_running_rows_after_restart(self) -> None:
+    def test_applied_bump_orders_the_rows_after_restart_and_the_rows_carry_no_move(self) -> None:
+        # nate, 11-30 (List 919): the Moved column is removed, so no row carries last_move.
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
         fixture.free(0)
         fixture.hold_starts()
@@ -4457,8 +4458,6 @@ const refresh = createPageRefresh(tick);
         _ = fixture.server.handle_request(plain)
         _ = fixture.server.handle_request(request)
         _ = fixture.server.run_pass()
-        expected: memory_feed.LastMove = {
-            "kind": "bump", "who": "nate", "who_id": nate.id, "from_place": 2, "to_place": 1, "at": "12:22 PST"}
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
             page = memory_feed.reading()
             waiting = page["waiters"]
@@ -4467,8 +4466,7 @@ const refresh = createPageRefresh(tick);
             self.assertIn('data-color-text="role.showrunner"', registry.get(nate.id, ""))
             self.assertEqual(page["priority_text"], 'queue priority: report (nate: "urgent")')
             self.assertEqual(waiting[0].get("priority_lines"), ['report (nate: "urgent")'])
-            self.assertEqual([(row["pid"], row.get("last_move")) for row in waiting],
-                             [(201, expected), (200, None)])
+            self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
         fixture.free(60 * admission_records.GIB)
         write_pressure_reading(fixture.root / "pressure")
         _ = fixture.server.handle_request(request)
@@ -4476,7 +4474,7 @@ const refresh = createPageRefresh(tick);
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
             running = memory_feed.reading()["walk"]
             moved, = [row for row in running if row["pid"] == 201]
-            self.assertEqual(moved.get("last_move"), expected)
+            self.assertNotIn("last_move", moved)
 
     def test_queue_priority_reaches_the_feed_and_clears_when_removed(self) -> None:
         base = captured_reading()

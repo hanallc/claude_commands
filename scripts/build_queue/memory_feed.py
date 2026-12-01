@@ -554,20 +554,7 @@ class ScalerRun(TypedDict):
     target: str
 
 
-class LastMove(TypedDict):
-    kind: Literal["bump"]
-    who: str
-    who_id: NotRequired[staff.StaffId]
-    from_place: int
-    to_place: int
-    at: str
-
-
-class MoveFields(TypedDict):
-    last_move: NotRequired[LastMove]
-
-
-class RowQueueNotes(CallNotes, MoveFields):
+class RowQueueNotes(CallNotes):
     caller: NotRequired[str]
     owner_text: NotRequired[str]
     name_parts: NotRequired[list[staff_names.NamePart]]
@@ -3743,18 +3730,6 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
         return person_actions.BumpProgress()
 
 
-def move_fields(move: person_actions.AppliedBump | None, members: FeedStaff, zone: tzinfo) -> MoveFields:
-    if move is None:
-        return {}
-    actor = members.members.by_member_reference(move.who) if move.who else None
-    who = actor.name if actor is not None else ("user" if move.who == "user" else "name not recorded")
-    last_move: LastMove = {"kind": "bump", "who": who, "from_place": move.from_place,
-                           "to_place": move.to_place, "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z")}
-    if actor is not None:
-        last_move["who_id"] = actor.id
-    return {"last_move": last_move}
-
-
 def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
             report_version: str = "", holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET,
             *, program_memory: program_memory_feed.ProgramMemoryFeed | None = None,
@@ -3793,9 +3768,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     members = FeedStaff(staff_display.members)
     zone = user_zone()
     bump_progress = move_progress(admission)
-    moves = bump_progress.moves
-    moves_by_key = {move.step_key: move for move in moves.values()}
-    moves_by_waiter = {(move.owner.pid, move.owner.start_time, move.since): move for move in moves.values()}
     routes = target_availability.MacRoutes(snapshots, labels, zone)
     ci_readings = gate.ci_readings(entry.step.measured for entry in explanation.running)
     ci_units = ci_runner_units(ci_readings)
@@ -3908,12 +3880,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             display_name = title_step
             parts = (staff_names.text_parts(staff_names.StaffReference(owner.unit))
                      if isinstance(owner.unit, StaffUnitName) and owner.unit == display_name else [])
-            move = None
         else:
             step, reservation = running
-            saved_waiter = reservation.get("queue_waiter")
-            move = (moves_by_waiter.get((reservation["pid"], reservation["start_time"], saved_waiter["since"]))
-                    if saved_waiter is not None else None)
             ci_label = recorded_ci_label(step, ci_runners)
             job = NotGateStep() if ci_label else local_job(step)
             reservation_caller = reservation.get("queue_waiter", {}).get("session_name", reservation.get("session_name", ""))
@@ -3932,7 +3900,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         row_labels = queue_row_labels(title_step, display_name, unit=owner.unit, ci_label=ci_label, caller=owner.caller)
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
-        walk.append({**row_labels, **move_fields(move, members, zone),
+        walk.append({**row_labels,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
                      "state": "", "pid": pid, "detail": detail, "used": use,
@@ -4033,8 +4001,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
                 remote_row["because"] = placed.get("because", "")
-            if step.mac_placement:
-                remote_row = {**remote_row, **move_fields(moves.get(step.mac_placement.partition("/")[0]), members, zone)}
             if guest:
                 remote_row["guest_run"] = {"target": MAC_LINUX_TARGET, "attempt": guest.attempt}
                 sample = guest.memory
@@ -4175,15 +4141,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         shown_waiter = replace(waiter, step=job_step(job, waiter.step), unit=identity.unit)
         named = local_step_name(shown_waiter, owner, names, labels, ci_label, job)
         member = None
-        move = None
         if place <= len(parsed.ordered):
             _, ordered_waiter = parsed.ordered[place - 1]
             if (ordered_waiter["pid"], ordered_waiter["since"]) == (waiter.pid, waiter.since):
                 row_id = ordered_waiter.get("move_id", "")
                 member = move_members.get(row_id)
-                move = moves_by_key.get(row_id)
-                if move is None:
-                    move = moves_by_waiter.get((ordered_waiter["pid"], ordered_waiter["start_time"], waiter.since))
         if member is not None:
             matched_move_ids.add(member.row_id)
         waiting_position += 1
@@ -4194,7 +4156,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
             "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
-                        **move_fields(move, members, zone),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
@@ -4253,8 +4214,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
-            if placed is not None:
-                mac_row = {**mac_row, **move_fields(moves.get(placed.mac_placement.partition("/")[0]), members, zone)}
             work_rows.append(mac_row)
     work_rows.sort(key=lambda row: row["started_at"])
     model = queue_view.QueueModel(parsed, labels, names=names)
