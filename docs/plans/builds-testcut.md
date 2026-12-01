@@ -1116,15 +1116,29 @@ No repo change. Measure branch `testcut-d3profile` 249999c42a, fixed in 2ac0283e
 - The first box run (249999c42a) hung in `production/test_gate.py`. The recorder looked up `os.wait4` at each call, and `test_guest_report_prints_failure_tails_and_pending_modules` patches `os.wait4` to return pid 0, so `Popen.wait` spun with no end. The test also ignores SIGTERM. The fix binds the real `os.wait4` once and makes the lock reentrant.
 - A child counts for the test that started it. The browser guardian starts in the first browser test of a module and serves all of them.
 
-### Phase 42 — List 643: D5, the browser CPU by test  · status: todo
+
+### Phase 42 — List 643: D5, the browser CPU by test  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` 08c964ca57 (never merges). Source: builds, 18:17 EST Dec 1.
+
+- `module_run.py` `record_children` reads the CPU of each live child's process tree from /proc at each test start and end. It prints the growth by test and child program as "child| live" rows.
+- Run: eu-north-1, c7a.8xlarge, 3 of 3 browser modules green. Guardian CPU 169.5 s: `test_list_page` 77.0 s in 2 starts, `test_review_page` 36.6 s in 1 start, `test_serve` 55.9 s in 18 starts.
+- No single test is costly. In `test_list_page` the browser uses 0.69 core for the full module time (83.1 s CPU in 120.9 s wall). The top test is 4.9 s.
+- builds read D5 at 18:30 EST and gave the go for the L2 measures and the L3 read (phase 43).
+
+### Phase 43 — List 643: L2 and L3 measures, what the browser and the codex fake do  · status: todo
 
 #### Work Order
 
-**Goal:** name the browser tests that cost the 207 s of browser guardian CPU in phase 41.
+**Goal:** name the cause of the browser CPU in the 3 browser modules and of the codex fake CPU in `test_codex_hooks`, each with a cut and its measured gain.
 
-**Source:** builds, 18:17 EST Dec 1: "Go for D5 on testcut-d3profile: one box run of the 3 browser modules, with the override. Keep the branch and worktree until D5 is read. L2 and L3 scope come to me before any change."
+**Source:** builds, 18:30 EST Dec 1: "Go for L2 steps 1 and 2 and the L3 read. All are measures and reads; no product change before I answer your causes and cuts." and "Send me each cause with its cut and its measured gain."
 
 **Spec:**
-1. On `testcut-d3profile` (never merges): at each test start and end, read the CPU of each live child's process tree from /proc. Print the growth for each test and child program as "child| live" rows.
-2. One box run of `review_links/test_serve.py`, `review_links/test_list_page.py` and `review_links/test_review_page.py`, with the override.
-3. Send builds the costly browser tests, and the scope of L2 and L3 before any change.
+1. On `testcut-d3profile` (never merges): a sampler reads the own CPU of each descendant process each 0.25 s. It prints the CPU by process kind (Chrome browser, renderer, GPU, utility; Firefox main and tab; the guardian; other programs) and by test as "kind|" rows.
+2. On the same branch, the fixture Chrome traces each fourth test (`toplevel` and `devtools.timeline`). It prints the thread CPU by process and thread, and the own CPU by event, as "trace|" rows.
+3. One AWS box run of `review_links/test_serve.py`, `review_links/test_list_page.py` and `review_links/test_review_page.py`, with the override.
+4. L3: read the codex fake in `test_codex_hooks` and name where its CPU goes.
+5. For each cut, measure the gain with an AWS pair on a measure branch. Each test and each assert stays.
+6. Send builds each cause, its cut and its gain. Make no product change before builds answers.
