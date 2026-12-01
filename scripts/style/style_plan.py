@@ -125,17 +125,6 @@ class FamilyIdleReason:
 
 
 @dataclass(frozen=True)
-class BuildableFindings:
-    count: int
-    reason: str
-
-
-class FamilySelection(Enum):
-    OWN = "own"
-    COUNT = "count"
-
-
-@dataclass(frozen=True)
 class PhaseWritten:
     ticket_id: str
     unclassified: int = field(default=0, compare=False)
@@ -3285,23 +3274,6 @@ def checkpoint_selection(work: WaitingCheckpoint | NoCheckpointBlock, ledger: st
     return work.check(files)
 
 
-def projected_follow_findings(reading: style_ledger.DeclarationReading) -> dict[str, style_ledger.HeldFinding]:
-    """The kept finding rows a successful follow would write, without changing the ledger."""
-    findings: dict[str, style_ledger.HeldFinding] = {}
-    for outcome in reading.outcomes:
-        finding = outcome.finding
-        if isinstance(outcome, (style_ledger.DeclarationRemoved, style_ledger.DeclarationRenamed)):
-            continue
-        if isinstance(outcome, style_ledger.DeclarationMoved):
-            finding = replace(finding, path=outcome.path, line=outcome.line,
-                              follow=style_ledger.FollowedDeclaration(finding.path, finding.line, reading.tip))
-        elif isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite):
-            finding = replace(finding, path=outcome.evidence.path, line=outcome.evidence.line,
-                              follow=style_ledger.FollowedDeclaration(finding.path, finding.line, reading.tip))
-        findings[finding.finding_id] = finding
-    return findings
-
-
 @dataclass(frozen=True)
 class BuildableDecision:
     """Approved findings that passed refill's shared source, rank, ownership and sync gates in one crate."""
@@ -3394,13 +3366,12 @@ def _select_phase(
     definitions: Mapping[str, rules.Rule],
     changes: MainChanges | UnknownMainChanges,
     predecessor: WaitingCheckpoint | NoCheckpointBlock = _NO_CHECKPOINT_BLOCK,
-    *, family: rules.Family,
-    selection: FamilySelection = FamilySelection.OWN, families: tuple[rules.Family, ...] = (),
-) -> BuildableFindings | PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
+    *, family: rules.Family, families: tuple[rules.Family, ...] = (),
+) -> PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
     with ledger.finding_reads():
         return _select_observed_phase(
             ledger, unit, branch, plan, repo, doc, text, scope, busy, first_files, definitions, changes, predecessor,
-            family=family, selection=selection, families=families, context=RefillContext(ledger))
+            family=family, families=families, context=RefillContext(ledger))
 
 
 def _select_observed_phase(
@@ -3409,20 +3380,17 @@ def _select_observed_phase(
     definitions: Mapping[str, rules.Rule],
     changes: MainChanges | UnknownMainChanges,
     predecessor: WaitingCheckpoint | NoCheckpointBlock = _NO_CHECKPOINT_BLOCK,
-    *, family: rules.Family, context: RefillContext,
-    selection: FamilySelection = FamilySelection.OWN, families: tuple[rules.Family, ...] = (),
-) -> BuildableFindings | PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
+    *, family: rules.Family, context: RefillContext, families: tuple[rules.Family, ...] = (),
+) -> PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
     families = families or (family,)
     queued: list[style_ledger.TicketRecord] = []
-    for ticket in ledger.queued_tickets(unit) if selection == FamilySelection.OWN else ():
+    for ticket in ledger.queued_tickets(unit):
         if ticket["family"] not in families:
             continue
         if ticket["kind"] == "proposal" and not ticket["finding_ids"]:
             print("waiting " + made_before_decisions(ticket["id"]))
         else:
             queued.append(ticket)
-    buildable = 0
-    refusals: Counter[str] = Counter()
     try:
         folder = style_config.proposals_folder(doc)
     except Refusal:
@@ -3441,20 +3409,6 @@ def _select_observed_phase(
 
     unbuilt = {issue.path: decision_members(issue.path) for issue in decisions
                if catalog_definition(definitions, issue.value("style_rule")) is not None}
-    if selection != FamilySelection.OWN:
-        for issue in decisions:
-            findings = unbuilt.get(issue.path, ())
-            current = tuple(finding for finding in findings if not style_ledger.rule_changed_since_judged(finding, definitions))
-            refusals["all stale"] += len(findings) - len(current)
-            definition = catalog_definition(definitions, issue.value("style_rule"))
-            unbuilt[issue.path] = current if definition is not None and definition.family in families else ()
-            refusals["held by build ticket"] += sum(
-                isinstance(finding.state, style_ledger.Filed) and isinstance(finding.build_ticket, style_ledger.BuildTicket)
-                for finding in ledger.proposal_findings(issue.path))
-        # A family with no eligible approved findings needs no coverage, source or follow scan.
-        if not any(unbuilt.values()):
-            reason = ", ".join(f"{reason} ({count})" for reason, count in sorted(refusals.items()) if count) or "none approved"
-            return BuildableFindings(0, reason)
     base = unit_base(repo, branch)
     edits = EditedFiles(repo, ledger, base)
     tip = synced_tip(ledger)
@@ -3499,23 +3453,17 @@ def _select_observed_phase(
                       for finding in ledger.named_held(ticket["finding_ids"])})
     follow = (style_proposals.run_follow(style_proposals.decision_writer(
                   ledger, next(finding.state.proposal.parent for finding in following.values()
-                               if isinstance(finding.state, style_ledger.Filed)), ""), following.values(), dry_run=selection == FamilySelection.COUNT)
+                               if isinstance(finding.state, style_ledger.Filed)), ""), following.values(), dry_run=False)
               if any(isinstance(finding.state, style_ledger.Filed) for finding in following.values())
               else style_proposals.FollowRun(style_ledger.DeclarationReading(tip, ()), (), ()))
     outcomes = {outcome.finding.finding_id: outcome for outcome in follow.reading.outcomes}
-    # Read followed locations once for both scheduling and the decision loop. COUNT uses the rows
-    # follow proved without writing them; reloading the ledger there would restore the old sites.
-    decision_findings = {
-        issue: (tuple(projected_follow_findings(style_ledger.DeclarationReading(
-                    follow.reading.tip, tuple(outcomes[finding.finding_id] for finding in findings))).values())
-                if selection == FamilySelection.COUNT and issue not in follow.skipped else decision_members(issue))
-        for issue, findings in unbuilt.items()}
+    # Read followed locations once for both scheduling and the decision loop.
+    decision_findings = {issue: decision_members(issue) for issue in unbuilt}
     pending_decision_files = frozenset(finding.path for findings in decision_findings.values() for finding in findings)
     has_build_work = bool(pending_decision_files) or any(ticket["kind"] == "proposal" for ticket in queued)
     structure_files: frozenset[str] = (structure_blocked_files(ledger, context.eligible_cells(cells, definitions))
                                        if has_build_work else frozenset())
-    build_turn = (selection == FamilySelection.OWN and has_build_work
-                  and ledger.last_issued_ticket_kind(unit) == "structure")
+    build_turn = has_build_work and ledger.last_issued_ticket_kind(unit) == "structure"
     blocking_counts = blocked_cell_counts(cells, scopes)
     queued.sort(key=lambda ticket: work_order(ticket["kind"], cast(rules.Family, ticket["family"]), ticket["crate"], blocking_counts))
     coverage_families: tuple[rules.Family, ...] = tuple(
@@ -3523,7 +3471,7 @@ def _select_observed_phase(
         or (queued and queued[0]["kind"] != "structure"
             and family_rank(owned) < family_rank(cast(rules.Family, queued[0]["family"]))))
     coverage = (ranked_candidates(repo, ledger, busy, coverage_families, scope, scopes, base, first_files, definitions, cells, context=context)
-                if selection == FamilySelection.OWN and not build_turn and queued and coverage_families else ())
+                if not build_turn and queued and coverage_families else ())
     # On a build turn, all candidates have priority over the first wait in selection order.
     saved_waits: list[WaitingForMerge | WaitingForSync] = []
 
@@ -3672,7 +3620,7 @@ def _select_observed_phase(
             repo, ledger, structure_busy, families, scope, scopes, base, first_files, definitions, cells, context=context)
             if ticket.kind == "structure"))
 
-    if selection == FamilySelection.OWN and "modules" in families and not build_turn:
+    if "modules" in families and not build_turn:
         result = take_structure(busy)
         if isinstance(result, PhaseWritten):
             return result
@@ -3694,7 +3642,6 @@ def _select_observed_phase(
             continue
         # The step wrote none of a skipped decision's findings, so the gone-file and moved-site waives must not write them either.
         if issue.path in follow.skipped:
-            refusals["source proof or decision refresh refused"] += len(findings)
             print(f"waiting {issue.path}: skipped by the declaration step")
             continue
         own = tuple(outcomes[finding.finding_id] for finding in findings)
@@ -3731,8 +3678,7 @@ def _select_observed_phase(
         withdrew = any(isinstance(outcome, style_ledger.DeclarationRemoved) for outcome in own)
         built = any(isinstance(outcome, style_ledger.DeclarationRenamed) for outcome in own)
         findings = tuple(finding for finding in decision_findings[issue.path]
-                         if finding.finding_id not in left and (selection == FamilySelection.OWN
-                             or not style_ledger.rule_changed_since_judged(finding, definitions)))
+                         if finding.finding_id not in left)
         # File presence is current even for a previously read declaration; moved-site proof needs only unread findings.
         unread_findings = tuple(finding for finding in findings if finding.finding_id not in read)
         present = style_proposals.files_at(repo, tip, tuple(sorted({finding.path for finding in findings})))
@@ -3750,8 +3696,7 @@ def _select_observed_phase(
         superseding = {finding.finding_id: ledger.judged_again_without(finding, definition)
                        for finding in findings if finding.finding_id in lower and finding.path in blocked}
         site_evidence = ledger.finding_sites(
-            (outcomes[finding.finding_id].finding if selection == FamilySelection.COUNT else finding
-             for finding in findings if finding.finding_id in lower
+            (finding for finding in findings if finding.finding_id in lower
              and (finding.path not in blocked or isinstance(superseding[finding.finding_id], style_ledger.SupersedingJudgment))), tip)
         site_waits: Counter[tuple[str, str]] = Counter()
         for finding in findings:
@@ -3777,23 +3722,20 @@ def _select_observed_phase(
         style_proposals.print_finding_waits(issue.path, site_waits)
         # A finding in a removed file, whose site a merge moved to another file, or whose changed file a later judgment
         # read without it, can never build at its site, so it is waived and the decision can close.
-        for words, finding_ids in sorted(gone.items()) if selection != FamilySelection.COUNT else ():
+        for words, finding_ids in sorted(gone.items()):
             _ = ledger.decline_findings(finding_ids, words, style_ledger.WaiveByLedger())
             print(f"waived {len(finding_ids)} findings in {issue.path}: {words}")
-        if selection != FamilySelection.COUNT and (gone or withdrew or built) and style_proposals.close_finished_decision(ledger, issue.path):
+        if (gone or withdrew or built) and style_proposals.close_finished_decision(ledger, issue.path):
             closed = True
             continue
         outside = {path for path in by_file if not crate_in_scope(scope, style_proposals.crate_for(directories, path))}
         if outside:
             print(f"waiting {issue.path}: outside pilot scope")
         for path in by_file.keys() & waits.keys() - blocked:
-            previous_count = len(by_file[path])
             by_file[path] = [finding for finding in by_file[path] if exemptions.allows(finding, family)]
-            refusals["waiting for rank"] += previous_count - len(by_file[path])
         structure_held = by_file.keys() & structure_files - outside
         for path in sorted(structure_held):
             print(f"waiting {issue.path}: {path} has pending or open structure work")
-        refusals["waiting for structure"] += sum(len(by_file[path]) for path in structure_held)
         held = structure_held | {path for path in by_file if path not in outside and (not by_file[path] or busy.contains(path))}
         for path in sorted(held - structure_held - set(waits)):
             print(f"waiting {issue.path}: {path} busy")
@@ -3815,7 +3757,6 @@ def _select_observed_phase(
                 structure_path = next((path for path in edits.of(finding) if path in structure_files), None)
                 if structure_path is not None:
                     footprint_waits[(finding.path, f"edits {structure_path}, waiting for structure")] += 1
-                    refusals["waiting for structure"] += 1
                     continue
                 edited = next((edited for edited in edits.of(finding) if busy.contains(edited)), None)
                 if edited is None:
@@ -3824,9 +3765,6 @@ def _select_observed_phase(
                     footprint_waits[(finding.path, f"edits {edited}, busy")] += 1
             by_file[path] = free
         style_proposals.print_finding_waits(issue.path, footprint_waits)
-        refusals["outside pilot scope"] += sum(len(by_file[path]) for path in outside)
-        refusals["busy or rank held"] += sum(len(by_file[path]) for path in held - structure_held)
-        refusals["waiting for sync"] += sum(len(by_file[path]) for path in changed)
         main_edits = edits_at_main(ledger, changes)
         if main_edits is not None:
             main_edits.prepare(finding for path in set(by_file) - outside - held - set(changed) for finding in by_file[path])
@@ -3839,18 +3777,13 @@ def _select_observed_phase(
             sync = ticket_sync_wait(ledger, changes, "proposal", style_proposals.crate_for(directories, path), rule,
                                     footprint, members, main_edits)
             if isinstance(checkpoint, WaitingForMerge) or isinstance(sync, WaitingForSync):
-                refusals["waiting for merge" if isinstance(checkpoint, WaitingForMerge) else "waiting for sync"] += len(members)
                 by_file[path] = []
                 if isinstance(decision_wait, NoAvailableWork):
                     if isinstance(checkpoint, WaitingForMerge):
                         decision_wait = checkpoint
                     elif isinstance(sync, WaitingForSync):
                         decision_wait = sync
-            else:
-                buildable += len(members)
         available = tuple(sorted(path for path in set(by_file) - outside - held - set(changed) if by_file[path]))
-        if selection == FamilySelection.COUNT:
-            continue
         if not available:
             continue
         for crate in dict.fromkeys(style_proposals.crate_for(directories, path) for path in available):
@@ -3913,15 +3846,12 @@ def _select_observed_phase(
         result = take_structure(coverage_busy)
         if isinstance(result, PhaseWritten):
             return result
-    if selection == FamilySelection.OWN and deferred:
+    if deferred:
         queued_result = take_queued(deferred)
         if not isinstance(queued_result, NoAvailableWork):
             return queued_result
-    if not build_turn and selection != FamilySelection.COUNT and not isinstance(decision_wait, NoAvailableWork):
+    if not build_turn and not isinstance(decision_wait, NoAvailableWork):
         return decision_wait
-    if selection == FamilySelection.COUNT:
-        reason = ", ".join(f"{reason} ({count})" for reason, count in sorted(refusals.items()) if count) or "none approved"
-        return BuildableFindings(buildable, reason)
     candidates = ranked_candidates(repo, ledger, coverage_busy, families, scope, scopes, base, first_files, definitions, cells, context=context)
     if candidates:
         result = take_reads(candidates)
@@ -3962,19 +3892,6 @@ def family_idle_reason(family: rules.Family, result: PhaseWritten | NoAvailableW
     return FamilyIdleReason(family, reason)
 
 
-def count_refill(ledger: style_ledger.Ledger, unit: str, branch: str, plan: Path, repo: Path,
-                 doc: Path, text: str, scope: PilotScope, busy: BusyFiles, first_files: frozenset[str],
-                 definitions: Mapping[str, rules.Rule], changes: MainChanges | UnknownMainChanges,
-                 predecessor: WaitingCheckpoint | NoCheckpointBlock) -> (BuildableFindings | PhaseWritten | NoAvailableWork |
-                 WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge):
-    """Count buildable work for the unit's assigned families without publishing tickets or decisions."""
-    config = style_config.config_for_unit(unit, ledger.staff_resolver().record)
-    families = config.assignment(ledger.unit_name(unit)).families
-    return _select_phase(ledger, unit, branch, plan, repo, doc, text, scope, busy, first_files,
-                         definitions, changes, predecessor, family=min(families, key=family_rank),
-                         families=families, selection=FamilySelection.COUNT)
-
-
 def select_family_work(ledger: style_ledger.Ledger, unit: str, branch: str, plan: Path, repo: Path,
                        doc: Path, text: str, scope: PilotScope, busy: BusyFiles, first_files: frozenset[str],
                        definitions: Mapping[str, rules.Rule], changes: MainChanges | UnknownMainChanges,
@@ -3985,7 +3902,6 @@ def select_family_work(ledger: style_ledger.Ledger, unit: str, branch: str, plan
     family = min(families, key=family_rank)
     result = _select_phase(ledger, unit, branch, plan, repo, doc, text, scope, busy, first_files,
                            definitions, changes, predecessor, family=family, families=families)
-    assert not isinstance(result, BuildableFindings)
     if isinstance(result, PhaseWritten):
         return result
     return replace(result, families=tuple(family_idle_reason(family, result) for family in families))
