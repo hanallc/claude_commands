@@ -187,6 +187,11 @@ def file_stamp(path: Path) -> FileStamp:
             status.st_mtime_ns, status.st_ctime_ns)
 
 
+class HistoryScope(StrEnum):
+    ALL = "--all"
+    CHECKOUT = "HEAD"
+
+
 @dataclass(frozen=True)
 class _FolderHistory:
     query: Path
@@ -195,7 +200,7 @@ class _FolderHistory:
     folders: tuple[Path, ...]
 
 
-_history_cache: OrderedDict[Path, _FolderHistory] = OrderedDict()
+_history_cache: OrderedDict[tuple[Path, HistoryScope], _FolderHistory] = OrderedDict()
 _history_lock = Lock()
 _INCLUDE_SECTION = re.compile(r"^\[\s*include(?:if)?(?=[.\s\]])", re.IGNORECASE)
 _INCLUDE_PATH = re.compile(r"^path\s*=\s*(.*)$", re.IGNORECASE)
@@ -226,7 +231,35 @@ def _config_includes(path: Path) -> Iterator[Path]:
             yield path.parent / Path(location).expanduser()
 
 
-def _history_inputs(root: Path, doc: Path, sources: list[Path] | None) -> dict[Path, FileStamp]:
+def _checkout_ref_inputs(git_dir: Path, common: Path, track: Callable[[Path], FileStamp]) -> None:
+    path = git_dir / "HEAD"
+    reftable = common / "reftable" / "tables.list"
+    if track(reftable) != MISSING_STAMP:
+        _ = track(path)
+        for name in reftable.read_text(encoding="ascii").splitlines():
+            if Path(name).name != name or not name.endswith(".ref"):
+                raise ValueError("Invalid Git reference table name.")
+            _ = track(reftable.with_name(name))
+        return
+    seen: set[Path] = set()
+    while path not in seen:
+        seen.add(path)
+        if track(path) == MISSING_STAMP:
+            _ = track(common / "packed-refs")
+            return
+        text = path.read_text(encoding="utf-8").strip()
+        if not text.startswith("ref: "):
+            return
+        ref = text.removeprefix("ref: ")
+        if not ref.startswith("refs/") or ".." in Path(ref).parts:
+            raise ValueError("Invalid Git symbolic ref.")
+        base = git_dir if ref.startswith(("refs/bisect/", "refs/worktree/", "refs/rewritten/")) else common
+        path = base / ref
+    raise ValueError("The Git symbolic ref has a cycle.")
+
+
+def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
+                    history_scope: HistoryScope) -> dict[Path, FileStamp]:
     stamps: dict[Path, FileStamp] = {}
 
     def track(path: Path) -> FileStamp:
@@ -245,8 +278,12 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None) -> dict[P
             if not child.name.endswith(".lock"):
                 track_tree(child)
 
+    def track_link(path: Path) -> None:
+        _ = track(path)
+
     # A new nested checkout changes the repository that Git finds.
     for parent in doc.parents:
+        _ = track(parent / ".gitattributes")
         if parent == root:
             break
         _ = track(parent / ".git")
@@ -254,7 +291,7 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None) -> dict[P
     if marker.exists():
         if not marker.is_dir() or marker.is_symlink():
             _ = track(marker)
-        checkout = git_files.at(root)
+        checkout = git_files.at(root, on_link=track_link)
         git_dir, common = checkout.git_dir, checkout.common_dir
         _ = track(git_dir / "commondir")
         if git_files.at(root) != checkout:
@@ -262,18 +299,22 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None) -> dict[P
     else:
         _ = track(marker)
         git_dir = common = root
-    for name in ("packed-refs", "shallow", "info/grafts"):
+    for name in ("shallow", "info/grafts", "info/attributes"):
         _ = track(common / name)
 
-    worktrees = common / "worktrees"
-    directories = {common, git_dir}
-    if stat.S_ISDIR(track(worktrees)[0]):
-        directories.update(path for path in worktrees.iterdir() if path.is_dir())
-    for directory in directories:
-        for name in ("HEAD", "gitdir"):
-            _ = track(directory / name)
-        for name in ("refs", "reftable"):
-            track_tree(directory / name)
+    if history_scope is HistoryScope.CHECKOUT:
+        _checkout_ref_inputs(git_dir, common, track)
+    else:
+        _ = track(common / "packed-refs")
+        worktrees = common / "worktrees"
+        directories = {common, git_dir}
+        if stat.S_ISDIR(track(worktrees)[0]):
+            directories.update(path for path in worktrees.iterdir() if path.is_dir())
+        for directory in directories:
+            for name in ("HEAD", "gitdir"):
+                _ = track(directory / name)
+            for name in ("refs", "reftable"):
+                track_tree(directory / name)
 
     global_config = os.environ.get("GIT_CONFIG_GLOBAL")
     system_config = os.environ.get("GIT_CONFIG_SYSTEM")
@@ -305,15 +346,18 @@ def _stamps_match(stamps: Mapping[Path, FileStamp]) -> bool:
         return False
 
 
-def _read_folder_history(doc: Path, *, review_scan: bool) -> tuple[Path, ...] | None:
-    return _read_folder_log(doc.parent, doc.name, doc, review_scan=review_scan)
+def _read_folder_history(doc: Path, *, review_scan: bool, history_scope: HistoryScope) -> tuple[Path, ...] | None:
+    return _read_folder_log(doc.parent, doc.name, doc, review_scan=review_scan, history_scope=history_scope)
 
 
-def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool) -> tuple[Path, ...] | None:
+def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool,
+                     history_scope: HistoryScope) -> tuple[Path, ...] | None:
+    git_options = ["--no-replace-objects"] if history_scope is HistoryScope.CHECKOUT else []
+    revision = ["--ignore-missing", "HEAD"] if history_scope is HistoryScope.CHECKOUT else ["--all"]
     with review_scan_input(repository, enabled=review_scan):
         try:
             result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
-                                     "log", "--all", "--follow", "--format=", "--no-ext-diff",
+                                     *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
                                      "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise OSError(f"Cannot read folder history for {doc}: {error}") from error
@@ -332,38 +376,48 @@ def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan:
 
 
 def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
-                             review_scan: bool = False) -> Iterator[Path]:
+                             review_scan: bool = False, history_scope: HistoryScope = HistoryScope.ALL) -> Iterator[Path]:
     """Reuse successful Git history until a repository input changes."""
     doc = legacy_document_path(doc)
     if os.environ.get("GIT_DIR"):
-        yield from _read_folder_history(doc, review_scan=review_scan) or ()
+        if sources is not None:
+            raise OSError(f"Cannot track a Git directory override for {doc}.")
+        yield from _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope) or ()
         return
     try:
         history_limit = conf.read("production").whole("record_store.history_cache_entries")
     except conf.Unusable:
         history_limit = None
     with review_scan_input(doc, enabled=review_scan):
-        resolved = doc.resolve()
+        resolved = doc.parent.resolve() / doc.name
     query = doc.absolute()
+    key = (resolved, history_scope)
     environment = tuple(sorted((key, value) for key, value in os.environ.items()
                                if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
     if history_limit is not None:
         with _history_lock:
-            cached = _history_cache.get(resolved)
+            cached = _history_cache.get(key)
             if cached is not None:
-                _history_cache.move_to_end(resolved)
+                _history_cache.move_to_end(key)
             while len(_history_cache) > history_limit:
                 _ = _history_cache.popitem(last=False)
-        if cached is not None and cached.query == query and cached.environment == environment:
+        if (cached is not None and cached.query == query and cached.environment == environment
+                and _stamps_match(cached.stamps)):
             if sources is not None:
                 sources.extend(cached.stamps)
-            if _stamps_match(cached.stamps):
+            if sources is None or _stamps_match(cached.stamps):
                 yield from cached.folders
                 return
 
     with review_scan_input(resolved.parent, enabled=review_scan):
-        root = next((folder for folder in resolved.parents
-                     if (folder / ".git").exists() or (folder / "HEAD").is_file() and (folder / "objects").is_dir()), None)
+        root = None
+        for folder in resolved.parents:
+            marker = folder / ".git"
+            if sources is not None and history_scope is HistoryScope.CHECKOUT and not marker.is_dir():
+                sources.append(marker)
+            if marker.exists() or (folder / "HEAD").is_file() and (folder / "objects").is_dir():
+                root = folder
+                break
         if root is None or root.name == ".git" and (root / "objects").is_dir():
             return
     stamps: dict[Path, FileStamp] = {}
@@ -372,17 +426,21 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
                            for key, value in environment)
     if not command_includes and not any(os.environ.get(name) for name in _HISTORY_OVERRIDES):
         try:
-            stamps = _history_inputs(root, resolved, sources)
-        except (OSError, RuntimeError, ValueError):
+            stamps = _history_inputs(root, resolved, sources, history_scope)
+        except (OSError, RuntimeError, ValueError) as error:
+            if sources is not None:
+                raise OSError(f"Cannot track Git history for {doc}: {error}") from error
             # Git still reports the original result or error when metadata cannot be stamped.
             pass
-    folders = _read_folder_history(doc, review_scan=review_scan)
+    elif sources is not None:
+        raise OSError(f"Cannot track Git history with overrides for {doc}.")
+    folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
     if folders is None:
         return
     if history_limit is not None and stamps and _stamps_match(stamps):
         with _history_lock:
-            _history_cache[resolved] = _FolderHistory(query, environment, stamps, folders)
-            _history_cache.move_to_end(resolved)
+            _history_cache[key] = _FolderHistory(query, environment, stamps, folders)
+            _history_cache.move_to_end(key)
             if len(_history_cache) > history_limit:
                 _ = _history_cache.popitem(last=False)
     yield from folders
@@ -403,9 +461,9 @@ def collect_skipped_production_backups() -> Generator[set[Path]]:
 
 
 def _backup_issue_folders(owner: staff.StaffId, doc: Path, sources: list[Path] | None, *,
-                          review_scan: bool = False) -> tuple[Path, ...]:
+                          review_scan: bool = False, history_scope: HistoryScope) -> tuple[Path, ...]:
     backup = production_backup_checkout(owner)
-    if sources is not None:
+    if sources is not None and (history_scope is HistoryScope.ALL or not (backup / ".git").is_dir()):
         sources.append(backup / ".git")
     relative = (Path(BACKUP_DOCUMENT_DIRECTORY) / doc.name).as_posix()
     with review_scan_input(backup, enabled=review_scan):
@@ -413,8 +471,8 @@ def _backup_issue_folders(owner: staff.StaffId, doc: Path, sources: list[Path] |
             return ()
         try:
             if sources is not None:
-                _ = _history_inputs(backup, backup / relative, sources)
-            folders = _read_folder_log(backup, relative, doc, review_scan=review_scan)
+                _ = _history_inputs(backup, backup / relative, sources, history_scope)
+            folders = _read_folder_log(backup, relative, doc, review_scan=review_scan, history_scope=history_scope)
             if folders is None:
                 skipped = _skipped_production_backups.get(None)
                 if skipped is not None:
@@ -443,7 +501,7 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
                   *, document: Path | None = None, strict: bool = False,
                   include_history: bool = True, require_document: bool = True,
                   require_existing_document: bool = False, sources: list[Path] | None = None,
-                  review_scan: bool = False) -> tuple[Path, ...]:
+                  review_scan: bool = False, history_scope: HistoryScope = HistoryScope.ALL) -> tuple[Path, ...]:
     """Return current and former store roots. Use stored_paths to include their archives."""
     configured_roots = tuple(current)
     roots = list(configured_roots)
@@ -460,6 +518,8 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
     if kind is RecordKind.INVESTIGATION and owner:
         roots.append(state_root() / owner / "investigations")
     if document is not None and kind is not RecordKind.INVESTIGATION:
+        if sources is not None:
+            sources.append(document)
         require_existing = strict and require_existing_document
         try:
             with review_scan_input(document.parent, enabled=review_scan):
@@ -484,18 +544,24 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
                 try:
                     history = _document_rename_paths(document, owner, sources, review_scan=review_scan) if owner else ()
                     if history and document in history:
-                        roots.extend(historical_issue_folders(history[0], sources=sources, review_scan=review_scan))
+                        roots.extend(historical_issue_folders(history[0], sources=sources, review_scan=review_scan,
+                                                              history_scope=history_scope))
                         for path in history:
-                            roots.extend(_backup_issue_folders(owner, path, sources, review_scan=review_scan))
+                            roots.extend(_backup_issue_folders(owner, path, sources, review_scan=review_scan,
+                                                              history_scope=history_scope))
                     else:
-                        roots.extend(historical_issue_folders(document, sources=sources, review_scan=review_scan))
+                        roots.extend(historical_issue_folders(document, sources=sources, review_scan=review_scan,
+                                                              history_scope=history_scope))
                         if owner and legacy_document_path(document) != document:
-                            roots.extend(_backup_issue_folders(owner, document, sources, review_scan=review_scan))
+                            roots.extend(_backup_issue_folders(owner, document, sources, review_scan=review_scan,
+                                                              history_scope=history_scope))
                 except (OSError, UnicodeError, git_files.MissingReferencedGitDirectory):
                     if review_scan or strict and require_document:
                         raise
     resolved: dict[Path, None] = {}
     for path in roots:
+        if sources is not None:
+            sources.append(path)
         try:
             with review_scan_input(path, enabled=review_scan):
                 resolved[path.resolve()] = None
@@ -880,8 +946,11 @@ def _read_high_water(path: Path) -> int:
         raise OSError(f"Cannot read the ID sequence {path}: {error}") from error
 
 
-def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan: bool = False) -> Iterator[Path]:
+def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan: bool = False,
+                      sources: list[Path] | None = None) -> Iterator[Path]:
     """List the named paths below each directory in the state root."""
+    if sources is not None:
+        sources.append(root)
     parents: tuple[Path, ...] = ()
     try:
         with review_scan_input(root, enabled=review_scan, missing_ok=True):
@@ -895,6 +964,8 @@ def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan
     for parent in parents:
         for name in names:
             path = parent / name
+            if sources is not None:
+                sources.append(path)
             try:
                 with review_scan_input(path, enabled=review_scan, missing_ok=True):
                     try:
@@ -910,7 +981,7 @@ def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan
 
 
 def store_owners(kind: RecordKind, members: staff.StaffSnapshot | None = None, *, strict: bool = False,
-                 review_scan: bool = False
+                 review_scan: bool = False, sources: list[Path] | None = None
                  ) -> dict[staff.StaffId, staff.StaffRow | None]:
     """Find staff and former staff with local stores."""
     root = state_root()
@@ -918,10 +989,12 @@ def store_owners(kind: RecordKind, members: staff.StaffSnapshot | None = None, *
     if members is not None:
         owners.update((row.id, row) for row in members.rows
                       if kind is not RecordKind.PROPOSAL or row.kind in ("showrunner", "producer"))
-    for path in owner_state_paths(root / "review-folders", kind.value + ".json", strict=strict, review_scan=review_scan):
+    for path in owner_state_paths(root / "review-folders", kind.value + ".json",
+                                  strict=strict, review_scan=review_scan, sources=sources):
         _ = owners.setdefault(staff.StaffId("" if path.parent.name == ".unowned" else path.parent.name), None)
     if kind in (RecordKind.QUESTION, RecordKind.INVESTIGATION):
-        for path in owner_state_paths(root, kind.value + "s", "archive", strict=strict, review_scan=review_scan):
+        for path in owner_state_paths(root, kind.value + "s", "archive",
+                                      strict=strict, review_scan=review_scan, sources=sources):
             _ = owners.setdefault(staff.StaffId(path.parent.name), None)
     return owners
 
@@ -1397,6 +1470,18 @@ class NumberedRecords:
             try:
                 if not states or self.field(path.stem, "state") in states:
                     items.append(load(path.stem))
-            except self.error_type as error:
+            except (self.error_type, OSError, UnicodeError, RecursionError) as error:
+                if isinstance(sources, RecordReadFailures):
+                    sources.unavailable.add(path)
+                elif not isinstance(error, self.error_type):
+                    raise
                 print(f"{self.noun}: {path}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
         return items
+
+
+class RecordReadFailures(list[Path]):
+    """Track unavailable records during a page read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unavailable: set[Path] = set()

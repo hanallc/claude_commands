@@ -2571,7 +2571,8 @@ class ImagePairTests(ImagesFixture):
                     self.assertRaises(SystemExit):
                 _ = images.main(["register", *options, "--title", "Cards", "--owner", self.owner_id(),
                                  "--phase", "image-pairs"])
-            self.assertIn("give --image, or --before and --after", errors.getvalue())
+            self.assertIn("give --image, two or more --image with one --name each, or --before and --after",
+                          errors.getvalue())
         self.assertEqual(images.records(self.root), [record])
 
     def test_a_pair_card_shows_before_then_after_with_one_form(self) -> None:
@@ -2773,6 +2774,234 @@ class ImagePairTests(ImagesFixture):
                                       f"Before: http://127.0.0.1:8765/images/{record['id']}/before.png",
                                       f"After: http://127.0.0.1:8765/images/{record['id']}/after.webp"])
         self.assertNotIn(record["id"], images.render(self.status).decode())
+
+
+class ImageSequenceTests(ImagesFixture):
+    def sequence_files(self) -> tuple[Path, Path, Path]:
+        second, third = self.temporary / "second.webp", self.temporary / "third.png"
+        _ = second.write_bytes(PNG[::-1])
+        _ = third.write_bytes(PNG + b"3")
+        return self.shot, second, third
+
+    def register_sequence(self, title: str = "Walk the console pages") -> image_store.ImageRecord:
+        files = self.sequence_files()
+        names = ("Studio: the List", "Review <changes>", "Builds")
+        return images.register(files[0], title, self.owner_id(), "Phase image-sequence",
+                               sequence=tuple(zip(files, names, strict=True)))
+
+    def test_a_sequence_is_one_record_with_its_named_images_in_order(self) -> None:
+        record = self.register_sequence()
+        folder = self.root / image_store.IMAGES_FOLDER / record["id"]
+        self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                         [image_store.RECORD, "image-1.png", "image-2.webp", "image-3.png"])
+        self.assertEqual([(folder / name).read_bytes() for name in ("image-1.png", "image-2.webp", "image-3.png")],
+                         [PNG, PNG[::-1], PNG + b"3"])
+        self.assertEqual(record["file"], "image-1.png")
+        self.assertEqual(record.get("sequence"), [{"file": "image-1.png", "name": "Studio: the List"},
+                                                  {"file": "image-2.webp", "name": "Review <changes>"},
+                                                  {"file": "image-3.png", "name": "Builds"}])
+        self.assertEqual(images.records(self.root), [record])
+        images.delete(self.root, record["id"])
+        self.assertFalse(folder.exists())
+
+    def test_a_record_with_a_bad_sequence_stays_off_the_page(self) -> None:
+        record = self.register_sequence()
+        path = self.root / image_store.IMAGES_FOLDER / record["id"] / image_store.RECORD
+        stored = cast(dict[str, object], json.loads(path.read_text()))
+        good = cast(list[dict[str, str]], stored["sequence"])
+        for sequence in (good[:1], [good[1], good[0]], [good[0], {"file": "../image-2.webp", "name": "Review"}],
+                         [good[0], {"file": "image-2.webp", "name": " "}], [good[0], good[0]], "image-1.png"):
+            with self.subTest(sequence=sequence):
+                _ = path.write_text(json.dumps({**stored, "sequence": sequence}))
+                with redirect_stderr(StringIO()) as errors:
+                    self.assertEqual(images.records(self.root), [])
+                self.assertIn("invalid image sequence", errors.getvalue())
+
+    def test_register_refuses_a_bad_sequence_and_leaves_no_folder(self) -> None:
+        first, second, _ = self.sequence_files()
+        pair = ((first, "Studio"), (second, "Review"))
+        cases: tuple[tuple[tuple[tuple[Path, str], ...], Path | None, bool, str], ...] = (
+            (((first, "Studio"),), None, False, "two or more images"),
+            (pair, second, False, "two or more images"),
+            (pair, None, True, "two halves"),
+            (((first, "Studio"), (second, "Two\nlines")), None, False, "one nonempty line"),
+            (((first, "Studio"), (second, "")), None, False, "one nonempty line"),
+            (((first, "Studio"), (second, "x" * 81)), None, False, "at most 80 characters"),
+        )
+        for sequence, before, two_halves, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                _ = images.register(first, "Pages", self.owner_id(), "Phase image-sequence",
+                                    sequence=sequence, before=before, two_halves=two_halves)
+        with self.assertRaisesRegex(ValueError, "starts with the image"):
+            _ = image_store.register_file(second, self.root / image_store.IMAGES_FOLDER, sequence=pair)
+        self.assertFalse((self.root / image_store.IMAGES_FOLDER).exists())
+
+    def test_command_files_a_sequence_and_refuses_names_that_do_not_match(self) -> None:
+        files = self.sequence_files()
+        output = StringIO()
+        with redirect_stdout(output):
+            code = images.main(["register", *(item for path, name in zip(files, ("Studio", "Review", "Builds"), strict=True)
+                                              for item in ("--image", str(path), "--name", name)),
+                                "--title", "Pages", "--owner", self.owner_id(), "--phase", "image-sequence"])
+        self.assertEqual(code, 0)
+        record = images.records(self.root)[0]
+        origin = f"http://127.0.0.1:8765/images/{record['id']}"
+        self.assertEqual(output.getvalue().splitlines()[0],
+                         f"registered {record['id']}: {origin}/image-1.png {origin}/image-2.webp {origin}/image-3.png")
+        for options in (["--image", str(files[0]), "--image", str(files[1]), "--name", "Studio"],
+                        ["--image", str(files[0]), "--name", "Studio"],
+                        ["--image", str(files[0]), "--image", str(files[1]), "--name", "Studio", "--name", "Review",
+                         "--before", str(files[2])]):
+            with self.subTest(options=options), redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
+                _ = images.main(["register", *options, "--title", "Pages", "--owner", self.owner_id(),
+                                 "--phase", "image-sequence"])
+            self.assertIn("two or more --image with one --name each", errors.getvalue())
+        self.assertEqual(images.records(self.root), [record])
+
+    def test_a_sequence_card_shows_the_first_image_its_place_and_name_with_one_form(self) -> None:
+        record = self.register_sequence("Look at <the> pages")
+        card = images.card(record, "token", staff.snapshot(), 3)
+        identity = record["id"]
+        first, second = f"/images/{identity}/image-1.png", f"/images/{identity}/image-2.webp"
+        self.assertTrue(card.startswith(f'<article id="image-{identity}" data-image='))
+        self.assertIn(
+            f'<div class="image-sequence" id="sequence-{identity}" data-image-sequence tabindex="0" role="group" '
+            + 'aria-label="3 images; the left and right arrow keys move between them"><div class="sequence-bar">'
+            + f'<button type="button" id="sequence-{identity}-previous" data-sequence-move="-1" '
+            + 'aria-label="Show the previous image" aria-keyshortcuts="ArrowLeft" disabled>‹</button>'
+            + '<span class="sequence-place" aria-live="polite"><b data-sequence-index>1</b> of 3</span>'
+            + f'<button type="button" id="sequence-{identity}-next" data-sequence-move="1" '
+            + 'aria-label="Show the next image" aria-keyshortcuts="ArrowRight">›</button>'
+            + '<span class="sequence-name" data-sequence-name>Studio: the List</span>', card)
+        self.assertIn(
+            '<div data-image-zoom-group><a data-image-zoom data-image-zoom-label="1 of 3: Studio: the List" '
+            + f'data-sequence-image="0" data-sequence-label="Studio: the List" href="{first}" target="_blank" '
+            + f'rel="noopener"><img src="{first}" alt="1 of 3: Studio: the List: Look at &lt;the&gt; pages" '
+            + 'loading="lazy"></a><a data-image-zoom data-image-zoom-label="2 of 3: Review &lt;changes&gt;" '
+            + 'data-sequence-image="1" data-sequence-label="Review &lt;changes&gt;" hidden '
+            + f'href="{second}"', card)
+        self.assertIn(
+            f'<li><button type="button" id="sequence-{identity}-1" data-sequence-show="1" '
+            + 'aria-label="Show image 2 of 3: Review &lt;changes&gt;" aria-current="false">'
+            + f'<img src="{second}" alt="" loading="lazy"></button></li>', card)
+        self.assertEqual((card.count("<form"), card.count("<h2"), card.count("<dl"), card.count("data-image-zoom-group"),
+                          card.count("<a data-image-zoom"), card.count("data-sequence-show=")), (1, 1, 1, 1, 3, 3))
+        self.assertNotIn("<figure>", card)
+        # A touch screen, or a narrow card, has no key hint.
+        self.assertIn("@media (pointer:coarse){.sequence-hint{display:none}}", images.STYLE)
+        self.assertIn("@container (max-width:479px){.sequence-hint{display:none}}", images.STYLE)
+
+    def test_sequence_feedback_names_each_image(self) -> None:
+        record = self.register_sequence()
+        token = images.request_token(images.console_token(self.root), record["id"])
+        self.submit(urlencode({"image": record["id"], "token": token, "feedback": "Good.", "action": "feedback"}))
+        origin = f"http://127.0.0.1:8765/images/{record['id']}"
+        self.assertEqual(self.sent[0][2].splitlines()[1:5], [
+            "Feedback: Good.", f"Studio: the List: {origin}/image-1.png",
+            f"Review <changes>: {origin}/image-2.webp", f"Builds: {origin}/image-3.png"])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_the_arrow_keys_buttons_and_small_pictures_move_through_a_sequence(self) -> None:
+        _ = self.register_sequence()
+        probe = """<script>
+(async () => {
+ const failures = [], check = (ok, text) => { if (!ok) failures.push(text); };
+ const box = () => document.querySelector('[data-image-sequence]');
+ const shows = (index, step) => {
+  const links = [...box().querySelectorAll('[data-sequence-image]')];
+  check(links.every((link, place) => link.hidden === (place !== index)), step + ': only image ' + (index + 1) + ' shows');
+  check(box().querySelector('[data-sequence-index]').textContent === String(index + 1), step + ': the place is ' + (index + 1));
+  check(box().querySelector('[data-sequence-name]').textContent === links[index].dataset.sequenceLabel,
+        step + ': the name is the shown image name');
+  check([...box().querySelectorAll('[data-sequence-show]')].map(item => item.getAttribute('aria-current')).join()
+        === [0, 1, 2].map(place => String(place === index)).join(), step + ': the small picture of the shown image is marked');
+  const [back, next] = box().querySelectorAll('[data-sequence-move]');
+  check(back.disabled === (index === 0) && next.disabled === (index === 2), step + ': the end buttons are off');
+ };
+ const press = (target, key, extra = {}) =>
+  target.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true, cancelable:true, ...extra}));
+ shows(0, 'At the start');
+ box().focus();
+ press(box(), 'ArrowRight');
+ shows(1, 'The right arrow');
+ press(box(), 'ArrowRight', {shiftKey:true});
+ shows(1, 'Shift and the right arrow');
+ press(box(), 'ArrowRight');
+ press(box(), 'ArrowRight');
+ shows(2, 'The right arrow at the end');
+ const next = box().querySelector('[data-sequence-move="1"]');
+ box().querySelector('[data-sequence-move="-1"]').click();
+ shows(1, 'The previous button');
+ next.focus();
+ next.click();
+ shows(2, 'The next button');
+ check(document.activeElement === box(), 'A button that turns off gives focus to the sequence');
+ box().querySelector('[data-sequence-show="0"]').click();
+ shows(0, 'A small picture');
+ press(box().querySelector('[data-sequence-show="0"]'), 'ArrowRight');
+ shows(1, 'The right arrow on a small picture');
+ const list = document.querySelector('[data-images]');
+ document.dispatchEvent(new Event('visibilitychange'));
+ for (let wait = 0; wait < 100 && document.querySelector('[data-images]') === list; wait++) {
+  await new Promise(done => setTimeout(done, 50));
+ }
+ check(document.querySelector('[data-images]') !== list, 'The page refreshes');
+ shows(1, 'After a page refresh');
+ const zoom = document.querySelector('[data-image-zoom-dialog]');
+ box().querySelector('[data-sequence-image="1"]').click();
+ check(zoom.open && zoom.querySelector('[data-image-zoom-badge]').textContent === '2 of 3: Review <changes>',
+       'The zoom names the place and the image');
+ press(zoom, 'ArrowRight');
+ check(zoom.querySelector('[data-image-zoom-badge]').textContent === '3 of 3: Builds', 'The zoom moves to a hidden image');
+ press(zoom, 'Escape');
+ await new Promise(done => setTimeout(done, 50));
+ shows(2, 'After the zoom closes');
+ check(document.activeElement === box().querySelector('[data-sequence-image="2"]'), 'Focus goes to the shown image');
+ const frame = document.createElement('iframe');
+ frame.src = '/mac';
+ await new Promise(done => { frame.onload = done; document.body.append(frame); });
+ check([...frame.contentDocument.querySelectorAll('[data-sequence-key]')].map(key => key.textContent).join() === '◀,▶',
+       'On a Mac the hint names the ◀ and ▶ keys');
+ await fetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST', body:JSON.stringify([String(error)])}));
+</script><img src="/probe-complete" alt="" hidden>"""
+        rendered = images.render(self.status).decode()
+        # A refresh reads the same page again, so its new list shows the first image until the script restores the place.
+        page = rendered.replace("</body>", probe + "</body>").encode()
+        mac_platform = "<script>Object.defineProperty(Navigator.prototype,'platform',{get:()=>'MacIntel'})</script>"
+        mac_page = rendered.replace("<head>", "<head>" + mac_platform, 1).encode()
+        results: list[list[str]] = []
+        complete = threading.Event()
+
+        class Probe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/probe-complete":
+                    if not complete.wait(20):
+                        self.send_error(504, "The browser checks did not complete.")
+                        return
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                pages = {"/": page, "/mac": mac_page}
+                body, kind = (pages[self.path], "text/html; charset=utf-8") if self.path in pages else (PNG, "image/png")
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                payload = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                results.append(cast(list[str], json.loads(payload)))
+                complete.set()
+                self.send_response(204)
+                self.end_headers()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.run_firefox(Probe, complete, release=complete.set)
+        self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
 
 
 class ImagesServerTests(ImagesFixture):

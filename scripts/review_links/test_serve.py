@@ -56,7 +56,7 @@ from zoneinfo import ZoneInfo
 from xml.etree import ElementTree
 
 
-from scripts.aws_target import aws_page, machines_page
+from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -83,7 +83,7 @@ from scripts.review_links import (
     accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder, urgency
+from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
 from scripts.lib.process_group import run_process_group, stop_process_group, watch_group_leader_exit
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
@@ -3107,7 +3107,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((item.reviews, item.latest_status), ((key,), words))
         else:
             assert isinstance(item.report, the_list.ListReport)
-            self.assertEqual((item.report.evidence_key, item.report.words), (key, words))
+            mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
+                      if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
+            self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
         return item
 
     def test_restart_recovers_a_list_notice_after_the_row_exists(self) -> None:
@@ -4714,7 +4716,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             self.assertEqual(cache.get().records[saved["key"]].owner, parent.id)
-            self.assertEqual(staff_call.call_args_list, [call(["show", "--snapshot"])] * 2)
+            self.assertEqual(staff_call.call_args_list, [call(["show", "--snapshot", "--gzip"])] * 2)
             self.assertEqual(update_registration.question_records_for_owner(child.id, strict=True), [])
             record, = update_registration.question_records_for_owner(parent.id, strict=True)
             self.assertEqual(record.item.get("review_id"), saved["id"])
@@ -4829,7 +4831,8 @@ addEventListener('DOMContentLoaded', async () => {
                         "render_seconds": 2.4, "notices": ["Could not load brain."],
                         "script_errors": [asdict(error) for error in state.script_errors],
                         "page_data": {"title": "Review", "rows": [["Item", "State"], ["Console", "Open"]]},
-                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None, "words": request.words,
+                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None,
+                        "words": f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}",
                     })
                     before = path.stat()
                     retry = {**fields, "page_state": asdict(replace(state, render_seconds=3.5))}
@@ -6005,7 +6008,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn(edited.words, message)
             self.assertEqual(investigation.records(request.recipient_id), [first])
             report, = folder.glob("*.json")
-            self.assertEqual(json.loads(report.read_text())["words"], request.words)
+            self.assertEqual(json.loads(report.read_text())["words"], f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}")
             resent = replace(edited, request_id="r6-" + uuid4().hex)
             confirmed = self.new_item_http(self.new_item_body(resent), finished=True)
             self.assertEqual(confirmed.status, 200)
@@ -7852,6 +7855,13 @@ addEventListener('DOMContentLoaded', async () => {
         finally:
             connection.close()
 
+    def studio_detail(self, keeper: staff.StaffId, item: the_list.ListItem) -> HttpReply:
+        query = urlencode({"item": f"{keeper}/{item.id}", "version-card": "1", "detail": "1"})
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
+        self.assertEqual(detail.status, 200, detail.body)
+        return detail
+
     def test_version_notice_publishes_after_bind_and_before_serving(self) -> None:
         root = self.root / "startup"
         revision = "a" * 40
@@ -8079,14 +8089,16 @@ addEventListener('DOMContentLoaded', async () => {
   const producer=CSS.escape('staff:'+openRow().dataset.producer);
   page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
   check(visibleRows().length===51,'The producer filter must show 51 items.');
-  const tell=(realm,item,words)=>{
-   const form=realm.recordDetails(item).querySelector('[data-feedback-form]');
+  const tell=async(realm,item,words)=>{
+   const feedbackForm=()=>realm.recordDetails(item)?.querySelector('[data-feedback-form]');
+   await until(feedbackForm,'The Tell form did not load.');
+   const form=feedbackForm();
    form.elements.words.value=words;
    form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
    form.querySelector('[value="tell"]:enabled').click();
   };
   openRow().querySelector('.list-toggle').click();
-  tell(win,openRow(),'Tell from the row.');
+  await tell(win,openRow(),'Tell from the row.');
   await until(toast,'Tell from the row did not show Undo.');
   check(toast().previousElementSibling.textContent==='Sent to morty.','Tell from the row names the recipient.');
   await until(()=>win.recordIsOpen(openRow()) &&
@@ -8098,7 +8110,7 @@ addEventListener('DOMContentLoaded', async () => {
   const dialog=()=>card()?.contentDocument.querySelector('[data-version-list-dialog][open]');
   const item=()=>dialog()?.querySelector('[data-number="504"]');
   await until(item,'The notice item did not open.');
-  tell(card().contentWindow,item(),'Tell from the notice.');
+  await tell(card().contentWindow,item(),'Tell from the notice.');
   await until(toast,'Tell from the notice did not show Undo.');
   check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
   await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
@@ -8146,7 +8158,9 @@ addEventListener('DOMContentLoaded', async () => {
   const page=source.contentDocument,realm=source.contentWindow;
   const toggle=()=>row(page).querySelector('.list-toggle');
   if(!fromNotice) toggle().click();
-  const form=realm.recordDetails(row(page)).querySelector('[data-feedback-form]');
+  const feedbackForm=()=>realm.recordDetails(row(page))?.querySelector('[data-feedback-form]');
+  await until(feedbackForm,'The Tell form did not load.');
+  const form=feedbackForm();
   form.elements.words.value=words;
   form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
   const start=performance.now();
@@ -8794,7 +8808,7 @@ addEventListener('DOMContentLoaded', async () => {
         doc = vault / "restored" / "production.md"
         _ = doc.write_text("# Restored\n> **Status: PRODUCTION — running.**\n\n"
                            + "- **Merge branch:** main\n"
-                           + f"- **Log:** log.md\n- **Proposals:** `{issues}`\n")
+                           + f"- **Proposals:** `{issues}`\n")
         owner = fixture_member("showrunner", name="restored-vault", doc=staff.LiveDoc(local_machine(), doc))
         producer = fixture_member("producer", name="restored-state")
         members = staff.StaffSnapshot((owner, producer))
@@ -8870,7 +8884,7 @@ addEventListener('DOMContentLoaded', async () => {
         document = vault / "production.md"
         _ = document.write_text("# Restored\n> **Status: PRODUCTION — running.**\n\n"
                                 + "- **Merge branch:** main\n"
-                                + f"- **Log:** log.md\n- **Proposals:** `{folder}`\n")
+                                + f"- **Proposals:** `{folder}`\n")
         owner = fixture_member("showrunner", name="ownerless-question", doc=staff.LiveDoc(local_machine(), document))
         members = staff.StaffSnapshot((owner,))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
@@ -8911,7 +8925,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
         parent_doc, child_doc = (checkout / f"{role}.md" for role in ("parent", "child"))
         text = ("# Showrunner\n> **Status: PRODUCTION — running.**\n\n"
-                + "- **Merge branch:** main\n- **Log:** log.md\n")
+                + "- **Merge branch:** main\n")
         _ = parent_doc.write_text(text)
         _ = child_doc.write_text(text)
         parent = fixture_member("showrunner", name="wrap-parent", doc=staff.LiveDoc(local_machine(), parent_doc))
@@ -11026,8 +11040,10 @@ addEventListener('DOMContentLoaded', async () => {
         case, key, row = self.filed_studio_team_question()
         self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(row.item.number)])
         studio = self.request(studio_page.PAGE_PATH)
-        self.assertIn(b'data-studio-question-card=', studio.body)
         self.assertNotIn(b'>Answer question</a>', studio.body)
+        detail = self.studio_detail(row.keeper, row.item)
+        self.assertIn(b'data-studio-question-card=', detail.body)
+        self.assertNotIn(b'>Answer question</a>', detail.body)
         fragment = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
         response = self.request(fragment)
         self.assertEqual(response.status, 200, response.body)
@@ -11878,7 +11894,8 @@ addEventListener('DOMContentLoaded', async () => {
         assert summary is not None
         self.assertNotIn(b" hidden", summary[0])
         self.assertIn(b'<small data-new-answer>New answer</small>', page.body)
-        self.assertIn(b'value="read">Mark read</button>', page.body)
+        detail = self.studio_detail(keeper.id, current)
+        self.assertIn(b'value="read">Mark read</button>', detail.body)
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, current),
                                                      list_page.form_secret(self.server.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
@@ -11901,8 +11918,9 @@ addEventListener('DOMContentLoaded', async () => {
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
-        page = list_page.render(self.root, include_counts=False)
-        self.assertNotIn(b'<button name="action" value="remove">Close</button>', page)
+        detail = list_page.render_item_detail(self.root, list_page.ListRecord(keeper.id, item),
+                                             status=change_page.DeliveryStatus(self.root), review_records={})
+        self.assertNotIn(b'<button name="action" value="remove">Close item</button>', detail)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)
@@ -11917,15 +11935,15 @@ addEventListener('DOMContentLoaded', async () => {
         item = the_list.update(keeper.id, item.id, {"producer": producer.id}, source="fixture")
         status = change_page.DeliveryStatus(self.root)
         with patch.object(the_list.ListQuestionRouting, "_available", return_value=True):
-            page = list_page.render(self.root, include_counts=False)
             entry = list_page.ListRecord(keeper.id, item)
+            detail = list_page.render_item_detail(self.root, entry, status=status, review_records={})
             secret = list_page.form_secret(self.root)
             route = the_list.ListQuestionRouting(staff.snapshot()).receiver(keeper.id, producer.id)
             ask, ask_token = list_page.signed_item_request(entry, secret, ask_signature=route.signature)
             tell, tell_token = list_page.signed_item_request(entry, secret)
-        self.assertIn(b'value="question" disabled>Ask layout-producer</button>', page)
-        self.assertIn(b'value="tell" disabled>Tell layout-owner</button>', page)
-        self.assertIn(b'aria-label="Your words"', page)
+        self.assertIn(b'value="question" disabled>Ask layout-producer</button>', detail)
+        self.assertIn(b'value="tell" disabled>Tell layout-owner</button>', detail)
+        self.assertIn(b'aria-label="Your words"', detail)
         common = {"keeper": keeper.id, "id": item.id, "until": ""}
         ask_body = urlencode({**common, "request": ask, "token": ask_token,
                               "action": "question", "words": "Which size fits?"})
@@ -11986,8 +12004,9 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(handoff, review_items.FiledReviewExchange)
         self.assertEqual(handoff.exchange_ids, {"followup:1"})
         self.assertEqual(len(handoff.answer_events), 1)
-        page = list_page.render(case.root, include_counts=False)
-        log_html = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
+        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, the_list.load(keeper.id, item.id)),
+                                             status=case.status, review_records={})
+        log_html = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertEqual(log_html.count(words.encode()), 1)
         card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
         self.assertIn(older.encode(), card)
@@ -12094,12 +12113,14 @@ addEventListener('DOMContentLoaded', async () => {
         page = list_page.render(case.root, include_counts=False, query="show=needs-me")
         self.assertRegex(page, rb'<tbody data-list-item[^>]*data-unread-answer="true"[^>]*><tr')
         self.assertIn(b'<small data-new-answer>New answer</small>', page)
-        log = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
+        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, first),
+                                             status=case.status, review_records={})
+        log = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertRegex(log, rb'<strong>Answer</strong>[^<]*<small>[^<]*<span[^>]*>layout-owner</span>')
         self.assertEqual(log.count(words.encode()), 1)
-        questions = page.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
+        questions = detail.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
         self.assertEqual(questions.count(words.encode()), 1)
-        self.assertEqual(page.count(words.encode()), 2)
+        self.assertEqual(detail.count(words.encode()), 2)
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertEqual(the_list.load(keeper.id, item.id), first)
@@ -12302,25 +12323,26 @@ addEventListener('DOMContentLoaded', async () => {
         assert owner is not None
         listing = case.fixture.review_list
         # Recreate a saved verdict and its legacy cleanup record.
+        saved_production = read_new_production(original, owner.name)
         cleanup = replace(change_review.PendingVerdictCleanup.for_row(case.root, listing, 'C1'),
                           verdict='works', superseded_wait=event,
-                          wait_log=change_review.WaitSupersessionDestination(
-                              owner.id, read_new_production(original, owner.name)))
+                          wait_log=change_review.WaitSupersessionDestination(owner.id, saved_production))
         cleanup.save()
         saved = change_review.save_verdict(listing, 'C1', 'works', original, cleanup=cleanup, superseded=event)
         self.assertIsInstance(saved, change_review.VerdictSaved)
         moved_doc = case.fixture.temporary / 'destination.md'
-        _ = moved_doc.write_text(original.read_text().replace('progress.log', 'destination.log'))
-        destination = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), moved_doc))
+        _ = moved_doc.write_text(original.read_text())
+        destination = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), moved_doc),
+                                     showrunner_log=staff.ShowrunnerLog(Path('destination.log')))
         with patch.object(change_page, 'log_wait_supersession', side_effect=OSError('The log is unavailable.')):
             _ = change_page.finish_saved_verdict(cleanup, case.status)
         self.assertTrue(cleanup.intent.exists())
         _ = staff.move(case.fixture.unit.id, staff.ReportsTo(destination.id))
-        _ = original.write_text(original.read_text().replace('progress.log', 'renamed.log'))
+        _ = staff.rename(owner.id, owner.name, showrunner_log=staff.ShowrunnerLog(Path('renamed.log')))
         with patch.object(change_page, 'send_to_staff'):
             for _ in range(2):
                 change_page.recover_pending(change_page.DeliveryStatus(case.root))
-        log_path = case.fixture.repo / 'progress.log'
+        log_path = saved_production.log
         log = log_path.read_text() if log_path.exists() else ''
         self.assertEqual(log.count(event), 1)
         self.assertFalse((case.fixture.repo / 'destination.log').exists())
@@ -12536,9 +12558,27 @@ addEventListener('DOMContentLoaded', async () => {
                 raise PermissionError('The fixture delivery record is unreadable.')
             return read_text(source, *args, **kwargs)
 
-        with patch.object(Path, 'read_text', read):
+        with (patch.object(Path, 'read_text', read),
+              self.assertLogs(review_items.__name__, level='WARNING') as log):
             snapshot = review_page.build_snapshot(case.root)
-        self.assertEqual(snapshot.records.keys(), before.records.keys()-{key})
+            repeated = review_page.build_snapshot(case.root)
+            legacy_page = change_browser.render(change_page.ReviewBrowser('fixture'), case.status)
+        # The Changes page names the unreadable record beside Retry.
+        self.assertIn(html.escape(str(path)).encode() + b' (C1).', legacy_page)
+        self.assertIn(b'data-retry-review-read>Retry', legacy_page)
+        morty = the_list.producer_id(staff.snapshot(), 'morty')
+        bug, = investigation.records(morty)
+        self.assertEqual(bug.kind, investigation.InvestigationKind.BUG)
+        self.assertIn('The fixture delivery record is unreadable.', bug.question)
+        report, = the_list.records(morty)
+        bug_key = review_items.investigation_record_key(bug)
+        self.assertEqual(report.reviews, (bug_key,))
+        self.assertEqual(log.output, [
+            f'WARNING:{review_items.__name__}:Review source: Could not load {path} (C1): '
+            + 'The fixture delivery record is unreadable.',
+        ])
+        self.assertEqual(snapshot.records.keys() - {bug_key}, before.records.keys() - {key})
+        self.assertEqual(repeated.records.keys(), snapshot.records.keys())
         self.assertTrue(any('C1' in notice for notice in snapshot.notices), snapshot.notices)
 
     def test_review_snapshot_keeps_a_reply_to_a_question_without_an_id(self) -> None:
@@ -13252,7 +13292,29 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(result['state'], 'Done')
             self.assertIs(result['words_saved'], False)
             self.assertEqual(store.get(action.key), completed)
-        self.assertNotIn(b'value="done"', cache.get().body(action.key))
+        with self.assertRaises(LookupError):
+            _ = cache.get().body(action.key)
+
+    def test_for_you_badge_keeps_open_actions_when_one_record_is_bad(self) -> None:
+        store = ActionStore()
+        action = store.add(title='Restore GitHub access', command='github-warmup', machine='natedev',
+                           cwd='/fixture', requested_by='fixture', reason='The login needs your browser.',
+                           waits='The release check', concerns='admin-console', dedupe_key='github-access')
+        _ = (store.folder / 'bad.json').write_text('{', encoding='utf-8')
+        _ = write_config_fixture(conf.path('statusline'))
+        expected = rebuild_row.ExpectedSystems('a' * 40, (), '/nix/store/linux', '/nix/store/mac')
+        current = rebuild_row.RebuildAnswer((), False, expected, needs=(),
+                                            probes=rebuild_row.RunningSystemProbes(natedev=True, mac=True))
+        with patch.object(rebuild_row, 'read', return_value=current):
+            response = self.request('/console/for-you.json')
+        self.assertEqual(response.status, 200)
+        payload = cast(console.ForYouPayload, json.loads(response.body))
+        self.assertIs(payload['available'], True)
+        assert payload['available'] is True
+        self.assertEqual(payload['count'], 1)
+        self.assertEqual(payload.get('unavailable'), ['action bad.json'])
+        entry, = payload['entries']
+        self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
 
     def test_for_you_json_reads_global_actions_without_caching_the_response(self) -> None:
         payload: console.ForYouPayload = {"available": True, "count": 0, "entries": []}
@@ -13510,7 +13572,8 @@ addEventListener('DOMContentLoaded', async () => {
         keeper, leaf = self.list_keeper_item("Check the last result")
         _, middle = self.list_keeper_item("Check the middle result")
         _, source = self.list_keeper_item("Check the first result")
-        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))):
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
             _ = the_list.update(keeper.id, middle.id, {"related_to": (leaf.number,)}, source="morty")
             _ = the_list.update(keeper.id, source.id, {"related_to": (middle.number,)}, source="morty")
             _ = the_list.close(keeper.id, leaf.id, "The leaf log is complete.", source="morty")
@@ -13518,12 +13581,20 @@ addEventListener('DOMContentLoaded', async () => {
             with patch.object(list_page, "item_log", wraps=list_page.item_log) as render_log:
                 page = self.request(studio_page.PAGE_PATH)
                 self.assertEqual(page.status, 200)
-                rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
-                self.assertEqual(rendered, [source.id])
-                self.assertIn(b'data-list-closed-loading role="status"', page.body)
+                render_log.assert_not_called()
+                self.assertNotIn(b'<div class="list-panel">', page.body)
                 self.assertIn(leaf.title.encode(), page.body)
                 self.assertNotIn(b"The middle log is complete.", page.body)
                 self.assertNotIn(b"The leaf log is complete.", page.body)
+                query = urlencode({"item": f"{keeper.id}/{source.id}", "version-card": "1", "detail": "1"})
+                source_detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                self.assertEqual(source_detail.status, 200, source_detail.body)
+                rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
+                self.assertEqual(rendered, [source.id])
+                self.assertIn(b'data-list-card-detail', source_detail.body)
+                self.assertIn(middle.title.encode(), source_detail.body)
+                self.assertNotIn(b"The middle log is complete.", source_detail.body)
+                self.assertNotIn(b"The leaf log is complete.", source_detail.body)
                 render_log.reset_mock()
                 query = urlencode({"item-state": middle.id, "keeper": keeper.id})
                 response = self.request(f"{studio_page.PAGE_PATH}?{query}")
@@ -13568,6 +13639,46 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(question.words, detail)
         self.assertIn(answer, detail)
         self.assertEqual(path.read_bytes(), stored)
+
+    def test_studio_keeps_a_list_row_and_its_review_link_when_one_record_is_bad(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = the_list.producer_id(staff.snapshot(), 'morty')
+        open_item = the_list.add(keeper, 'Check the readable List item', owner=the_list.UnassignedOwner.NATE,
+                                 source='nate', changes={})
+        _ = the_list.link(keeper, open_item.id, ('page-owner/C1',), source='nate')
+        damaged = the_list.add(keeper, 'Check the unreadable List item', owner=the_list.UnassignedOwner.NATE,
+                               source='nate', changes={})
+        path = the_list.folder(keeper) / f'{damaged.id}.md'
+        original = path.read_bytes()
+        _ = path.write_bytes(b'---\n\xff\n')
+        with patch.object(self.server, 'root', case.root):
+            response = self.request(studio_page.PAGE_PATH)
+            updates = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}')
+            _ = path.write_bytes(original)
+            repaired = self.request(studio_page.PAGE_PATH)
+        self.assertEqual(response.status, 200)
+        self.assertIn(open_item.title.encode(), response.body)
+        self.assertNotIn(damaged.title.encode(), response.body)
+        self.assertIn(f'Unavailable sources · List record {path.name}'.encode(), response.body)
+        self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
+        self.assertEqual(updates.status, 200)
+        self.assertIn(b'>page-owner/C1</a>', updates.body)
+        self.assertIn(f'Unavailable sources · List record {path.name}'.encode(), updates.body)
+        self.assertEqual(repaired.status, 200)
+        self.assertIn(damaged.title.encode(), repaired.body)
+        self.assertNotIn(b'<p data-list-source-failure', repaired.body)
+
+    def test_list_counts_keep_a_good_owner_when_another_change_list_is_bad(self) -> None:
+        case = self.review_fixture(changes=1)
+        bad = case.fixture.review_list.with_name('change-review - unreadable.md')
+        _ = bad.write_text('# Missing review table\n')
+        with patch.object(self.server, 'root', case.root):
+            response = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_QUERY}')
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'<b>1</b> change', response.body)
+        self.assertIn(b'page-owner', response.body)
+        self.assertIn(bad.name.encode(), response.body)
+        self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
 
     def test_studio_top_priority_post_names_the_item_and_refuses_other_requests(self) -> None:
         morty, item = self.list_keeper_item("Make this the top item")
@@ -13614,8 +13725,14 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(refreshed.status, 303)
                         refreshed = self.request(refreshed.headers["location"])
                     self.assertEqual(refreshed.status, 200)
+                    detail_query = urlencode({"item": f"{morty.id}/{item.id}", "version-card": "1", "detail": "1"})
+                    detail = self.request(f"{path}?{detail_query}")
+                    if redirected:
+                        self.assertEqual(detail.status, 303)
+                        detail = self.request(detail.headers["location"])
+                    self.assertEqual(detail.status, 200, detail.body)
                     panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>',
-                                      refreshed.body.decode(), re.S)
+                                      detail.body.decode(), re.S)
                     assert panel is not None
                     self.assertIn(top, panel[1])
                     form = dict(re.findall(
@@ -13943,11 +14060,14 @@ addEventListener('DOMContentLoaded', async () => {
                             source="nate", changes={})
         _ = the_list.link(owner, item.id, (change.key,), source="nate")
         with patch.dict(os.environ, {"NEXT_STATE_DIR": str(self.root / "fixture-next")}):
-            queue = urgency.queue_state_path(change.queue)
-            queue.parent.mkdir()
-            _ = queue.write_text("invalid JSON", encoding="utf-8")
+            # A bad delivery record omits only its change from the snapshot.
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            self.assertFalse(delivery.exists())
+            _ = delivery.write_text("invalid JSON", encoding="utf-8")
             cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
             self.assertNotIn(change.key, cache.get().records)
+            # The List reads the change from disk, where its record is readable again.
+            delivery.unlink()
             with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
                   patch.object(self.server, "delivery_status", case.status), patch.object(list_page, "deliver"),
                   patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
@@ -13982,6 +14102,421 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertNotIn(list_page.REVIEW_UNAVAILABLE, panel)
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
+
+    def test_studio_reuses_linked_review_projection_until_a_source_changes(self) -> None:
+        case = self.review_fixture(changes=1)
+        members = staff.snapshot()
+        change, = list_page.read_linked_reviews(case.root, members=members)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Read the linked review", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = the_list.link(owner, item.id, (change.key,), source="nate")
+        path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
+        disk = list_page.LinkedReviewRead.FROM_DISK
+        with (patch.object(self.server, "root", case.root),
+              patch.object(list_page, "counts_strip", return_value=""),
+              patch.object(self.server, "list_review_records", return_value=disk),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            cold = self.request(path)
+            self.assertEqual(cold.status, 200)
+            self.assertIn(b"1 change for you", cold.body)
+            self.assertEqual(self.request(path).body, cold.body)
+            read.assert_called_once()
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            _ = delivery.write_text(json.dumps({"validation": {"attempt": "recorded", "state": "pending",
+                                                               "feedback": "Check it"}}), encoding="utf-8")
+            fresh = self.request(path)
+            self.assertEqual(fresh.status, 200)
+            self.assertEqual(read.call_count, 2)
+            self.assertNotEqual(fresh.body, cold.body)
+        self.assertEqual(fresh.body, list_page.render_review_updates(case.root, staff.snapshot(), disk).encode())
+
+    def test_studio_checks_published_review_sources_before_reusing_links(self) -> None:
+        case = self.review_fixture(changes=1)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        change = next(item for item in cache.get().records.values() if item.type == review_items.ReviewType.CHANGE)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Read the linked review", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = the_list.link(owner, item.id, (change.key,), source="nate")
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
+              patch.object(list_page, "counts_strip", return_value=""),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            first = self.request(path)
+            self.assertEqual(first.status, 200)
+            self.assertIn(b"1 change for you", first.body)
+            read.assert_not_called()
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            _ = delivery.write_text(json.dumps({"validation": {"attempt": "recorded", "state": "pending",
+                                                               "feedback": "Check it"}}), encoding="utf-8")
+            second = self.request(path)
+            self.assertEqual(second.status, 200)
+            self.assertNotEqual(second.body, first.body)
+            read.assert_called_once()
+
+    def test_studio_checks_the_full_snapshot_after_one_card_is_published(self) -> None:
+        case = self.review_fixture(changes=2)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        current = cache.get()
+        members = staff.snapshot()
+        self.assertIs(cache.linked_records(fresh_for=members), current.records)
+        first, second = 'page-owner/C1', 'page-owner/C2'
+        listing = case.fixture.review_list
+        saved = change_review.save_verdict(listing, 'C2', 'works', case.fixture.production)
+        self.assertIsInstance(saved, change_review.VerdictSaved)
+        fresh, _ = cache.publish_record(current, first, members=members)
+        self.assertIs(fresh.records[second], current.records[second])
+        self.assertIs(cache.linked_records(fresh_for=members), list_page.LinkedReviewRead.FROM_DISK)
+
+    def test_studio_does_not_cache_a_projection_after_a_list_row_read_fails(self) -> None:
+        case = self.review_fixture(changes=1)
+        members = staff.snapshot()
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the linked review', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        # The read loads only the List rows that the handoff index names for a Review key (List 391).
+        index: the_list.HandoffIndex = {'version': 1, 'rows': {item.id: {
+            'keeper': keeper, 'id': item.id, 'exchange_keys': ['page-owner/C1'], 'report_keys': []}}}
+        cache = list_page.LinkedReviewCache()
+        with (patch.object(the_list, '_current_handoff_index', return_value=index),
+              patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')) as load):
+            self.assertIn('page-owner/C1', cache.read(case.root, members))
+            load.assert_called()
+        self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
+        self.assertIn('page-owner/C1', cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+
+    def test_studio_refreshes_links_after_the_question_folder_symlink_changes(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        members = staff.snapshot()
+        owner = case.fixture.showrunner_id
+        directory = case.fixture.temporary / 'question-stores'
+        directory.mkdir()
+        first = record_store.default_question_folder(owner).rename(directory / 'first')
+        second = directory / 'second'
+        second.mkdir()
+        link = directory / 'configured'
+        link.symlink_to(first, target_is_directory=True)
+        document = case.fixture.production
+        _ = document.write_text(document.read_text() + f'- **Proposals:** `{link}`\n')
+        cache = list_page.LinkedReviewCache()
+        self.assertIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        self.assertNotIn(key, cache.read(case.root, members))
+
+    def test_exact_investigation_read_tracks_only_its_reply_proof(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='proof-owner').id
+        saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner))
+        other = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, 'other', recipient=owner))
+        proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
+        other_proof = reply_proofs.path_for(other.details.proof_identity(other.id))
+        self.assertTrue(other_proof.is_file())
+        members = staff.snapshot()
+        native = investigation.read_review_record(saved.path)
+        item = review_items.investigation_item(native, members, saved.path)
+        sources = review_items.ReviewSourceStamps()
+        with patch.object(Path, 'iterdir', autospec=True, side_effect=Path.iterdir) as entries:
+            _ = review_items.read_current(case.root, item, members, include_filed=True, sources=sources)
+            self.assertNotIn(call(reply_proofs.folder()), entries.call_args_list)
+        self.assertEqual(sources.before_read[proof], record_store.file_stamp(proof))
+        self.assertNotIn(other_proof, sources.before_read)
+
+    def test_studio_discovers_an_investigation_for_an_existing_store_owner(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='investigation-owner').id
+        _ = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner))
+        saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner))
+        members = staff.snapshot()
+        key = review_items.investigation_item(investigation.read_review_record(saved.path), members, saved.path).key
+        folder = saved.path.parent
+        registry = record_store.state_root() / 'review-folders' / owner / 'investigation.json'
+        holding = case.fixture.temporary / 'held-investigation'
+        holding.mkdir()
+        held_folder = folder.rename(holding / folder.name)
+        held_registry = registry.rename(holding / registry.name)
+
+        cache = list_page.LinkedReviewCache()
+        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        _ = held_folder.rename(folder)
+        _ = held_registry.rename(registry)
+        self.assertIn(key, cache.read(case.root, members))
+
+    def test_studio_refreshes_links_after_the_default_question_folder_symlink_changes(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='question-owner').id
+        saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner))
+        assert isinstance(saved.record, update_registration.QuestionRecord)
+        key = review_items.question_record_key(saved.record)
+        members = staff.snapshot()
+        link = record_store.default_question_folder(owner)
+        first = link.rename(case.fixture.temporary / 'first-questions')
+        second = case.fixture.temporary / 'second-questions'
+        second.mkdir()
+        link.symlink_to(first, target_is_directory=True)
+
+        cache = list_page.LinkedReviewCache()
+        self.assertIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        self.assertNotIn(key, cache.read(case.root, members))
+
+    def test_studio_refreshes_links_after_a_question_or_proposal_proof_changes(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='proof-owner').id
+        members = staff.snapshot()
+        for kind in (new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL):
+            with self.subTest(kind=kind):
+                saved = review_submissions.submit(request(kind, recipient=owner))
+                proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
+                original = proof.read_bytes()
+                cache = list_page.LinkedReviewCache()
+                expected = cache.read(case.root, members)
+                self.assertTrue(any(review_items.source_path(item) == saved.path for item in expected.values()))
+                self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+                self.assertIs(cache.read(case.root, members), expected)
+                try:
+                    _ = proof.write_text('{"sha256":"invalid"}', encoding='utf-8')
+                    if kind == new_item_dialog.SubmissionKind.QUESTION:
+                        with self.assertRaises(OSError):
+                            _ = cache.read(case.root, members)
+                    else:
+                        fresh = cache.read(case.root, members)
+                        self.assertFalse(any(review_items.source_path(item) == saved.path for item in fresh.values()))
+                    self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
+                finally:
+                    _ = proof.write_bytes(original)
+
+    def test_studio_keeps_the_full_snapshot_after_an_unchanged_card_publish(self) -> None:
+        case = self.review_fixture(changes=1)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        current = cache.get()
+        members = staff.snapshot()
+        key = 'page-owner/C1'
+        self.assertIs(cache.linked_records(fresh_for=members), current.records)
+        self.assertIs(cache.publish_item(current, key, current.records[key], members, stamps={}), current)
+        self.assertIs(cache.linked_records(fresh_for=members), current.records)
+
+    def test_studio_discovers_proposals_after_a_producer_document_returns(self) -> None:
+        case = self.review_fixture()
+        workspace = case.fixture.temporary / 'producer-workspace'
+        workspace.mkdir()
+        document = workspace / 'producer.md'
+        owner = fixture_member('producer', name='proposal-owner', doc=staff.LiveDoc(local_machine(), document)).id
+        folder = workspace / 'proposals'
+        folder.mkdir()
+        proposal = folder / 'proposal.md'
+        _ = proposal.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                                + f'proposed_by: {owner}\ndate_created: 2026-11-01\n---\nUse the restored store.\n')
+        members = staff.snapshot()
+        cache = list_page.LinkedReviewCache()
+        key = review_items.proposal_record_key(proposal)
+        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        _ = document.write_text(f'- **Proposals:** `{folder}`\n')
+        self.assertIn(key, cache.read(case.root, members))
+
+    def test_studio_stamps_the_routing_config_before_reading_it(self) -> None:
+        path = conf.path('review_links')
+        key = 'unrouted_alert_recipient'
+        _ = write_config_fixture(path, f'{key}=old-owner\n')
+        replacement = path.with_name('replacement.conf')
+        _ = replacement.write_text(path.read_text().replace('old-owner', 'new-owner'))
+        sources = review_items.LinkedReviewSourceStamps()
+        read = conf.read
+
+        def replace_after_read(file: str | Path, **_kwargs: object) -> conf.ConfigRead:
+            settings = read(file)
+            _ = replacement.replace(path)
+            return settings
+
+        with patch.object(conf, 'read', side_effect=replace_after_read):
+            self.assertEqual(change_routing.routing_setting('review_links', key, sources=sources), 'old-owner')
+        self.assertFalse(list_page.review_sources_current(sources.before_read))
+        self.assertEqual(change_routing.routing_setting('review_links', key), 'new-owner')
+
+    @staticmethod
+    def studio_history_git(root: Path, *words: str) -> str:
+        return subprocess.run(
+            ['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+             '-c', 'commit.gpgsign=false', *words], check=True, capture_output=True, text=True).stdout.strip()
+
+    def studio_former_proposal(self) -> tuple[test_review_page.ReviewPageTests, str, str]:
+        case = self.review_fixture()
+        document = case.fixture.production
+        root = document.parent
+        git = partial(self.studio_history_git, root)
+        _ = git('init', '-b', 'main')
+        _ = git('add', '--', document.name)
+        _ = git('commit', '-m', 'Add the production document')
+        first = git('rev-parse', 'HEAD')
+        folder = root / 'former-proposals'
+        folder.mkdir()
+        proposal = folder / 'former.md'
+        owner = case.fixture.showrunner_id
+        _ = proposal.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                                + f'proposed_by: {owner}\ndate_created: 2026-11-01\n---\nKeep the former proposal.\n')
+        original = document.read_text()
+        _ = document.write_text(original + f'- **Proposals:** `{folder}`\n')
+        _ = git('commit', '-am', 'Declare the former store')
+        _ = document.write_text(original)
+        _ = git('commit', '-am', 'Use the default store')
+        return case, review_items.proposal_record_key(proposal), first
+
+    def test_studio_leaves_legacy_question_ownership_to_all_refs(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        question = record_store.default_question_folder(case.fixture.showrunner_id) / key.rsplit('/', 1)[-1]
+        text = question.read_text()
+        legacy = re.sub(r'^production_id: .*\n', '', text, flags=re.MULTILINE)
+        self.assertNotEqual(legacy, text)
+        _ = question.write_text(legacy)
+        members = staff.snapshot()
+        self.assertIn(key, {item.key for item in list_page.read_linked_reviews(case.root, members=members)})
+
+        root = case.fixture.temporary / 'other-owner'
+        root.mkdir()
+        document = root / 'other.md'
+        _ = fixture_member('showrunner', name='other-history-owner', doc=staff.LiveDoc(local_machine(), document))
+        git = partial(self.studio_history_git, root)
+        _ = git('init', '-b', 'main')
+        _ = document.write_text('# Other owner\n')
+        _ = git('add', '--', document.name)
+        _ = git('commit', '-m', 'Add the other owner')
+        _ = git('switch', '-c', 'former')
+        _ = document.write_text(f'- **Proposals:** `{question.parent}`\n')
+        _ = git('commit', '-am', 'Share the former Question store')
+        _ = git('switch', 'main')
+
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the linked Question', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='nate')
+        members = staff.snapshot()
+        self.assertNotIn(key, {entry.key for entry in list_page.read_linked_reviews(case.root, members=members)})
+        cache = list_page.LinkedReviewCache()
+        self.assertNotIn(key, list_page.linked_reviews(case.root, members, list_page.LinkedReviewRead.FROM_DISK,
+                                                       (item,), disk_cache=cache))
+
+    def test_studio_refreshes_history_after_git_attributes_change(self) -> None:
+        case, key, _ = self.studio_former_proposal()
+        document = case.fixture.production
+        root = document.parent
+        paths = (root / '.git/info/attributes', root / '.gitattributes')
+        for path in paths:
+            _ = path.write_text('')
+        cache = list_page.LinkedReviewCache()
+        members = staff.snapshot()
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertIn(key, cache.read(case.root, members))
+                self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+                try:
+                    _ = path.write_text(f'{document.name} -diff\n')
+                    self.assertNotIn(key, cache.read(case.root, members))
+                finally:
+                    _ = path.write_text('')
+
+    def test_studio_refreshes_history_after_a_git_directory_link_moves(self) -> None:
+        case, key, first = self.studio_former_proposal()
+        root = case.fixture.production.parent
+        marker = root / '.git'
+        original = marker.rename(root / 'first-metadata')
+        alternate = shutil.copytree(original, root / 'second-metadata')
+        _ = (alternate / 'HEAD').write_text(first + '\n')
+        link = root / 'metadata'
+        link.symlink_to(original, target_is_directory=True)
+        _ = marker.write_text('gitdir: metadata\n')
+        cache = list_page.LinkedReviewCache()
+        members = staff.snapshot()
+        self.assertIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        link.unlink()
+        link.symlink_to(alternate, target_is_directory=True)
+        self.assertEqual(self.studio_history_git(root, 'rev-parse', 'HEAD'), first)
+        self.assertNotIn(key, cache.read(case.root, members))
+
+    def test_studio_reuses_a_missing_link_until_a_full_read_source_changes(self) -> None:
+        case, key, first = self.studio_former_proposal()
+        git = partial(self.studio_history_git, case.fixture.production.parent)
+        former = git('rev-parse', 'HEAD')
+        _ = git('update-ref', 'refs/heads/main', first)
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the missing Proposal', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='nate')
+        cache = list_page.LinkedReviewCache()
+        members = staff.snapshot()
+        read = partial(list_page.linked_reviews, case.root, members, list_page.LinkedReviewRead.FROM_DISK,
+                       (item,), disk_cache=cache)
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as scans:
+            self.assertNotIn(key, read())
+            self.assertNotIn(key, read())
+            self.assertEqual(scans.call_count, 2)
+            _ = git('update-ref', 'refs/heads/former', former)
+            self.assertIn(key, read())
+            self.assertEqual(scans.call_count, 3)
+
+    def test_studio_git_history_ignores_unrelated_refs_and_checks_head(self) -> None:
+        case = self.review_fixture()
+        document = case.fixture.production
+        root = document.parent
+
+        def git(*words: str) -> None:
+            _ = subprocess.run(['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                '-c', 'commit.gpgsign=false', *words], check=True, capture_output=True, text=True)
+
+        git('init', '-b', 'main')
+        git('add', '--', document.name)
+        git('commit', '-m', 'Add the production document')
+        git('pack-refs', '--all')
+        alternate = root / 'alternate'
+        alternate.mkdir()
+        worktree = alternate / 'checkout'
+        folder = alternate / 'proposals'
+        folder.mkdir()
+        owner = case.fixture.showrunner_id
+        proposal = folder / 'former.md'
+        _ = proposal.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                                + f'proposed_by: {owner}\ndate_created: 2026-11-01\n---\nKeep the former proposal.\n')
+        key = review_items.proposal_record_key(proposal)
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the former proposal', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='nate')
+        members = staff.snapshot()
+        cache = list_page.LinkedReviewCache()
+        first = cache.read(case.root, members)
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        git('update-ref', 'refs/remotes/origin/unrelated', 'HEAD')
+        self.assertIs(cache.read(case.root, members), first)
+        git('worktree', 'add', '-b', 'former', str(worktree))
+        other_document = worktree / document.name
+        _ = other_document.write_text(f'- **Proposals:** `{folder}`\n')
+        git('-C', str(worktree), 'add', '--', document.name)
+        git('-C', str(worktree), 'commit', '-m', 'Declare the former store')
+        self.assertIs(cache.read(case.root, members), first)
+        self.assertNotIn(key, first)
+        self.assertIn(key, list_page.linked_reviews(case.root, members, list_page.LinkedReviewRead.FROM_DISK,
+                                                    (item,), disk_cache=cache))
+        git('commit', '--allow-empty', '-m', 'Move the production branch')
+        self.assertIsNot(cache.read(case.root, members), first)
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
 
     def test_list_fills_a_linked_change_beside_a_missing_key_from_one_read(self) -> None:
         case = self.review_fixture(changes=1)
@@ -14039,7 +14574,8 @@ addEventListener('DOMContentLoaded', async () => {
         _ = the_list.link(keeper, item.id, ("page-owner/C1", "page-owner/C2"), source="nate")
         with patch.object(self.server, "root", case.root):
             self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
-            change_routing.delivery_path(case.root, case.fixture.review_list, "C1").mkdir()
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            delivery.mkdir()
             with patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read:
                 response = self.request(studio_page.PAGE_PATH)
                 read.assert_not_called()
@@ -14048,8 +14584,14 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIn(b"Checking linked reviews", response.body)
                 review = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
                 read.assert_called_once()
+                self.assertIs(self.server.list_review_cache.projection, list_page.LinkedReviewRead.FROM_DISK)
+                delivery.rmdir()
+                repaired = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+                self.assertEqual(read.call_count, 2)
         self.assertEqual(review.status, 200)
         self.assertIn(b">page-owner/C2</a>", review.body)
+        self.assertEqual(repaired.status, 200)
+        self.assertIn(b">page-owner/C1</a>", repaired.body)
 
     def test_older_console_browser_and_rebuild_links_forward_to_the_fixed_address(self) -> None:
         for path, location in (
@@ -15436,17 +15978,18 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(change_page, "send_question", side_effect=send),
               patch.object(list_page, "deliver", side_effect=deliver)):
             try:
-                with (self.subTest("List GET during the send claim"),
-                      ThreadPoolExecutor(max_workers=1) as pool,
+                with (ThreadPoolExecutor(max_workers=1) as pool,
                       patch.object(change_page, "claim_question", side_effect=claim)):
                     ask = pool.submit(self.post, list_page.PAGE_PATH, urlencode(fields))
                     try:
-                        self.assertTrue(claiming.wait(TEST_HANG_GUARD_SECS))
-                        with patch.object(change_page, "_question_lock_state") as probe:
-                            reply = self.request(studio_page.PAGE_PATH)
-                            self.assertEqual(reply.status, 200)
-                            self.assertIn(words.encode(), reply.body)
-                            probe.assert_not_called()
+                        with self.subTest("List and detail GET during the send claim"):
+                            self.assertTrue(claiming.wait(TEST_HANG_GUARD_SECS))
+                            with patch.object(change_page, "_question_lock_state") as probe:
+                                reply = self.request(studio_page.PAGE_PATH)
+                                self.assertEqual(reply.status, 200)
+                                detail = self.studio_detail(morty.id, item)
+                                self.assertIn(words.encode(), detail.body)
+                                probe.assert_not_called()
                     finally:
                         resume_claim.set()
                     code, body = ask.result(timeout=TEST_HANG_GUARD_SECS)
@@ -16041,6 +16584,22 @@ addEventListener('DOMContentLoaded', async () => {
                     save.assert_called_once_with(label, "off")
                     save.reset_mock()
 
+    def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "clear_moves", return_value=accounts_page.Saved()) as clear):
+            status, _ = self.post(accounts_page.PAGE_PATH, "clear_moves=all")
+            self.assertEqual(status, 403)
+            clear.assert_not_called()
+            cache = self.server.accounts_cache
+            status, content = self.post(accounts_page.PAGE_PATH, "clear_moves=all", origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+            self.assertIsNot(self.server.accounts_cache, cache)
+            clear.assert_called_once_with("all")
+            clear.return_value = accounts_page.Refused("A running move cannot be cleared.")
+            status, content = self.post(accounts_page.PAGE_PATH, f"clear_moves={'a' * 32}", origin=origin)
+        self.assertEqual((status, json.loads(content)), (400, {"reason": "A running move cannot be cleared."}))
+
     def test_accounts_post_reads_login_dates_once_and_refuses_a_busy_lock(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "login_sitting_machine=natedev\n")
         state_path = self.root / "login_sittings.json"
@@ -16149,7 +16708,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "subprocess", Mock(wraps=subprocess, run=tailscale)),
               patch.object(admission_client, "move_queue",
-                           return_value=admission.QueueMoveConflict(line, "The queue changed.")) as move):
+                           return_value=admission.QueueMoveConflict(line, "That step left the queue.")) as move):
             self.assertEqual(self.request(serve.QUEUE_MOVE_PATH).status, 403)
             remote_user["ID"] = 7
             remote_node["Tags"] = ["tag:fixture"]
@@ -16178,12 +16737,20 @@ addEventListener('DOMContentLoaded', async () => {
             move.assert_not_called()
             status, reply = self.post(serve.QUEUE_MOVE_PATH, body, origin=origin, headers=headers)
             self.assertEqual(status, 409)
-            self.assertIn(b'"reason": "The queue changed."', reply)
+            self.assertIn(b'"reason": "That step left the queue."', reply)
             move.assert_called_once_with(request, 3)
             move.reset_mock()
             status, _ = self.post(serve.QUEUE_MOVE_PATH, json.dumps(undo_content), origin=origin, headers=headers)
             self.assertEqual(status, 409)
             move.assert_called_once_with(undo, 3)
+            # List 944: the answer time tells the page which readings hold the move.
+            move.return_value = admission.QueueMoved(request.row_id, line, 2, 1)
+            before = time.time()
+            status, reply = self.post(serve.QUEUE_MOVE_PATH, body, origin=origin, headers=headers)
+            self.assertEqual(status, 200)
+            answered = cast(dict[str, object], json.loads(reply))["answered_at"]
+            assert isinstance(answered, float)
+            self.assertGreaterEqual(answered, before)
     def test_build_kill_requires_origin_operator_token_and_bounded_body(self) -> None:
         settings = self.root.parent / "kill-config"
         settings.mkdir()
@@ -16393,6 +16960,33 @@ addEventListener('DOMContentLoaded', async () => {
                     status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=sent_origin)
                     self.assertEqual(status, 403)
             publish.assert_not_called()
+
+    def test_aws_quota_amounts_save_needs_the_token_and_writes_whole_numbers(self) -> None:
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        origin = f"http://127.0.0.1:{self.port}"
+        document = {"version": 1, "amounts": {"standard": {"eu-north-1": 256, "eu-south-2": 256}, "gpu": {}}}
+        form = {"amounts": json.dumps(document)}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(quota_amounts, "configured_directory", return_value=folder),
+              patch.object(aws_page, "publish_configured", return_value=0) as publish):
+            token_reply = self.request(serve.QUOTA_AMOUNTS_PATH)
+            token = cast(dict[str, str], json.loads(token_reply.body))["token"]
+            for sent_origin, fields in (("", {**form, "token": token}), (origin, {**form, "token": "wrong"})):
+                with self.subTest(origin=sent_origin):
+                    status, _ = self.post(serve.QUOTA_AMOUNTS_PATH, urlencode(fields), origin=sent_origin)
+                    self.assertEqual(status, 403)
+            broken = {"version": 1, "amounts": {"standard": {"eu-north-1": 25.5}, "gpu": {}}}
+            status, _ = self.post(serve.QUOTA_AMOUNTS_PATH,
+                                  urlencode({"amounts": json.dumps(broken), "token": token}), origin=origin)
+            self.assertEqual(status, 400)
+            self.assertFalse((folder / quota_amounts.FILE_NAME).exists())
+            publish.assert_not_called()
+            status, body = self.post(serve.QUOTA_AMOUNTS_PATH, urlencode({**form, "token": token}), origin=origin)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"amounts": document["amounts"]})
+            self.assertEqual(quota_amounts.read(folder), document["amounts"])
+            publish.assert_called_once_with()
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"

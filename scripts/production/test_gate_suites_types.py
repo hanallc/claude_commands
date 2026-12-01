@@ -492,6 +492,7 @@ class NightlyPushTests(unittest.TestCase):
         from scripts.maintenance import herdr_upkeep
         from scripts.herdr import herdr, detection_rules
         from scripts.accounts import accounts
+        from scripts.production import the_list
 
         fixer = fixture_unit_saved_name(self.fixer, "staff")
         expected_push = ("Nightly check failed", "Fix assigned to: staff.")
@@ -583,7 +584,8 @@ class NightlyPushTests(unittest.TestCase):
                               mock.patch.object(herdr, "live_sessions", return_value=[]),
                               mock.patch.object(herdr, "save_shared_layout"),
                               mock.patch.object(detection_rules, "refresh"),
-                              mock.patch.object(accounts, "producer_upkeep_members", return_value=[])):
+                              mock.patch.object(accounts, "producer_upkeep_members", return_value=[]),
+                              mock.patch.object(the_list, "start_scheduled_job")):
                             herdr_upkeep.upkeep()
                         sent.assert_not_called()
                         self.assertEqual(notice.call_count, 2)

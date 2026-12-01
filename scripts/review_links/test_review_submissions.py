@@ -104,12 +104,12 @@ class ReviewSubmissionTests(unittest.TestCase):
 > **Status: PRODUCTION — running.**
 
 - **Merge branch:** main
-- **Log:** log.md
 - **Proposals:** `{self.issues}`
 """)
         members = staff.StaffSnapshot((
             staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(),
-                           current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc)),
+                           current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("log.md"))),
             staff.StaffRow(PRODUCER, "producer", "producer", staff.StaffRoot(), current_session=PRODUCER)))
         self.members = members
         _ = self.enterContext(patch.object(submissions, "_identify_image", autospec=True,
@@ -278,7 +278,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         reports = investigation.records(OWNER)
         self.assertEqual([(item.id, item.kind, item.question) for item in reports], [
             ("I1", investigation.InvestigationKind.INVESTIGATION, request().words),
-            ("I2", investigation.InvestigationKind.BUG, request().words)])
+            ("I2", investigation.InvestigationKind.BUG, f"{request().words}\n\n{new_item_dialog.MOCKUP_FIRST}")])
         self.assertTrue(all(item.state == investigation.InvestigationState.OPEN for item in reports))
         self.assertTrue(all(item.title == "Check <result>" for item in reports))
         self.assertFalse((self.root / "state" / OWNER / "sent-review").exists())
@@ -1289,7 +1289,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         invalid, count = re.subn(rb'"since": "[^"]*"', b'"since": "invalid"', saved.path.read_bytes(), count=1)
         self.assertEqual(count, 1)
         _ = saved.path.write_bytes(invalid)
-        with self.assertRaises(update_registration.InputError):
+        # The question reader names a bad since as an invalid registration.
+        with self.assertRaises(update_registration.RegistrationFailure):
             _ = update_registration.read_review_question(saved.path)
         second = self.issues / "invalid-proposal.md"
         invalid_proof = b'---\nrecord_type: proposal\nreview_submission: {"reply_token_sha256":"invalid"}\n---\n'
@@ -1825,7 +1826,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         child_doc = self.checkout / 'child.md'
         _ = child_doc.write_text(self.doc.read_text().replace(str(self.issues), str(self.root / 'child-issues')))
         child = staff.StaffRow(child_id, 'showrunner', 'child', staff.ReportsTo(OWNER),
-                               current_session=child_id, doc=staff.LiveDoc(local_machine(), child_doc))
+                               current_session=child_id, doc=staff.LiveDoc(local_machine(), child_doc),
+                               showrunner_log=staff.ShowrunnerLog(Path('child.log')))
         members = staff.StaffSnapshot((*self.members.rows, child))
         identities = update_registration.QuestionStaff.for_record(members)
         with patch.object(staff, 'snapshot', return_value=members):
@@ -2830,7 +2832,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         parent_doc = self.checkout / 'active-parent.md'
         _ = parent_doc.write_text('> **Status: PRODUCTION — running.**\n')
         parent = staff.StaffRow(PRODUCER, 'showrunner', 'parent', staff.StaffRoot(), current_session=PRODUCER,
-                                doc=staff.LiveDoc(local_machine(), parent_doc))
+                                doc=staff.LiveDoc(local_machine(), parent_doc),
+                                showrunner_log=staff.ShowrunnerLog(Path('parent.log')))
         _ = self.doc.write_text(self.doc.read_text().replace('— running.**', '— wrapped.**'))
         wrapped = staff.StaffSnapshot((replace(row, doc=staff.WrappedDoc(local_machine(), self.doc),
                                                parent=staff.ReportsTo(parent.id)), parent))

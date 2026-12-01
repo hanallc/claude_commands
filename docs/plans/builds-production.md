@@ -8,7 +8,7 @@
 - **Repository:** `/home/natepiano/.claude`
 - **Merge branch:** `builds` — every unit merges here; only the showrunner pushes it
 - **Showrunner session:** builds
-- **Log:** `docs/plans/builds-log.md` — untracked: never added or committed (never `git add -A` or `-a`); one line per event
+- The showrunner log is untracked: never added or committed (never `git add -A` or `-a`). Write one line per event. The staff row names its path.
 - **Updates:** on demand (user, 2026-10-13: no timer unless asked); each update reports every unit in full
 - **Merge tests:** `env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py --checkout . --tests-only` (run in the showrunner checkout; the installed gate code and config admit the run, and the module tests come from the merged tree; the full type check runs nightly, user 2026-11-05)
 - **Push:** git

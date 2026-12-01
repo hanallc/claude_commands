@@ -794,6 +794,24 @@ class DetachedRunsTests(unittest.TestCase):
         self.assert_start_reports_the_run_when_prune_fails(
             recorder_state.OldRecorderState(self.session / recorder_state.STATE_FILENAME))
 
+    def test_start_reports_the_run_when_old_run_results_fail(self) -> None:
+        # List 433: the results of old runs are cleanup too; an error there is one warning line.
+        error = PermissionError("fixture cannot read an old run record")
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": THREAD_ONE}),
+              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=4321)),
+              patch.object(detached_runs.OrphanReapResult, "complete", side_effect=error) as complete,
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = detached_runs.main(["start", "--", "fixture-command"])
+
+        self.assertEqual(code, 0)
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        record, = runs.glob("*.json")
+        complete.assert_called_once()
+        self.assertIn(f"run {record.stem} started detached for {WORKER} (pid 4321,", output.getvalue())
+        self.assertEqual(errors.getvalue().splitlines(),
+                         [f"detached_runs: could not finish old run results in {runs}: {error}"])
+
     def assert_start_reports_the_run_when_prune_fails(self, error: Exception) -> None:
         def fail_prune(runs: Path) -> list[str]:
             spawn.assert_called_once()

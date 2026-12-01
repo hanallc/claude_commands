@@ -245,7 +245,6 @@ The AWS costs table colors the Unit header and recorded staff names in the Unit 
 The Unit group control uses the role color before selection.
 An open AWS day applies role and staff-name color changes on the next Builds data reading.
 The refresh keeps focus on the same control in the open day.
-The Builds page uses the saved staff ID to color the name in the bump mark and tooltip.
 Disks colors staff session names in the Sessions table and its tooltips.
 The page uses the saved owner to color a session folder with a generated name.
 Each page render reads the current role colors.
@@ -748,20 +747,22 @@ The log then keeps at least 8 rem of height.
 
 The For you Type chip follows All.
 It uses the same action reader as the console notifier.
-It defaults to Open and keeps the Show, Owner, and Search controls.
-All includes withdrawn actions and their reasons.
+It uses Open and keeps the Owner and Search controls.
+Review excludes Done and Withdrawn actions from all views and counts.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Open actions show Done for both manual and automatic completion.
 Review shows the same confirmation for both methods.
 Done uses the signed Review form to complete the action through the action store.
-The saved action leaves Open and appears in Done and All at once.
+The saved action leaves Review when the store confirms completion.
 The same signed Done request can return the saved result again.
 The console refreshes its count after the save.
 The notifier opens the selected action in a live Review document and keeps its drafts.
 If the frame shows an error, the console reloads Review at the requested place.
 Rebuild cards show automatic completion and link to the Rebuilds details.
 Review shows source read failures in the For you view.
+The console badge keeps the count and entries from readable sources.
+The panel names the unavailable sources and offers **Retry**.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
@@ -833,6 +834,8 @@ This includes the Open read and the Review snapshot.
 When the allocator cannot read a named local document needed to find record folders, it refuses the allocation.
 Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
+The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
+The command checks the record owner and the saved ID and refuses an unreadable target.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
 An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
@@ -889,6 +892,7 @@ Owner names resolve against all known owners before the type and Show filters ap
 The address uses the resulting selection.
 Type and Show changes restore owners when their rows match again.
 The Show row offers All, Open, and Done below the Type row.
+The For you Type hides the Done chip.
 Old Waiting and Validating links select Open.
 Review expands legacy filter names in the query and fragment before it combines them.
 The query wins for names in LIST_QUERY_FIELDS that both sources supply.
@@ -919,8 +923,19 @@ If the index changes during the request, the browser accepts only a body with th
 The refresh keeps the open form when its body has the same version as the new index.
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
-All includes active Review records and all For you actions.
-Done shows completed For you actions.
+All includes active Review records and open For you actions.
+Old completed Change and Investigation links open the saved result or history.
+The filters-hide notice clears when the current filters include the item.
+Older Changes and Questions pages clear save notices when the item leaves the pending set.
+The reply command reads the selected Review record directly.
+An answer to a valid Change row skips a malformed row in the same list and keeps that row.
+Review skips unreadable records and offers **Retry**.
+Each source failure logs once and uses the existing Review save path to file a Bug for morty.
+Every reader names a record by its file and row, so one failure files one Bug.
+If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
+That case can file a duplicate Bug.
+Images and Branches show readable records and name the unavailable source beside **Retry**.
+The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
 **Send feedback** and **Does not work** file a Change on the List.
 Standalone change review links use the same filing path.
@@ -1050,7 +1065,13 @@ A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
 Select **None** to send the item to the producer without an assignee.
 The route ends with **bob assigns it** when bob is the producer.
-For a Bug, the route says **bob tracks this bug and assigns it.**
+**Where it goes** shows only the route, with no sentence below it.
+A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** selected and **No mockup**.
+With **Mockup first**, the hint says **You get a picture on the Images page before any build.**
+The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
+`/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
+The text box always shows at least three lines.
+The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 Changing the producer keeps **None** selected.
@@ -1079,7 +1100,7 @@ The Open view shows only Open records.
 Legacy For you Show values select Open.
 The records keep their actions and their totals in /next, footer counts and the status line.
 `ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
-The text filter matches the ID and title.
+The text filter matches the ID and title with the fuzzy rule of the Studio filter.
 The address retains the filters, sort and open item.
 An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
@@ -1090,7 +1111,8 @@ Investigations use a teal microscope icon.
 Proposals use a pink lamp icon.
 Efficiencies use a lime zap icon.
 The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
-The worker records source timestamps before it reads the sources.
+The worker records file timestamps and timestamps for directories it scans before each read.
+Files such as the console's news record do not trigger a build when they share a source's parent directory.
 The background worker checks source timestamps every half second.
 It also checks all stores every thirty seconds.
 A complete update replaces the current snapshot.
@@ -1422,9 +1444,17 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
+These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
+Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
 The **Moves** card precedes the Accounts table only while a move is in progress.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
+An **Active faults** button with the Lucide `bug` icon follows Moves.
+Its dialog lists each fault of the last fault watch pass, oldest first: fault, machine, first, last, count and bug.
+A filed fault links to its List bug with the bug title and unit. A held fault shows the time of its bug if it stays.
+With no fault, the dialog shows "No active faults." The dialog reads only `account_faults.active()`.
+A page refresh replaces the Moves history and the faults body apart from the view.
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
@@ -1435,7 +1465,11 @@ It estimates the time left after the first result.
 A refusal without named members omits the unit list, count, and progress bar.
 It distinguishes members already on the target from moved members.
 It shows that a member stopped only when the result confirms the stop.
-**Earlier moves** includes the three newest ended batches and any interrupted batches.
+**Earlier moves** includes every ended batch and any interrupted batch.
+Each row ends with a **Clear** button, and **Clear all** is above the table. A running move has no Clear.
+A clear removes the rows at once, with no confirm question, and posts `clear_moves=<batch id|all>`.
+The server removes the batch files on natedev, so the clear stays after a reload on each machine.
+A failed clear shows its reason above the table, and the next refresh shows the rows again.
 The holder note appears in the progress and the earlier result.
 The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
@@ -1552,11 +1586,11 @@ Save can add a missing model color to `config/statusline.conf` for a full ID in 
 A key that ends in a known host name is a host override.
 Save refuses a model ID with that suffix.
 The settings journal lets the Mac keep an accepted color during a pull after the model leaves the catalog.
-It runs this checkout's `scripts/lib/tune.py` through `scripts/lib/py` to publish the value.
-The tune command records the user's Save action and commits the configuration change through its normal publication path.
+It runs this checkout's `scripts/lib/tune.py` through `scripts/lib/py` to save the value.
+The tune command records the user's Save action, makes the value live and puts its row on the waiting list for main.
 Success clears the kept page and refreshes the board when no save is pending.
 A refused request returns 400 with its reason.
-A failed publication returns 503 with tune's last stderr line.
+Another tune failure returns 503 with tune's last stderr line.
 A failed save restores the prior color and shows `<name>: <reason>` in the status line.
 
 The `next` column follows the role color swatch.
@@ -1661,9 +1695,13 @@ The render value's hover text shows the median of at most 10 successful renders.
 
 The Studio shows the numbered List records.
 
-Select a List row to expand its detail below the summary.
-A refresh applies the new data immediately.
-The open row keeps its element through a refresh and takes the new summary, data and detail.
+Select a List row to load and expand its detail below the summary.
+The Studio sends only summaries in the table HTML.
+The row expands with a loading line while the browser requests the detail.
+The row and the linked item overlay use the same single-item read.
+Close and open the row to retry a failed request.
+The open row keeps its element and detail when a refresh has the same detail revision.
+A refresh requests detail for an open item when its card revision changes.
 Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
@@ -1837,6 +1875,11 @@ The server applies the address query filters before the first paint. Python and 
 Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
 For other names, such as sort and dir, the fragment value wins after load.
 Search folds case with a pinned Unicode 15.1 table in `search_fold.py`, the same in Python and the script.
+The filter uses fuzzy search (List 817), with one rule in `fuzzy_search.py` for Python and both page scripts.
+The words match when one text contains them exactly. Otherwise each typed word must be near one word of the row.
+Words break only at ASCII spaces and marks, so Python and the browser split the same words.
+A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
+An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total uses the Needs me chip count.
 A zero-count chip stays visible and dimmed.
@@ -1907,7 +1950,7 @@ The optional `following_runs` field names the run numbers kept by a scoped rule 
 The `exceptions` field stores changes and skips by run number.
 Active deliveries and confirmations use the `run_deliveries` field.
 The page and the dispatcher use `ScheduledSeries.next_run()` to select the pending run from saved progress.
-Herdr upkeep calls `the_list.fire_scheduled`.
+Herdr upkeep starts the `the-list-scheduled` user unit, which calls `the_list.fire_scheduled`.
 The dispatcher reads `scheduled_check` to decide when to load the full record.
 
 For a browser filing, `new_item_draft_id` holds the Scheduled draft ID and its filing claim.
@@ -2005,7 +2048,7 @@ An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
 A link to a Closed item shows “Item #N is closed.”
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
-The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts.
+The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts. A bare path with plain spaces, such as a macOS `Application Support` screenshot path, ends at its file name (List 908).
 A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.
@@ -2215,7 +2258,7 @@ A full snapshot replaces the links that an action response kept, even when the l
 A missing record shows `#N not found`.
 The titled link opens the item.
 A Closed item opens outside the results with its linked items and no actions.
-The snapshot keeps the Closed row summary. The page requests its full details when the row opens.
+The snapshot keeps the Closed row summary. The page requests its detail when the row opens.
 A Closed item does not affect filter counts.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
@@ -2247,8 +2290,8 @@ If a sender stopped after it wrote the send marker, recovery reuses the same mes
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
-The Close button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
-Close sits at the left edge of the open row above the four-line text box.
+The Close item button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
+Close item sits at the left edge of the open row above the four-line text box.
 Studio cancels native submission of its feedback forms before the script binds.
 The script blocks clicks in hidden rows and collapsed details.
 Close saves the exact text from the box as closing words and adds it after the closing line in the notice.
@@ -2487,8 +2530,8 @@ An older response cannot replace a newer response.
 Phone layouts show each row as a card.
 The List uses the published Review snapshot for rows with all their linked records.
 The List requests the counts strip separately after it renders the rows.
-The same request reads every Review record from disk once for each published snapshot.
-Later requests reuse that read until the snapshot or the staff rows change, also when a linked key has no record.
+The same request reads every Review record from disk if the snapshot lacks a linked record.
+Later requests reuse that read until a Review source, the staff rows or the user zone change, also when a linked key has no record.
 List action responses also read from disk if the snapshot lacks a linked record.
 The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
@@ -2667,6 +2710,22 @@ The old List path accepts the same POST actions, item-state reads and count read
 Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 
+The counts request reads the Question stores and checks their List handoffs in one pass.
+If that pass fails, the server reads each showrunner separately to keep counts from readable stores.
+The linked updates use the published Review records when their sources still match and they contain every requested key.
+A changed card marks the snapshot as partial until the Review worker publishes a full snapshot.
+Studio uses the disk projection while the snapshot is partial.
+A missing key or stale source uses the full Review projection.
+The server reuses that projection while its files, folders, staff and time zone match.
+The source check tracks store discovery paths, folder aliases, and the exact reply proof for each submitted record.
+Studio caches history from each production checkout's HEAD.
+The source check tracks Git directory links and the attributes that affect the history patches.
+Only the full read can assign an owner to a legacy Question with no recorded owner.
+If a Question or Proposal link is missing, Studio also searches the other refs for that link.
+It remembers which links were missing while the sources of the full read still match.
+An incomplete projection uses the existing disk read and bypasses the cache.
+If a source changes during the read, the server returns the result and checks the sources again on the next request.
+
 Each producer can name one top priority item with the `top_item` List number in its staff row.
 `top_item_revision` identifies the current assignment.
 A tool call that sets the current item keeps its revision.
@@ -2821,6 +2880,13 @@ A link to another number leaves the reserved destination in use.
 The fallback preserves the route for recovery if the keeper returns before the claim.
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
+An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+A choice keeps the item number, its words and its log.
+The item becomes an ordinary item in **Working**, and its unread mark clears.
+Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
+Investigation, Proposal and Efficiency add the tag of the same name.
+The save sends no message. `the_list.make_work_item` refuses a closed item and an item that is not a question.
 An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
 A sent question that waits for its first reply also stays under **Producer answering**.
 A closed staff question with an open follow-up files in **Working**.
@@ -2946,10 +3012,10 @@ Use **Answer question** on a Studio item to answer an open staff question.
 `/console/images.html` shows registered images with their instructions, oldest first.
 A new image goes to the end, so the cards above it keep their places.
 The console lists it as **Images**, with the Lucide `image` icon.
-A showrunner or unit uses one command to register an image or a pair.
+A showrunner or unit uses one command to register an image, a pair or a sequence.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH) --title "TITLE" [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
+~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH | (--image PATH --name "NAME")...) --title "TITLE" [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
 ```
 
 - The title says what the image shows. Give one `--look-for` for each point the user needs to check.
@@ -2962,6 +3028,8 @@ A showrunner or unit uses one command to register an image or a pair.
 - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
+- A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.
+  Each name is one nonempty line within the title limit, and it gets the fast check.
 - The command runs the fast check and the model review before it copies the image.
   The model receives the title, the look-for points, and the image layout.
 - Use `--list-item L<n>` to link the picture to a List item.
@@ -2972,11 +3040,14 @@ A showrunner or unit uses one command to register an image or a pair.
   The page uses the full `caption` as the title if the record has no `title`.
   A pair copies `before<suffix>` and `after<suffix>` to one folder with one record and one id.
   The record keeps the after image in `file` and the before image in `before`.
+  A sequence copies `image-1<suffix>`, `image-2<suffix>` and on to one folder with one record and one id.
+  The record keeps the first image in `file` for older services, and each file and name in order in `sequence`.
+  The page leaves out a record whose sequence has fewer than two named images or does not start with `file`.
   It builds the folder under a private draft name, then renames it, so the page never shows a partial image.
 - A new registration replaces each older copy with the same owner, List item and title.
   The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
   The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
-- It prints the image file links (before, then after, for a pair) and the image's own console link:
+- It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
 - The server serves the copy, so the user never needs the source path.
@@ -2987,6 +3058,7 @@ A card with an image shows these parts in order.
 2. The optional points as bullets in the secondary text color.
 3. The details with aligned labels for the owner, subject, and time.
 4. The image link. A pair shows both images under **Before** and **After** labels.
+   A sequence shows one image with its place and name, such as **2 of 5** and "Builds: the run queue".
 5. The **Feedback** field. `feedback_rows` in `config/review_links.conf` sets its height.
 6. The **Approved**, **Send Feedback**, and **Ask question** buttons.
 
@@ -3000,6 +3072,8 @@ The left arrow key shows the before image and the right arrow key shows the afte
 A left and a right arrow button at the sides of the view do the same. A button is dim and off at the end of the pair.
 A hover or keyboard focus on a button that is on shows a tip, such as "Press ← to show Before". On a Mac the tip names ◀ or ▶. A screen without hover shows no tip, so a tap only changes the picture.
 A single image has no badge, no arrow buttons, and ignores the arrow keys. An arrow key with a modifier keeps the browser action.
+In a sequence zoom, the badge shows the place and name, such as "2 of 5: Builds", and the arrows move through every image.
+When the zoom closes, the card shows the last image that the zoom showed, and that image takes focus.
 The page keeps its scroll position and returns focus to the image link that opened the zoom.
 Shift, Ctrl, Meta and Alt clicks retain the browser's link action.
 Middle clicks and the right-click menu retain the browser's link action.
@@ -3011,6 +3085,14 @@ The modal dialog takes focus and uses the image's alt text as its accessible nam
 **Added** is `MMM dd, yyyy, HH:MM` on the 24-hour clock in the user's zone (`config/user_zone.conf`).
 The Images page shows every waiting image, oldest first, with no age filter.
 A pair shares one title, bullet list, details block, Feedback field, and set of answer buttons.
+A sequence shares them too.
+Above its image, a bar has the ‹ and › buttons, the place, the name and a key hint.
+Below its image, a strip of small pictures shows every image, and the shown one has an accent border.
+The left and right arrow keys move when the sequence, a button or a small picture has focus; a modifier keeps the browser action.
+A ‹ or › button is dim and off at the end. A button that turns off gives focus to the sequence.
+A click on a small picture shows that image.
+The key hint names ← and →, or ◀ and ▶ on a Mac. A touch screen or a card narrower than 480px has no hint.
+A page refresh keeps the shown image of each sequence.
 The owner can delete both images with one command.
 On a page 1108px or wider, a single card is 680px wide while the group panel is 300px or narrower, and a pair card is up to 1376px wide; both are centered in the images pane.
 When a pair card is narrower than 600px, its images stack, before on top.
@@ -3299,6 +3381,20 @@ Does not work with text saves `not works: <text>`.
 Send feedback sends the words and transfers the change to the showrunner.
 Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
+
+An open Studio item shows the changes that name the item and have a saved link on it.
+The Changes heading counts Works verdicts as closed.
+The thumbs set or change a verdict without expanding the change.
+A thumb sends the text in **Your words** with the verdict.
+The Studio loads a Review card when the user opens its change row.
+The card shows the change age and an amber **Open** badge.
+The Studio uses a muted title for a change with a **Works** verdict.
+The blue check icon stays visible until the showrunner saves a verdict.
+**Send feedback** saves and sends the words without changing the state of the change or the List item.
+**Ask question** keeps the question and answer with the change.
+The question and answer appear between the Review log and **Your words**.
+A new question keeps the previous answer unread.
+**Mark read** on the List item clears the linked answers that the page showed.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.
@@ -3685,6 +3781,9 @@ After a visible Undo window, the browser waits for the remaining grace period be
 The page sets the countdown start time to the time it shows the toast. A busy page could otherwise start the countdown at an older frame time, so the countdown ends before its Undo time.
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
+A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
+A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
+A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 Nothing is saved and nothing is sent before the time ends.
 When `undo_seconds` is zero, the server does not hold the send and handles it at once.
 

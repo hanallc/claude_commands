@@ -343,7 +343,9 @@ The timer records its rule's account and threshold apart from its initiator.
 Each batch file has one writer. The parent can record a launch failure only after a confirmed refusal.
 The child adopts the same file and keeps the roster and earlier results.
 Each write replaces the file atomically. A failed write logs one line and the move continues.
-The writer prunes after it saves the end mark. It keeps unended batches and the three newest end marks.
+No age or count limit removes an ended batch. It stays until nate clears it on the Accounts page.
+`moves.clear_moves()` removes one ended batch, or every ended batch. It refuses a running batch with `ActiveMoveNotCleared`.
+An interrupted batch has no live writer, so it is ended and can be cleared.
 If an unended batch loses its writer, unfinished members show as interrupted.
 The Accounts page starts a standard hand move of one failed member to its recorded destination.
 The retry uses the same queue and wait limit as a hand move from a terminal.
@@ -612,6 +614,16 @@ Before the first signal for an account, the quota pass checks eligibility again 
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
 It resolves the account's sessions directory before checking the rollout path.
 It records which leaders receive SIGKILL before it waits for exit.
+On natedev, the quota pass also stops the same Codex login on the Mac.
+It sends `accounts.py codex-stop-local` over ssh with the login and the time of the zero reading.
+The SSH input stays open until the weekly reset, and the Mac checks it before each signal.
+The Mac stops each Codex home that holds the login, and skips a linked home.
+It selects a process when its own Codex home and its nearest Codex ancestor use that account.
+It reads processes through libproc and signals each one by its PID version.
+It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
+The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
+The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
+So a failed Mac stop is tried again on the next pass, also with a stale reading.
 A shared Codex server's rollout does not identify a worker.
 Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
 After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
@@ -912,7 +924,7 @@ The Roles table has one row per role.
 It shows the selected account for each role.
 Each role has a color swatch and a line of its busy sessions over the last 24 hours.
 `scripts/accounts/role_activity.py` keeps those samples: the time and the busy count of each role.
-`role_activity.sample_now()` records one sample from the stored-usage status read, and the file keeps 24 hours.
+`role_activity.sample()` records one sample from the notes job's stored-usage status read, and the file keeps 24 hours.
 A gap longer than `role_activity.SAMPLE_GAP` (10 minutes) breaks the line. The notes job samples about every 2 minutes.
 The count columns are busy, idle and total. Each shows the total for the role across all accounts.
 A warning icon after the total names the paused and exited sessions of the role.
@@ -955,7 +967,7 @@ Configured accounts and role groups have a color swatch on the console Accounts 
 The swatch opens a color chooser with Try, Save, and Cancel.
 Try changes every label and swatch of that key locally without a request.
 Cancel or Escape restores the saved color.
-Save publishes the color through this checkout's `scripts/lib/tune.py` and refreshes the board.
+Save makes the color live through this checkout's `scripts/lib/tune.py` and refreshes the board; the row waits for main.
 Save records the value and its order in the settings journal before it writes the live value.
 Natedev issues the orders from a persistent counter. The published commit carries them in `config/settings-orders.json`.
 Each pull holds the journal lock from the ancestry check through restore.
@@ -1152,6 +1164,36 @@ Account and role changes preserve these boundaries:
 8. Clear only alerts that precede the observation of a live session.
 9. Preserve shared settings and concurrent edits during local-key filtering.
 
+## GitHub unlock
+
+The GitHub unlock table appears above the Accounts table.
+The GitHub unlock, Moves, and Logins cards have the same width.
+It shows the machine, end time in the user's time zone, days left, and state.
+The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
+The file name uses the configured workstation name.
+If another timer holds the publish lock, the timer skips this publish without waiting.
+It reads the unlock time and records the shorter of the two configured GPG cache lifetimes.
+It checks the SSH cache without starting the GPG agent.
+A missing agent or unlock file counts as locked. An unreadable unlock file gives an unknown state.
+
+The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
+The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
+The default is five minutes.
+If a peer read fails, the timer keeps the last saved observation and reports one line.
+The page reads the local workstation first and the peer second.
+The page ignores files for other names.
+The page treats an observation as stale after three intervals.
+The page accepts a check time up to 60 seconds after its own time.
+It adds the cache lifetime to the unlock time to calculate the end.
+
+The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
+The default is seven days.
+The page shows a warning when the unlock has one day or less.
+A locked machine always appears.
+A missing, unreadable, or stale observation shows no row.
+If no machine has a row to show, the page hides the table.
+For a locked row, run `github-warmup` in a terminal on the named machine.
+
 ## Token end dates
 
 The Tokens table appears below Models on the Accounts page.
@@ -1177,8 +1219,9 @@ The `mac_token.account` key in `config/showrunners.conf` sets the Claude account
 A blank or invalid label prompts the user to set the account.
 The relay and timer use no account probe.
 The note stores the token file's modification time and the times of relay results.
-The timer records a fresh observation at most once in 12 hours for the same file: half the 24-hour stale limit (`OBSERVATION_INTERVAL = OBSERVATION_MAX_AGE / 2`).
-The page marks data stale when the observation is more than one day old, missing, or in the future.
+The `note_observation_max_age_hours` key in `config/accounts.conf` sets the stale limit for the Mac fallback token note.
+The default is 24 hours. For the same token file, the write interval is half this value.
+The page marks data stale when the observation exceeds the configured age, is missing, or is in the future.
 Replacing the file starts a new record.
 The page estimates expiry as 365 days after the modification time.
 Copying the file or changing its timestamp can change this estimate.
@@ -1225,3 +1268,20 @@ It prints the account and estimated expiry in the user's zone.
 The relay child holds `CLAUDE_CODE_OAUTH_TOKEN` in its environment.
 Any process that runs as the same user can read the variable.
 The relay has used this design since 2026-10-01.
+
+## Account faults
+
+`StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
+Every other note is a fault. The Accounts page shows only the hand steps.
+The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
+Only natedev runs the fault watch, because the List lives there.
+`account_faults.fault_key()` keeps the words of a note and replaces each number with `#`.
+`~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
+It also holds each fault key with its first time, last time, read count, filed flag and bug number.
+A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
+A fault that stays makes one List bug: owner and producer brain, kept by morty, tag `fault:<10 hex of the key hash>`.
+Its evidence line is `<count> reads, first <time>, last <time>: <note>`. Each later read of the fault rewrites that line.
+A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
+A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+`account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
+The page reads only this file and the List titles. It does not read the Mac setting.
