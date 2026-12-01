@@ -147,6 +147,29 @@ class CallerRoleTests(unittest.TestCase):
             write_process(chain.proc, TOOL_PID, parent=1, name="python3")
             self.assertFalse(named_machines.runs_mac_queue_run(TOOL_PID, proc=chain.proc))
 
+    def test_only_the_nightly_service_with_this_trees_mac_queue_run_proves_the_mac_queue_route(self) -> None:
+        unit = "/user.slice/user-1000.slice/user@1000.service/app.slice"
+        cases = {
+            "the nightly timer": (f"{unit}/claude-nightly.service", True, True),
+            "a unit session that starts the installed program": (
+                f"{unit}/app-agents.slice/run-p1-i2.scope", True, False),
+            "a look-alike service name": (f"{unit}/evil-claude-nightly.service", True, False),
+            "a scope below the nightly service": (f"{unit}/claude-nightly.service/run-p1-i2.scope", True, False),
+            "the nightly service with no mac_queue_run.py": (f"{unit}/claude-nightly.service", False, False),
+        }
+        for label, (cgroup, script, proved) in cases.items():
+            with self.subTest(label):
+                chain = self.chain()
+                words = (str(named_machines.MAC_QUEUE_RUN),) if script else ("/bin/tool.py",)
+                chain.python(SHELL_PID, 1, *words)
+                write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+                _ = (chain.proc / str(TOOL_PID) / "cgroup").write_text(f"0::{cgroup}\n")
+                self.assertEqual(named_machines.nightly_mac_queue_run(TOOL_PID, proc=chain.proc), proved)
+        with self.subTest("an unreadable cgroup"):
+            chain = self.chain()
+            chain.python(TOOL_PID, 1, str(named_machines.MAC_QUEUE_RUN))
+            self.assertFalse(named_machines.nightly_mac_queue_run(TOOL_PID, proc=chain.proc))
+
     def test_no_proof_is_refused(self) -> None:
         cases = {
             "no staff row": (UNKNOWN_SESSION, "500", "cli", "a session with no staff row"),

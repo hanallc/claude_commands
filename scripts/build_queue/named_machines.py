@@ -22,6 +22,7 @@ from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
 from scripts.production import staff
+from scripts.production.nightly_schedule import NIGHTLY_UNIT
 
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
@@ -29,6 +30,8 @@ CODEX_PROCESS_PREFIX = "codex"
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The Mac queue route passes List 845 only from this tree's mac_queue_run.py. The live service runs from the installed tree.
 MAC_QUEUE_RUN = Path(__file__).resolve().parents[1] / "mac_test" / "mac_queue_run.py"
+# Only the nightly timer runs the Mac queue route with no showrunner. A session process is never in its cgroup.
+NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
 # Python options that take the next word as their value.
 _PYTHON_VALUE_OPTIONS = frozenset("WX")
 
@@ -182,6 +185,20 @@ def runs_mac_queue_run(pid: int, *, proc: Path, script: Path = MAC_QUEUE_RUN) ->
             return True
         current = process.parent
     return False
+
+
+def in_service(pid: int, *, proc: Path, service: str = NIGHTLY_SERVICE) -> bool:
+    """True when the process's cgroup is this systemd service; a look-alike name or a scope below it is not."""
+    try:
+        lines = (proc / str(pid) / "cgroup").read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return any(line.startswith("0::") and line.rpartition("/")[2] == service for line in lines)
+
+
+def nightly_mac_queue_run(pid: int, *, proc: Path) -> bool:
+    """True when the nightly service runs this tree's mac_queue_run.py on the peer's chain."""
+    return in_service(pid, proc=proc) and runs_mac_queue_run(pid, proc=proc)
 
 
 def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader) -> CallerRole:
