@@ -882,14 +882,6 @@ class ServerMode(Enum):
     LIST_FIXTURE = "List fixture"
 
 
-@dataclass(frozen=True)
-class ReadOnlyConsole:
-    """Serve candidate pages and read live data on loopback."""
-
-    pages: tuple[console.ConsolePage, ...]
-    rebuilds: console.AvailablePage | console.UnavailablePage
-
-
 class ModuleStampUnavailable(Enum):
     UNREADABLE = "unreadable"
 
@@ -1629,12 +1621,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             try:
-                mode = server.mode
-                if isinstance(mode, ReadOnlyConsole):
-                    content = console.render(mode.pages, mode.rebuilds)
-                else:
-                    with server.staff_read_scope():
-                        content = console.render(console.read_pages(), console.read_rebuilds())
+                with server.staff_read_scope():
+                    content = console.render(console.read_pages(), console.read_rebuilds())
             except (OSError, ValueError, ImportError) as error:
                 print(f"review-links console: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The console is not available.</p>"))
@@ -2023,15 +2011,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.wfile.flush()
 
     def do_POST(self) -> None:
-        server = cast(ReviewLinksServer, self.server)
-        if isinstance(server.mode, ReadOnlyConsole):
-            if self.headers.get("Content-Length", "0") == "0" and self.is_disks_measure():
-                # The initial Disks request can read reports without starting a measure.
-                target = disks_page.published_generation(disks_page.output_folder())
-                self.disks_measure_response(disks_page.MeasureRequest(disks_page.MeasureStart.CURRENT, target))
-            else:
-                self.send_error(405, "This console is read-only")
-            return
         route = urlsplit(self.path)
         request_id = ''
         if route.path == images.PAGE_PATH and self.headers.get(send_hold.HOLD_HEADER) == '1':
@@ -3051,8 +3030,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         return
                 live = server.mode is ServerMode.LIVE
                 reviews = server.list_review_records()
-                content = list_page.render(server.root, include_counts=server.mode is not ServerMode.LIST_FIXTURE,
-                                           defer_counts=True,
+                content = list_page.render(server.root, include_counts=live, defer_counts=True,
                                            status=server.delivery_status, query=query,
                                            review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                            if live and reviews is list_page.LinkedReviewRead.FROM_DISK
@@ -4346,10 +4324,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.browser_failure(503, "The measure could not start.", error)
             return
-        self.disks_measure_response(started)
-
-    def disks_measure_response(self, measured: disks_page.MeasureRequest) -> None:
-        """Return the measure state, the current sessions and the staff names."""
         found: list[session_folder.SessionFolder] = []
         folders: sessions.SessionReport | None = None
         try:
@@ -4364,7 +4338,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links disks staff names: {error}", file=sys.stderr)
             names = None
-        self.json_response(200, {"state": measured.state.value, "target": measured.target, "sessions": folders,
+        self.json_response(200, {"state": started.state.value, "target": started.target, "sessions": folders,
                                  "staff_names": names})
 
     def browser_failure(self, status: int, reason: str, error: Exception) -> None:
@@ -4598,12 +4572,10 @@ class StaffSnapshotAttempt:
 
 
 class ReviewLinksServer(ThreadingHTTPServer):
-    def __init__(self, address: tuple[str, int], root: Path, *,
-                 mode: ServerMode | ReadOnlyConsole = ServerMode.LIVE, initialize_review: bool = False) -> None:
-        if isinstance(mode, ReadOnlyConsole) and address[0] != "127.0.0.1":
-            raise ValueError("The read-only console needs a loopback address.")
+    def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
+                 initialize_review: bool = False) -> None:
         settings = conf.read("review_links")
-        self.mode: ServerMode | ReadOnlyConsole = mode
+        self.mode: ServerMode = mode
         self.store_folder: Path = root.resolve()
         # Use relative paths in the fixture process so a request cannot recreate the store after removal.
         self.root: Path = Path(".") if mode is ServerMode.LIST_FIXTURE else self.store_folder
@@ -4656,8 +4628,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._image_requests_started: deque[str] = deque(maxlen=256)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
-            return
-        if isinstance(mode, ReadOnlyConsole):
             return
         self.kill_actions.resume()
         recover_changes = change_page.recover_pending
@@ -5072,7 +5042,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
     @contextmanager
     def list_store_access(self) -> Generator[None]:
         """Keep fixture file access separate from scratch removal."""
-        if self.mode is not ServerMode.LIST_FIXTURE:
+        if self.mode is ServerMode.LIVE:
             yield
             return
         try:
@@ -5098,8 +5068,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     @override
     def service_actions(self) -> None:
-        if isinstance(self.mode, ReadOnlyConsole):
-            return
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
                 present = self.root.samefile(self.store_folder)

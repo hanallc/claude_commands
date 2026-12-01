@@ -24,7 +24,6 @@ import unittest
 from unittest import mock
 import warnings
 
-from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire

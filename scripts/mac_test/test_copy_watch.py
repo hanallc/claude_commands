@@ -39,7 +39,6 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue.placement_test_support import placement_request
 from scripts.mac_test import claim_state, mac_test
 from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
-from scripts.lib.process_group import send_process_group
 from scripts.lib.python_startup.sitecustomize import startup_environment
 
 

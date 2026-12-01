@@ -7888,9 +7888,6 @@ def _fetch_session_counts() -> int:
     return 0
 
 
-REVIEW_LINKS_READ_ONLY = "REVIEW_LINKS_READ_ONLY"
-
-
 def _start_session_counts_fetch() -> bool:
     """Transfer a nonblocking lock to one detached fetch process."""
     try:
@@ -7953,7 +7950,7 @@ def _machine_role_counts(
         observed = None
         age_minutes = 0
         published_at_ns = 0
-    fetch_started = os.environ.get(REVIEW_LINKS_READ_ONLY) != "1" and _start_session_counts_fetch()
+    fetch_started = _start_session_counts_fetch()
     if peer == "mac" and observed is not None:
         if age_minutes or not fetch_started or _session_counts_failed_after(published_at_ns):
             time_format = "%H:%M %Z" if observed.date() == now.astimezone(zone).date() else "%Y-%m-%d %H:%M %Z"

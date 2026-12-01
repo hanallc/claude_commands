@@ -702,7 +702,7 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
              else ''.join(question_section(item, browser, feedback_rows, names_read) for item in prepared.questions))
     notice = ('<p role="status">' + html.escape(' '.join(prepared.notices))
               + ' <button type="button" data-retry-review-read>Retry</button></p>') if prepared.notices else ''
-    content = (PAGE_STYLE + page_frame.title(change_page.TITLES[kind], "review", SCRIPT_VERSION, component=kind)
+    content = (PAGE_STYLE + page_frame.title(change_page.TITLES[kind], "review", SCRIPT_VERSION)
                + f'<div data-review-content data-kind="{kind}" data-refresh-seconds="{refresh_seconds}"'
                + f' data-request-timeout-seconds="{request_timeout}" {card_motion.attributes()}>'
                + '<div data-showrunner-filter><label for="review-showrunner">'

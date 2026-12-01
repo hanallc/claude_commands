@@ -94,7 +94,7 @@ from scripts.lib.build_steps import (
 from scripts.lint import memory_admit
 from scripts.message import send_budget, session_send
 from scripts.production import (  # noqa: E402
-    affected_modules, console_check, session_staff, showrunners, staff, unit_config, unit_lookup, unit_names,
+    affected_modules, session_staff, showrunners, staff, unit_config, unit_lookup, unit_names,
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
@@ -2729,12 +2729,16 @@ def live_state_refusal(tree: Path, target: str) -> str:
     return ""
 
 
-class ConsolePromotionRefused(GateRefused):
-    """The console check found a fault that holds promotion."""
-
-
 class PromotionExportFailed(GateRefused):
     """The target commit could not be exported for the promotion checks."""
+
+
+def export_tree(repo: Path, revision: str, directory: Path) -> None:
+    """Write the files of one commit into a folder."""
+    archive = subprocess.run(["git", "archive", "--format=tar", revision], cwd=repo,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    _ = subprocess.run(["tar", "-x", "-C", str(directory)], input=archive,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
 
 
 def check_promotion(repo: Path, target: str) -> None:
@@ -2742,13 +2746,11 @@ def check_promotion(repo: Path, target: str) -> None:
     with tempfile.TemporaryDirectory(prefix="promotion-state-") as temporary:
         tree = Path(temporary)
         try:
-            console_check.export_tree(repo, target, tree)
+            export_tree(repo, target, tree)
         except (OSError, subprocess.SubprocessError) as error:
             raise PromotionExportFailed(f"promotion refused: could not export {target}: {error}") from error
         if refusal := live_state_refusal(tree, target):
             raise GateRefused(refusal)
-        if refusal := console_check.compare_to_main(repo, "origin/main", tree):
-            raise ConsolePromotionRefused(refusal)
 
 
 # Send the same function to a Mac without repository Python modules.

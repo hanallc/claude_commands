@@ -294,11 +294,6 @@ class ConfigRead:
             return RecoveredValue(value, reason)
         return fallback if fallback is not None else UnavailableValue(reason)
 
-    @property
-    def source_missing(self) -> bool:
-        """Report whether the initial file read found no file."""
-        return isinstance(self.settings, _UnreadableFile) and self.settings.missing
-
     def origin(self, key: str, convert: Callable[[str], Result], *, use_file_limits: bool = True
                ) -> UsableLiveValue[Result] | RecoveredValue[Result] | UnavailableValue:
         """Read a live or recovered value. The converter can supply all validation."""

@@ -30,7 +30,7 @@ from scripts.lib import land_main, main_publish
 from scripts.message import sessions
 
 from scripts.production.merge_checkpoint import promote, request_from
-from scripts.production import behavior_check, console_check, merge_checkpoint, production_doc, promotion, showrunners, staff
+from scripts.production import behavior_check, gate, merge_checkpoint, production_doc, promotion, showrunners, staff
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.agents import remote
 from scripts.production import change_review
@@ -138,29 +138,17 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
         _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
 
-    def test_checkpoint_promotion_passes_when_neither_tree_has_a_console(self) -> None:
+    def test_checkpoint_promotion_advances_main_after_the_promotion_checks(self) -> None:
         tip = self.advance_production()
-        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()) as output:
+        with mock.patch.dict(os.environ, self.env, clear=True):
             self.publish_checkpoint(tip)
-        self.assertIn("Console check: no console.", output.getvalue())
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
-
-    def test_unrelated_change_with_console_fault_refuses_checkpoint_promotion(self) -> None:
-        tip = self.advance_production()
-        failure = "RED: console check. The read-only console needs Landlock ABI 3 or later."
-        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()), mock.patch.object(
-                console_check, "compare_to_main", return_value=failure), self.assertRaises(checkpoint_gate.Stop) as stop:
-            self.publish_checkpoint(tip)
-        self.assertEqual(self.git("diff", "--name-only", "origin/main", tip, cwd=self.checkout), "README.md")
-        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
-        self.assertEqual(stop.exception.detail, failure)
-        self.assertEqual(stop.exception.message, "resolve the console check failure and rerun this checkpoint")
 
     def test_an_export_failure_names_its_own_next_step(self) -> None:
         tip = self.advance_production()
         error = subprocess.CalledProcessError(128, ["git", "archive"])
         with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()), mock.patch.object(
-                console_check, "export_tree", side_effect=error), self.assertRaises(checkpoint_gate.Stop) as stop:
+                gate, "export_tree", side_effect=error), self.assertRaises(checkpoint_gate.Stop) as stop:
             self.publish_checkpoint(tip)
         self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         self.assertIn(f"could not export {tip}", stop.exception.detail)

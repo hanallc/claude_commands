@@ -362,8 +362,8 @@ def icon_svg(name: str) -> str:
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
 
 
-def title(text: str, page: str, version: str = "", *, component: str = "refresh",
-          status_companion: str = "", frozen_controls: str = "") -> str:
+def title(text: str, page: str, version: str = "", *, status_companion: str = "",
+          frozen_controls: str = "") -> str:
     """Build the title, refresh status, and optional frozen controls."""
     settings = conf.read_or_repository("console")
     status_page = "list" if page == "studio" else page
@@ -381,7 +381,6 @@ def title(text: str, page: str, version: str = "", *, component: str = "refresh"
     controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
     return (PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
-            + f'data-status-component="{html.escape(f"{page}.{component}", quote=True)}" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
             + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
             + '<span class="page-status-state">' + icons + '<span data-status-word>Reading…</span></span>'
@@ -559,7 +558,7 @@ _VERSION_SCRIPT = r'''(() => {
    if(response.ok){
     const data=await response.json();
     if(started===edit) render(data);
-   }else await response.body?.cancel();
+   }
   }catch(_){}finally{
    reading=false;
    if(refreshPending) void refresh();

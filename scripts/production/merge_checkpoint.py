@@ -1555,9 +1555,6 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
             except gate.PromotionExportFailed as error:
                 raise checkpoint_gate.Stop("promote", "failed", str(error),
                            "check that the tip exists in the source repository, then rerun this checkpoint") from error
-            except gate.ConsolePromotionRefused as error:
-                raise checkpoint_gate.Stop("promote", "failed", str(error),
-                           "resolve the console check failure and rerun this checkpoint") from error
             except GateRefused as error:
                 raise checkpoint_gate.Stop("promote", "failed", str(error),
                            "run the conversion that the refusal names, then rerun this checkpoint") from error

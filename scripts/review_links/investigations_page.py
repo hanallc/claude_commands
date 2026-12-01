@@ -100,7 +100,7 @@ def render(root: Path) -> bytes:
     settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
     request_timeout = settings.whole("page_request_timeout_seconds")
-    content = (STYLE + page_frame.title("Investigations", "review", SCRIPT_VERSION, component="investigations")
+    content = (STYLE + page_frame.title("Investigations", "review", SCRIPT_VERSION)
                + f'<div data-investigations data-refresh-seconds="{seconds}"'
                + f' data-request-timeout-seconds="{request_timeout}">'
                + '<div data-filters><label for="investigation-owner">Owner:</label>'
