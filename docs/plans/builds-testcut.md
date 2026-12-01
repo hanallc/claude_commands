@@ -1102,15 +1102,29 @@ No repo change. Measure branch `testcut-d3profile` b4b98fac44 (never merges). So
   3. `module_run.py` `preserve_child_shift_log.launch` owns the largest share of the leaf calls: each Popen builds the full box PATH list (about 150 entries) and encodes about 118 environment keys.
   4. No in-process tiny-call lever is larger than L1.
 
-### Phase 41 — List 643: D4, the child processes of the 20 profiled modules  · status: todo
+### Phase 41 — List 643: D4, the child processes of the 20 profiled modules  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` 249999c42a, fixed in 2ac0283e0a (never merges). Source: builds, 17:32 EST Dec 1.
+
+- `module_run.py` `record_children` reaps each child with `os.wait4` and prints "child|" rows: CPU, starts and ms per start by program and by test, and the recorded CPU against all child CPU. The call profile is off.
+- Run: eu-north-1, c7a.8xlarge, 20 of 20 modules green. The recorder saw 888.7 of 895.2 s child CPU in 80,677 children; the test processes used 461 s. Children are 66% of the CPU of these modules.
+- Top programs: the browser guardian (`python3 -I`, `process_supervisor`) 207 s in 190 starts; git 150 s in 73,455 starts (2.0 ms each); bash 125 s (85 s in the `test_mac_linux` SSH fixture hops); `python3 -c` 71 s; `statusline.sh` 60 s; fork children 52 s (41 s in `test_copy_order`); the codex fake 34 s.
+- Next levers sent to builds: D5 (the browser CPU by test), then L2 (the costly browser tests) and L3 (a cheaper codex fake in `test_codex_hooks`).
+
+**Gotchas:**
+- The first box run (249999c42a) hung in `production/test_gate.py`. The recorder looked up `os.wait4` at each call, and `test_guest_report_prints_failure_tails_and_pending_modules` patches `os.wait4` to return pid 0, so `Popen.wait` spun with no end. The test also ignores SIGTERM. The fix binds the real `os.wait4` once and makes the lock reentrant.
+- A child counts for the test that started it. The browser guardian starts in the first browser test of a module and serves all of them.
+
+### Phase 42 — List 643: D5, the browser CPU by test  · status: todo
 
 #### Work Order
 
-**Goal:** name the programs and tests behind the about 785 s of child-process CPU in the 20 modules of phase 37.
+**Goal:** name the browser tests that cost the 207 s of browser guardian CPU in phase 41.
 
-**Source:** builds, 17:32 EST Dec 1: "D4: go. Record each child process of the 20 modules (os.wait4 in the module runner: program, count, child CPU), one box run on the measure branch, with the override. Then name the top programs and tests behind the 785 s and your next lever."
+**Source:** builds, 18:17 EST Dec 1: "Go for D5 on testcut-d3profile: one box run of the 3 browser modules, with the override. Keep the branch and worktree until D5 is read. L2 and L3 scope come to me before any change."
 
 **Spec:**
-1. On `testcut-d3profile` (never merges): the module runner reaps each child with `os.wait4` and prints "child|" rows. The rows give CPU and count by program and by test, and the recorded CPU against all child CPU. The call profile is off.
-2. One box run of the same 20 modules, with the override.
-3. Send builds the top programs and tests and the next lever. Then delete the remote branch, and put the worktree on the removal list.
+1. On `testcut-d3profile` (never merges): at each test start and end, read the CPU of each live child's process tree from /proc. Print the growth for each test and child program as "child| live" rows.
+2. One box run of `review_links/test_serve.py`, `review_links/test_list_page.py` and `review_links/test_review_page.py`, with the override.
+3. Send builds the costly browser tests, and the scope of L2 and L3 before any change.
