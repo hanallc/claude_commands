@@ -98,6 +98,18 @@ class ProductionDocumentTests(StaffTestCase):
         wrapped = staff.set_doc(row.id, staff.WrappedDoc("natedev", document))
         self.assertEqual(production_doc.read_production(row.name, staff.snapshot()), replace(expected, owner=wrapped))
 
+    def test_current_production_reads_a_moved_document_at_its_new_path(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        old = self.root / "old-production.md"
+        _ = old.write_text("# Production\n")
+        row = fixture_member("showrunner", name="moved", doc=staff.LiveDoc("natedev", old))
+        production = production_doc.read_production(row)
+        self.assertIs(production_doc.current_production(production), production)
+        new = self.root / "new-production.md"
+        _ = old.rename(new)
+        moved = staff.set_doc(row.id, staff.LiveDoc("natedev", new))
+        self.assertEqual(production_doc.current_production(production), replace(production, doc=new, owner=moved))
+
     def test_staff_log_must_name_a_separate_file_below_the_checkout(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
