@@ -26,10 +26,14 @@ Source: investigation I100 (follow-up of List 495). All four cases are in `scrip
 
 - Start: the same time for both units, set by sdlc.
 - List 713 stays first. This work takes no queue place before it and gets no bump.
+- No Codex workers, for both units (nate, Dec 1 18:27 EST).
 - Record each step with `progress_history.py` as usual, so the times can be compared.
+- Record a step when you start each case and when its test passes (`case 1 start`, `case 1 done`, and so on), so the tokens of each case can be read.
 - Send sdlc: the tip hash, the green log, and one line per case (cause, repair, test name).
 
 ## Measures (sdlc collects them)
 
-For each unit: time from brief to tip (code done, direct tests green); time of the queued run; usage; number of tool calls; test result; sdlc's review of the diff.
+nate, Dec 1 18:27 EST: "Token reduction is really the biggest goal here".
+For each unit, first: tokens by kind (input, cache write, cache read, output), the total, one cost at the model's list prices, and the tokens of each case.
+Then: work time (brief to green tip, without build line waits; nate: "Not penalized"), total time, time from brief to tip (code done, direct tests green); time of the queued run; usage; number of tool calls; test result; sdlc's review of the diff.
 Only the better tip goes to the merge line. The other branch is removed after the result.
