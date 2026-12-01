@@ -149,10 +149,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Keep a fixed size ceiling for each cached scan entry.",
     ),
     InternalLiteral(
-        "scripts/accounts/moves.py", "EARLIER_MOVE_LIMIT",
-        "Keep only the three most recent completed move records.",
-    ),
-    InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
         "The detached runner returns this status when it reaches the live run limit.",
     ),

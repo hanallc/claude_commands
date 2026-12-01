@@ -251,7 +251,8 @@ class QuestionKey:
         return hashlib.sha256((self.name + self.text).encode()).hexdigest()[:16]
 
 
-type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves"]
+type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves",
+                             "sequence of images"]
 
 
 @dataclass(frozen=True)
