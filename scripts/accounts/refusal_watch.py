@@ -39,6 +39,7 @@ from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami.note_file import canonical_label
 from scripts.whoami import usage_store
+from scripts.whoami.run_out import WEEK
 from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next_move_line, blocked_next_move_reason_key, notify_blocked_next_move,  # pyright: ignore[reportPrivateUsage]
                          BlockedHeadReason as BlockedHeadReason, NoTargetReading as NoTargetReading,
                          TargetReadingUnavailable as TargetReadingUnavailable,
@@ -92,7 +93,8 @@ class ContinuationNotDelivered:
 
 
 class LiveSessionMessenger(Protocol):
-    def send_message(self, recipient: str, summary: str, text: str, *, key: str = "") -> Mapping[str, str]: ...
+    def send_message(self, recipient: str, summary: str, text: str, *, key: str = "",
+                     repeat_minutes: int = 0) -> Mapping[str, str]: ...
     def message_was_delivered(self, outcome: Mapping[str, object]) -> bool: ...
 
 
@@ -950,19 +952,25 @@ def _set_transition(state: WatchState, session_id: str, entry_id: str, transitio
 
 
 CONTINUATION_HELD = frozenset(("kept", "queued", "replaced"))
+# A continue key lives at most one weekly window; send.py skips a resend inside it.
+CONTINUATION_REPEAT_MINUTES = int(WEEK.total_seconds() // 60)
 
 
 def _continue_session(session_id: str, entry_id: str) -> ContinuationDelivered | ContinuationNotDelivered:
     # Shutdown imports this watcher for its hold and cancellation; resolve its delivery boundary at use.
     messenger = cast(LiveSessionMessenger, cast(object, import_module("scripts.agents.restart_support")))
+    key = f"quota-continue-{session_id}-{entry_id}"
     try:
         delivery = messenger.send_message(f"session:{session_id}", "Quota wait ended", "Continue where you stopped.",
-            key=f"quota-continue-{session_id}-{entry_id}")
+            key=key, repeat_minutes=CONTINUATION_REPEAT_MINUTES)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         return ContinuationNotDelivered(str(error).splitlines()[0] if str(error) else type(error).__name__)
+    from scripts.message import send as message_send
+
     # A kept, queued or replaced send waits in the message service and reaches the session later.
-    # The continue is then on its way; a resend each pass only replaces the held copy.
-    if messenger.message_was_delivered(delivery) or delivery["kind"] in CONTINUATION_HELD:
+    # send.py skips this key only after a sent or kept copy, so that skip is no reason to send again.
+    if (messenger.message_was_delivered(delivery) or delivery["kind"] in CONTINUATION_HELD
+            or delivery["kind"] == "window skipped" and message_send.is_key_window_skip(delivery.get("reason", ""), key)):
         return ContinuationDelivered()
     return ContinuationNotDelivered((delivery.get("reason", "send not delivered").splitlines() or ["queued"])[0])
 
