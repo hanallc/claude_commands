@@ -1486,17 +1486,6 @@ def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
             + '<ol class="sequence-line">' + ''.join(steps) + '</ol></section>')
 
 
-def linked_rows(entry: ListRecord) -> list[ListRecord]:
-    """Read the rows that one item links to. A removed row stays out, so its link shows not found."""
-    rows: list[ListRecord] = []
-    for number in linked_numbers(entry.item):
-        try:
-            rows.append(ListRecord(entry.keeper, the_list.load(entry.keeper, f"L{number}")))
-        except (FileNotFoundError, the_list.ListError):
-            continue
-    return rows
-
-
 LINK_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Item</span><span>On main</span>'
                    + '<span>ETA</span><span>State</span><span>Order</span><span></span></li>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
@@ -3712,9 +3701,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     # A full page holds every row. One shown item reads its folder's After links.
     folder_links = (ListLinks.of_records(snapshot) if version_item is None
                     else {the_list.list_folder_identity(version_item.keeper): ListLinks.loaded(version_item.keeper)})
-    # One shown item has no full snapshot, so its links read their own rows.
-    linked_snapshot = snapshot if version_item is None else [version_item, *linked_rows(version_item)]
-    linked_records = {key: entry for entry in linked_snapshot
+    linked_records = {key: entry for entry in snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
     if version_item is not None:
         linked_records = related_records(version_item)
