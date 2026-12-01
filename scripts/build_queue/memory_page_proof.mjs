@@ -2698,7 +2698,7 @@ try {
           progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
           run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
             path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
-          program_memory:programMemory};
+          program_memory:programMemory, cpu:{seconds:1412.4}};
         servedReading = {...base, walk:[run], waiters:[], held_places:[]};
         try {
           for (const width of [1440, 390]) {
@@ -2747,6 +2747,7 @@ try {
                   tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
                   fitsValue('dd.folder') && fitsValue('dd.call'),
                 charts:card.querySelectorAll('.program-memory svg').length,
+                cpu:labels.find(label => label.textContent === 'CPU used')?.nextElementSibling?.textContent,
                 chartEdges:(() => {
                   const right = bounds(card).right - parseFloat(getComputedStyle(card).paddingRight);
                   return [...card.querySelectorAll(':scope > dd.program-memory, .program-phase svg')]
@@ -2759,6 +2760,7 @@ try {
                   height:Math.ceil(Math.max(tipBox.bottom,rowBox.bottom,chartBox.bottom))-top,scale:1}};
             })()`);
             if (runningTipProof) console.log(JSON.stringify(layout));
+            assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
             assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
             if (width === 1440) {

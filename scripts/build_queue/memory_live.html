@@ -2182,6 +2182,8 @@ function stepTooltip(key, data) {
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
+    // List 661: the exact CPU seconds of a running item. The feed leaves cpu out when no exact number exists.
+    if (row.cpu) rows.push(...groupRows([field('CPU used', `${Math.round(row.cpu.seconds).toLocaleString('en-US')} s`)]));
     // The user, 11-30 (List 875): show the run time on each machine and the total.
     if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));

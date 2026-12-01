@@ -51,7 +51,7 @@ ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.co
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
-from scripts.build_queue import remote_use
+from scripts.build_queue import remote_use, rustc_cpu
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import targets
@@ -943,6 +943,11 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
         facts.project if isinstance(facts.project, str) else "", facts.folder if isinstance(facts.folder, str) else "", names)
 
 
+class CpuUse(TypedDict):
+    """The CPU seconds of a running item: its own processes and the sccache compiles that it asked for."""
+    seconds: float
+
+
 class MachineRun(TypedDict):
     """One AWS machine of a run: when it started and ended (0 for the current machine or an unknown end)."""
     started_at: float
@@ -954,6 +959,7 @@ class MachineRun(TypedDict):
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
+    cpu: NotRequired[CpuUse]
     read_at: NotRequired[float]
     machine: NotRequired[str]
     vcpus: NotRequired[int | queue_view.UnknownCpuCount]
@@ -1237,6 +1243,7 @@ class TooltipOwnerOverride(TypedDict):
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kind: Literal["mac-build"]
     row_owner: QueueRowName
+    cpu: NotRequired[CpuUse]
     row_step: str
     repository: str
     gate_label: str
@@ -1909,6 +1916,8 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
             row["mac_state"] = placement_notes["mac_state"]
         if "because_parts" in placement_notes:
             row["because_parts"] = placement_notes["because_parts"]
+    if isinstance(build.cpu_seconds, float):
+        row["cpu"] = {"seconds": build.cpu_seconds}
     return row
 
 
@@ -3274,8 +3283,8 @@ def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: fl
     return rows
 
 
-def detached_cpu_seconds(scope: Path) -> float:
-    """Read the CPU time charged to the detached scope."""
+def cgroup_cpu_seconds(scope: Path) -> float | None:
+    """Read the CPU time charged to a cgroup, or None when its cpu.stat cannot be read."""
     stat = scope / "cpu.stat"
     gate.check_memory_reading(stat)
     try:
@@ -3285,7 +3294,32 @@ def detached_cpu_seconds(scope: Path) -> float:
                 return int(value) / 1_000_000
     except (OSError, ValueError):
         pass
-    return 0.0
+    return None
+
+
+def detached_cpu_seconds(scope: Path) -> float:
+    """Read the CPU time charged to the detached scope."""
+    seconds = cgroup_cpu_seconds(scope)
+    return 0.0 if seconds is None else seconds
+
+
+def local_cpu_records() -> Path | None:
+    """The sccache compile records, or None until cargo sends its compiles through the recorder (List 661)."""
+    home = Path.home()
+    return rustc_cpu.records_folder(home) if rustc_cpu.wrapper_active(home) else None
+
+
+def step_cpu_use(step: admission_records.RunningStep, records: Path) -> CpuUse | None:
+    """The step scope's own CPU time plus the sccache compiles that the scope asked for."""
+    if not isinstance(step.measured, admission_records.MeasuredMemory):
+        return None
+    source = step.measured.anonymous_source
+    if not isinstance(source, admission_records.ScopeSource):
+        return None
+    seconds = cgroup_cpu_seconds(source.directory)
+    if seconds is None:
+        return None
+    return {"seconds": seconds + rustc_cpu.recorded_seconds(records, rustc_cpu.scope_record_name(source.directory))}
 
 
 def outside_detached_row(scope: Path, scan: OutsideQueueScan, limit: float) -> OutsideCommand | None:
@@ -3857,6 +3891,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                       if gate.slot_in_force(state, explanation.now)),
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
     walk: list[RunRow] = []
+    cpu_records = local_cpu_records()
     for hold in captured.runs:
         running = by_owner.get(hold.memory.owner)
         if running is None:
@@ -3916,6 +3951,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      **(local_call_notes(step) if step is not None else CallNotes()),
                      **(job_notes(job, names, step=step.step, verify=step.verify, ci=bool(ci_label))
                         if step is not None else job_notes(job, names, kind="between-steps"))})
+        if (cpu_records is not None and step is not None and step_host == machine
+                and (cpu := step_cpu_use(step, cpu_records)) is not None):
+            walk[-1]["cpu"] = cpu
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
             if (isinstance(stop_candidate, kill_action.KillCandidate)
