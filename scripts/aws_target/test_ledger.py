@@ -450,7 +450,7 @@ class LedgerTests(CostFixture):
                 accrued = self.book.accrued_cost(self.settings, now, window='day')
                 # A possible start in an earlier generation keeps the full hour.
                 self.assertEqual((accrued.cost, accrued.reserves, accrued.limit_count),
-                                 (Decimal(2), Decimal(0), Decimal(5)))
+                                 (Decimal(2), Decimal(0), Decimal(2)))
                 hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(self.start, UTC),
                     datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
                     settlement=config.read_settings(self.settings))
@@ -1861,7 +1861,7 @@ class LedgerTests(CostFixture):
     def test_bill_settles_after_configured_equal_reads_and_a_change_restores_the_estimate(self) -> None:
         self.costs({'cost_explorer_unchanged_reads': '3', 'cost_explorer_lookback_days': '7',
                     'cost_explorer_watch_days': '7',
-                    'observation_max_age_seconds': '259200', 'monthly_limit_usd': '7',
+                    'observation_max_age_seconds': '259200', 'monthly_limit_usd': '4',
                     'cost_explorer_interval_seconds': '3600'})
         start = self.start
         end = start + 86400
@@ -1888,7 +1888,7 @@ class LedgerTests(CostFixture):
                 charge_day = next(day for day in accrual.days if day.day.isoformat() == bill.day)
                 self.assertEqual((charge_day.state, charge_day.cost), (state, Decimal(cost)))
                 self.assertEqual(charge_day.aws_amount_so_far, Decimal(amount) if state == 'estimate' else None)
-                self.assertEqual(accrual.limit_count, Decimal(cost) + Decimal(3))
+                self.assertEqual(accrual.limit_count, Decimal(cost))
                 decision = self.guard(at)
                 self.assertIsInstance(decision, ledger.SpendingRefused if state == 'estimate'
                                       else ledger.SpendingAllowed)

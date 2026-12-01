@@ -3385,6 +3385,13 @@ WORKING_FIELDS = "A Working item needs an owner and an ETA. Set --owner and --et
 REPORT_DELIVERED_FROM_WORKING = "Only a Working report goes to Delivered."
 
 
+def working_without_person(item: ListItem) -> bool:
+    """A Working item needs an owner and an ETA: a date, or Waiting for nate (item 941)."""
+    # A Working item can wait for nate, for example on a mockup, so Waiting for nate counts as its ETA.
+    undated = isinstance(item.eta, EtaStatus) and item.eta is not EtaStatus.WAITING_FOR_NATE
+    return item.owner is UnassignedOwner.NOT_RECORDED or undated
+
+
 def _require_model_state(before: ItemState, item: ListItem, fields: Collection[str]) -> None:
     """Refuse a command write that breaks the item model's state rules."""
     moved = item.state is not before
@@ -3395,10 +3402,8 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
         raise ListError(NEEDS_ME_SENTENCE)
     if item.state is ItemState.BLOCKED and (moved or "blocked_by" in fields) and not item.blocked_by:
         raise ListError(BLOCKED_NUMBERS)
-    # A Working item can wait for nate, for example on a mockup, so Waiting for nate counts as its ETA.
-    undated = isinstance(item.eta, EtaStatus) and item.eta is not EtaStatus.WAITING_FOR_NATE
     if (item.state is ItemState.WORKING and (moved or "owner" in fields or "eta" in fields)
-            and (item.owner is UnassignedOwner.NOT_RECORDED or undated)):
+            and working_without_person(item)):
         raise ListError(WORKING_FIELDS)
 
 
@@ -7909,7 +7914,7 @@ def order(item: ListItem) -> tuple[bool, bool, float, int]:
 
 EFFICIENCY_TAG = Tag("efficiency")
 _MOVE_NO_SENTENCE = "Needs me without a sentence (item 912 gives them)"
-_MOVE_NO_PERSON = "Working without an owner or a dated ETA (its producer moves it to New, Blocked or Paused)"
+_MOVE_NO_PERSON = "Working without an owner or an ETA (its producer moves it to New, Blocked or Paused)"
 _MOVE_NO_NUMBERS = "Blocked without item numbers"
 _MOVE_EFFICIENCY = "Efficiency without the tag efficiency"
 _MOVE_FREE_TAGS = "Tags that go away"
@@ -7944,8 +7949,7 @@ def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
         free = [tag.text for tag in item.tags if tag != EFFICIENCY_TAG]
         for heading, applies in (
                 (_MOVE_NO_SENTENCE, item.state is ItemState.NEEDS_ME and not item.needs_me_sentence),
-                (_MOVE_NO_PERSON, item.state is ItemState.WORKING and (item.owner is UnassignedOwner.NOT_RECORDED
-                                                                       or isinstance(item.eta, EtaStatus))),
+                (_MOVE_NO_PERSON, item.state is ItemState.WORKING and working_without_person(item)),
                 (_MOVE_NO_NUMBERS, item.state is ItemState.BLOCKED and not item.blocked_by),
                 (_MOVE_EFFICIENCY, isinstance(item.report, ListReport) and item.report.kind is ReportKind.EFFICIENCY
                  and EFFICIENCY_TAG not in item.tags),
