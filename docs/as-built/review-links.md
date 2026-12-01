@@ -121,6 +121,10 @@ Without a saved theme, each page follows the light or dark mode of the system, a
 A choice changes the shell and every open console page at once, without a reload.
 `console_theme.palette` gives each color token its light, dark and High contrast values.
 High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
+Below **Undo time**, the macOS-style switch **Show closed items in The Studio** is off by default (item 1009).
+The server saves it in `.review-link-studio-closed.json` in the store folder. The switch moves at once; a refused save moves it back.
+When off, the Studio hides closed items, has no Closed chip, and counts no closed item. A link to a closed item in an open item still opens it.
+An open Studio takes a new switch state on its next refresh.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, and Scheduled.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -1922,7 +1926,8 @@ Saved links with the retired Show values still open: `questions` selects Needs m
 `producer-answering`, `waiting-answer`, and `morty-answering` select Working.
 `scheduled` selects New.
 `done` selects Closed.
-All includes every item, including parked and Closed items.
+All includes every item, including parked and Closed items, when the Settings switch shows closed items.
+With the switch off, a closed item shows only while a link or the reader opens it. A Closed address selects All.
 The page reads the Closed rows (`?closed-rows=1`) only when one can show (item 713).
 That is the Closed chip, a search, a link to a closed item, or no open row for the filters.
 Under All, the rows load when the reader comes near the end of the open rows.
