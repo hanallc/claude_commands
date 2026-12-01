@@ -73,7 +73,47 @@ Quota, from the local snapshot (aws, 14:00 EST): us-east-2 has G 32 and standard
 One g4dn.2xlarge box fits in each region. m7a.4xlarge and c7a.8xlarge use the standard quota, which merge-gate boxes share (up to 8 boxes of 32 vCPUs).
 The timing round runs one box at a time, so it fits.
 
+## Delegation Context
+
+- **Project:** claude_commands — the AWS target scripts that run and price build boxes.
+- **Project started:** 2026-12-01T15:26:52.964+00:00
+- **Stack:** Python 3.13, unittest, basedpyright.
+- **Layout:** `scripts/aws_target/` (AWS target code and tests), `docs/as-built/builds-aws-target.md`, `config/`.
+- **Key files:** `scripts/aws_target/aws_target.py` — controller tick and hourly read; `scripts/aws_target/hana_spend.py` — Hana ledger rows; `scripts/aws_target/ledger.py` — cost ledger.
+- **Test lanes:** `scripts/aws_target/test_*.py`.
+- **Build:** none.
+- **Test:** named test functions directly; whole modules only through the queue (`copies.py run … gate.py --affected`).
+- **Lint:** `basedpyright <changed files>` reports zero errors and zero warnings.
+- **Invariants:** no live AWS call, no AWS spend and no config change without nate's yes.
+
 ## Phases
+
+### Phase l1041: Hana storage row guard (List 1041 B)
+
+**Status:** done
+
+builds assigned this at 10:12 EST Dec 1, bob's yes. It runs before the timing phases, which wait for nate.
+
+#### Work Order
+
+**Goal:** A state read closes the ledger Hana storage row when AWS reports the saved data disk absent.
+
+**Spec:**
+- Cause (aws, 10:13 EST): AWS removed the 300 GiB Hana data disk about Nov 25. The storage row stays open and adds USD 0.91 a day to the reserve form of the daily limit count.
+- Only a down run or a setup clear closed the row (`HanaSpending.confirm_storage_deleted`).
+- The 5 s controller tick makes no AWS call for a box at rest while Hana is off. So the hourly AWS read (`aws_target.py hourly`) makes the check.
+- The check runs only while a storage row is open and no compute row is open, and only when `hana/setup.json` names a data disk and a region.
+- `describe-volumes` with `InvalidVolume.NotFound`, an empty reply, or state `deleted` closes the row at the read time. Any other reply keeps it open.
+- A failed read keeps the row open and counts as a failed hourly step.
+- Make no live AWS call and no down run.
+
+**Files:** `scripts/aws_target/aws_target.py`, `scripts/aws_target/test_aws_target.py`, `docs/as-built/builds-aws-target.md`
+
+**Workers:** none: no worker capacity, the director writes it.
+
+**State:** the cost ledger Hana storage row (closed by the existing `confirm_storage_deleted`).
+
+**Acceptance gate:** `HanaDiskCheckTests` in `test_aws_target.py` pass, basedpyright reports zero, and the checkpoint `--affected` run is green.
 
 ### Phase 1: first number with existing code
 
