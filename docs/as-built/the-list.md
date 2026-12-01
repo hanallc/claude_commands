@@ -2,6 +2,7 @@
 
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
+The owner is a showrunner, a unit or a producer (List 1114).
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
