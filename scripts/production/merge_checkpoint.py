@@ -34,6 +34,8 @@ from types import FrameType
 from typing import NamedTuple, cast
 from uuid import uuid4
 
+from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
+                                           daily_limit_scope)
 from scripts.buildlog import record as build_record, store as build_store
 from scripts.copies import copies
 from scripts.lib import build_folders, git_merge_tree, merged_branch
@@ -301,6 +303,24 @@ def parse_merge_tests(lines: list[str], checkout: Path) -> tuple[tuple[str, ...]
     return tuple(commands)
 
 
+def daily_limit_merge_tests(merge_tests: tuple[tuple[str, ...], ...],
+                            daily_limit: DailyLimitScope) -> tuple[tuple[str, ...], ...]:
+    """Give each merge gate nate's words, as `gate.py --outside-daily-limit` takes them (List 1095).
+
+    The queue and the AWS ledger read the words from the gate command. Each Merge tests entry must
+    be gate.py: another command cannot take the words to its gate.
+    """
+    if isinstance(daily_limit, CountedInDailyLimit):
+        return merge_tests
+    if not merge_tests:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs a gate.py Merge tests entry; this production has none")
+    for command in merge_tests:
+        if not checkpoint_gate.is_gate_command(command):
+            raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs gate.py merge tests: Merge tests entry "
+                          + f"`{shlex.join(command)}` is not gate.py, so the words cannot reach its gate")
+    return tuple((*command, OUTSIDE_DAILY_LIMIT_FLAG, daily_limit.words) for command in merge_tests)
+
+
 def user_bump(args: argparse.Namespace) -> bool:
     bump = cast(bool, getattr(args, "bump", False))
     if bump and any((cast(bool, args.shrink), cast(bool, args.as_built),
@@ -319,7 +339,7 @@ def worktree_in_repo(row: staff.StaffRow, main_checkout: Path) -> bool:
         return False
 
 
-def read_merge_policy(production: ProductionDocument) -> MergePolicy:
+def read_merge_policy(production: ProductionDocument, daily_limit: DailyLimitScope) -> MergePolicy:
     lines = production.doc.read_text(encoding="utf-8").splitlines()
     push_field = production_doc.optional_field(lines, "Push")
     push_raw = cell_value(push_field.text) if isinstance(push_field, production_doc.FieldPresent) else "validate_and_push"
@@ -331,7 +351,7 @@ def read_merge_policy(production: ProductionDocument) -> MergePolicy:
         for checkout in promotion.checkouts:
             if not checkout.is_dir():
                 raise Refusal(f"Promote checkout {checkout} does not exist; name an existing checkout, or none")
-    return MergePolicy(push, promotion, parse_merge_tests(lines, production.checkout),
+    return MergePolicy(push, promotion, daily_limit_merge_tests(parse_merge_tests(lines, production.checkout), daily_limit),
                        listed_names(lines, "Known flakes"), listed_names(lines, "Known flaky tests"))
 
 
@@ -369,7 +389,7 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
         raise Refusal(f"unit {name}: {unit.reason}")
     units = (unit, *(unit_from_row(row, resolver) for row in rows
                      if row.id != selected.id and worktree_in_repo(row, main_checkout)))
-    policy = read_merge_policy(production)
+    policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))))
     if cast(bool, args.cancel_prior) and isinstance(policy.push, GitPush):
         raise Refusal("--cancel-prior applies only to Push: validate_and_push")
     if cast(bool, args.shrink) and cast(bool, args.as_built):
@@ -3118,7 +3138,7 @@ def child_request(args: argparse.Namespace) -> ChildHandoffRequest:
     if git(child.checkout, "merge-base", "--is-ancestor", checkpoint, child.merge_branch).returncode:
         raise Refusal(f"checkpoint {checkpoint[:7]} is not on {name}'s merge branch {child.merge_branch}")
     already = git(checkout, "merge-base", "--is-ancestor", checkpoint, production.merge_branch).returncode == 0
-    policy = read_merge_policy(production)
+    policy = read_merge_policy(production, daily_limit_scope(cast(str, args.daily_limit_words)))
     delivery: NotMerged | MergedNotPushed | MergedAndPushed = NotMerged()
     if already:
         merge_head = merge_evidence(production, checkpoint)
@@ -3347,6 +3367,8 @@ def checkpoint_parser(*, batch_item: bool = False) -> argparse.ArgumentParser:
     if not batch_item:
         _ = parser.add_argument("--production", required=True)
         _ = parser.add_argument("--batch", type=Path)
+        _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
+                                help="nate's words that put each merge gate of this run outside daily_limit_usd")
     _ = parser.add_argument("unit", nargs="?")
     _ = parser.add_argument("phase", nargs="?")
     _ = parser.add_argument("hash", nargs="?")
@@ -3377,7 +3399,7 @@ def require_unit_arguments(parser: argparse.ArgumentParser, args: argparse.Names
         parser.error("unit, phase and hash are required for a unit checkpoint")
 
 
-def batch_requests(path: Path, production: str) -> tuple[MergeRequest, ...]:
+def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple[MergeRequest, ...]:
     """Read all item arguments before any batch merge starts."""
     requests: list[MergeRequest] = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -3389,6 +3411,7 @@ def batch_requests(path: Path, production: str) -> tuple[MergeRequest, ...]:
         if cast(bool, args.bump) or cast(str | None, args.from_child) is not None or cast(str | None, args.checkpoint) is not None:
             raise Refusal(f"{path}:{number}: --bump, --from-child and --checkpoint are not batch items")
         args.production = production
+        args.daily_limit_words = daily_limit_words
         require_unit_arguments(parser, args)
         requests.append(request_from(args)._replace(batch_argument_line=shlex.join(words)))
     if not requests:
@@ -3406,7 +3429,7 @@ def main() -> int:
         if any((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash))):
             parser.error("--batch is separate from positional item arguments")
         try:
-            requests = batch_requests(batch, cast(str, args.production))
+            requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
             production = requests[0].production
             owners = [f"{item.unit.name} {item.phase}" for item in requests]
             with (stop_signal_rolls_back(), merge_lock(production.checkout, production.name),
