@@ -1811,9 +1811,12 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             # Item 1009: the switch is off until the user turns it on.
             self.assertIn(switch % (b"on", b"false"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(b'data-show-closed="false"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("on", self.server.new_item_token), (200, {"show_closed": True}))
             self.assertTrue(settings_page.studio_shows_closed(self.root))
             self.assertIn(switch % (b"off", b"true"), self.request(settings_page.PAGE_PATH).body)
+            # The saved switch reaches the cached Studio page at once.
+            self.assertIn(b'data-show-closed="true"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("maybe", self.server.new_item_token)[0], 400)
             self.assertEqual(post("off", "wrong")[0], 403)
             self.assertTrue(settings_page.studio_shows_closed(self.root))
