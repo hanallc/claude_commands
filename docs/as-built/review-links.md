@@ -115,6 +115,9 @@ Settings uses the shared owner corner and New item dialog.
 `page.settings.owner` names morty in the shipped config.
 The New item dialog captures Settings as `/console/settings.html`.
 Settings shows **Theme** above **Undo time**, with the chips **Dark**, **Light** and **High contrast**.
+**Undo time** is the shared Slider in whole seconds, from `undo_seconds_slider_min` to `undo_seconds_slider_max`.
+The page saves the time when you release the slider or press an arrow key, and shows Saved with Undo.
+The Now mark shows the saved time. A failed save returns the slider to that time.
 The server saves the choice in `.review-link-theme.json` in the store folder. A choice has no Undo; select another chip to change it.
 The server adds `data-theme` to the `<html>` tag of each HTML page that it serves, so every console page uses the saved theme.
 Without a saved theme, each page follows the light or dark mode of the system, and Settings selects the matching chip.
@@ -4236,6 +4239,9 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `delivery_tries` and `delivery_pause_seconds` control message attempts.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
+`undo_seconds_slider_min` and `undo_seconds_slider_max` set the Settings slider range, from 1 to 60 seconds; they start at 1 and 10.
+The minimum must be below the maximum. Otherwise Settings shows an error, and each send uses `undo_seconds`.
+A saved time outside the range also uses `undo_seconds`. `undo_seconds_choices` has no reader.
 `review_words_rows` sets the height of the Review page **Your words** box from 1 to 20 rows and starts at 4.
 The List and Review pages read the parking settings at each render.
 `later_soon_minutes` is 1 to 1440 minutes and starts at 60.
