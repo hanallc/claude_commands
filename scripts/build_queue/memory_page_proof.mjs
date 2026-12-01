@@ -1960,11 +1960,11 @@ try {
           Object.assign(rust, {unit:'natest',showrunner:'builds',machine:'natedev',caller:'test',
             title:{unit:'natest',step:'nextest'}});
           const {verify:_verify, ...unverified} = rust;
-          const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: gate', unit:'queue', caller:'impl3',
+          const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: test all', unit:'queue', caller:'impl3',
             used:{kind:'RunUseUnavailable'},
             changes:'report/keep-all-long-tooltip-values-inside-the-builds-page-at-desktop-and-narrow-widths',
             machine:'mac-linux', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
-            targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'gate'}};
+            targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'test all'}};
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-aws']});
@@ -1989,7 +1989,8 @@ try {
             waiting.place = 2;
             waiting.move = {row_id:'shot-admin-console', movable:true, kept_before:1};
             reading.held_places = [{kind:'held', key:'proof-kept', unit:'admin-console',
-              position:1, failed_step:'test affected', verify:'', step:'test affected', kept_until:keptUntil,
+              // List 834: the kept place of a gate run names its job, as the feed sends it, never "gate".
+              position:1, failed_step:'test all', verify:'', step:'test all', kept_until:keptUntil,
               targets:['natedev','hana-aws']}];
             reading.move_line = {revision:reading.move_revision, members:[waiting.move], kept_runs:['proof-kept']};
           }
@@ -2056,6 +2057,8 @@ try {
               return {headers:[...walk.querySelectorAll('thead th:not(.row-action)')].map(cell => cell.textContent),
                 tight:walk.classList.contains('tight'),
                 keptDeadline:keptDeadline?.textContent,
+                keptStep:table('held:proof-kept')?.querySelector('.step')?.textContent,
+                keptNote:chart('held:proof-kept')?.textContent,
                 runAge:table(keys[0]).querySelector('.duration').textContent,
                 heading:walk.querySelector('.walk-chart .queue-title').firstElementChild.textContent,
                 names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.verify').textContent,
@@ -2081,7 +2084,7 @@ try {
               await assertRowCenters(evaluate);
               assert.deepEqual(rows.headers, runningHeaders);
               assert.deepEqual(rows.names, [['natest','builds',rust.verify.verb,'nextest'],
-                ['queue','builds','','gate'],['trunk','hana','','nextest'],['hana CI','','',''],
+                ['queue','builds','','test all'],['trunk','hana','','nextest'],['hana CI','','',''],
                 ['admin-console','builds','','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
                 [runningIcon('natedev')],waitingIcons(waiting.targets)]);
@@ -2095,6 +2098,9 @@ try {
               assert.equal(rows.heading, 'Waiting, in queue order');
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
               assert.equal(rows.keptDeadline, `until ${keptUntil.split(' ', 1)[0]}`);
+              assert.equal(rows.keptStep, 'test all');
+              assert.match(rows.keptNote, /last run failed in test all/);
+              assert.doesNotMatch(rows.keptNote, /\bgate\b/);
               if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
               assert.deepEqual(rows.machineColors.filter(([, color, row]) => color === row).map(([name]) => name), [],

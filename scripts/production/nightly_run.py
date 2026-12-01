@@ -58,7 +58,7 @@ def not_run_reason(error: BaseException) -> str:
 def not_run_values(reason: str) -> dict[str, str]:
     """Fit the reason in the phone message room of the nightly.not_run push."""
     from scripts.notify import push_texts
-    from scripts.notify.pushover import phone_message_limit
+    from scripts.notify.phone_footer import phone_message_limit
     values = {"action": "", "reason": "", "next_run": nightly_schedule.nightly_next_run()}
     empty = push_texts.render("nightly.not_run", **values)
     room = phone_message_limit(empty.sender, empty.id) - len(empty.message)
