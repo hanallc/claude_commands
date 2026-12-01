@@ -22,7 +22,7 @@ No run of this plan takes the queue place of those runs.
 | Phase | Unit | After | Can run with | Tip (EST) | Main (EST) |
 | --- | --- | --- | --- | --- | --- |
 | 1. Queue data | phases | its List 1102/1100 tip | — | Dec 2 03:00 | Dec 2 06:00 |
-| 2. Org chart and queue view | unit-board | Phase 1 on main; the Studio design tip sent | 3, 4 | Dec 2 12:00 | Dec 2 15:00 |
+| 2. Org chart and queue view | unit-board | the Studio design tip sent; builds on the Phase 1 read format below, on a copy of the List | 1, 3, 4 | Dec 2 12:00 | Dec 2 15:00 |
 | 3. Owner rule and record move | phases | Phase 1 | 2, 4 | Dec 2 09:00 | Dec 2 12:00 |
 | 4. Marks | devtools | Phase 1; List 1098 tip sent | 2, 3 | Dec 2 10:00 | Dec 2 13:00 |
 | 5. Instructions | admin-console | Phases 3 and 4 on main; List 713 and 1104 on main | — | Dec 2 16:00 | Dec 2 18:00 |
@@ -35,6 +35,9 @@ All times assume the queue rate of Dec 1 (about 2.6 starts per hour). Each unit 
 - the_list.py: new state `Queued`. A Queued item has an owner and a place in that owner's queue.
 - One queue for each owner, in one order. Commands: `queue <id>` (bottom), `queue <id> --top`, `move <id> --before <id>`, `start <id>` (to Working).
 - Read: `the_list.py queue --owner <staff id>` prints Working, Queued, New in order. The view and the org chart counts use the same read.
+- Read format (fixed now, so Phase 2 can start before Phase 1 is on main): `the_list.py queue --owner <staff id> --json` prints
+  `{"owner": "<staff id>", "items": [{"id": "L1103", "title": "...", "state": "Working|Queued|New", "place": 1, "work_group": "<branch or null>", "mark": "<word or null>", "top": false}]}`.
+  `place` counts from 1 inside the Queued part; it is null for Working and New.
 - `work_group` field: the tip branch of a Working item (point 1).
 - Old states stay in this phase. The queue read shows a Needs me, Blocked or Paused item at its place with that word as its mark, so the view is right before Phase 4.
 - Tests: queue order, move, start, the read on a copy of the live List.
@@ -42,7 +45,7 @@ All times assume the queue rate of Dec 1 (about 2.6 starts per hour). Each unit 
 ### Phase 2: Org chart and queue view (unit-board)
 
 - Studio: the view switch "List" / "Org chart", the chart, and the open queue, as the approved picture shows (notes 1-13).
-- Reporting lines: a new staff field `producers` on each unit row (a list of producer staff ids). It is set from morty's map. A showrunner shows under each producer of its units, with only the units of that producer.
+- Reporting lines: read from the producer map that exists (`producer_map.py lookup`). No new staff field. A showrunner shows under each producer of its units, with only the units of that producer. If the map cannot give an answer, the unit tells morty why before it adds anything.
 - Count: Working + Queued + New of the person's own queue, from the Phase 1 read.
 - Drag to reorder the Queued part; New rows have Bottom of queue, Top of queue and Start now. All use the Phase 1 commands.
 - Headshots: the five producers have pictures; others show the initial in a circle.
@@ -51,16 +54,17 @@ All times assume the queue rate of Dec 1 (about 2.6 starts per hour). Each unit 
 ### Phase 3: Owner rule and record move (phases)
 
 - Dry run: one list for each showrunner of its owned open items, with the proposed owner (the unit field, else the showrunner) and the state (New, Queued, Working).
+- The dry run also lists each open item whose producer field disagrees with the producer map of its owner. morty settles these with the producers before the write.
 - Each showrunner corrects its list. morty gets all lists before the write.
 - Write: owner from the list; New or Queued at the bottom in the old item order; Working stays Working.
-- Then the unit field goes: the Studio Unit chip and column go, and the_list.py refuses the field.
+- Then the unit field goes: the_list.py refuses the field. The Studio Unit chip and column go only after nate's word (held).
 - Tests: the move on a copy of the live List; a rerun changes nothing.
 
 ### Phase 4: Marks (devtools)
 
 - Needs me, Blocked and Paused become marks: a `marks` field on the item. The item keeps its state and its queue place. A mark ends when its wait ends.
 - A question on a work item is the `New answer` mark until nate reads it. Answered stays only for an item of type Question (this builds on List 1102).
-- The step line of point 2 (`Building`, `In merge line`, `Merging`) with its time.
+- The step line of point 2 with its time. The step names wait for nate's word (held).
 - Migration of the records that have these states now: each gets the state it had before the wait (from its log), else Working, and the mark.
 - Tests: each mark set and cleared; the migration on a copy of the live List.
 
@@ -70,16 +74,12 @@ All times assume the queue rate of Dec 1 (about 2.6 starts per hour). Each unit 
 - unit:direct: `start` an item when work starts; write the step line; several Working items in one tip.
 - producer:produce and producer:morty: the producer drives the item and sets the top priority flag; the queue order belongs to the owner.
 - docs/production_format.md and the Studio help text: the owner rule, the states and the marks.
+- Each command file change goes to morty as a diff before it is sent to the merge line.
 
-## Changes that need nate's word
+## Approvals
 
-morty asks nate once for all of these.
-
-1. New state name `Queued`.
-2. Needs me, Blocked and Paused stop being states and become marks. New mark name `New answer`.
-3. New step names `Building`, `In merge line`, `Merging`.
-4. New staff field `producers` on unit rows.
-5. The unit field goes away; the Studio Unit chip and column go.
-6. Command file changes: `commands/showrunner/produce.md`, `commands/unit/direct.md`, `commands/producer/produce.md`, `commands/producer/morty.md`, `docs/production_format.md`.
-
-Phase 1 needs only item 1. Phases 1 and 2 can start on item 1 and item 4 alone.
+- Phase 1: go from morty, Dec 1 16:32 EST (nate's model approval, his word "queued", and the mockup approval at 16:22 EST).
+- In the approved model, no new word needed: the marks, the mark name `New answer`, the instruction changes (each diff to morty first).
+- Delivered keeps its meaning of today.
+- Held for nate's word (morty asks): the step names `Building`, `In merge line`, `Merging`; the removal of the Studio Unit chip and column. Phases 1 and 2 do not need them.
+- Dropped: the staff field `producers` (morty: one source, the producer map).
