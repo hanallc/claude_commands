@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import re
 import subprocess
+import time
 from typing import Protocol, cast, final, get_args
 
 from scripts.aws_target import ledger
@@ -82,6 +83,10 @@ class AwsCli:
         return self if region == self.region else AwsCli(self.profile, region, self.timeout_s, self.execute)
 
     def _run(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:
+        if service == 's3api' and self.execute is execute_command:
+            # Count each real S3 request before it starts, so a failed request counts too (List 947).
+            from scripts.aws_target.paid_calls import count_s3_request
+            count_s3_request(operation, time.time())
         result = self.execute(['aws', '--profile', self.profile, '--region', self.region,
                                service, operation, *arguments, '--output', 'json'], capture_output=True, text=True,
                               timeout=timeout_s, check=False)

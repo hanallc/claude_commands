@@ -510,8 +510,12 @@ AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
 `paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
+The gate-setup probe read counts in the same cap.
 A read past the cap is refused, and gate starts use the last good costs.
 The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
+A failed read after a good read sends one notice to the same session; a good read ends the failure streak.
+natedev counts its paid S3 requests in each UTC day; `python3 -m scripts.aws_target.paid_calls` prints the count.
+The S3 count has no limit and no notice yet, and it does not count the S3 writes of the box.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
 Both the controller and the gate worker use one Cost Explorer reader.

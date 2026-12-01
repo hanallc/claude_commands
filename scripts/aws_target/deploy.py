@@ -3193,6 +3193,12 @@ class Deployment:
             reply = api.call('create-multipart-upload', *location, service='s3api')
             _ = api.call('abort-multipart-upload', *location, '--upload-id', ledger.text(reply, 'UploadId'), service='s3api')
 
+        def account_charges(api: AwsCli) -> object:
+            # The probe read counts in the same daily Cost Explorer limit as every other read (List 947).
+            if not ledger.CostLedger(self.directory).count_cost_explorer_read(self.settings_path, now):
+                raise ledger.ChargeReadError('The Cost Explorer daily read limit is reached', Decimal(0))
+            return fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd)
+
         def probes() -> Iterable[ScalerProbe]:
             regional = gate_probe.RegionalCheck
             name = gate_probe.RegionalCheckName
@@ -3201,8 +3207,7 @@ class Deployment:
             yield ScalerProbe(regional(name.SPOT_PRICES, api.region), lambda api: api.call('describe-spot-price-history',
                 '--instance-types', *types, '--product-descriptions', 'Linux/UNIX', '--start-time', started))
             yield ScalerProbe(regional(name.SPOT_QUOTA, api.region), lambda api: spot_quota(api, 'L-3819A6DF'))
-            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES),
-                lambda api: fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd))
+            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES), account_charges)
             deadline = time.monotonic() + values.whole('gpu_setup_dry_run_retry_timeout_s')
             for size in types:
                 yield ScalerProbe(gate_probe.GpuLaunchCheck(api.region, size),

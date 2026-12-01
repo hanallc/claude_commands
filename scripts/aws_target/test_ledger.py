@@ -1915,7 +1915,9 @@ class LedgerTests(CostFixture):
         self.write_complete_bill_fixture(bill)
         at = end + 61
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
+        notice = self.enterContext(mock.patch.object(ledger, 'send_read_failure_notice', return_value=True))
         self.assertEqual(self.book.refresh_charges(self.settings, at, failing), bill)
+        notice.assert_called_once()
         failure = ledger.ChargeReadFailure(at, 'Unit: expected nonempty text', Decimal('0.01'))
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
         costs = ledger.costs_from_evidence(self.book.read_snapshot(), config.read_settings(self.settings), at + 1)
@@ -1946,6 +1948,7 @@ class LedgerTests(CostFixture):
         at = end + 61
         self.assertLess(at + 15, at - at % 86400 + 86400)
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
+        _ = self.enterContext(mock.patch.object(ledger, 'send_read_failure_notice', return_value=True))
         with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
             for offset in (0, 5, 10):
                 with self.assertRaises(ledger.ChargeReadError):
@@ -1976,6 +1979,68 @@ class LedgerTests(CostFixture):
         expected = ('AWS paid calls: get-cost-and-usage made 24 calls today (UTC), at the limit of 24. '
                     + 'Later calls today are refused; gate starts use the costs read at 13:00 EST.')
         self.assertEqual(argv[argv.index('--text') + 1], expected)
+
+    def test_failed_reads_send_one_notice_for_each_failure_streak(self) -> None:
+        """List 947: a failed read after a good read sends one notice; later failures in the streak send none."""
+        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
+                    'cost_explorer_interval_seconds': '60'})
+        start = self.start
+        end = start + 86400
+        self.inventory(start)
+        self.observe(start, 'stopped')
+        bill = ledger.ChargeRead('2026-01-15', end + 1, start, end, Decimal(2), Decimal(0), Decimal(0))
+        self.write_complete_bill_fixture(bill)
+        at = end + 61
+        failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
+        good = mock.Mock(return_value=(bill,))
+        again = ledger.AfterFailedRead.READ_AGAIN
+        with mock.patch.object(ledger, 'send_read_failure_notice', return_value=True) as notice:
+            for offset in (0, 3600):
+                with self.assertRaises(ledger.ChargeReadError):
+                    _ = self.book.refresh_charges(self.settings, at + offset, failing, after_failure=again)
+            notice.assert_called_once_with(config.read_settings(self.settings), at, 'Unit: expected nonempty text', bill)
+
+            # A good read ends the streak, so the next failure sends a second notice.
+            _ = self.book.refresh_charges(self.settings, at + 7200, good, after_failure=again)
+            with self.assertRaises(ledger.ChargeReadError):
+                _ = self.book.refresh_charges(self.settings, at + 10800, failing, after_failure=again)
+        self.assertEqual(notice.call_count, 2)
+        self.assertEqual(notice.call_args.args[1], at + 10800)
+
+    def test_the_read_failure_notice_goes_to_the_configured_recipient_without_aws_ids(self) -> None:
+        settings = config.read_settings(self.settings)
+        recipient = conf.read(self.settings).text('cost_explorer_change_recipient')
+        bill = ledger.ChargeRead('2026-01-15', 1768500000, 1768435200, 1768521600, Decimal(2), Decimal(0), Decimal(0))
+        sent = subprocess.CompletedProcess[str]([], 0, 'SENT: ok', '')
+        error = 'AccessDenied: arn:aws:iam::123456789012:user/reader is not authorized.\n'
+        with mock.patch('scripts.aws_target.ledger.subprocess.run', return_value=sent) as run, \
+                mock.patch('scripts.lib.user_zone.user_zone', return_value=ZoneInfo('America/New_York')):
+            self.assertTrue(ledger.send_read_failure_notice(settings, 1768521600 + 60, error, bill))
+        argv = cast(list[str], run.call_args.args[0])
+        self.assertEqual(argv[argv.index('--to') + 1], recipient)
+        self.assertEqual(argv[argv.index('--key') + 1], f'aws-cost-read-failed:{1768521600 + 60}')
+        expected = ('AWS costs cannot be read since 19:01 EST: AccessDenied: [redacted] is not authorized. '
+                    + 'Gate starts use the costs read at 13:00 EST. The hourly refresh tries again.')
+        self.assertEqual(argv[argv.index('--text') + 1], expected)
+
+    def test_a_probe_read_counts_in_the_same_daily_limit(self) -> None:
+        """List 947: the gate-setup probe read and the refresh reads share one daily count."""
+        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
+                    'cost_explorer_interval_seconds': '60', 'paid_calls.cost_explorer.daily_limit': '2'})
+        start = self.start
+        end = start + 86400
+        self.inventory(start)
+        self.observe(start, 'stopped')
+        bill = ledger.ChargeRead('2026-01-15', end + 1, start, end, Decimal(2), Decimal(0), Decimal(0))
+        self.write_complete_bill_fixture(bill)
+        at = end + 61
+        good = mock.Mock(return_value=(bill,))
+        with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
+            _ = self.book.refresh_charges(self.settings, at, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+            self.assertTrue(self.book.count_cost_explorer_read(self.settings, at + 5))
+            self.assertFalse(self.book.count_cost_explorer_read(self.settings, at + 10))
+        notice.assert_called_once()
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at, at + 5])
 
     def test_bill_settlement_requires_a_positive_whole_live_setting(self) -> None:
         key = 'cost_explorer_unchanged_reads'
