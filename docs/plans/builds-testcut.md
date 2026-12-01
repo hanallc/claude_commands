@@ -789,30 +789,27 @@ The List 780 used-read hook runs only in AWS merge gate runs before the first gr
 
 ### Phase 25 — List 643: one shared test helper runs a tool's main in the test process (lever C)  · status: done
 
-#### Work Order
-
-**Goal:** a test can call a tool's `main` in its own process and get the same result as a child start, at no start cost. verify and resources start their List 643 parts from this helper.
-
-**Spec:**
-1. `scripts/lib/in_process_test_support.py` has `call_main(main, command, *, env, cwd=None, input=None) -> subprocess.CompletedProcess[str]`. The call has the form of `subprocess.run(command, env=env, cwd=cwd, input=input, capture_output=True, text=True)`.
-2. During the call: `os.environ` is `env` only; `sys.argv` is `command`; the working folder is `cwd`; `input` is on descriptor 0 and `sys.stdin`; descriptors 1 and 2 and `sys.stdout` and `sys.stderr` go to private files, so the output of the tool's own children is kept too. All of these are restored after the call.
-3. The exit code: the int that `main` returns, or 0 for `None`. A `SystemExit` gives its code; a text code goes to the error output with exit 1. Any other exception prints its traceback to the error output, with exit 1.
-4. The signal handlers, `sys.path` and the umask are restored after the call.
-5. The helper refuses a call while another thread runs, or while a module of `scripts` holds a mock object in place of one of its names. Such a test keeps its real start.
-6. `mac_test/test_mac_queue_run.py` uses the helper in place of its own `run_in_process`.
-7. Each test and assert stays.
+#### As-built
+A test calls a tool's `main` in the test process and gets the result of a child start, at no start cost.
+- `scripts/lib/in_process_test_support.py` has `call_main(main, argv, *, env=None, cwd=None, input=None) -> subprocess.CompletedProcess[str]`. The result equals `subprocess.run([python, *argv], env=env, cwd=cwd, input=input, capture_output=True, text=True)`. `argv` is the child's `sys.argv`: the tool path, then its arguments.
+- During the call, `os.environ` is `env` only, `sys.argv` is `argv` and the working folder is `cwd`. `input` is on descriptor 0 and `sys.stdin`. Descriptors 1 and 2 go to private files, so the output of the tool's own children is kept too.
+- After the call, the descriptors, `sys.argv`, the environment, the folder, `sys.path`, the umask and the signal handlers are restored.
+- The exit code is the int that `main` returns, or 0 for `None`. A `SystemExit` gives its code; a text code goes to the error output with exit 1. Any other exception prints its traceback, with exit 1.
+- `CallRefused` is raised while another thread runs, while a `scripts` module is or holds a mock, and when the tool leaves a thread running. Such a test keeps its real start.
+- `mac_test/test_mac_queue_run.py` uses `call_main`.
 
 **Files:**
-- `scripts/lib/in_process_test_support.py` — `call_main`
+- `scripts/lib/in_process_test_support.py` — `call_main`, `CallRefused`
 - `scripts/lib/test_in_process_test_support.py` — its tests
 - `scripts/mac_test/test_mac_queue_run.py` — uses `call_main`
-- `docs/plans/builds-testcut.md` — this phase
 
-**Workers:** none (Codex workers have no capacity).
+**Binds later work:**
+- One test in each file keeps the real start of each tool. The other tests may use `call_main`.
 
-**Constraints from prior phases:**
-- builds 10:23 EST Dec 1: push the helper as soon as it is ready and send its sha. verify (part 1) and resources (part 2) start from it.
-- The phase 23 design, lever C: one test in each file keeps the real start of each tool.
+**Gotchas:**
+- Module-level state of a tool stays between calls in one process. A tool that reads an environment value or a file at import can read the test runner's state.
+- The tool's `__main__` block must be `raise SystemExit(main())`, `sys.exit(main())` or `main()`.
+- verify.sh, mac_test.sh and the gate start their own Python tools, so `call_main` cannot reach those starts.
 
 ### Phase 26 — List 643: lighter tool imports (lever B) and part 3 of the in-process tool calls  · status: todo
 
@@ -829,13 +826,40 @@ The List 780 used-read hook runs only in AWS merge gate runs before the first gr
 **Part 3 files (Python start CPU, AWS-scaled, Nov 29 and Nov 30 `module_cost` tables; 13 files, 313 s):** `hooks/test_codex_hooks.py` 56, `direct/test_review_launcher.py` 31, `hooks/test_hook_dispatch.py` 26, `agents/test_agent_exec.py` 26, `agents/test_detached_runs.py` 23, `style/test_style_sync.py` 22, `production/test_staff.py` 21, `message/test_send.py` 21, `direct/test_review_launcher_trees.py` 18, `direct/test_review_launcher_records.py` 18, `direct/test_end_session.py` 18, `production/test_add_unit.py` 17, `direct/test_review_launcher_delivery.py` 16.
 
 **Files:**
-- the lever B tools, in this order: `scripts/direct/verify_helper.py`, `scripts/build_queue/admission_client.py`, `scripts/mac_test/mac_test.py`, `scripts/copies/copies.py`, `scripts/buildlog/record.py` (these five come first: verify.sh, mac_test.sh and the gate start them, so lever C cannot reach them; verify, Dec 1 10:24 EST), then `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py`, `scripts/production/gate.py`
-- the part 3 test files
+- lever B: `scripts/buildlog/record.py` (about 10 ms less import in each of 209 starts) and `scripts/copies/copies.py` (about 19 ms less in each of 122 starts). A `mac_test.py` change was dropped: its gain was inside the noise.
+- part 3, 126 Python starts removed in each run: `hooks/test_hook_dispatch.py` 51, `agents/test_detached_runs.py` 66, `agents/test_agent_exec.py` 4, `direct/test_review_launcher.py` 2, `production/test_add_unit.py` 2, `message/test_send.py` 1.
 - `docs/plans/builds-testcut.md` — this phase
 
-**Workers:** none while Codex workers have no capacity.
+**Part 3 files with no change:**
+- `hooks/test_codex_hooks.py`: the fake `codex` is a stateful JSON-RPC server, and the hooks it starts read the environment at import.
+- `direct/test_review_launcher_trees.py`, `_records.py`, `_delivery.py`: each start comes from `review.sh` or the shared stub agent.
+- `direct/test_end_session.py` and `production/test_staff.py`: the tests check what real processes do.
+- `style/test_style_sync.py`: the in-process form checked the 15 s hang bound only after the verifier's 300 s sleep. That is a weaker check, so the change was not taken.
+
+**Workers:** Claude subagents (nate's go in the testcut pane, Dec 1). Each one wrote in its own worktree; testcut read each diff, applied it and ran the tests.
 
 **Constraints from prior phases:**
 - builds 10:23 EST Dec 1: part 1 (verify and Mac offload, 16 files) goes to verify; part 2 (gate, Mac route, worktrees and lint, 11 files) goes to resources. testcut keeps the helper, lever B and part 3.
 - builds 10:14 EST Dec 1: direct test runs name single test functions only. A whole module run goes through the queue. No AWS route; builds runs the pairs.
 - A gain counts only with its AWS pair.
+
+### Phase 27 — List 643: lighter imports on the verify.sh helper path (lever B)  · status: todo
+
+#### Work Order
+
+**Goal:** each verify.sh run spends less CPU on imports in its helper process.
+
+**Spec:**
+1. `admission_client` place-step imports 26 modules (about 53 ms). `admission_protocol` imports `admission_records` at the top. Split them so that place-step imports only what it uses.
+2. The `build_targets` constraint read imports 32 modules (about 30 ms). It imports only what the read uses.
+3. The stored snapshot form stays the same. `snapshot_codec` reads type hints and `__module__`, so a class keeps its module.
+4. Then the other lever B tools: `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py`, `scripts/production/gate.py`.
+5. Shared test helpers that start Python many times: `review_launcher_test_support.py` `STUB_AGENT_EXEC` and the `staff_test_support.py` fakes.
+6. Each test and assert stays. No config value changes. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
+
+**Files:**
+- `scripts/direct/verify_helper.py`, `scripts/build_queue/admission_client.py`, `scripts/build_queue/admission_protocol.py`, `scripts/build_queue/admission_records.py`, `scripts/build_targets/build_targets.py`
+- the item 4 tools and the item 5 helpers
+- `docs/plans/builds-testcut.md` — this phase
+
+**Workers:** Claude subagents in worktrees from `worktrees.py make`, under nate's Dec 1 go.
