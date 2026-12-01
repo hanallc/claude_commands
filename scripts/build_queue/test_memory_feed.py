@@ -4191,6 +4191,34 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(row.get("name_parts"), [{"kind": "staff", "text": "panes"}])
         self.assertIn('data-color-text="role.unit-director"', page.get("staff_names", {}).get("panes", ""))
 
+    def test_a_verify_call_between_steps_keeps_the_kill_of_its_steps(self) -> None:
+        # List 1010 row f: the hold row of a Verify call between its steps keeps its Kill.
+        inputs = captured_reading().explanation.decided_from
+        run = LiveBuildRun(101, "retained-run", inputs.now - 60)
+        director = staff.StaffRow(staff.StaffId("panes"), "unit", "panes", staff.StaffRoot(),
+                                 current_session=staff.StaffId("director-session"))
+        facts = admission_records.EndedStepFacts("check", admission_records.PackageNotRecorded(),
+            admission_records.EndedStepFactNotRecorded(), "/fixture", director.id)
+        slot = admission_records.BetweenStepsSlot(run, "previous", admission_records.GIB, inputs.now + 10, facts)
+        reading = gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
+        leader = kill_action.GateRunCandidate(101, "retained-run", "director-session", "verify.sh")
+        target = kill_action.GateKillTarget(leader, kill_action.GateChild(101, "retained-run", "verify.sh"),
+                                            director.id, "panes, a unit director", "panes", "unit director")
+        for machine, route, expected in (("natedev", target, leader.reference),
+                                         ("natedev", kill_action.NoStopRoute(), None), ("mac", target, None)):
+            with (self.subTest(machine=machine, expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
+                  mock.patch.object(memory_feed, "host_name", return_value=machine),
+                  mock.patch.object(kill_action, "between_steps_target", return_value=route) as between):
+                page = memory_feed.reading()
+            row, = [row for row in page["walk"] if row.get("between_steps")]
+            self.assertEqual(row.get("kill_ref"), expected)
+            if machine == "natedev":
+                self.assertEqual(between.call_args.args[:2], (run, "director-session"))
+            else:
+                between.assert_not_called()
+
     def test_live_run_between_steps_shows_as_between_steps_not_unowned_processes(self) -> None:
         # List 718: the natedev owner of a guest run showed in the "unowned processes" group.
         live = leftover_step(30, small=True)
@@ -4973,6 +5001,31 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(waiting_call["call"], running_call["call"])
         self.assertEqual((running_call["verb"], waiting_call["total"]), ("final", 2))
         self.assertNotIn("verify", direct)
+
+    def test_a_verify_call_under_copies_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010 row d: a Verify call that copies.py runs has no detached record of its own.
+        run = kill_action.GateRunCandidate(4242, "77", "session", "verify.sh")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(4243, "78", "verify.sh"), staff.StaffId("unit"),
+                                            "report, a unit director", "report", "unit director")
+        # List 1010 row b: a Verify call that a session shell started stops by TERM to its top verify.sh.
+        leader = kill_action.GateRunCandidate(4243, "78", "session", "verify.sh")
+        session = kill_action.GateKillTarget(leader, kill_action.GateChild(4243, "78", "verify.sh"),
+                                             staff.StaffId("unit"), "report, a unit director", "report", "unit director")
+        none = kill_action.NoStopRoute()
+        routes: tuple[tuple[kill_action.GateKillTarget | kill_action.NoStopRoute,
+                            kill_action.GateKillTarget | kill_action.NoStopRoute, str | None], ...] = (
+            (target, none, run.reference), (none, session, leader.reference), (none, none, None))
+        for route, session_route, expected in routes:
+            with (self.subTest(expected=expected),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(kill_action, "resolved_target", return_value=none),
+                  mock.patch.object(kill_action, "copies_verify_target", return_value=route) as copies,
+                  mock.patch.object(kill_action, "session_cargo_target", return_value=none),
+                  mock.patch.object(kill_action, "session_verify_target", return_value=session_route)):
+                page = self.verify_call_page()
+            running, = [row for row in page["walk"] if "verify" in row]
+            self.assertEqual(running.get("kill_ref"), expected)
+            copies.assert_called_once()
 
     def test_the_page_shortens_calls_without_changing_the_record(self) -> None:
         cases = (

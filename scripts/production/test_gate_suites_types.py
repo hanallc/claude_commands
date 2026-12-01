@@ -25,7 +25,7 @@ from scripts.copies import copies
 from scripts.direct import progress_history
 from scripts.lib import build_folders, scratch
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
-from scripts.production import change_review, gate, nightly_schedule, staff, showrunners
+from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_unit_saved_name
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
@@ -484,6 +484,7 @@ class NightlyPushTests(unittest.TestCase):
               mock.patch.object(gate, "run_gate_suites", return_value=run,
                                 side_effect=run if isinstance(run, Exception) else None),
               mock.patch.object(showrunners, "tell", return_value="told sdlc"),
+              mock.patch.object(nightly_run, "log_place", return_value="journalctl --user -u claude-nightly.service"),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                   [], 0, "SENT: fixture\n", "")) as sent):
             yield sent
@@ -902,6 +903,38 @@ class NightlyPushTests(unittest.TestCase):
                 self.assert_not_run_push(command, str(failure))
                 self.assertIn(f"reason={failure}", command)
 
+    def test_nightly_with_no_result_tells_the_owner_the_job_the_error_and_the_log(self) -> None:
+        stages: tuple[tuple[str, BaseException, str], ...] = (
+            ("nightly_git", GateRefused("nightly git fetch origin: connection closed."), "nightly git fetch origin: connection closed"),
+            ("run_gate_suites", gate.MacLinuxTookNoRun("Mac Linux guest\ntook no run"), "Mac Linux guest took no run"),
+            ("run_gate_suites", KeyboardInterrupt(), "interrupted by SIGINT"))
+        for stage, failure, reason in stages:
+            with (self.subTest(failure=type(failure).__name__), self.execution(gate.GateRun((), 0, 0)) as sent,
+                  mock.patch.object(gate, stage, side_effect=failure),
+                  mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice):
+                with self.assertRaises(type(failure)) as caught, redirect_stdout(io.StringIO()) as output:
+                    _ = gate.nightly(gate.GateArguments(repo=str(self.root), merge_branch="main",
+                                                        unit="fixture-merge", production="sdlc"))
+                self.assertIs(caught.exception, failure)
+                sent.assert_called_once()
+                self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
+                notice.assert_called_once_with(
+                    "sdlc", "merge-gate-nightly-not-run:main",
+                    f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
+                self.assertIn("Nightly notice: told sdlc", output.getvalue())
+
+    def test_log_place_names_the_journal_of_the_service_that_runs_the_check(self) -> None:
+        cases = (("0::/user.slice/user-1000.slice/user@1000.service/app.slice/claude-nightly.service\n",
+                  "journalctl --user -u claude-nightly.service"),
+                 ("0::/system.slice/claude-nightly.service\n", "journalctl -u claude-nightly.service"),
+                 ("0::/user.slice/user-1000.slice/session-4.scope\n", f"the output of process {os.getpid()}"))
+        cgroup = self.root / "cgroup"
+        for groups, place in cases:
+            with self.subTest(place=place):
+                _ = cgroup.write_text(groups)
+                self.assertEqual(nightly_run.log_place(cgroup), place)
+        self.assertEqual(nightly_run.log_place(self.root / "missing"), f"the output of process {os.getpid()}")
+
     def test_interrupt_push_preserves_the_exception(self) -> None:
         run = gate.GateRun((), 0, 0)
         for stage in ("nightly_git", "run_gate_suites"):
@@ -1001,7 +1034,7 @@ class NightlyPushTests(unittest.TestCase):
                 reason = "fixture placement failed" if isinstance(failure, RuntimeError) else "interrupted by SIGINT"
                 self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
                 notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:main",
-                                               f"The test nightly job gave no result on main. {reason}.")
+                                               f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
 
     def test_types_only_run_of_another_branch_sends_no_push_and_tells_the_owner(self) -> None:
         args = gate.GateArguments(repo=str(self.root), merge_branch="testcut-p17", production="sdlc", types_only=True)
@@ -1014,7 +1047,8 @@ class NightlyPushTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         _ = gate.type_check(args, self.root, lambda: "natedev")
                     notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:testcut-p17",
-                                                   "The test nightly job gave no result on testcut-p17. fixture failure.")
+                                                   "The test nightly job gave no result on testcut-p17. fixture failure. "
+                                                   + "Log: journalctl --user -u claude-nightly.service.")
                 else:
                     self.assertEqual(gate.type_check(args, self.root, lambda: "natedev"), 0)
             self.assertEqual([call for call in sent.call_args_list if "--text-id" in cast(list[str], call.args[0])], [])
@@ -1034,7 +1068,7 @@ class NightlyPushTests(unittest.TestCase):
         reason = "The placement owner's command does not match this gate job"
         self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
         notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:main",
-                                       f"The test nightly job gave no result on main. {reason}.")
+                                       f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
 
     def test_types_only_placement_retry_sends_no_notice(self) -> None:
         failure = GateResultUnknown("fixture guest gave no verdict")

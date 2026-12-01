@@ -37,8 +37,10 @@ The remote claim checks the place again before the step starts.
 
 A gate that runs in the Mac Linux guest runs its requested type checks and tests in the same numbered copy.
 The guest puts the type-check environment in the copy's gate tool folder.
-For a run with type checks, the guest checks for `basedpyright` and `uv` before it starts the gate.
-If a tool is missing, the guest stops the run before a test starts.
+For a run with type checks, natedev puts its own basedpyright version in the request (`type_checker`, from `gate.type_checker_requirement`).
+The guest image has no basedpyright. Before the gate starts, the guest installs that version with `uv` and runs it with the guest node, as the AWS box does (`gate.install_type_checker`).
+A set `GATE_BASEDPYRIGHT` names the tool, and then the guest installs nothing.
+If `uv` is missing, the request has no version, or the install fails, the guest stops the run before a test starts.
 The guest returns the type-check result with the test results.
 The guest runner writes the `mac-linux run start` line to standard error before the gate starts its suites.
 The caller reads guest standard error while the run is active and keeps all its bytes for the result.
@@ -559,6 +561,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It holds the exclusive mirror lease and uses the shared removal guard.
   It removes Cargo groups and loose files in `deps`, `build`, `.fingerprint`, and `incremental` by access time.
   It checks for open files before each removal. It removes the oldest output first and keeps the target directory.
+  The trim stops before the next Cargo group when `floor_sweep_timeout_s` has passed since its start. Natedev waits the same time.
+  A stopped trim above its budget prints `trim time limit reached` and has status 1.
   Each output that frees space gets one `sweep_trim` row with the `budget take` cause and the `partial` extent.
   The `mac_trim` marker gives the status, elapsed seconds, budget result, remaining size in KiB, and budget in GiB.
   The reader treats the marker as diagnostic text.

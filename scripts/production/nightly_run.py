@@ -66,14 +66,31 @@ def not_run_values(reason: str) -> dict[str, str]:
     return values
 
 
+CGROUP_FILE = Path("/proc/self/cgroup")
+
+
+def log_place(cgroup: Path = CGROUP_FILE) -> str:
+    """Name where this run's log is: the journal of its systemd service, or the output of this process."""
+    try:
+        groups = cgroup.read_text()
+    except OSError:
+        groups = ""
+    for line in groups.splitlines():
+        parts = line.rsplit(":", 1)[-1].split("/")
+        if services := [part for part in parts if part.endswith(".service") and not part.startswith("user@")]:
+            scope = "--user " if any(part.startswith("user@") for part in parts) else ""
+            return f"journalctl {scope}-u {services[-1]}"
+    return f"the output of process {os.getpid()}"
+
+
 def tell_not_run(branch: str, production: str, reason: str) -> None:
-    """Send the not-run push, and tell the production owner that the check gave no result."""
+    """Send the not-run push, and tell the production owner the failed job, the error and the log place."""
     send_push(branch, "nightly.not_run", lambda: not_run_values(reason))
     try:
         owner = showrunners.owner_for(production)
         job = read_step_names().shown("test-nightly")
         outcome = showrunners.tell(owner.name, f"merge-gate-nightly-not-run:{branch}",
-                                   f"The {job} job gave no result on {branch}. {reason}.")
+                                   f"The {job} job gave no result on {branch}. {reason}. Log: {log_place()}.")
         print(f"Nightly notice: {outcome}", flush=True)
     except (OSError, ValueError) as error:
         print("Nightly notice could not be sent: " + " ".join(str(error).split()), flush=True)
