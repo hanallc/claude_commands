@@ -13581,9 +13581,9 @@ addEventListener('DOMContentLoaded', async () => {
         _ = the_list.update(morty.id, item.id, {"title": "Read the new List page"}, source="morty")
         self.assertIn(b"Read the new List page", self.request(studio_page.PAGE_PATH).body)
         self.assertNotEqual(self.post(list_page.PAGE_PATH, "id=L1")[0], 200)
-        # The inputs are the same as for the kept page, so only a page past its age renders again.
+        # The inputs are the same as for the kept page, so the test makes the kept page not current.
         with (patch.object(list_page, "render", side_effect=OSError("fixture read failed")),
-              patch.object(studio_cache, "refresh_seconds", return_value=-1.0)):
+              patch.object(studio_cache.StudioPageCache, "current", return_value=False)):
             failed = self.request(studio_page.PAGE_PATH)
             self.assertEqual(failed.status, 503)
             self.assertIn(b"The Studio page is not available.", failed.body)
@@ -14036,7 +14036,7 @@ addEventListener('DOMContentLoaded', async () => {
     def list_filter_markup(self, query: str = "", *,
                            path: str = studio_page.PAGE_PATH) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
         # The kept Studio page skips the render, so the count check needs a render on each read.
-        with (patch.object(studio_cache, "refresh_seconds", return_value=-1.0),
+        with (patch.object(studio_cache.StudioPageCache, "current", return_value=False),
               patch.object(record_table, "count_filter_row", wraps=record_table.count_filter_row) as count):
             response = self.request(path + query)
         self.assertEqual(response.status, 200)

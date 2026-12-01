@@ -36,14 +36,22 @@ class Renderer:
     def __init__(self, record: Path) -> None:
         self.record: Path = record
         self.renders: int = 0
+        self.queries: list[str] = []
         self.failure: Exception | None = None
         self.rendered: threading.Event = threading.Event()
+        # A test clears this to hold a render until it sets it again.
+        self.go: threading.Event = threading.Event()
+        self.go.set()
+        self.started: threading.Event = threading.Event()
 
     def build(self, query: str) -> bytes:
         text = self.record.read_text(encoding="utf-8")
+        self.started.set()
+        _ = self.go.wait(10)
         if self.failure is not None:
             raise self.failure
         self.renders += 1
+        self.queries.append(query)
         self.rendered.set()
         return f"{query}:{text}:{self.renders}".encode()
 
@@ -56,29 +64,29 @@ def write(path: Path, text: str) -> None:
 
 
 @contextmanager
-def periods(refresh: float, warm: float = 3600.0) -> Generator[None]:
-    with (patch.object(studio_cache, "refresh_seconds", return_value=refresh),
-          patch.object(studio_cache, "warm_seconds", return_value=warm)):
+def periods(clock: float, warm_minutes: float = 60.0) -> Generator[None]:
+    with (patch.object(studio_cache, "clock_seconds", return_value=clock),
+          patch.object(studio_cache, "warm_minutes", return_value=warm_minutes)):
         yield
 
 
 class Fixture:
     """One List file, its renderer, the other inputs and a cache that reads them."""
 
-    def __init__(self, folder: Path, *, interval: float = 1.0) -> None:
+    def __init__(self, folder: Path, *, interval: float = 1.0, warm_start: bool = True) -> None:
         self.record: Path = folder / "item.md"
         _ = self.record.write_text("first", encoding="utf-8")
         self.renderer: Renderer = Renderer(self.record)
         self.inputs: Inputs = Inputs()
         self.cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
-            self.renderer.build, self.inputs.read, interval=interval)
+            self.renderer.build, self.inputs.read, interval=interval, warm_start=warm_start)
 
 
 class StudioPageCacheTests(unittest.TestCase):
-    def fixture(self, *, interval: float = 1.0) -> Fixture:
+    def fixture(self, *, interval: float = 1.0, warm_start: bool = True) -> Fixture:
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        made = Fixture(Path(folder.name), interval=interval)
+        made = Fixture(Path(folder.name), interval=interval, warm_start=warm_start)
         self.addCleanup(made.cache.close)
         return made
 
@@ -134,12 +142,49 @@ class StudioPageCacheTests(unittest.TestCase):
                 change()
                 self.assertEqual(case.cache.read("").body, f":first:{count}".encode())
 
-    def test_a_page_older_than_one_refresh_period_renders_again(self) -> None:
+    def test_a_read_serves_a_page_past_its_clock_age_without_a_render(self) -> None:
         case = self.fixture()
         with periods(0):
+            first = case.cache.read("")
+            self.assertIs(case.cache.read(""), first)
+        self.assertEqual(case.renderer.renders, 1)
+
+    def test_the_background_worker_renders_the_start_query_before_any_read(self) -> None:
+        case = self.fixture(interval=0.01)
+        with periods(60):
+            case.cache.start()
+            self.assertTrue(case.renderer.rendered.wait(10))
+            page = case.cache.read("")
+            case.cache.close()
+        self.assertEqual(page.body, b":first:1")
+        self.assertEqual(case.renderer.queries, [""])
+
+    def test_a_worker_without_warm_start_renders_and_reads_no_settings_before_a_read(self) -> None:
+        case = self.fixture(interval=0.01, warm_start=False)
+        with (patch.object(studio_cache, "clock_seconds", return_value=60.0) as clock,
+              patch.object(studio_cache, "warm_minutes", return_value=60.0) as warm):
+            case.cache.start()
+            self.assertFalse(case.renderer.rendered.wait(0.2))
+            case.cache.close()
+        self.assertEqual(case.renderer.queries, [])
+        self.assertEqual((clock.call_count, warm.call_count), (0, 0))
+
+    def test_a_read_during_a_clock_age_render_gets_the_kept_page(self) -> None:
+        case = self.fixture(interval=0.01)
+        with periods(0):
+            kept = case.cache.read("show=answered")
             _ = case.cache.read("")
-            _ = case.cache.read("")
-        self.assertEqual(case.renderer.renders, 2)
+            case.renderer.go.clear()
+            case.renderer.started.clear()
+            case.renderer.rendered.clear()
+            case.cache.start()
+            # The worker holds its clock age render of the first query until the test lets it go.
+            self.assertTrue(case.renderer.started.wait(10))
+            self.assertIs(case.cache.read("show=answered"), kept)
+            case.renderer.go.set()
+            self.assertTrue(case.renderer.rendered.wait(10))
+            case.cache.close()
+        self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
 
     def test_a_failed_render_keeps_no_page_and_the_next_read_tries_again(self) -> None:
         case = self.fixture()
@@ -163,16 +208,17 @@ class StudioPageCacheTests(unittest.TestCase):
         self.assertEqual(page.body, b":second:2")
         self.assertEqual(case.renderer.renders, 2)
 
-    def test_the_background_worker_drops_a_query_after_the_warm_period(self) -> None:
+    def test_the_background_worker_drops_a_query_after_the_warm_period_but_keeps_the_start_query(self) -> None:
         case = self.fixture(interval=0.01)
-        with periods(60, warm=0):
+        with periods(60, warm_minutes=0):
+            _ = case.cache.read("show=answered")
             _ = case.cache.read("")
             case.renderer.rendered.clear()
             case.cache.start()
             write(case.record, "second")
-            self.assertFalse(case.renderer.rendered.wait(0.3))
+            self.assertTrue(case.renderer.rendered.wait(10))
             case.cache.close()
-        self.assertEqual(case.renderer.renders, 1)
+        self.assertEqual(case.renderer.queries, ["show=answered", "", ""])
 
 if __name__ == "__main__":
     _ = unittest.main()

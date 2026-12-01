@@ -1798,15 +1798,21 @@ If a refresh removes an open item, its row closes.
 The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened or listed, by its file stamp before the read;
-- the staff snapshot, the user zone and the Review records object;
-- the page age, which is at most `page_refresh_seconds` from the render start.
+- the staff snapshot, the user zone and the Review records object.
 A Python audit hook records the file stamps on the render thread.
-A path that the render only tests for existence gets no stamp, so the age limit bounds that case.
 Otherwise the read renders again, so a read after a write shows the write.
 Two reads of one query share one render.
-A background worker renders a query again before its page expires or after a write.
-It does this for `studio_cache_warm_seconds` after the last read of that query.
+The page has no age limit for a read.
+A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
+- At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
+- A pass with no query reads no settings.
+- After a write, it renders the query again before the next read.
+- At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
+  A read during this render gets the kept page.
+  The same render bounds a path that the render only tests for existence, which gets no stamp.
+The worker drops a query after its warm time, so the next read of that query renders.
 A failed render keeps no page, and the next read tries again.
+A failed start render tries again at the clock age.
 The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
