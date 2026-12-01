@@ -148,7 +148,7 @@ QUEUE_BY_STATE = {
     the_list.ItemState.WORKING: question_path.Queue.WORKING,
     the_list.ItemState.ANSWERED: question_path.Queue.NEEDS_ME,
     the_list.ItemState.BLOCKED: question_path.Queue.BLOCKED,
-    the_list.ItemState.WAITING_FOR_NATE: question_path.Queue.NEEDS_ME,
+    the_list.ItemState.NEEDS_ME: question_path.Queue.NEEDS_ME,
     the_list.ItemState.REPAIRED: question_path.Queue.NEEDS_ME,
     the_list.ItemState.DELIVERED: question_path.Queue.NEEDS_ME,
     the_list.ItemState.DONE: question_path.Queue.DONE,
@@ -236,7 +236,7 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
     if state == the_list.ItemState.REPAIRED:
         return ListChip.NEEDS_ME
     if question_item and not parked:
-        if state is the_list.ItemState.WAITING_FOR_NATE:
+        if state is the_list.ItemState.NEEDS_ME:
             return ListChip.QUESTIONS
         if state is the_list.ItemState.WORKING:
             return ListChip.WORKING
@@ -291,7 +291,7 @@ class TopPriorityMark(Enum):
     MAKE_TOP = "the Make top priority button"
 
 
-STATE_TONES = {the_list.ItemState.WAITING_FOR_NATE: "warning", the_list.ItemState.BLOCKED: "error",
+STATE_TONES = {the_list.ItemState.NEEDS_ME: "warning", the_list.ItemState.BLOCKED: "error",
                the_list.ItemState.ANSWERED: "room",
                the_list.ItemState.WORKING: "accent", the_list.ItemState.REPAIRED: "warning",
                the_list.ItemState.DELIVERED: "room",
@@ -1606,7 +1606,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     links = item_links_html(entry, log, progress.next_step)
     exchanges = filed_exchange_sections(item, today, names, unread_answers, change_keys=change_keys)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
-    question_first = item.state is the_list.ItemState.WAITING_FOR_NATE and item.question_kind is the_list.QuestionItemKind.TO_NATE
+    question_first = item.state is the_list.ItemState.NEEDS_ME and item.question_kind is the_list.QuestionItemKind.TO_NATE
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
             + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
                       for label, _, text in (line.partition(": ") for line in delivered))
@@ -1897,7 +1897,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
-                        and item.state is the_list.ItemState.WAITING_FOR_NATE)
+                        and item.state is the_list.ItemState.NEEDS_ME)
     if waits_for_answer:
         can_read = the_list.question_can_mark_read(item, unread_answers, shown_linked_answer=bool(change_read))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,

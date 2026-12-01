@@ -347,7 +347,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn(f"  {key} Pick a route -> {KEEPER.id}/L1", applied)
         item, = the_list.records(KEEPER.id)
         self.assertEqual([exchange.exchange_id for exchange in item.filed_exchanges], ["initial"])
-        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
         self.assertTrue(review_items.on_list(self.review_card(key)))
         before = self.files()
         self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
@@ -1459,7 +1459,7 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native("answered-after-filing", fields)
         self.assertEqual(self.migrate(apply=True)[0], 0)
         before, = the_list.records(KEEPER.id)
-        self.assertIs(before.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(before.state, the_list.ItemState.NEEDS_ME)
         self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"state": before.state}))
         command = ["close", "--id", before.id, "--words", "Used plan A.", "--source", ASKER.name]
         with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(io.StringIO()):
@@ -1648,7 +1648,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(self.migrate(apply=True)[0], 0)
         items = {item.filed_exchanges[0].source_key: item for item in the_list.records(KEEPER.id, include_closed=True)}
         closed = items[closed_key]
-        self.assertIs(items[open_key].state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(items[open_key].state, the_list.ItemState.NEEDS_ME)
         self.assertIs(closed.question_kind, the_list.QuestionItemKind.TO_NATE)
         self.assertIs(closed.state, the_list.ItemState.CLOSED)
         self.assertEqual(closed.log[-1].what, the_list.FieldChange(
@@ -1931,7 +1931,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn("staff-question: sources=0 exchanges=0 linked=0 new-rows=0 unchanged=1", output)
         item, = the_list.records(KEEPER.id, include_closed=True)
         self.assertEqual((item.number, item.reviews, item.native_question), (number, (), native))
-        self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
 
     def test_move_review_wait_question_report_keeps_its_destination_and_ordinary_workflow(self) -> None:
         request = f"r6-{'3' * 32}-question-{OWNER.id}"

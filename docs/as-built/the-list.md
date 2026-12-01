@@ -65,7 +65,7 @@ If an unreadable item names any joined row in its review links, the join stops b
 The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
-When standalone Review files a report on a **Waiting for nate** or **Delivered** item, the item moves to **Working**.
+When standalone Review files a report on a **Needs me** or **Delivered** item, the item moves to **Working**.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
 The item with the report shows its reply regardless of the review link location.

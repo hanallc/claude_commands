@@ -1848,7 +1848,7 @@ A question item in Working whose filed question still waits for a staff answer a
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
-Needs me also includes unparked items in Waiting for nate or Delivered with no open question.
+Needs me also includes unparked items in Needs me or Delivered with no open question.
 Working includes other unparked items in New or Working.
 Blocked includes other unparked items in Blocked or Paused.
 Scheduled includes the other items in the Scheduled state.
@@ -2119,7 +2119,7 @@ Mark read appears only when the item has an unread update.
 Mark read clears the dot and adds a log entry.
 If the item has an unread answer, Mark read acknowledges all shown updates.
 The item keeps its state, and Mark read saves no automatic next-step notice.
-Without an unread answer, Mark read sets an unparked Waiting for nate item to Working if it has no open question or ask.
+Without an unread answer, Mark read sets an unparked Needs me item to Working if it has no open question or ask.
 An open ask whose target has no staff row does not count here, because the page shows no box for it.
 A Go that leaves no ask with a box moves the item to Working by the same rule; see [Asks for nate's Go](#asks-for-nates-go).
 The same write logs the state change and saves a notice for the item's producer.
@@ -2409,7 +2409,7 @@ A Change verdict send that stays unconfirmed after the last try is a failure tha
 A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
-Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
+Tell moves a Needs me or Delivered item to Working in the same write that saves the feedback.
 Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
@@ -2570,7 +2570,7 @@ An accepted click does these steps in this order:
    The server holds it from this record to the end of the List save in step 2.
 2. The List closes the ask with the go id and logs “**Go** — nate: <what> → <agent>” (or **Approved**).
    When no ask that shows a box stays open, the item leaves Needs me.
-   When the Go leaves no ask that shows a box on an unparked Waiting for nate item with no open question, the item becomes Working.
+   When the Go leaves no ask that shows a box on an unparked Needs me item with no open question, the item becomes Working.
    The same write logs the state change and saves a next-step notice for the item's producer, as Mark read does.
    When the Go makes the item read, it also logs “Marked read” after the state change, as Mark read does.
    A later unread walk stops there, so a later Go on the same item can make it read again.
@@ -2835,7 +2835,7 @@ The Studio displays a keyless row as an ordinary item and logs that it needs a s
 The loader preserves the saved row and assigns no source.
 Apply reports unresolved keyless rows and continues with other rows.
 Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
-A question to Nate starts in **Waiting for nate** and appears under **Questions**.
+A question to Nate starts in **Needs me** and appears under **Questions**.
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until the asker closes it.
 The asker can use `the_list close` while that question is **Working**.
@@ -2869,7 +2869,7 @@ An open follow-up in **Working** keeps the item under **Producer answering** unt
 A sent question that waits for its first reply also stays under **Producer answering**.
 A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answers**.
-This includes question items in **Closed** or **Waiting for nate**.
+This includes question items in **Closed** or **Needs me**.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
 The **Answers** filter includes parked question items with an unread reply.
@@ -3114,7 +3114,7 @@ For a linked picture, the server saves the verdict and the user's words in the L
 The same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
 It marks the item read and keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.
-An answer changes Waiting for nate to Working.
+An answer changes Needs me to Working.
 Feedback changes Delivered to Working. Approval leaves Delivered for the producer to close.
 The answer clears a Waiting for nate ETA unless it approves a Delivered item.
 The server sends the answer to the item's saved producer and the picture owner.

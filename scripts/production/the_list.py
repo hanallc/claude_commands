@@ -93,7 +93,7 @@ class ItemState(StrEnum):
     ANSWERED = "Answered"
     SCHEDULED = "Scheduled"
     BLOCKED = "Blocked"
-    WAITING_FOR_NATE = "Waiting for nate"
+    NEEDS_ME = "Needs me"
     REPAIRED = "Repaired"
     DELIVERED = "Delivered"
     DONE = "Done"
@@ -1827,7 +1827,13 @@ def _field_text(value: object, name: str) -> str:
     return value
 
 
+# Records written before item 941 keep the old state names.
+_LEGACY_STATES = {"Waiting for nate": ItemState.NEEDS_ME}
+
+
 def _item_state(value: str) -> ItemState:
+    if value in _LEGACY_STATES:
+        return _LEGACY_STATES[value]
     if value not in ItemState:
         raise ListError("invalid item state")
     return ItemState(value)
@@ -3530,8 +3536,8 @@ class QuestionMove(Enum):
 type QuestionTransition = tuple[QuestionItemKind, ItemState, QuestionMove, ItemState]
 
 _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
-    (QuestionItemKind.TO_NATE, ItemState.WAITING_FOR_NATE, QuestionMove.NATE_ANSWER, ItemState.WORKING),
-    (QuestionItemKind.TO_NATE, ItemState.WAITING_FOR_NATE, QuestionMove.WITHDRAW, ItemState.CLOSED),
+    (QuestionItemKind.TO_NATE, ItemState.NEEDS_ME, QuestionMove.NATE_ANSWER, ItemState.WORKING),
+    (QuestionItemKind.TO_NATE, ItemState.NEEDS_ME, QuestionMove.WITHDRAW, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.ASKER_CLOSE, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
     (QuestionItemKind.FROM_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
@@ -3540,10 +3546,10 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.FILE, target)
-      for state in (ItemState.NEW, ItemState.WAITING_FOR_NATE, ItemState.WORKING, ItemState.ANSWERED)
-      for target in (ItemState.WAITING_FOR_NATE, ItemState.WORKING, ItemState.CLOSED)),
+      for state in (ItemState.NEW, ItemState.NEEDS_ME, ItemState.WORKING, ItemState.ANSWERED)
+      for target in (ItemState.NEEDS_ME, ItemState.WORKING, ItemState.CLOSED)),
     *((QuestionItemKind.FROM_NATE, state, QuestionMove.FILE, target)
-      for state in (ItemState.NEW, ItemState.WAITING_FOR_NATE, ItemState.WORKING, ItemState.ANSWERED)
+      for state in (ItemState.NEW, ItemState.NEEDS_ME, ItemState.WORKING, ItemState.ANSWERED)
       for target in (ItemState.WORKING, ItemState.ANSWERED, ItemState.CLOSED)),
 })
 
@@ -3572,7 +3578,7 @@ def _move_question(item: ListItem, move: QuestionMove, state: ItemState, moment:
                        parked_until=NoTimestamp.UNSET)
     else:
         event = FieldChange("Updated", {"state": state})
-        unread = (moment if state in (ItemState.WAITING_FOR_NATE, ItemState.ANSWERED)
+        unread = (moment if state in (ItemState.NEEDS_ME, ItemState.ANSWERED)
                   and not isinstance(item.unread_since, datetime) else item.unread_since)
         if state is ItemState.WORKING and not replies_unread:
             unread = NoTimestamp.UNSET
@@ -3599,7 +3605,7 @@ def question_filing_state(exchanges: Sequence[list_exchange.Exchange], filing: Q
     historical = filing is QuestionFiling.HISTORY
     if native_question_kind(prompt) is QuestionItemKind.TO_NATE:
         if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN:
-            return ItemState.WAITING_FOR_NATE
+            return ItemState.NEEDS_ME
         if historical:
             return ItemState.CLOSED
         if prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED:
@@ -3690,7 +3696,7 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     native = question_item_exchanges(changed)
     if not any(exchange.source_key == origin.source_key for exchange in exchanges):
         return changed
-    if item.state is ItemState.WAITING_FOR_NATE:
+    if item.state is ItemState.NEEDS_ME:
         answer = _native_prompt(native).answer
         if isinstance(answer, list_exchange.ExchangeAnswer):
             return _move_question(changed, QuestionMove.NATE_ANSWER, ItemState.WORKING, now())
@@ -6563,7 +6569,7 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:
     """Return True for an unparked item that waits for nate with no open question and no ask that nate can answer."""
-    return (item.state == ItemState.WAITING_FOR_NATE and not has_open_question(item)
+    return (item.state == ItemState.NEEDS_ME and not has_open_question(item)
             and not answerable_asks(item, staff.snapshot()) and not parking_active(item.parked_until, moment))
 
 
@@ -7242,7 +7248,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
                 item.state is ItemState.DELIVERED and approved and isinstance(item.report, ListReport)):
             changes["next_step"] = f"{producer_name}: act on nate's answer to picture {image_id}"
         keeps_delivery = item.state is ItemState.DELIVERED and approved
-        if item.state in (ItemState.WAITING_FOR_NATE, ItemState.DELIVERED) and not keeps_delivery:
+        if item.state in (ItemState.NEEDS_ME, ItemState.DELIVERED) and not keeps_delivery:
             changes["state"] = ItemState.WORKING
         _require_question_move(item, QuestionMove.OTHER, changes.get("state", item.state))
         if item.eta is EtaStatus.WAITING_FOR_NATE and not keeps_delivery:
@@ -7278,7 +7284,7 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
             raise ListError("this request has no feedback to deliver")
         moment = now()
         if (feedback.action == "tell" and item.question_kind is NoQuestionItem.ORDINARY and not isinstance(item.report, ListReport)
-                and item.state in (ItemState.WAITING_FOR_NATE, ItemState.DELIVERED)):
+                and item.state in (ItemState.NEEDS_ME, ItemState.DELIVERED)):
             item = _start_working(item, moment, PAGE_SOURCE)
         changed = replace(item, updated=moment, log=(*item.log, ItemChange(moment, feedback, PAGE_SOURCE)))
         _validate(changed)
@@ -7338,7 +7344,7 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
 
 def order(item: ListItem) -> tuple[bool, bool, float, int]:
     """Put user decisions first, unread updates next, and early checks before late checks."""
-    return (item.state != ItemState.WAITING_FOR_NATE, not isinstance(item.unread_since, datetime),
+    return (item.state != ItemState.NEEDS_ME, not isinstance(item.unread_since, datetime),
             item.next_check.timestamp() if isinstance(item.next_check, datetime) else float("inf"), item.number)
 
 

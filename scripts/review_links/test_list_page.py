@@ -76,7 +76,7 @@ CHIP_AFTER_ANSWER = {
     the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERS,
     the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
     the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
-    the_list.ItemState.WAITING_FOR_NATE: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.REPAIRED: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DONE: list_page.ListChip.ALL,
@@ -952,8 +952,8 @@ window.fetch=async (path,options={})=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_opens_one_item_with_show_chips_and_words(self) -> None:
         for title in ("Deploy alpha", "Deploy beta", "Inspect logs"):
-            _ = self.add(title, the_list.ItemState.WAITING_FOR_NATE)
-        _ = self.add("Deploy gamma", the_list.ItemState.WAITING_FOR_NATE, owner=OTHER.id)
+            _ = self.add(title, the_list.ItemState.NEEDS_ME)
+        _ = self.add("Deploy gamma", the_list.ItemState.NEEDS_ME, owner=OTHER.id)
         _ = self.add("Deploy delta")
         self.browser_row_expansion(r'''
  chip('show','needs-me').click();
@@ -1432,7 +1432,7 @@ if(example.filterOn){
         missing = self.add("Remove this fixture record", number=406)
         _ = self.add("Check <this> & that", number=413)
         _ = self.add("Check the dependency", the_list.ItemState.BLOCKED, number=414)
-        _ = self.add("Ask for a decision", the_list.ItemState.WAITING_FOR_NATE, number=464)
+        _ = self.add("Ask for a decision", the_list.ItemState.NEEDS_ME, number=464)
         _ = self.add("Publish the result", the_list.ItemState.DELIVERED, number=467)
         umbrella = self.add("The workflow is consistent and simple", number=494)
         _ = the_list.update(MORTY.id, umbrella.id, {"related_to": (467, 413, 406, 210, 464, 414)}, source="morty")
@@ -1452,7 +1452,7 @@ if(example.filterOn){
         rows = parsed.findall('ul/li')
         self.assertEqual([(row.findtext('a') or row.text, row.findtext('span')) for row in rows], [
             ('#210 Close this check', 'Closed'), ('#406 not found', None), ('#413 Check <this> & that', 'Working'),
-            ('#414 Check the dependency', 'Blocked'), ('#464 Ask for a decision', 'Waiting for nate'),
+            ('#414 Check the dependency', 'Blocked'), ('#464 Ask for a decision', 'Needs me'),
             ('#467 Publish the result', 'Delivered'),
         ])
         anchors = parsed.findall('ul/li/a')
@@ -1470,7 +1470,7 @@ if(example.filterOn){
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_resolves_saved_alias_keys_in_filters_and_across_refresh(self) -> None:
         first = self.add("Open the first item", number=1)
-        filtered = self.add("Ask for a decision", the_list.ItemState.WAITING_FOR_NATE, number=2)
+        filtered = self.add("Ask for a decision", the_list.ItemState.NEEDS_ME, number=2)
         closed = self.add("Close this check", number=3)
         link = self.add("Check the links", number=4)
         _ = the_list.update(MORTY.id, link.id, {"related_to": (1, 2, 3)}, source="morty")
@@ -1644,7 +1644,7 @@ if(example.filterOn){
         closed = self.add("Close a linked item after the page shows the full title across several lines "
                           + "and keeps its state in the same column as every other linked item", number=210)
         open_item = self.add("Keep a linked item open", number=413)
-        waiting = self.add("Ask for a decision", the_list.ItemState.WAITING_FOR_NATE, number=464)
+        waiting = self.add("Ask for a decision", the_list.ItemState.NEEDS_ME, number=464)
         umbrella = self.add("The workflow is consistent and simple", number=494)
         _ = the_list.update(MORTY.id, umbrella.id, {"related_to": (open_item.number, closed.number, waiting.number)},
                             source="morty")
@@ -1658,7 +1658,7 @@ if(example.filterOn){
  const links=()=>recordDetails(item(494)).querySelector('[data-linked-items]');
  const states=()=>[...links().querySelectorAll('.list-state')].map(badge=>badge.textContent).join(',');
  const heading=()=>links().querySelector('h3').textContent;
- check(states()==='Working,Working,Waiting for nate','The section shows the states from the first page.');
+ check(states()==='Working,Working,Needs me','The section shows the states from the first page.');
  check(heading()==='Linked items · 0 of 3 closed','The heading counts all links and no Closed items.');
  const [longTitle,shortTitle]=links().querySelectorAll('a');
  check(longTitle.offsetHeight>shortTitle.offsetHeight,'The long title wraps.');
@@ -1671,7 +1671,7 @@ if(example.filterOn){
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
- check(states()==='Closed,Working,Waiting for nate' && pageReads===1,'One page refresh updates the state badges.');
+ check(states()==='Closed,Working,Needs me' && pageReads===1,'One page refresh updates the state badges.');
  check(heading()==='Linked items · 1 of 3 closed','The heading counts the Closed item after refresh.');
  const sectionRight=links().getBoundingClientRect().right;
  const badges=[...links().querySelectorAll('.list-state')].map(badge=>badge.getBoundingClientRect());
@@ -3549,7 +3549,7 @@ async function studioUntil(condition,message){
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_waiting_item_shows_the_full_panel(self) -> None:
         blocker = self.add("Wait for the guard tests", number=256)
-        item = self.add("Check design changes", the_list.ItemState.WAITING_FOR_NATE, number=262)
+        item = self.add("Check design changes", the_list.ItemState.NEEDS_ME, number=262)
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = the_list.update(MORTY.id, item.id, {
@@ -5369,7 +5369,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                             _ = the_list.file_exchanges(source, (exchange,), exchange.question,
                                 linked=investigation.ListDestination(MORTY.id, item.number), owner=OTHER.id, members=staff.snapshot())
                     item = the_list.load(MORTY.id, item.id)
-                    self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+                    self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
                     _ = list_page.submit(status.root, urlencode(self.rendered_list_read(item, status)), status)
                     self.assertFalse(the_list.unread_answer_ids(the_list.load(MORTY.id, item.id)))
                     change = review_page.read_linked_changes(
@@ -6094,7 +6094,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     def test_mark_read_of_a_linked_change_answer_keeps_a_waiting_item(self) -> None:
-        item = self.add('Read the change answer', the_list.ItemState.WAITING_FOR_NATE)
+        item = self.add('Read the change answer', the_list.ItemState.NEEDS_ME)
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
             _ = the_list.mark_read(MORTY.id, item.id, source='nate')
@@ -6110,7 +6110,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             delivery, state = list_page.save_action(status.root, urlencode(fields), status, include_detail=True)
 
             saved = the_list.load(MORTY.id, item.id)
-            self.assertIs(saved.state, the_list.ItemState.WAITING_FOR_NATE)
+            self.assertIs(saved.state, the_list.ItemState.NEEDS_ME)
             self.assertFalse(the_list.unread_answer_ids(saved))
             self.assertIsInstance(delivery, change_page.NoMessageDelivery)
             self.assertEqual(the_list.feedback_requests(saved), the_list.feedback_requests(before))
@@ -6320,7 +6320,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] button[data-filter-value="'+value+'"]');
- for(const [chip,number,label] of [['questions',1,'Waiting for nate'],['producer-answering',2,'Working'],['answers',3,'Answered']]){
+ for(const [chip,number,label] of [['questions',1,'Needs me'],['producer-answering',2,'Working'],['answers',3,'Answered']]){
   show(chip).click();await paint();
   check(row(number).querySelector('[data-label="State"] .list-state').textContent===label,'The row shows '+label+'.');
   check([1,2,3].filter(index=>!row(index).hidden).join()===String(number),'Only the matching item appears under '+chip+'.');
@@ -7455,7 +7455,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  document.querySelector('[data-filter-row="show"] [data-filter-value="answers"]').click();
  await paint();
  const item=row(1);
- check(!item.hidden && item.dataset.state==='Waiting for nate','Answers shows the Waiting item.');
+ check(!item.hidden && item.dataset.state==='Needs me','Answers shows the Waiting item.');
  const detail=await openRow(item);
  check(detail.querySelector('[value="read"]'),'The Waiting item has Mark read.');
 """)
@@ -8974,7 +8974,7 @@ document.body.append(result);
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
         removed = self.add("Removed task", number=54)
-        waiting = self.add("Remove the mesh code", the_list.ItemState.WAITING_FOR_NATE, number=58)
+        waiting = self.add("Remove the mesh code", the_list.ItemState.NEEDS_ME, number=58)
         done = self.add("Read the delivered page", the_list.ItemState.DONE, number=63)
         status = self.add("Console status", number=105, owner=OTHER.id, next_check=NOW - timedelta(minutes=10))
         latest = self.add("The List in the console Straße", number=106, next_check=NOW + timedelta(hours=1))
@@ -9202,7 +9202,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(body.count('value="read">Mark read</button>'), 5)
         self.assertEqual([entry.item.number for entry in list_page.records()],
                          [item.number for item in sorted(the_list.records(MORTY.id), key=the_list.order)])
-        parked = self.add("Check the delivery", the_list.ItemState.WAITING_FOR_NATE)
+        parked = self.add("Check the delivery", the_list.ItemState.NEEDS_ME)
         _ = the_list.park(MORTY.id, parked.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
         parked_markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertEqual(re.findall(r'<tbody data-list-item [^>]*data-number="(\d+)"', parked_markup),
@@ -9717,7 +9717,7 @@ document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_status_counts_partition_all_items(self) -> None:
         states = (the_list.ItemState.NEW, the_list.ItemState.WORKING, the_list.ItemState.BLOCKED,
-                  the_list.ItemState.WAITING_FOR_NATE, the_list.ItemState.DELIVERED, the_list.ItemState.DONE,
+                  the_list.ItemState.NEEDS_ME, the_list.ItemState.DELIVERED, the_list.ItemState.DONE,
                   the_list.ItemState.PAUSED, the_list.ItemState.CLOSED)
         for offset in (0, 8):
             for number, state in enumerate(states, start=1 + offset):
@@ -10558,7 +10558,7 @@ window.fetch=(url,options)=>{
         self.assertIn("Feedback sent to dwight", without_role_colors(body))
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
-        item = self.add("Read the waiting result", the_list.ItemState.WAITING_FOR_NATE, number=107)
+        item = self.add("Read the waiting result", the_list.ItemState.NEEDS_ME, number=107)
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         return item, self.fields(item, "read")
 
@@ -10638,7 +10638,7 @@ window.fetch=(url,options)=>{
 
     def test_mark_read_on_a_waiting_item_with_an_open_question_sends_no_message(self) -> None:
         root = self.root / "reviews"
-        item = self.add("Answer the waiting question", the_list.ItemState.WAITING_FOR_NATE)
+        item = self.add("Answer the waiting question", the_list.ItemState.NEEDS_ME)
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Did it pass?"))))
@@ -10648,13 +10648,13 @@ window.fetch=(url,options)=>{
             list_page.deliver(delivery)
             send.assert_not_called()
         assert state is not None
-        self.assertEqual((state["item_state"], state["open_question"]), ("Waiting for nate", "true"))
+        self.assertEqual((state["item_state"], state["open_question"]), ("Needs me", "true"))
         self.assertIsInstance(delivery, change_page.NoMessageDelivery)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_mark_read_moves_a_waiting_row_out_of_needs_me_in_place(self) -> None:
         root = self.root / "reviews"
-        items = [self.add(f"Waiting result {number}", the_list.ItemState.WAITING_FOR_NATE, number=number)
+        items = [self.add(f"Waiting result {number}", the_list.ItemState.NEEDS_ME, number=number)
                  for number in (1, 2)]
         initial = self.render_card_fixture(root, include_counts=False).decode()
         with patch.object(change_page, "send_to_staff"):
@@ -10980,7 +10980,7 @@ window.fetch=async(_path,options={})=>{
  const submit=(number,action)=>{const form=recordDetails(row(number)).querySelector('form');form.requestSubmit(form.querySelector('[value="'+action+'"]'));return form;};
  try{
   for(const [query,expected] of [['105','105'],['L105','105'],['#105','105'],['BUILDS','105'],
-    ['Straße','106'],['WORKING','105,106'],['Waiting','58'],['Parked','41'],['Closed',''],
+    ['Straße','106'],['WORKING','105,106'],['Needs me','58'],['Parked','41'],['Closed',''],
     ['tELL mORTY','107'],['& confirm the "release result"','107'],['missing request phrase','']]){
    await choose('all',query);check(visible()===expected,'words filter: '+query);
   }
@@ -11021,11 +11021,11 @@ window.fetch=async(_path,options={})=>{
   const form=recordDetails(row('58')).querySelector('form');
   check(row('58').dataset.unread==='false' && !form.querySelector('[value="read"]'),'the unread sync case starts read');
   form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
-  submit('58','tell');finishPost({item_state:'Waiting for nate',parked:'false',unread:'true'});await flush();await flush();
+  submit('58','tell');finishPost({item_state:'Needs me',parked:'false',unread:'true'});await flush();await flush();
   check(row('58').dataset.unread==='true' && row('58').querySelector('.list-dot'),'an unread response restores the dot');
   check(Boolean(form.querySelector('[value="read"]')),'an unread response restores Mark read');
   if(form.querySelector('[value="read"]')){
-   submit('58','read');finishPost({item_state:'Waiting for nate',parked:'false',unread:'false'});await flush();await flush();
+   submit('58','read');finishPost({item_state:'Needs me',parked:'false',unread:'false'});await flush();await flush();
    check(!row('58').querySelector('.list-dot') && !form.querySelector('[value="read"]'),'the restored Mark read button works');
    check(!row('58').hidden,'Mark read keeps the row in All');
   }
@@ -11223,7 +11223,7 @@ window.fetch=async(_path,options={})=>{
         first = the_list.ScheduledSeries(start, repeat_rule.parse("FREQ=DAILY"), limit)
         _ = the_list.add(MORTY.id, "Check the first run", owner=OWNER.id, source="nate",
                          changes={"state": the_list.ItemState.SCHEDULED, "schedule": first})
-        _ = self.add("Give the result", the_list.ItemState.WAITING_FOR_NATE)
+        _ = self.add("Give the result", the_list.ItemState.NEEDS_ME)
         for title in ("Park this item", "Start once", "Repeat daily", "Repeat weekly", "Repeat monthly",
                       "Repeat annually", "Repeat on weekdays", "Repeat with custom settings",
                       "Repeat on Thursday"):
@@ -12412,7 +12412,7 @@ window.fetch=async(_path,options={})=>{
 
     def browser_waiting_parking_refresh(self, *, unpark: bool, active_park: bool = False,
                                         lost: bool = False) -> None:
-        item = self.add("Keep a draft while waiting", the_list.ItemState.WAITING_FOR_NATE, number=3)
+        item = self.add("Keep a draft while waiting", the_list.ItemState.NEEDS_ME, number=3)
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         if unpark:
@@ -14475,7 +14475,7 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_moves_a_saved_question_to_producer_answering(self) -> None:
-        _ = self.add("Only this row matches the search", the_list.ItemState.WAITING_FOR_NATE, number=1)
+        _ = self.add("Only this row matches the search", the_list.ItemState.NEEDS_ME, number=1)
         _ = self.add("Other item", number=2, owner=OTHER.id)
         self.browser_action_sequence(r"""
  const input=document.getElementById('list-search');
@@ -14495,7 +14495,7 @@ document.body.append(result);
   note.firstElementChild?.textContent==='Producer' &&
   note.firstElementChild?.dataset.colorText==='role.producer' &&
   note.firstElementChild?.style.color==='rgb(144, 254, 66)' &&
-  row.querySelector('.list-state').textContent==='Waiting for nate','The note appears below the saved state.');
+  row.querySelector('.list-state').textContent==='Needs me','The note appears below the saved state.');
  check(changes.join()==='POST','The chip changes without a refresh.');
  check(count.textContent==='2 of 2 items shown · 0 need you','All counts the saved row.');
  const needsMe=document.getElementById('filter-show-needs-me');
@@ -15574,7 +15574,7 @@ window.fetch=async(_url,options)=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_not_fixed_moves_the_repaired_row_to_working(self) -> None:
         item = self.file_repaired_report("The menu hides two choices")
-        _ = self.add("Another item needs attention", the_list.ItemState.WAITING_FOR_NATE)
+        _ = self.add("Another item needs attention", the_list.ItemState.NEEDS_ME)
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=2\n")
         root = self.root / "reviews"
         row = f'document.querySelector(\'[data-number="{item.number}"]\')'
@@ -15625,7 +15625,7 @@ window.fetch=async(_url,options)=>{
             with self.subTest(action=action):
                 title = f"The menu hides choices for {action}"
                 # Mark read moves a waiting row out of Needs me; a Repaired row stays there for its verdict.
-                item = (self.add(title, the_list.ItemState.WAITING_FOR_NATE) if action == "read"
+                item = (self.add(title, the_list.ItemState.NEEDS_ME) if action == "read"
                         else self.file_repaired_report(title))
                 self.assertEqual(self.held_action_steps(item, action, words, before), [])
 
@@ -17514,7 +17514,7 @@ const change=async path=>{
         self.assertIn("alpha-copy, a standalone session", re.sub(r"<[^>]+>", "", without_role_colors(markup)))
 
     def test_browser_go_closes_the_ask_and_the_item_leaves_needs_me(self) -> None:
-        added = self.add("Merge the needsme unit", the_list.ItemState.WAITING_FOR_NATE, number=1)
+        added = self.add("Merge the needsme unit", the_list.ItemState.NEEDS_ME, number=1)
         item = the_list.mark_read(MORTY.id, added.id, source="nate")
         _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
                              why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
@@ -18124,14 +18124,14 @@ window.fetch=async(path,options={})=>{
         return [(cast(staff.StaffId, call.args[0]), cast(str, call.args[2])) for call in send.call_args_list]
 
     def test_mark_read_adds_words_to_the_producers_message(self) -> None:
-        for state in (the_list.ItemState.WAITING_FOR_NATE, the_list.ItemState.WORKING):
+        for state in (the_list.ItemState.NEEDS_ME, the_list.ItemState.WORKING):
             with self.subTest(state=state):
                 item = self.add("Read the figures", state)
                 item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
                 recipient, message = self.page_action_messages(item, "read", words=" Use this.\nKeep both lines.  ")[0]
                 self.assertEqual(recipient, DWIGHT.id)
                 self.assertTrue(message.endswith("\n\nNate's words:\nUse this.\nKeep both lines."))
-                if state is the_list.ItemState.WAITING_FOR_NATE:
+                if state is the_list.ItemState.NEEDS_ME:
                     self.assertIn("Write its next step:", message)
                 else:
                     self.assertEqual(message.splitlines()[0], f"Studio: feedback for item {item.number}.")
@@ -18803,7 +18803,7 @@ async function until(condition,message){
                 for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
                                             ("offline", True), ("offline", False), ("uncertain", False)):
                     with self.subTest(action=action, box=box, transport=transport, alert_ok=alert_ok):
-                        state = the_list.ItemState.WAITING_FOR_NATE if action == "read" else the_list.ItemState.WORKING
+                        state = the_list.ItemState.NEEDS_ME if action == "read" else the_list.ItemState.WORKING
                         item = self.add("Check the existing notice", state)
                         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
                         if action == "unpark":
@@ -19211,7 +19211,7 @@ async function until(condition,message){
 
         root = self.root / "reviews"
         for keeper, before, after in (
-            (MORTY.id, the_list.ItemState.WAITING_FOR_NATE, the_list.ItemState.WORKING),
+            (MORTY.id, the_list.ItemState.NEEDS_ME, the_list.ItemState.WORKING),
             (DWIGHT.id, the_list.ItemState.DELIVERED, the_list.ItemState.WORKING),
             (MORTY.id, the_list.ItemState.BLOCKED, the_list.ItemState.BLOCKED),
         ):
@@ -19381,7 +19381,7 @@ window.fetch=async(_path,options={})=>{
                                 f"The {action} action must show the saved unread state and apply the Unread filter.")
 
         with self.subTest(action="tell", view="needs-me"):
-            item = self.add("Check the waiting result", the_list.ItemState.WAITING_FOR_NATE)
+            item = self.add("Check the waiting result", the_list.ItemState.NEEDS_ME)
             browser = self.chrome()
             root = self.root / "reviews"
             with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),

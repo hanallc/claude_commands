@@ -204,7 +204,7 @@ class TheListTests(unittest.TestCase):
                             changes=changes if changes is not None else {})
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
-        item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WAITING_FOR_NATE,
+        item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.NEEDS_ME,
                                  "eta": the_list.EtaStatus.WAITING_FOR_NATE, "next_step": "Check the results."})
         key = "review:" + "a" * 64
         words = "Image 000000000001 approved.\nKeep the first row."
@@ -217,7 +217,7 @@ class TheListTests(unittest.TestCase):
         self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
         self.assertEqual(saved.log[-1].what, words)
         later = the_list.update(MORTY.id, item.id, {"producer": MORTY.id,
-                                "state": the_list.ItemState.WAITING_FOR_NATE}, source="morty")
+                                "state": the_list.ItemState.NEEDS_ME}, source="morty")
         self.assertEqual(the_list.save_image_answer(
             MORTY.id, item.id, key, words, image_id="000000000001", approved=True), BOB.id)
         self.assertEqual(the_list.load(MORTY.id, item.id), later)
@@ -260,7 +260,7 @@ class TheListTests(unittest.TestCase):
 
     def test_image_answer_uses_the_state_and_verdict_for_the_eta(self) -> None:
         image = "000000000001"
-        for state in (the_list.ItemState.WAITING_FOR_NATE, the_list.ItemState.DELIVERED, the_list.ItemState.WORKING):
+        for state in (the_list.ItemState.NEEDS_ME, the_list.ItemState.DELIVERED, the_list.ItemState.WORKING):
             for approved in (True, False):
                 with self.subTest(state=state, approved=approved):
                     item = self.add(changes={"state": state, "eta": the_list.EtaStatus.WAITING_FOR_NATE})
@@ -645,23 +645,23 @@ class TheListTests(unittest.TestCase):
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=10)):
             self.assertEqual(self.command("update", "--id", item.id, "--state", "Delivered",
                                           "--source", "sdlc report")[0], 1)
-            self.assertEqual(self.command("update", "--id", item.id, "--state", "Waiting for nate", "--eta",
+            self.assertEqual(self.command("update", "--id", item.id, "--state", "Needs me", "--eta",
                 "Delivered", "--next-step", "Review the page.", "--latest-status", "The page is available.",
                 "--source", "sdlc report"), (0, "", ""))
         item = the_list.load(MORTY.id, item.id)
         self.assertEqual((item.state, item.eta, item.latest_status),
-                         (the_list.ItemState.WAITING_FOR_NATE, the_list.EtaStatus.DELIVERED, "The page is available."))
+                         (the_list.ItemState.NEEDS_ME, the_list.EtaStatus.DELIVERED, "The page is available."))
         self.assertEqual(item.unread_since, START + timedelta(minutes=10))
         self.assertEqual([entry.source for entry in item.log], ["nate", "nate", "sdlc report"])
         self.assertEqual(item.log[-1].what, the_list.FieldChange("Updated", {
-            "state": the_list.ItemState.WAITING_FOR_NATE, "eta": the_list.EtaStatus.DELIVERED,
+            "state": the_list.ItemState.NEEDS_ME, "eta": the_list.EtaStatus.DELIVERED,
             "next_step": "Review the page.", "latest_status": "The page is available."}))
         self.assertEqual(item.log[0], initial_log)
         self.assertEqual(item.next_step, "Review the page.")
         self.assertIn('"action": "Marked read"', path.read_text())
         self.assertEqual(item.log[1], the_list.ItemChange(START, the_list.MarkedRead(), "nate"))
         self.assertIn("| # | Owner | Producer | Item | State | Next step | ETA | Update |", self.command("list")[1])
-        self.assertIn('| 106 | show | morty | The page: "List" | Waiting for nate;', self.command("list")[1])
+        self.assertIn('| 106 | show | morty | The page: "List" | Needs me;', self.command("list")[1])
 
     def test_add_and_update_check_visible_fields_before_writing(self) -> None:
         add = ("add", "--source", "morty", "--owner", RUNNER.id, "--title", "Keep the display usable")
@@ -3168,7 +3168,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
     def test_change_verdict_report_moves_the_saved_item_to_working(self) -> None:
-        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        item = self.add(changes={"state": the_list.ItemState.NEEDS_ME})
         key = "runner/C11"
         for words in ("Check the margin.", "Check the left margin."):
             with self.subTest(words=words):
@@ -3446,7 +3446,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(request.status, status)
 
     def test_go_check_starts_one_go_and_respects_undo(self) -> None:
-        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        item = self.add(changes={"state": the_list.ItemState.NEEDS_ME})
         ask = self.open_go_request(item)
         ledger = self.root / "reviews"
 
@@ -3709,9 +3709,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         return the_list.load(MORTY.id, item.id), asks
 
     def test_go_keeps_a_waiting_item_waiting_while_another_ask_stays_open(self) -> None:
-        item, (first, second) = self.read_with_go_asks(the_list.ItemState.WAITING_FOR_NATE, OWNER.id, OWNER.id)
+        item, (first, second) = self.read_with_go_asks(the_list.ItemState.NEEDS_ME, OWNER.id, OWNER.id)
         given = the_list.give_go(MORTY.id, item.id, first.ask_id, "0" * 32, source="nate").item
-        self.assertEqual(given.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertEqual(given.state, the_list.ItemState.NEEDS_ME)
         self.assertEqual(the_list.answerable_asks(given, staff.snapshot()), (second,))
         self.assertIsInstance(given.unread_since, datetime)
         self.assertEqual(given.log[-1].what, the_list.GoGiven(given.asks[0]))
@@ -3728,7 +3728,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(the_list.feedback_requests(given), {})
 
     def test_a_go_after_a_go_that_set_working_leaves_the_item_read(self) -> None:
-        item, (first,) = self.read_with_go_asks(the_list.ItemState.WAITING_FOR_NATE, OWNER.id)
+        item, (first,) = self.read_with_go_asks(the_list.ItemState.NEEDS_ME, OWNER.id)
         working = the_list.give_go(MORTY.id, item.id, first.ask_id, "0" * 32, source="nate").item
         self.assertEqual((working.state, working.unread_since), (the_list.ItemState.WORKING, the_list.NoTimestamp.UNSET))
         self.assertEqual([type(change.what) for change in working.log[len(item.log):]],
@@ -3745,7 +3745,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(chip, list_page.ListChip.WORKING)
 
     def test_go_clears_the_unread_ask_after_tell_moves_the_item(self) -> None:
-        item, _ = self.read_with_go_asks(the_list.ItemState.WAITING_FOR_NATE)
+        item, _ = self.read_with_go_asks(the_list.ItemState.NEEDS_ME)
         old_update = the_list.unread_update(item)
         ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
                                why="It needs nate.", config=False, requester=MORTY.id, source="morty")
@@ -3763,13 +3763,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_an_open_ask_whose_target_has_no_staff_row_does_not_hold_a_waiting_item(self) -> None:
         gone = staff.StaffId("gone-session")
-        item, _ = self.read_with_go_asks(the_list.ItemState.WAITING_FOR_NATE, gone)
+        item, _ = self.read_with_go_asks(the_list.ItemState.NEEDS_ME, gone)
         self.assertEqual((len(the_list.open_asks(item)), the_list.answerable_asks(item, staff.snapshot())), (1, ()))
         self.assertIsInstance(item.unread_since, datetime)
         read = self.page_read(item).item
         self.assertEqual(read.state, the_list.ItemState.WORKING)
         self.assertEqual(the_list.feedback_requests(read)["read"].recipient, BOB.id)
-        item, (ask, _) = self.read_with_go_asks(the_list.ItemState.WAITING_FOR_NATE, OWNER.id, gone)
+        item, (ask, _) = self.read_with_go_asks(the_list.ItemState.NEEDS_ME, OWNER.id, gone)
         given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate").item
         self.assertEqual((given.state, given.unread_since), (the_list.ItemState.WORKING, the_list.NoTimestamp.UNSET))
         self.assertEqual(len(the_list.open_asks(given)), 1)
@@ -4195,6 +4195,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(the_list.unread_update(read), the_list.NoUnreadUpdate.ABSENT)
         self.assertIn('unread_since: ""\n', path.read_text())
 
+    def test_load_reads_the_legacy_waiting_for_nate_state_as_needs_me(self) -> None:
+        item = self.add()
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        stored = path.read_text()
+        field = f'state: {json.dumps(item.state.value)}\n'
+        self.assertIn(field, stored)
+        _ = path.write_text(stored.replace(field, 'state: "Waiting for nate"\n', 1))
+        self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.NEEDS_ME)
+
     def test_load_reads_a_legacy_closed_record_without_an_unread_update(self) -> None:
         item = self.add(changes={"latest_status": "The report is ready.", "next_step": "Review the report.",
                                  "evidence": "The page check passed.", "done_when": "The report closes."})
@@ -4517,7 +4526,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                        page_request=the_list.PageRequest(request, "read", ""))
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_unread_answer(self) -> None:
-        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        item = self.add(changes={"state": the_list.ItemState.NEEDS_ME})
         item = the_list.mark_read(MORTY.id, item.id, source="nate")
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask", "question", "Ready?"), status)
@@ -4532,12 +4541,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         delivery, state = list_page.save_action(self.root, body, status, include_detail=True)
 
         saved = the_list.load(MORTY.id, item.id)
-        self.assertIs(saved.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertIs(saved.state, the_list.ItemState.NEEDS_ME)
         self.assertEqual(the_list.unread_answer_ids(saved), set())
         self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
         self.assertIsNotNone(state)
         assert state is not None
-        self.assertEqual(state["item_state"], the_list.ItemState.WAITING_FOR_NATE.value)
+        self.assertEqual(state["item_state"], the_list.ItemState.NEEDS_ME.value)
         self.assertEqual(state.get("unread_answer"), "false")
         self.assertIs(list_page.list_chip(saved.state, parked=state["parked"] == "true",
                                           open_question=state["open_question"] == "true",
@@ -4550,7 +4559,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         status = change_page.DeliveryStatus(self.root / "reviews")
         for update_first in (True, False):
             with self.subTest(update_first=update_first):
-                item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+                item = self.add(changes={"state": the_list.ItemState.NEEDS_ME})
                 _ = the_list.mark_read(MORTY.id, item.id, source="nate")
                 _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask", "question", "Ready?"), status)
                 changes: the_list.ItemChanges = {"latest_status": "Review the new result."}
@@ -4565,13 +4574,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 saved = self.page_read(answered).item
 
                 self.assertEqual(the_list.load(MORTY.id, item.id), saved)
-                self.assertIs(saved.state, the_list.ItemState.WAITING_FOR_NATE)
+                self.assertIs(saved.state, the_list.ItemState.NEEDS_ME)
                 self.assertIs(saved.unread_since, the_list.NoTimestamp.UNSET)
                 self.assertEqual(the_list.unread_answer_ids(saved), set())
                 self.assertEqual(the_list.feedback_requests(saved), {})
 
     def test_page_mark_read_moves_a_waiting_item_to_working_and_asks_its_producer_for_the_next_step(self) -> None:
-        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE, "producer": BOB.id})
+        item = self.add(changes={"state": the_list.ItemState.NEEDS_ME, "producer": BOB.id})
         read = self.page_read(item).item
         self.assertEqual(read.state, the_list.ItemState.WORKING)
         self.assertIs(read.unread_since, the_list.NoTimestamp.UNSET)
@@ -4593,7 +4602,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_page_mark_read_notice_command_writes_the_next_step_for_each_producer(self) -> None:
         for producer in (MORTY, BOB):
             with self.subTest(producer=producer.name):
-                item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE, "producer": producer.id})
+                item = self.add(changes={"state": the_list.ItemState.NEEDS_ME, "producer": producer.id})
                 notice = the_list.feedback_requests(self.page_read(item).item)["read"]
                 launcher, script, *args = shlex.split(notice.words.split("`")[1].replace("<step>", "Check the page."))
                 self.assertEqual((launcher, script), ("~/.claude/scripts/lib/py",
@@ -4613,7 +4622,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         # bob is the legacy keeper. bob or dwight produces the item in bob's folder.
         for producer in (BOB, OTHER):
             with self.subTest(producer=producer.name):
-                item = self.legacy_item(producer, the_list.ItemState.WAITING_FOR_NATE)
+                item = self.legacy_item(producer, the_list.ItemState.NEEDS_ME)
                 morty_item = the_list.load(MORTY.id, item.id)
                 read = the_list.mark_read_edit(BOB.id, item.id, source=the_list.PAGE_SOURCE,
                                                update=the_list.ReadCurrentUpdate.CURRENT,
@@ -4672,7 +4681,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.load(BOB.id, item.id), item)
 
     def test_page_mark_read_notice_for_mortys_item_skips_the_producers_legacy_copy(self) -> None:
-        item = self.legacy_item(BOB, the_list.ItemState.WAITING_FOR_NATE)
+        item = self.legacy_item(BOB, the_list.ItemState.NEEDS_ME)
         read = self.page_read(the_list.load(MORTY.id, item.id)).item
         notice = the_list.feedback_requests(read)["read"]
         self.assertIn(f"update --id {item.id} --source bob --next-step", notice.words)
@@ -4694,24 +4703,24 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertFalse(the_list.folder(missing).parent.exists())
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_question(self) -> None:
-        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        item = self.add(changes={"state": the_list.ItemState.NEEDS_ME})
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask", "question", "Ready?"), status)
         asked = the_list.load(MORTY.id, item.id)
         self.assertTrue(the_list.has_open_question(asked))
         read = self.page_read(asked).item
-        self.assertEqual(read.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertEqual(read.state, the_list.ItemState.NEEDS_ME)
         self.assertEqual(read.log[-1].what, the_list.MarkedRead())
         self.assertEqual(the_list.feedback_requests(read), {})
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_ask(self) -> None:
-        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        item = self.add(changes={"state": the_list.ItemState.NEEDS_ME})
         _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
                              why="It needs nate.", config=False, requester=MORTY.id, source="morty")
         asked = the_list.load(MORTY.id, item.id)
         self.assertTrue(the_list.open_asks(asked))
         read = self.page_read(asked).item
-        self.assertEqual(read.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertEqual(read.state, the_list.ItemState.NEEDS_ME)
         self.assertEqual(read.log[-1].what, the_list.MarkedRead())
         self.assertEqual(the_list.feedback_requests(read), {})
         self.assertEqual(read.asks, asked.asks)
@@ -4719,8 +4728,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_mark_read_leaves_the_state_of_other_items_unchanged(self) -> None:
         cases = (("working page read", the_list.ItemState.WORKING, False, True),
                  ("delivered page read", the_list.ItemState.DELIVERED, False, True),
-                 ("parked waiting page read", the_list.ItemState.WAITING_FOR_NATE, True, True),
-                 ("waiting read outside the page", the_list.ItemState.WAITING_FOR_NATE, False, False))
+                 ("parked waiting page read", the_list.ItemState.NEEDS_ME, True, True),
+                 ("waiting read outside the page", the_list.ItemState.NEEDS_ME, False, False))
         for name, state, parked, page in cases:
             with self.subTest(name):
                 item = self.add(changes={"state": state})
@@ -4972,7 +4981,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_default_order_uses_waiting_unread_then_next_check(self) -> None:
         first = self.add("Later check", changes={"next_check": START + timedelta(hours=2)})
         second = self.add("Earlier check", changes={"next_check": START + timedelta(hours=1)})
-        waiting = self.add("Needs nate", changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        waiting = self.add("Needs nate", changes={"state": the_list.ItemState.NEEDS_ME})
         _ = the_list.mark_read(MORTY.id, waiting.id, source="nate")
         read = self.add("Read check", changes={"next_check": START - timedelta(minutes=1)})
         _ = the_list.mark_read(MORTY.id, read.id, source="nate")
