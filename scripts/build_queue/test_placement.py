@@ -62,9 +62,7 @@ from scripts.build_queue.placement_test_support import (
     SUBMITTING_SESSION, with_cargo_folder, write_guest_launch, write_guest_no_start_proof, write_guest_proof,
 )
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
-from scripts.build_targets.target_config import (
-    ANY_ELIGIBLE_TARGET, LOCAL_CALLER, MAC_ONLY, PinnedTarget, StepRoute, mac_linux_end_proof_journal,
-)
+from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
 
 
 class CargoFolderTests(unittest.TestCase):
@@ -6385,7 +6383,7 @@ class MacOrderTests(unittest.TestCase):
 
     def submit_mac_request(self, fixture: MacProbeFixture, *, name: str, age: int,
                            answer: MacProbeAnswer, selection: placement.HostSelection,
-                           route: StepRoute) -> wire.PlacementRequest:
+                           route: target_config.StepRoute) -> wire.PlacementRequest:
         request = placement_request(fixture, session=OwningSession(name), since=fixture.clock.now() - age)
         request = replace(request, route=route, constraints=replace(request.constraints, selection=selection))
         fixture.answers[request.constraints.session] = answer
@@ -6414,7 +6412,7 @@ class MacOrderTests(unittest.TestCase):
         _ = fixture.run_pass()
 
     def probe_mac_order(self, fixture: MacProbeFixture, answer: MacProbeAnswer,
-                        selection: placement.HostSelection, route: StepRoute) -> MacOrder:
+                        selection: placement.HostSelection, route: target_config.StepRoute) -> MacOrder:
         self.configure_mac_probe(fixture)
         older = self.submit_mac_request(fixture, name="older", age=60, answer=answer,
                                         selection=selection, route=route)
@@ -6440,7 +6438,7 @@ class MacOrderTests(unittest.TestCase):
         for answer in ("blocked", "backoff", "unreachable"):
             with (self.subTest(answer=answer), MacProbeFixture() as fixture,
                   mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
-                order = self.probe_mac_order(fixture, answer, placement.ConfiguredOrder(), MAC_ONLY)
+                order = self.probe_mac_order(fixture, answer, placement.ConfiguredOrder(), target_config.MAC_ONLY)
                 self.assert_probe_recovers_in_order(fixture, order)
 
     def test_waiting_mac_pin_holds_its_place_during_a_block(self) -> None:
@@ -6455,7 +6453,7 @@ class MacOrderTests(unittest.TestCase):
         for answer in ("blocked", "off", "state"):
             with (self.subTest(answer=answer), MacProbeFixture() as fixture,
                   mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
-                order = self.probe_mac_order(fixture, "blocked", placement.ConfiguredOrder(), MAC_ONLY)
+                order = self.probe_mac_order(fixture, "blocked", placement.ConfiguredOrder(), target_config.MAC_ONLY)
                 self.assertEqual(self.assigned(fixture, order.older, order.younger), [])
                 fixture.clock.advance(1)
                 fixture.answers[order.older.constraints.session] = answer
@@ -6467,7 +6465,7 @@ class MacOrderTests(unittest.TestCase):
         for answer in ("off", "state"):
             with (self.subTest(initial=answer), MacProbeFixture() as fixture,
                   mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
-                order = self.probe_mac_order(fixture, answer, placement.ConfiguredOrder(), MAC_ONLY)
+                order = self.probe_mac_order(fixture, answer, placement.ConfiguredOrder(), target_config.MAC_ONLY)
                 self.assertEqual(self.assigned(fixture, order.older, order.younger), [order.younger.episode])
                 self.assertEqual(fixture.server.placement_holds, {})
                 reply, = fixture.server.handle_request(order.older)
@@ -6475,7 +6473,7 @@ class MacOrderTests(unittest.TestCase):
 
     def test_explicit_mac_only_still_refuses_a_block_without_holding_the_mac(self) -> None:
         with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
-            order = self.probe_mac_order(fixture, "blocked", placement.MacOnlyHost(), MAC_ONLY)
+            order = self.probe_mac_order(fixture, "blocked", placement.MacOnlyHost(), target_config.MAC_ONLY)
             reply, = fixture.server.handle_request(order.older)
             assert isinstance(reply, wire.DispatchStatus), reply
             self.assertEqual(reply.retry, placement.DoNotRetry("blocked"))
@@ -6493,9 +6491,9 @@ class MacOrderTests(unittest.TestCase):
             self.configure_mac_probe(fixture)
             # A busy waiter takes the Mac through the younger free reading, so the holds use blocked waiters.
             first = self.submit_mac_request(fixture, name="older-a", age=60, answer="blocked",
-                                            selection=placement.ConfiguredOrder(), route=MAC_ONLY)
+                                            selection=placement.ConfiguredOrder(), route=target_config.MAC_ONLY)
             second = self.submit_mac_request(fixture, name="older-b", age=59, answer="blocked",
-                                             selection=placement.ConfiguredOrder(), route=MAC_ONLY)
+                                             selection=placement.ConfiguredOrder(), route=target_config.MAC_ONLY)
             fixture.clock.advance(1)
             younger = self.submit_mac_request(fixture, name="younger", age=10, answer="free",
                                               selection=placement.ConfiguredOrder(), route=ANY_ELIGIBLE_TARGET)
@@ -6514,7 +6512,7 @@ class MacOrderTests(unittest.TestCase):
 
     def test_older_blocked_mac_request_uses_the_free_probe_that_finishes_during_the_pass(self) -> None:
         with MacProbeFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
-            order = self.probe_mac_order(fixture, "blocked", placement.ConfiguredOrder(), MAC_ONLY)
+            order = self.probe_mac_order(fixture, "blocked", placement.ConfiguredOrder(), target_config.MAC_ONLY)
             self.assertEqual(self.assigned(fixture, order.older, order.younger), [])
             prepare = cast(Callable[[service.PlacementEvidenceKeys, int], None],
                            getattr(fixture.server, "_prepare_placements"))
