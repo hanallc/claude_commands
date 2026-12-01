@@ -15,7 +15,6 @@ FILE_NAME = 'quota-request-amounts.json'
 VERSION = 1
 TYPE_GROUPS = ('standard', 'gpu')
 REGION = re.compile(r'[a-z]{2}(-[a-z]+)+-[0-9]{1,2}')
-MAX_REGIONS = 64
 
 type Amounts = dict[str, dict[str, int]]
 
@@ -40,7 +39,8 @@ def parse(document: object) -> Amounts:
         raise AmountsRefused('The amounts need the standard and gpu groups.')
     amounts = empty()
     for group, rows in cast(dict[str, object], groups).items():
-        if not isinstance(rows, dict) or len(cast(dict[str, object], rows)) > MAX_REGIONS:
+        # The Save request size limit in serve.py bounds the region count.
+        if not isinstance(rows, dict):
             raise AmountsRefused('Each group must be an object of regions.')
         for region, vcpus in cast(dict[str, object], rows).items():
             if REGION.fullmatch(region) is None:
