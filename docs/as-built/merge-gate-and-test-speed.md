@@ -768,7 +768,8 @@ It uses the production's standing checkout through `copies.standing(owner, repo,
 It runs all test modules and basedpyright over `NIGHTLY_TYPE_DIRS`, which names `scripts` and includes hooks.
 The 03:00 timer calls this path.
 Each green exit sends `nightly.result`.
-An exit before the checks start sends `nightly.not_run`.
+An exit before the checks end sends `nightly.not_run` and tells the production owner.
+This covers a failed fetch, a refused copy, a guest that took no run, and an interrupt.
 The result names the branch, finish time, type result and full test result.
 The failure push shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
 The gate reads the schedule from `claude-nightly.timer`.
@@ -828,6 +829,8 @@ A green run sends `nightly.result`, with the tests shown as `not part of this ch
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
 A run with no result sends `nightly.not_run` and tells the production owner.
+The owner notice names the job, the error line and the log place.
+The log place is `journalctl [--user] -u <service>` from `/proc/self/cgroup`, or the process id outside a service.
 These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
 The gate checks the types-only placement inside the type check, so a refused placement sends the notice once.
 The queue reads the gate job of the `copies.py basedpyright` owner as its gate command, `gate.py --types-only`.
