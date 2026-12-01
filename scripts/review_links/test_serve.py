@@ -16500,6 +16500,22 @@ addEventListener('DOMContentLoaded', async () => {
                     save.assert_called_once_with(label, "off")
                     save.reset_mock()
 
+    def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "clear_moves", return_value=accounts_page.Saved()) as clear):
+            status, _ = self.post(accounts_page.PAGE_PATH, "clear_moves=all")
+            self.assertEqual(status, 403)
+            clear.assert_not_called()
+            cache = self.server.accounts_cache
+            status, content = self.post(accounts_page.PAGE_PATH, "clear_moves=all", origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+            self.assertIsNot(self.server.accounts_cache, cache)
+            clear.assert_called_once_with("all")
+            clear.return_value = accounts_page.Refused("A running move cannot be cleared.")
+            status, content = self.post(accounts_page.PAGE_PATH, f"clear_moves={'a' * 32}", origin=origin)
+        self.assertEqual((status, json.loads(content)), (400, {"reason": "A running move cannot be cleared."}))
+
     def test_accounts_post_reads_login_dates_once_and_refuses_a_busy_lock(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "login_sitting_machine=natedev\n")
         state_path = self.root / "login_sittings.json"

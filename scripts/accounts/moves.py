@@ -325,9 +325,6 @@ def _progress_path(batch_id: str) -> Path:
     return store_file().parent / "move-progress" / f"{batch_id}.json"
 
 
-EARLIER_MOVE_LIMIT = 3
-
-
 def move_destination(target: object) -> MoveDestination:
     return target if isinstance(target, str) and _numbered_target(target) else MoveDestinationUnselected()
 
@@ -491,19 +488,35 @@ def write_move_progress(record: TrackedMove) -> None:
 
 
 def finish_move_progress(record: TrackedMove) -> None:
-    """Save the end mark before pruning only ended files."""
+    """Save the end mark. An ended batch stays until nate clears it on the Accounts page."""
     write_move_progress(replace(record, ended=record.updated))
-    completed: list[tuple[datetime, Path]] = []
-    for path in _progress_path(record.progress.batch_id).parent.glob("*.json"):
+
+
+class ActiveMoveNotCleared(ValueError):
+    """A running move cannot be cleared."""
+
+
+def clear_moves(batch_id: str | None) -> int:
+    """Remove one ended move, or all ended moves when batch_id is None; give the count removed."""
+    directory = store_file().parent / "move-progress"
+    paths = [_progress_path(batch_id)] if batch_id is not None else sorted(directory.glob("*.json"))
+    removed = 0
+    for path in paths:
         try:
-            ending = read_tracked_move(path.stem).ended
-        except (OSError, ValueError, RecursionError):
+            progress = visible_move_progress(read_tracked_move(path.stem))
+        except FileNotFoundError:
             continue
-        if isinstance(ending, datetime):
-            completed.append((ending, path))
-    completed.sort(reverse=True)
-    for _, path in completed[EARLIER_MOVE_LIMIT:]:
+        except (OSError, ValueError):
+            if batch_id is not None:
+                raise
+            continue
+        if progress.active:
+            if batch_id is not None:
+                raise ActiveMoveNotCleared("A running move cannot be cleared.")
+            continue
         path.unlink(missing_ok=True)
+        removed += 1
+    return removed
 
 
 def refusal_failure_kind(reason: str) -> MoveFailureKind:

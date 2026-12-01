@@ -1429,9 +1429,17 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
+These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
+Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
 The **Moves** card precedes the Accounts table only while a move is in progress.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
+An **Active faults** button with the Lucide `bug` icon follows Moves.
+Its dialog lists each fault of the last fault watch pass, oldest first: fault, machine, first, last, count and bug.
+A filed fault links to its List bug with the bug title and unit. A held fault shows the time of its bug if it stays.
+With no fault, the dialog shows "No active faults." The dialog reads only `account_faults.active()`.
+A page refresh replaces the Moves history and the faults body apart from the view.
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
@@ -1442,7 +1450,11 @@ It estimates the time left after the first result.
 A refusal without named members omits the unit list, count, and progress bar.
 It distinguishes members already on the target from moved members.
 It shows that a member stopped only when the result confirms the stop.
-**Earlier moves** includes the three newest ended batches and any interrupted batches.
+**Earlier moves** includes every ended batch and any interrupted batch.
+Each row ends with a **Clear** button, and **Clear all** is above the table. A running move has no Clear.
+A clear removes the rows at once, with no confirm question, and posts `clear_moves=<batch id|all>`.
+The server removes the batch files on natedev, so the clear stays after a reload on each machine.
+A failed clear shows its reason above the table, and the next refresh shows the rows again.
 The holder note appears in the progress and the earlier result.
 The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
@@ -1559,11 +1571,11 @@ Save can add a missing model color to `config/statusline.conf` for a full ID in 
 A key that ends in a known host name is a host override.
 Save refuses a model ID with that suffix.
 The settings journal lets the Mac keep an accepted color during a pull after the model leaves the catalog.
-It runs this checkout's `scripts/lib/tune.py` through `scripts/lib/py` to publish the value.
-The tune command records the user's Save action and commits the configuration change through its normal publication path.
+It runs this checkout's `scripts/lib/tune.py` through `scripts/lib/py` to save the value.
+The tune command records the user's Save action, makes the value live and puts its row on the waiting list for main.
 Success clears the kept page and refreshes the board when no save is pending.
 A refused request returns 400 with its reason.
-A failed publication returns 503 with tune's last stderr line.
+Another tune failure returns 503 with tune's last stderr line.
 A failed save restores the prior color and shows `<name>: <reason>` in the status line.
 
 The `next` column follows the role color swatch.
@@ -2978,10 +2990,10 @@ Use **Answer question** on a Studio item to answer an open staff question.
 `/console/images.html` shows registered images with their instructions, oldest first.
 A new image goes to the end, so the cards above it keep their places.
 The console lists it as **Images**, with the Lucide `image` icon.
-A showrunner or unit uses one command to register an image or a pair.
+A showrunner or unit uses one command to register an image, a pair or a sequence.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH) --title "TITLE" [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
+~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH | (--image PATH --name "NAME")...) --title "TITLE" [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
 ```
 
 - The title says what the image shows. Give one `--look-for` for each point the user needs to check.
@@ -2994,6 +3006,8 @@ A showrunner or unit uses one command to register an image or a pair.
 - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
+- A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.
+  Each name is one nonempty line within the title limit, and it gets the fast check.
 - The command runs the fast check and the model review before it copies the image.
   The model receives the title, the look-for points, and the image layout.
 - Use `--list-item L<n>` to link the picture to a List item.
@@ -3004,11 +3018,14 @@ A showrunner or unit uses one command to register an image or a pair.
   The page uses the full `caption` as the title if the record has no `title`.
   A pair copies `before<suffix>` and `after<suffix>` to one folder with one record and one id.
   The record keeps the after image in `file` and the before image in `before`.
+  A sequence copies `image-1<suffix>`, `image-2<suffix>` and on to one folder with one record and one id.
+  The record keeps the first image in `file` for older services, and each file and name in order in `sequence`.
+  The page leaves out a record whose sequence has fewer than two named images or does not start with `file`.
   It builds the folder under a private draft name, then renames it, so the page never shows a partial image.
 - A new registration replaces each older copy with the same owner, List item and title.
   The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
   The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
-- It prints the image file links (before, then after, for a pair) and the image's own console link:
+- It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
 - The server serves the copy, so the user never needs the source path.
@@ -3019,6 +3036,7 @@ A card with an image shows these parts in order.
 2. The optional points as bullets in the secondary text color.
 3. The details with aligned labels for the owner, subject, and time.
 4. The image link. A pair shows both images under **Before** and **After** labels.
+   A sequence shows one image with its place and name, such as **2 of 5** and "Builds: the run queue".
 5. The **Feedback** field. `feedback_rows` in `config/review_links.conf` sets its height.
 6. The **Approved**, **Send Feedback**, and **Ask question** buttons.
 
@@ -3032,6 +3050,8 @@ The left arrow key shows the before image and the right arrow key shows the afte
 A left and a right arrow button at the sides of the view do the same. A button is dim and off at the end of the pair.
 A hover or keyboard focus on a button that is on shows a tip, such as "Press ← to show Before". On a Mac the tip names ◀ or ▶. A screen without hover shows no tip, so a tap only changes the picture.
 A single image has no badge, no arrow buttons, and ignores the arrow keys. An arrow key with a modifier keeps the browser action.
+In a sequence zoom, the badge shows the place and name, such as "2 of 5: Builds", and the arrows move through every image.
+When the zoom closes, the card shows the last image that the zoom showed, and that image takes focus.
 The page keeps its scroll position and returns focus to the image link that opened the zoom.
 Shift, Ctrl, Meta and Alt clicks retain the browser's link action.
 Middle clicks and the right-click menu retain the browser's link action.
@@ -3043,6 +3063,14 @@ The modal dialog takes focus and uses the image's alt text as its accessible nam
 **Added** is `MMM dd, yyyy, HH:MM` on the 24-hour clock in the user's zone (`config/user_zone.conf`).
 The Images page shows every waiting image, oldest first, with no age filter.
 A pair shares one title, bullet list, details block, Feedback field, and set of answer buttons.
+A sequence shares them too.
+Above its image, a bar has the ‹ and › buttons, the place, the name and a key hint.
+Below its image, a strip of small pictures shows every image, and the shown one has an accent border.
+The left and right arrow keys move when the sequence, a button or a small picture has focus; a modifier keeps the browser action.
+A ‹ or › button is dim and off at the end. A button that turns off gives focus to the sequence.
+A click on a small picture shows that image.
+The key hint names ← and →, or ◀ and ▶ on a Mac. A touch screen or a card narrower than 480px has no hint.
+A page refresh keeps the shown image of each sequence.
 The owner can delete both images with one command.
 On a page 1108px or wider, a single card is 680px wide while the group panel is 300px or narrower, and a pair card is up to 1376px wide; both are centered in the images pane.
 When a pair card is narrower than 600px, its images stack, before on top.
