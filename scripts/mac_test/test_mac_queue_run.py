@@ -755,6 +755,8 @@ with Path(sys.argv[2]).open() as lock:
         self.assertIn("--once", placed)
         self.assertIn("--wait-events", placed)
         self.assertEqual(placed[placed.index("--target") + 1], "mac")
+        # The mark that tells List 845 this is the Mac queue route, not a caller's machine choice.
+        self.assertIn("--mac-queue", placed)
         self.assertEqual(placed[placed.index("--kind") + 1], kind)
         self.assertEqual(released[released.index("--episode") + 1], placed[placed.index("--episode") + 1])
         self.assertEqual(released[released.index("--pid") + 1], placed[placed.index("--pid") + 1])

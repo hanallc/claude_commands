@@ -1826,6 +1826,7 @@ class GateRecoveryTests(MergeGateFixture):
                 ready.unlink(missing_ok=True)
                 confirming.unlink(missing_ok=True)
                 confirmed.unlink(missing_ok=True)
+                (self.state / "stop-steps").unlink(missing_ok=True)
                 environment = self.environment
                 preamble = ""
                 if case == "leader wait":
@@ -1921,6 +1922,37 @@ class GateRecoveryTests(MergeGateFixture):
 
                         gate.process_group.send_process_group = send_group
                         gate.os.pidfd_open = open_member
+                        confirm = gate.confirm_gate_groups_stopped
+                        stop = gate.stop_gate_jobs
+
+                        def note(line):
+                            with (state / "stop-steps").open("a") as steps:
+                                steps.write(line + "\\n")
+
+                        def member_state():
+                            try:
+                                fields = (Path("/proc") / (state / "child-pid").read_text() / "stat").read_bytes()
+                                return fields.rsplit(b")", 1)[1].split()[:3]
+                            except OSError as error:
+                                return repr(error)
+
+                        def stop_jobs(jobs):
+                            note(f"stop_gate_jobs {[job.process.pid for job in jobs]}")
+                            stop(jobs)
+
+                        def confirm_groups(groups, **options):
+                            for group in groups:
+                                try:
+                                    send(group, 0)
+                                    found = "alive"
+                                except OSError as error:
+                                    found = repr(error)
+                                note(f"confirm group {group}: killpg 0 {found}; member {member_state()}")
+                            confirm(groups, **options)
+                            note("confirm returned")
+
+                        gate.stop_gate_jobs = stop_jobs
+                        gate.confirm_gate_groups_stopped = confirm_groups
                     ''')
                 command = [*self.gate_command(preamble=preamble), "--tests-only", "--repo", str(self.checkout),
                            "--module", "hooks/test_first.py"]
@@ -1941,7 +1973,9 @@ class GateRecoveryTests(MergeGateFixture):
                                        self.state, processes=(process,))
                             if not confirming.is_file():
                                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                                self.fail(f"The gate exited before checking the member.\n{output}{errors}")
+                                steps = self.state / "stop-steps"
+                                seen = steps.read_text() if steps.exists() else "no stop step ran\n"
+                                self.fail(f"The gate exited before checking the member.\n{seen}{output}{errors}")
                             self.assertIsInstance(process_start(leader), Gone)
                             if case == "live thread":
                                 self.assertIsInstance(process_start(member), Zombie)

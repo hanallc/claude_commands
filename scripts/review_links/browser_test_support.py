@@ -304,6 +304,20 @@ class Chrome(Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
+def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float) -> int:
+    """Wait for Firefox to write its Marionette port in the profile under root, and return the port.
+
+    Firefox opens MarionetteActivePort with O_TRUNC and then writes the port in one write call.
+    A read between the two calls gets an empty file, so the wait is for the port text, not for the file.
+    """
+    port_file = root / "firefox" / "MarionetteActivePort"
+    while not (text := port_file.read_text() if port_file.exists() else ""):
+        if process.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
+        time.sleep(0.02)
+    return int(text)
+
+
 class Firefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
@@ -319,13 +333,7 @@ class Firefox(Browser):
                 stdout=log, stderr=log)
         super().__init__(process)
         with self.stop_on_error():
-            port_file = profile / "MarionetteActivePort"
-            deadline = time.monotonic() + (30 if timeout is None else timeout)
-            while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
-                time.sleep(0.02)
-            address = ("127.0.0.1", int(port_file.read_text()))
+            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + (30 if timeout is None else timeout)))
             self.connection: socket.socket = self.resources.enter_context(
                 socket.create_connection(address, timeout=45 if timeout is None else timeout))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
@@ -450,13 +458,7 @@ class MarionetteFirefox(Browser):
                 stdout=log, stderr=log, env=shared_browser_environment())
         super().__init__(process)
         with self.stop_on_error():
-            port_file = profile / "MarionetteActivePort"
-            deadline = time.monotonic() + 30
-            while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
-                time.sleep(0.02)
-            address = ("127.0.0.1", int(port_file.read_text()))
+            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + 30))
             self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()

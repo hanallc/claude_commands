@@ -23,7 +23,7 @@ from typing import ClassVar, TypedDict, cast, final, override
 from scripts.agents import remote
 from scripts.production import ci_points, production_lifecycle, promotion
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.merge_checkpoint import merge_lock
+from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 

@@ -7,6 +7,7 @@ import os
 import pwd
 import subprocess
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib import prompt_ledger
-from scripts.production import prompt_record
+from scripts.production import behavior_request, prompt_record
 
 NOW = datetime(2026, 11, 30, 20, 0, tzinfo=UTC)
 
@@ -98,6 +99,27 @@ class PromptRecordTests(unittest.TestCase):
             self.assertEqual(prompt_record.import_recent(NOW), 0)
         self.assertEqual(self.lines(), [])
         self.assertFalse((self.folder / prompt_record.STATE_NAME).exists())
+
+    def test_a_quote_check_during_the_import_waits_and_counts_the_quote(self) -> None:
+        path = self.session("s1", typed_row("go for it", NOW - timedelta(minutes=5)))
+        self.folder.mkdir(parents=True)
+        counted: list[list[str]] = []
+        check = threading.Thread(target=lambda: counted.append(
+            [words.text for words in behavior_request.transcript_words(path)]))
+        with (self.folder / prompt_record.IMPORT_LOCK_NAME).open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            check.start()
+            check.join(0.5)
+            self.assertTrue(check.is_alive(), "the check waits while the import runs")
+            run_import = cast(Callable[[Path, datetime, int], int], getattr(prompt_record, "_import"))
+            self.assertEqual(run_import(self.folder, NOW, prompt_record.IMPORT_DAYS), 1)
+        check.join(10)
+        self.assertFalse(check.is_alive())
+        self.assertEqual(counted, [["go for it"]])
+
+    def test_a_quote_check_with_no_import_does_not_wait(self) -> None:
+        path = self.session("s1", typed_row("go for it", NOW - timedelta(minutes=5)))
+        self.assertEqual(list(behavior_request.transcript_words(path)), [])
 
     def test_queued_words_are_recorded_from_the_offset_once(self) -> None:
         path = self.session("s1", queued_row("before the import", NOW - timedelta(hours=1)))

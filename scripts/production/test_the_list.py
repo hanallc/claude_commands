@@ -24,6 +24,7 @@ from types import ModuleType
 from typing import IO, Literal, Protocol, cast, final, override
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import urlencode
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.console_text.test_support import accepting_console_text
@@ -202,6 +203,117 @@ class TheListTests(unittest.TestCase):
             changes: the_list.ItemChanges | None = None) -> the_list.ListItem:
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
+
+    def test_reached_main_reads_the_state_and_the_states_before_a_close(self) -> None:
+        cases = {the_list.ItemState.WORKING: False, the_list.ItemState.BLOCKED: False,
+                 the_list.ItemState.DELIVERED: True, the_list.ItemState.DONE: True}
+        for state, expected in cases.items():
+            with self.subTest(state=state):
+                item = self.add(changes={"state": state})
+                self.assertIs(the_list.reached_main(item), expected)
+                closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+                self.assertIs(the_list.reached_main(closed), expected)
+
+    def test_an_item_after_two_items_starts_when_both_are_done(self) -> None:
+        first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
+        second = self.add("Second item", changes={"state": the_list.ItemState.WORKING})
+        after = the_list.ItemDependency
+        both = self.add("Waits for both", changes={
+            "state": the_list.ItemState.BLOCKED,
+            "blocked_by": (after(first.number, the_list.AFTER_CONDITION), after(second.number, the_list.AFTER_CONDITION))})
+        one = self.add("Waits for the first", changes={
+            "state": the_list.ItemState.BLOCKED, "blocked_by": (after(first.number, the_list.AFTER_CONDITION),)})
+        other = self.add("Waits for a free condition", changes={
+            "state": the_list.ItemState.BLOCKED,
+            "blocked_by": (after(first.number, the_list.AFTER_CONDITION), after(second.number, "the vault is saved"))})
+
+        def states() -> tuple[the_list.ItemState, ...]:
+            return tuple(the_list.load(MORTY.id, item.id).state for item in (both, one, other))
+
+        blocked, working = the_list.ItemState.BLOCKED, the_list.ItemState.WORKING
+        _ = the_list.update(MORTY.id, first.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertEqual(states(), (blocked, working, blocked))
+        moved = the_list.load(MORTY.id, one.id).log[-1]
+        self.assertEqual((moved.source, moved.what), (the_list.FOLLOW_SOURCE,
+                                                       the_list.FieldChange("Updated", {"state": working})))
+        _ = the_list.close(MORTY.id, second.id, "Not needed.", source="morty")
+        self.assertEqual(states(), (working, working, blocked))
+
+    def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
+        def after(*numbers: int) -> the_list.ItemChanges:
+            return {"blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers)}
+
+        start = self.add("Start")
+        early = self.add("Early", changes=after(start.number))
+        late = self.add("Late", changes=after(start.number))
+        middle = self.add("Middle", changes=after(early.number))
+        end = self.add("End", changes=after(middle.number, late.number))
+        alone = self.add("Alone")
+        items = the_list.after_links(MORTY.id)
+        self.assertEqual(items[end.number], (middle.number, late.number))
+        self.assertNotIn(alone.number, items)
+        steps = ((start.number,), (early.number,), tuple(sorted((middle.number, late.number))), (end.number,))
+        self.assertEqual(the_list.sequence_steps(items, late.number), steps)
+        self.assertEqual(the_list.sequence_steps(items, start.number), steps)
+        self.assertEqual(the_list.sequence_steps(items, alone.number), ())
+        _ = the_list.update(MORTY.id, end.id, {"blocked_by": ()}, source="morty")
+        self.assertNotIn(end.number, the_list.after_links(MORTY.id))
+
+    def test_link_order_makes_an_item_wait_and_start_and_refuses_a_circle(self) -> None:
+        before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
+        item = self.add("Follows", changes={"state": the_list.ItemState.WORKING, "related_to": (before.number,)})
+        blocked, working = the_list.ItemState.BLOCKED, the_list.ItemState.WORKING
+
+        def order(identity: str, number: int, value: str) -> the_list.ListItem:
+            request = the_list.PageRequest(uuid4().hex, "link-order", json.dumps([number, value]))
+            return the_list.save_link_order(MORTY.id, identity, request)
+
+        waits = order(item.id, before.number, "after")
+        self.assertEqual((waits.state, waits.related_to, the_list.after_numbers(waits)), (blocked, (), (before.number,)))
+        self.assertEqual(waits.log[-1].what, the_list.FieldChange("Updated", {
+            "related_to": (), "blocked_by": waits.blocked_by, "state": blocked}))
+        with self.assertRaisesRegex(the_list.ListError, "The linked items changed"):
+            _ = order(before.id, item.number, "after")
+        _ = the_list.update(MORTY.id, before.id, {"related_to": (item.number,)}, source="morty")
+        circle = f"Item {item.number} already comes after this item. An After link cannot make a circle."
+        with self.assertRaisesRegex(the_list.ListError, circle):
+            _ = order(before.id, item.number, "after")
+        starts = order(item.id, before.number, "related")
+        self.assertEqual((starts.state, starts.related_to, starts.blocked_by), (working, (before.number,), ()))
+
+        _ = order(item.id, before.number, "after")
+        unlink = the_list.PageRequest(uuid4().hex, "unlink-item", json.dumps([before.number, [], "after"]))
+        unlinked = the_list.save_related_item_action(MORTY.id, item.id, unlink)
+        self.assertEqual((unlinked.state, unlinked.related_to, unlinked.blocked_by), (working, (), ()))
+        undo = the_list.PageRequest(uuid4().hex, "undo-unlink-item", unlink.request)
+        restored = the_list.save_related_item_action(MORTY.id, item.id, undo)
+        self.assertEqual((restored.state, the_list.after_numbers(restored)), (blocked, (before.number,)))
+        _ = the_list.update(MORTY.id, before.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertIs(the_list.load(MORTY.id, item.id).state, working)
+
+        gone = self.add("Gone", changes={"state": the_list.ItemState.WORKING})
+        late = self.add("Late", changes={"state": the_list.ItemState.WORKING, "related_to": (gone.number,)})
+        self.assertIs(order(late.id, gone.number, "after").state, blocked)
+        (the_list.folder(MORTY.id) / f"{gone.id}.md").unlink()
+        unlink = the_list.PageRequest(uuid4().hex, "unlink-item", json.dumps([gone.number, [], "after"]))
+        unlinked = the_list.save_related_item_action(MORTY.id, late.id, unlink)
+        self.assertEqual((unlinked.state, unlinked.blocked_by), (working, ()))
+
+    def test_description_defaults_to_the_report_words_until_nate_saves_one(self) -> None:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.\nKeep the rows.")
+        destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        item = the_list.load(destination.keeper, f"L{destination.number}")
+        self.assertEqual(the_list.item_description(item), "Check the change.\nKeep the rows.")
+        with self.assertRaisesRegex(the_list.ListError, "Write a description"):
+            _ = the_list.save_description(destination.keeper, item.id, "a" * 32, report.words, "  ")
+        with self.assertRaisesRegex(the_list.ListError, "The description changed"):
+            _ = the_list.save_description(destination.keeper, item.id, "a" * 32, "Older words", "New words")
+        self.assertEqual(the_list.load(destination.keeper, item.id), item)
+        saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, "A longer ask.\n\nTwo parts.")
+        self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
+        self.assertEqual(the_list.load(destination.keeper, item.id), saved)
+        self.assertEqual(the_list.item_description(self.add()), "")
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WAITING_FOR_NATE,
@@ -451,6 +563,21 @@ class TheListTests(unittest.TestCase):
         reread = the_list.load(MORTY.id, item.id)
         self.assertEqual(reread.log[-2].what, note)
         self.assertEqual(reread.tags, ())
+
+    def test_a_refreshed_evidence_line_adds_no_log_entry_and_no_unread_mark(self) -> None:
+        item = self.add(changes={"evidence": "1 read, first 11-30 14:00, last 11-30 14:00: fixture"})
+        _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+        before = the_list.load(MORTY.id, item.id)
+        evidence = "4 reads, first 11-30 14:00, last 11-30 14:09: fixture"
+        _ = the_list.refresh_evidence(MORTY.id, item.id, evidence)
+        after = the_list.load(MORTY.id, item.id)
+        self.assertEqual(after.evidence, evidence)
+        self.assertEqual((after.log, after.unread_since, after.updated),
+                         (before.log, before.unread_since, before.updated))
+        self.assertEqual(the_list.refresh_evidence(MORTY.id, item.id, evidence), after)
+        _ = the_list.close(MORTY.id, item.id, "fixture closed", source="morty")
+        with self.assertRaises(the_list.ListError):
+            _ = the_list.refresh_evidence(MORTY.id, item.id, "5 reads")
 
     def test_duplicate_tags_are_refused_in_edits_and_headers(self) -> None:
         item = self.add()
@@ -4343,6 +4470,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("latest_status", 1, 1),
             ("evidence", 1, 1),
             ("done_when", 1, 1),
+            ("description", 1, 1),
             ("schedule", "Invalid", {"start": START.isoformat(), "do": ""}),
             ("schedule", the_list.ScheduledRun(gap, "Check the figures."),
              {"start": "2026-03-08T02:30:00-08:00[America/Los_Angeles]", "do": "Check the figures."}),

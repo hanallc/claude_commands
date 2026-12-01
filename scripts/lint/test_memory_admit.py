@@ -4261,7 +4261,9 @@ class LiveMemoryTripwireTests(MemoryQueueFixture):
                     os.environ["BUILDLOG_LIVE_MEMORY_TRIPWIRE"] = setting
                 # Keep the default-path contract without reading host memory.
                 with patch.object(Path, "read_bytes", return_value=b"full avg10=0 total=0\n"):
-                    self.assertIsInstance(gate.read_pressure(policy=admission_policy_fixture()), admission_records.Pressure)
+                    self.assertIsInstance(gate.read_pressure(policy=admission_policy_fixture()),
+                                          (admission_records.NoPressureHold, admission_records.MemoryPressure,
+                                           admission_records.PressureUnavailable))
 
     def test_shell_refuses_live_meminfo_or_pressure_and_records_one_reading(self) -> None:
         for reading in ("/proc/meminfo", "/proc/pressure/memory"):
@@ -6189,6 +6191,55 @@ class StrictTargetLineTests(unittest.TestCase):
                         self.assertIsInstance(row.admission, gate.ProposedAdmission)
                     else:
                         self.assert_behind(row, 1)
+
+
+class MemoryStopRetryTests(unittest.TestCase):
+    """List 888: a retry after a memory stop takes no slot loan; it waits for room and calm pressure."""
+
+    def retry_row(self, *, marked: bool, free: int, pressure: admission_records.Pressure) -> gate.PassRow:
+        run = LiveBuildRun(90, "90", NOW_EPOCH - 10)
+        slot = admission_records.BetweenStepsSlot(run, "previous", 12 * GIB, NOW_EPOCH + 10,
+            identity=admission_records.HoldPredatesStepFacts())
+        fields: dict[str, object] = {"memory_kill_retry": True} if marked else {}
+        waiter = cast(admission_records.Waiter, cast(object, {"pid": 2, "start_time": "2", "need": 12 * GIB,
+            "since": NOW_EPOCH - 98, "session_id": "session-2", "session_name": "row 2", "step": "nextest",
+            "build_run": run, **fields}))
+        owner = admission_records.waiter_owner(waiter)
+        active = fixture_reservation(100, GIB, step="nextest", folder="/runner")
+        running = admission_records.RunningStep("runner", "runner", "nextest", "/runner", GIB,
+            admission_records.PromisedMemory(GIB), pid=100)
+        inputs = admission_records.QueueInputs([(Path("2"), waiter)], (running,), (active,),
+            admission_records.HostMemory(free * GIB, 64 * GIB), pressure, admission_records.ReadyToStart(),
+            NOW_EPOCH, slots=(admission_records.ContinuationSlot(slot, owner),))
+        policy = admission_policy_fixture()
+        policy = replace(policy, timing=replace(policy.timing, recovery_start_seconds=0))
+        return next(row for row in gate.admission_pass(inputs, inputs.now, policy).rows if row.owner == owner)
+
+    def shown(self, row: gate.PassRow) -> str:
+        return admission_records.reason_phrase(row.reason, ())
+
+    def test_a_retry_waits_while_pressure_is_not_calm(self) -> None:
+        pressure = admission_records.MemoryPressure(30.0, condition="full")
+        loaned = self.retry_row(marked=False, free=40, pressure=pressure)
+        self.assertIsInstance(loaned.admission, gate.ProposedAdmission)
+        self.assertIsInstance(loaned.decision.room.basis, admission_records.WithinSlot)
+        retry = self.retry_row(marked=True, free=40, pressure=pressure)
+        self.assertIsInstance(retry.admission, gate.NotAdmitted)
+        self.assertEqual(self.shown(retry), "retry after a memory stop: pressure not calm")
+
+    def test_a_retry_starts_when_the_pressure_ends(self) -> None:
+        retry = self.retry_row(marked=True, free=40, pressure=admission_records.NoPressureHold())
+        self.assertIsInstance(retry.admission, gate.ProposedAdmission)
+        self.assertIsInstance(retry.decision.room.basis, admission_records.Fits)
+
+    def test_a_retry_waits_for_room_although_its_slot_covers_the_need(self) -> None:
+        loaned = self.retry_row(marked=False, free=2, pressure=admission_records.NoPressureHold())
+        self.assertIsInstance(loaned.admission, gate.ProposedAdmission)
+        self.assertIsInstance(loaned.decision.room.basis, admission_records.WithinSlot)
+        retry = self.retry_row(marked=True, free=2, pressure=admission_records.NoPressureHold())
+        self.assertIsInstance(retry.admission, gate.NotAdmitted)
+        self.assertFalse(retry.decision.room.passes)
+        self.assertEqual(self.shown(retry), "retry after a memory stop: no room")
 
 
 class QueueExplanationTests(MemoryQueueFixture):

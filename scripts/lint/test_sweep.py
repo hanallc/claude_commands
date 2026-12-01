@@ -8096,12 +8096,56 @@ class MacCullTests(SweepCase):
             with redirect_stdout(output):
                 self.assertEqual(self.trim(tree, 0), 1)
         self.assertFalse(grouped.exists())
-        self.assertFalse(newer.exists())
         self.assertFalse(fingerprint.exists())
+        # A file in a folder below a Cargo directory may belong to a unit, so it never goes alone (List 984).
+        self.assertTrue(newer.is_file())
         self.assertTrue(outside.is_file())
         marker = tree.parent / sweep.RUSTC_INFO
-        retained_bytes = (outside.stat().st_blocks + marker.stat().st_blocks) * 512
+        retained_bytes = (outside.stat().st_blocks + marker.stat().st_blocks + newer.stat().st_blocks) * 512
         self.assertIn(f"over budget: {retained_bytes} bytes, budget 0 bytes", output.getvalue())
+
+    def new_layout_unit(self, tree: Path, used: float) -> tuple[Path, Path, Path]:
+        """A build script unit in Cargo's newer layout: (its folder, its fingerprint record, its out file)."""
+        folder = tree / "build" / "libsqlite3-sys" / "e808abcb23cdcf3e"
+        record = write(folder / sweep.UNIT_FINGERPRINT_DIR / "run-build-script-build-script-build.json")
+        out = write(folder / "out" / "bindgen.rs")
+        _ = write(folder / "run" / "stdout")
+        self.date_output(folder, used)
+        return folder, record, out
+
+    def test_post_run_trim_removes_a_new_layout_unit_whole(self) -> None:
+        now = time.time()
+        tree, grouped = self.output("sample", now - DAY)
+        folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
+        kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
+        budget = sum(path.stat().st_blocks * 512 for path in kept) + 8 * 1024
+        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+            self.assertEqual(self.trim(tree, budget), 0)
+        self.assertFalse(folder.exists())
+        self.assertTrue(grouped.is_file())
+
+    def test_a_stopped_trim_takes_a_new_layout_fingerprint_before_its_outputs(self) -> None:
+        tree, _ = self.output("sample", time.time())
+        folder, record, out = self.new_layout_unit(tree, time.time() - 5 * DAY)
+        remove = sweep.remove_checked_entry
+        removed: list[Path] = []
+
+        def stop_after_one(entry: removal_guard.CheckedEntry,
+                           held: build_folders.FreeFolderRemovalLease | sweep.LeasedCargoGroup,
+                           ) -> sweep.ConfirmedDeletion:
+            if removed:
+                return sweep.ConfirmedDeletion(0, 1)
+            removed.append(entry.path)
+            return remove(entry, held)
+
+        with (mock.patch.object(sweep, "mac_output_in_use", return_value=False),
+              mock.patch.object(sweep, "remove_checked_entry", side_effect=stop_after_one),
+              redirect_stdout(io.StringIO())):
+            _ = self.trim(tree, 0)
+        # Cargo builds the unit again when its fingerprint is gone; an out file alone gone breaks the build.
+        self.assertEqual(removed, [folder / sweep.UNIT_FINGERPRINT_DIR])
+        self.assertFalse(record.exists())
+        self.assertTrue(out.is_file())
 
     def test_post_run_trim_opens_each_directory_of_a_large_group_once(self) -> None:
         tree, payload = self.output("sample", time.time() - 2 * DAY)

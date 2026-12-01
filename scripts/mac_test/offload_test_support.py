@@ -384,6 +384,8 @@ class OffloadCommandFixture(unittest.TestCase):
             "connect_timeout_s": "6",
             "probe_timeout_s": "300",
             "leftover_timeout_s": "300",
+            # A fixture run trims after its verdict; keep the trim time short so a held cleanup ends soon.
+            "floor_sweep_timeout_s": "1",
             "unreachable_backoff_s": "300",
             "free_floor_gib": "60",
             "abandoned_session_minutes": "9",
