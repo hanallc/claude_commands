@@ -57,7 +57,7 @@ from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_folders, conf, removal_guard
+from scripts.lib import build_folder_lock, build_folders, conf, removal_guard
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
@@ -6157,8 +6157,54 @@ def rebuilds_main(argv: list[str]) -> int:
     return 0
 
 
+# A Cargo target folder holds its locks in <profile>/ or <target triple>/<profile>/.
+FINISHED_LOCK_DEPTH = 2
+
+
+def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
+    """Check that the worktree of an output folder is gone while its repository folder stays."""
+    repository = copy_record.worktree_root() / form.repo
+    return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
+            and not os.path.lexists(repository / form.unit / form.short_name))
+
+
+def folder_lock_files(path: Path, depth: int = FINISHED_LOCK_DEPTH) -> Iterator[Path]:
+    """List the Cargo locks in the top levels of an output folder."""
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name in LOCK_NAMES and entry.is_file(follow_symlinks=False):
+            yield Path(entry.path)
+        elif depth > 0 and entry.is_dir(follow_symlinks=False):
+            yield from folder_lock_files(Path(entry.path), depth - 1)
+
+
+def finished_folder_use(path: Path, uses: Mapping[str, TargetUse], *, mounts_clear: bool) -> str | None:
+    """Give the reason that a finished output folder is in use.
+
+    One process scan and one mount table read serve all folders. Each lock is tried without a wait,
+    because /proc/locks hides a holder in another process namespace.
+    """
+    if (use := uses.get(str(path))) is not None:
+        return f"process {use.pid} {use.how}"
+    if build_folder_lock.probe(path, build_folders.build_root(), lambda: build_folder_lock.NO_WAIT) == "held":
+        return "the build folder lock is held"
+    locks = lock_trees(sorted({str(lock.parent) for lock in folder_lock_files(path)}))
+    if isinstance(locks, TargetLockBusy):
+        return f"a process holds {locks.path}"
+    release(locks.held)
+    if not mounts_clear and not build_folders.may_remove_folder_tree(path):
+        return "a mount is at or below the folder"
+    return None
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
-    """List expired build folders for review."""
+    """List expired build folders and finished worktree output for review.
+
+    Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
+    """
     _ = lint_settings
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
@@ -6172,12 +6218,26 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
+    finished: list[Path] = []
     for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
+        if isinstance(form, build_folders.WorktreeOutput) and worktree_removed(form):
+            finished.append(path)
+            continue
         if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
             continue
         print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
         if isinstance(plan, removal_guard.RemovalList):
             _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
+    uses = process_uses([str(path) for path in finished]) if finished else {}
+    # One mount table read clears all folders. Only a found mount needs a check of each folder.
+    mounts_clear = not finished or build_folders.may_remove_folder_tree(*finished)
+    for path in finished:
+        if (reason := finished_folder_use(path, uses, mounts_clear=mounts_clear)) is not None:
+            print(f"lint sweep: {path}: finished build folder in use: {reason}")
+            continue
+        print(f"kept for a manual removal list: {path} (sweep, finished build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "finished build folder")
     if isinstance(plan, removal_guard.RemovalList):
         plan.report()
     return 0
