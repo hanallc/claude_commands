@@ -550,6 +550,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It preserves recent sessions and finished sessions.
   A Mac step skips this removal when it has an explicit `--target-dir`.
   A missing target or a failed removal does not stop the build.
+  The Mac writes one `sweep_trim` row for the target when the removal frees measured space.
+  The row records the bytes freed, the `abandoned session` cause, and the `partial` extent.
+  The recorder runs in the background. The build continues if the recorder waits for the build-log lock or fails.
 - **Cleanup.** The remote command trims the mirror target after it reports the verdict.
   A custom `--target-dir` produces `mac_cleanup=skipped`. A request that fetches output keeps the mirror target.
   The trim uses `mac_budget_gib.<repo>` or the default `mac_budget_gib`.
