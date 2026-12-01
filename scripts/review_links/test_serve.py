@@ -49,7 +49,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
-from typing import IO, BinaryIO, ClassVar, Literal, TextIO, TypedDict, cast, override
+from typing import IO, BinaryIO, ClassVar, Literal, NamedTuple, TextIO, TypedDict, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -444,6 +444,19 @@ class HandlerCalls:
         """A late end of an earlier call cannot release this wait, as an Event set could."""
         with self._changed:
             return self._changed.wait_for(lambda: self._running == 0, TEST_HANG_GUARD_SECS)
+
+
+class FailedHoldDelivery(NamedTuple):
+    """Keep one failed delivery that two attempts on one Undo hold share."""
+
+    morty: staff.StaffRow
+    owner: staff.StaffRow
+    form: str
+    words: str
+    attempts: list[str]
+    hold_id: str
+    original_key: str
+    retry: str
 
 
 class ReviewLinksServerTests(unittest.TestCase):
@@ -10809,6 +10822,22 @@ addEventListener('DOMContentLoaded', async () => {
                 with self.subTest(outcome=outcome, delivered=delivered):
                     self.check_saved_delivery_with_lost_completion(outcome, delivered=delivered)
 
+    @contextmanager
+    def lost_completed_receipts(self) -> Generator[None]:
+        """Refuse each write of a completed delivery receipt, and require one such write."""
+        folder, write_atomic = self.server.review_attempts.folder, atomic_file.write_text_atomic
+        refused: list[str] = []
+
+        def write(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
+            if folder in path.parents and '"saved"' in words and 'delivery_running' not in words:
+                refused.append(words)
+                raise OSError('The completed receipt cannot be written.')
+            write_atomic(path, words, new_file_mode=new_file_mode)
+
+        with patch.object(atomic_file, 'write_text_atomic', side_effect=write):
+            yield
+        self.assertTrue(refused)
+
     def check_saved_delivery_with_lost_completion(self, outcome: str, *, delivered: bool) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         key, snapshot = 'page-owner/C1', cache.get()
@@ -10817,22 +10846,11 @@ addEventListener('DOMContentLoaded', async () => {
         form = case.card_body(snapshot, key, outcome, 'Keep these sent words.')
         attempt = secrets.token_hex(16)
         folder = self.server.review_attempts.folder
-        write_atomic = atomic_file.write_text_atomic
-        failed_writes: list[str] = []
-
-        def fail_completion(path: Path, words: str, *, new_file_mode: int | None = None) -> None:
-            if folder in path.parents and '"saved"' in words and 'delivery_running' not in words:
-                failed_writes.append(words)
-                raise OSError('The completed receipt cannot be written.')
-            write_atomic(path, words, new_file_mode=new_file_mode)
-
         send = Mock(return_value='sent') if delivered else Mock(side_effect=OSError('The owner is offline.'))
-        with (patch.object(atomic_file, 'write_text_atomic', side_effect=fail_completion),
-              patch.object(change_page, 'send_to_staff', send)):
+        with self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', send):
             self.assertEqual(self.post(review_page.PAGE_PATH, form,
                                        headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
-        self.assertTrue(failed_writes)
         bugs = investigation.records(morty.id)
         self.assertEqual(len(bugs), 0 if delivered else 1)
         for _ in range(2):
@@ -10952,7 +10970,7 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once()
         self.assertEqual(investigation.records(morty.id), [bug])
 
-    def test_review_failed_retries_file_for_each_cause_and_update_both_hold_attempts(self) -> None:
+    def failed_delivery_on_one_hold(self) -> FailedHoldDelivery:
         morty, case, cache = self.review_save_bug_fixture()
         key, owner, snapshot = self.answered_review_submission(case, cache)
         words = 'Thank you for the answer.\nKeep this line.'
@@ -10970,10 +10988,27 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
             original_key = next(cast(str, call.kwargs['key']) for call in send.call_args_list if call.args[0] == owner.id)
-        first, = investigation.records(morty.id)
-        self.assertIn('The owner is offline.', first.question)
         fields = review_page.review_fields(form)
         retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempts[1]})
+        return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key, retry)
+
+    def test_good_retry_with_a_lost_completion_clears_the_failure_of_both_hold_attempts(self) -> None:
+        failed = self.failed_delivery_on_one_hold()
+        bugs = investigation.records(failed.morty.id)
+        with self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', return_value='sent'):
+            self.assertEqual(self.post(review_page.DELIVERY_RETRY_PATH, failed.retry,
+                                       origin=f'http://127.0.0.1:{self.port}')[0], 200)
+        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        with patch.object(self.server, 'review_attempts', reopened):
+            for attempt in failed.attempts:
+                self.assertEqual(self.review_save_report(failed.form, attempt, 'The held reply was lost.'),
+                                 (200, {'outcome': 'saved', 'words_saved': True, 'hold': failed.hold_id}))
+        self.assertEqual(investigation.records(failed.morty.id), bugs)
+
+    def test_review_failed_retries_file_for_each_cause_and_update_both_hold_attempts(self) -> None:
+        morty, owner, form, words, attempts, hold_id, original_key, retry = self.failed_delivery_on_one_hold()
+        first, = investigation.records(morty.id)
+        self.assertIn('The owner is offline.', first.question)
         origin = f'http://127.0.0.1:{self.port}'
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The relay stopped.')) as send:
             for _ in range(2):
