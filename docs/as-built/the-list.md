@@ -106,6 +106,10 @@ A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.
 Native replies appear with the List report and stay out of Review counts and `/next`.
 
+Studio shows readable List rows when a record fails to load.
+The page names the unavailable source and offers **Retry**.
+A refresh clears a failed action notice when the saved row changes or leaves the List.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.

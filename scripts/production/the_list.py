@@ -2814,6 +2814,8 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
         print(f"List folders {root}: {error}", file=sys.stderr)
         if on_read_error is not None:
             on_read_error(root, error)
+        if isinstance(sources, record_store.RecordReadFailures):
+            sources.unavailable.add(root)
         return found
     for owner in owners:
         keeper = staff.StaffId(owner.name)
@@ -2832,10 +2834,12 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
             if physical in seen:
                 continue
             items = records(keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
                 on_read_error(path, error)
+            if isinstance(sources, record_store.RecordReadFailures):
+                sources.unavailable.add(path)
             continue
         seen.add(physical)
         found.extend(ScannedListRow(keeper, item) for item in items)

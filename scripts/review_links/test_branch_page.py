@@ -469,6 +469,13 @@ class BranchPageTests(unittest.TestCase):
                         else:
                             del manifest["publisher"]
                         _ = manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                        if defect in ("unknown section", "extra row field"):
+                            # One bad row shows as unavailable; the page keeps the other rows (L595).
+                            position = 1 if defect == "unknown section" else len(manifest_rows)
+                            shown = branch_page.page_at(root, path)
+                            self.assertEqual([row.position for row in shown.unavailable], [position])
+                            self.assertEqual(len(shown.rows), len(manifest_rows) - 1)
+                            continue
                         with self.assertRaises(ValueError):
                             _ = branch_page.page_at(root, path)
                 with patch.dict(os.environ, {"CODEX_THREAD_ID": str(uuid5(NAMESPACE_URL, "unrecorded publisher"))}):

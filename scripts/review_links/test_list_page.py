@@ -9352,7 +9352,12 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         root = self.root / "reviews"
         with patch.object(list_page, "read_linked_reviews", return_value=reviews) as read, patch.object(list_page, "counts_strip", return_value=""):
             body = self.render_card_fixture(root).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args, (root,))
+        called = cast(dict[str, object], read.call_args.kwargs)
+        self.assertEqual(called["members"], staff.snapshot())
+        # The page passes its source stamps, so one unreadable record shows as a notice.
+        self.assertIsInstance(called["sources"], review_items.ReviewSourceStamps)
         for item, (identities, expected) in zip(items, cases):
             with self.subTest(item=item.id):
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
@@ -9393,7 +9398,11 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with (patch.object(list_page, "read_linked_reviews", return_value=reviews) as read,
               patch.object(list_page, "counts_strip", return_value="")):
             partial = self.render_card_fixture(root, review_records={}).decode()
-        read.assert_called_once_with(root, members=staff.snapshot())
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args, (root,))
+        called = cast(dict[str, object], read.call_args.kwargs)
+        self.assertEqual(called["members"], staff.snapshot())
+        self.assertIsInstance(called["sources"], review_items.ReviewSourceStamps)
         first = partial.split(f'data-key="{MORTY.id}/{items[0].id}"', 1)[1].split('</tbody>', 1)[0]
         self.assertIn("2 changes for you", first)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
