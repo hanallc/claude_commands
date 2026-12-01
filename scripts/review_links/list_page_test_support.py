@@ -33,7 +33,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
-from scripts.review_links import console, list_page, serve, staff_names, studio_page
+from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
@@ -1897,6 +1897,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
         _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
+        # The tests of the Closed rows run with the Settings switch on; StudioClosedSwitchTests turn it off.
+        _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))
         _ = change_page.console_folder(self.root / "reviews")
 
     def assign_legacy_producer(self, item: the_list.ListItem, identity: staff.StaffId) -> the_list.ListItem:

@@ -3799,7 +3799,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(200, {"amounts": saved})
 
     def settings_post(self, query: str) -> None:
-        """Save the selected Undo time or theme from the console form."""
+        """Save the selected Undo time, theme or Studio closed-items switch from the console form."""
         started = time.monotonic()
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Settings on this console."})
@@ -3823,6 +3823,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.browser_failure(503, "The theme could not be saved.", error)
                 else:
                     self.json_response(200, {"theme": chosen.value})
+                return
+            if set(fields) == {"studio-closed"} and len(fields["studio-closed"]) == 1:
+                try:
+                    shown = settings_page.save_studio_closed(server.store_folder, fields["studio-closed"][0])
+                except OSError as error:
+                    self.browser_failure(503, "The switch could not be saved.", error)
+                else:
+                    self.json_response(200, {"show_closed": shown})
                 return
             if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
                 raise ValueError("Choose one Undo time.")
