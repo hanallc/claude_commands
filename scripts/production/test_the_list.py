@@ -4357,6 +4357,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("latest_status", 1, 1),
             ("evidence", 1, 1),
             ("done_when", 1, 1),
+            ("description", 1, 1),
             ("schedule", "Invalid", {"start": START.isoformat(), "do": ""}),
             ("schedule", the_list.ScheduledRun(gap, "Check the figures."),
              {"start": "2026-03-08T02:30:00-08:00[America/Los_Angeles]", "do": "Check the figures."}),
