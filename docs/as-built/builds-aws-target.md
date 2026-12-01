@@ -930,6 +930,9 @@ The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
+Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
+A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
+The next check starts a new child.
 The reader reuses the decoded ledger, bills, and launch records while their file stamps match.
 After a ledger rewrite, it reuses unchanged observations and gate reservations.
 It validates changed rows and checks all rules that use more than one row.
