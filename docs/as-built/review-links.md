@@ -1937,10 +1937,15 @@ Each item shows under one Show chip, which follows its state (item 941).
 New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
-Answered holds question items in the Answered state and question items with an unread answer, open or closed.
-They wait for Nate to read the answer, and they do not count under Needs me.
+A question item has the type Question or is a native question (item 1037).
+It shows under one of three question chips until it closes, and not under the state chips:
+1. Question holds a question item that waits for Nate's answer: the Needs me state or an open Go request.
+2. Answering holds a question item that waits for the producer's answer: New, Working, Scheduled, Blocked, or Paused.
+3. Answered holds a question item in the Answered or Delivered state, or with an unread answer, open or closed.
+A question item with an open follow-up shows under Answering, because the producer has the next move.
+A parked question item shows under Parked, unless it has an unread answer.
+The row pill of an open question item names its question chip, in the Needs me color, the Working color, or purple.
 On any other item, an unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
-A question item with an open follow-up shows under Working, because the producer has the next move.
 Mark read clears the unread mark and applies the chip for the saved state.
 Parked holds items with an active park, no unread answer, and no open Go request.
 An unread answer on a parked item shows under Needs me, or Answered for a question item, until Mark read returns it to Parked.
@@ -1972,8 +1977,11 @@ Words break only at ASCII spaces and marks, so Python and the browser split the 
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
-The “need you” total adds the Needs me and Answered chip counts.
-A zero-count chip stays visible and dimmed.
+The “need you” total adds the Needs me, Question, and Answered chip counts.
+A zero-count chip stays visible and dimmed, except the Question and Answering chips.
+They show only when they hold an item, so the Show row of a List without question items does not change.
+With Type Question, the Show row has only All, Question, Answering, Answered, Closed, and Parked, with each count.
+The selected Show chip always shows, also after a refresh brings its count to zero.
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
 
