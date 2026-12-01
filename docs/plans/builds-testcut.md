@@ -565,7 +565,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Research so far:** 21 files on main name `mac_gate` (list in the session scratch `l943/files.txt`).
 
-### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: todo
+### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: done
 
 #### Work Order
 
