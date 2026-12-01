@@ -29,7 +29,7 @@ from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAU
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_folder
+from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -75,6 +75,56 @@ class ImportTests(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class DetachRunTests(unittest.TestCase):
+    """List 1079: a run that a Claude session typed lives through a stop of the session."""
+
+    def detach(self, environment: dict[str, str], *, typed: bool = True,
+               status: int = 0) -> tuple[int | None, mock.MagicMock, str]:
+        base = {"UNIT_DETACHED_RUN": "", "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-session"}
+        with (mock.patch.dict(os.environ, base | environment),
+              mock.patch.object(session_call, "typed_by_session", return_value=typed),
+              mock.patch.object(subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], status)) as started,
+              redirect_stderr(io.StringIO()) as errors):
+            result = copies.detach_run(["run", "--commit", "abc", "--", "gate.py"])
+        return result, started, errors.getvalue()
+
+    def test_a_typed_claude_run_starts_under_detached_runs_and_ends_the_call(self) -> None:
+        result, started, _ = self.detach({})
+        self.assertEqual(result, 0)
+        arguments = cast(list[str], started.call_args.args[0])
+        self.assertTrue(arguments[1].endswith("scripts/agents/detached_runs.py"))
+        self.assertEqual(arguments[2:4], ["start", "--label"])
+        self.assertEqual(arguments[4], "copies.py run --commit abc -- gate.py")
+        separator = arguments.index("--", 5)
+        self.assertTrue(arguments[separator + 2].endswith("scripts/copies/copies.py"))
+        self.assertEqual(arguments[separator + 3:], ["run", "--commit", "abc", "--", "gate.py"])
+
+    def test_a_run_stays_attached_when_it_is_detached_codex_or_not_typed(self) -> None:
+        for name, environment, typed in (("already detached", {"UNIT_DETACHED_RUN": "1"}, True),
+                                         ("codex", {"CODEX_THREAD_ID": "thread"}, True),
+                                         ("no claude session", {"CLAUDE_CODE_SESSION_ID": ""}, True),
+                                         ("made by a program", {}, False)):
+            with self.subTest(name):
+                result, started, _ = self.detach(environment, typed=typed)
+                self.assertIsNone(result)
+                started.assert_not_called()
+
+    def test_the_detach_status_decides_the_call(self) -> None:
+        for status, expected, warned in ((4, 4, False), (125, 125, False), (3, None, False), (1, None, True)):
+            with self.subTest(status=status):
+                result, _, errors = self.detach({}, status=status)
+                self.assertEqual(result, expected)
+                self.assertEqual("running attached" in errors, warned)
+
+    def test_main_returns_the_detached_status_without_a_copy(self) -> None:
+        with (mock.patch.object(copies, "detach_run", return_value=0) as detached,
+              mock.patch.object(copies, "run_copy") as run_copy):
+            self.assertEqual(copies.main(["run", "--repo", ".", "--commit", "abc", "--", "true"]), 0)
+        detached.assert_called_once_with(["run", "--repo", ".", "--commit", "abc", "--", "true"])
+        run_copy.assert_not_called()
 
 
 class RunCopyTests(unittest.TestCase):

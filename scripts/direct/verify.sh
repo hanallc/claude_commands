@@ -2065,10 +2065,14 @@ case "$CMD" in
 esac
 
 # A native worker's command dies with its turn, and a worker that waits on
-# one spends a model call per wait. So a worker's call detaches: detached_runs.py
-# runs this same call under a supervisor outside the worker's process group,
-# returns at once, and sends the result to the worker as its next message.
-# Exit 3 means the caller is not a registered worker; this call then runs attached.
+# one spends a model call per wait. A session stop (a move, a restart) ends
+# every command in a Claude session's shell. So a call detaches: detached_runs.py
+# runs this same call under a supervisor outside the caller's process group,
+# returns at once, and sends the result to the caller as its next message (List 1079).
+# A Claude call detaches only when its session typed it (--session-call); a call
+# from another program, such as a Python gate, runs attached.
+# Exit 3 means the caller is not a worker, unit director or showrunner, or the
+# Claude session did not type the call; this call then runs attached.
 # Exit 4 refuses the run at its live-run limit; never run that command attached.
 # The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
 # A build call with --attached does not detach: its caller reads the binary line inline.
@@ -2086,11 +2090,11 @@ finish_verify_detach() {
     esac
 }
 verify_helper --start
-if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
+if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSION_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
     if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
     DETACH_STATUS=0
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi

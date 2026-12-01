@@ -809,7 +809,7 @@ def worker_fallback_run(parent: staff.StaffRow, *,
         fields = worker_lifecycle.read_json_object(Path(supplied) / recorder_state.STATE_FILENAME)
         if fields.get(unit_runs.OWNER_FIELD) == current.id:
             return Path(supplied)
-    return unit_runs.state_dir() / "staff" / "workers" / parent.id
+    return unit_runs.staff_run_folder(parent.id)
 
 
 def parent_run_roots() -> tuple[Path, ...]:
@@ -882,11 +882,11 @@ def worker_run(member: staff.StaffRow, *,
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
     current = record.by_id(member.id)
     if current is None:
-        return unit_runs.state_dir() / "staff" / "workers" / member.id
+        return unit_runs.staff_run_folder(member.id)
     member = current
     parent = record.parent_of(member) if member.kind == "worker" else member
     if parent is None:
-        return unit_runs.state_dir() / "staff" / "workers" / member.id
+        return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
     read = cache(run_state)
@@ -912,7 +912,7 @@ def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Pat
             if not unit_runs.terminal_run(fields):
                 return ParentRuns(tuple(runs), directory)
     first = next((run for run in runs if not unit_runs.terminal_run(read(run))),
-                 unit_runs.state_dir() / "staff" / "workers" / parent.id)
+                 unit_runs.staff_run_folder(parent.id))
     return ParentRuns(tuple(runs), first)
 
 

@@ -38,7 +38,7 @@ from urllib.parse import unquote, urlsplit
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_index, git_rescue,
-    process_group, process_start, scratch, session_folder,
+    process_group, process_start, scratch, session_call, session_folder,
 )
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
@@ -3585,6 +3585,34 @@ def run_type_check(args: CopyArguments) -> int:
     return status
 
 
+# These exits of detached_runs.py start end the call: started, at the live-run limit, or refused by its gate.
+DETACH_END_STATUSES = (0, 4, 125, 126)
+# detached_runs.py start exit 3: the caller is not a worker, unit director or showrunner.
+RUN_ATTACHED_STATUS = 3
+
+
+def detach_run(arguments: list[str]) -> int | None:
+    """Start a run that a Claude session typed again under detached_runs.py (List 1079).
+
+    A session stop (a move, a restart) ends every command in the session's shell; a detached run keeps
+    its queue place and sends its result to the session. Codex workers detach their runs themselves.
+    Return the exit status of this call, or None when the run stays attached here.
+    """
+    if (os.environ.get("UNIT_DETACHED_RUN") or os.environ.get("CODEX_THREAD_ID")
+            or not os.environ.get("CLAUDE_CODE_SESSION_ID") or not session_call.typed_by_session(os.getpid())):
+        return None
+    scripts = Path(__file__).resolve().parents[1]
+    python = str(scripts / "lib" / "py")
+    status = subprocess.run([python, str(scripts / "agents" / "detached_runs.py"), "start",
+                             "--label", f"copies.py {shlex.join(arguments)}",
+                             "--", python, str(Path(__file__).resolve()), *arguments]).returncode
+    if status in DETACH_END_STATUSES:
+        return status
+    if status != RUN_ATTACHED_STATUS:
+        print(f"copies: detached_runs.py could not detach this run (exit {status}); running attached", file=sys.stderr)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_copy_arguments(argv)
@@ -3648,6 +3676,9 @@ def main(argv: list[str] | None = None) -> int:
             policy: SourcePolicy = (WorktreeSource(args.commit, args.apply_uncommitted) if args.apply_uncommitted else
                                     CommittedSource(args.commit))
             merge: MergePolicy = MergeRevision(args.merge) if args.merge else NoMerge()
+            detached = detach_run(sys.argv[1:] if argv is None else argv)
+            if detached is not None:
+                return detached
             return run_copy(args, command, policy, merge)
         if args.action == "gate-step":
             return run_gate_step(args, command_tail(args.command))
