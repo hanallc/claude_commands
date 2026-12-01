@@ -2389,20 +2389,36 @@ try {
         await evaluate('renderReading({...latest, read_at:latest.read_at+1}); true');
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
-        const waitForLine = line => evaluate(`new Promise(resolve => {
-          const node = document.querySelector('#queue-status');
-          const ready = () => node.textContent === ${JSON.stringify(line)};
-          if (ready()) return resolve(true);
-          const observer = new MutationObserver(() => {
-            if (ready()) { observer.disconnect(); resolve(true); }
-          });
-          observer.observe(node, {childList:true, characterData:true, subtree:true});
-        })`);
+        // The page writes the line in the same event as the drop, the key or the click. When the page has
+        // no drag and no move waits for its answer, another line is a failure: it ends at once with the page state.
+        const waitForLine = async line => {
+          const shown = await evaluate(`new Promise(resolve => {
+            const node = document.querySelector('#queue-status');
+            const ready = () => node.textContent === ${JSON.stringify(line)};
+            if (ready()) return resolve(true);
+            const observer = new MutationObserver(() => {
+              if (ready()) { observer.disconnect(); resolve(true); }
+            });
+            observer.observe(node, {childList:true, characterData:true, subtree:true});
+            // The action that writes the line also ends its drag, so an open drag here is part of the failure.
+            void queueSends.then(() => new Promise(next => setTimeout(next))).then(() => {
+              if (ready()) return;
+              observer.disconnect();
+              resolve({line:node.textContent, handles:[...document.querySelectorAll('.queue-grip')].map(grip => grip.dataset.moveId),
+                drag:queueDrag?.row.move.row_id ?? null, moves:queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+                ready:displayedQueue?.queueReady ?? null});
+            });
+          })`);
+          assert.equal(shown, true, `The queue line is not ${JSON.stringify(line)}: ${JSON.stringify(shown)}`);
+        };
+        // Each move waits for its answer before the next step, so no answer changes the fixture during a step.
         const sent = () => evaluate('queueSends.then(() => true)');
         await waitForLine('typesafe · test affected moved from 5 to 2');
+        await sent();
         assert.equal((await snapshot()).action,'Undo');
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('typesafe · test affected moved from 2 to 5');
+        await sent();
         assert.deepEqual((await snapshot()).handles, units);
         unnamedPlace = 0;
         queueFixture.move_revision += 'head';
@@ -2471,6 +2487,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
         await waitForLine('typesafe · test affected moved from 4 to 3');
+        await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
