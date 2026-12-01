@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
-from scripts.build_queue import admission_records as records, queue_snapshot
+from scripts.build_queue import loan_starts
 from scripts.buildlog import memory, store
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.display_text import display_field
@@ -122,54 +122,35 @@ def join_killed_steps(root: Path, host: str, start: float, now: float,
     return joined
 
 
-def step_peak(step: records.RunningStep) -> str:
-    reading = step.measured
-    if isinstance(reading, records.MeasuredMemory):
-        peak = reading.observed_peak
-        if isinstance(reading.peak_history, records.PeakDecayed):
-            peak = reading.peak_history.peak_bytes
-        elif isinstance(reading.peak_history, records.TestPhaseStarted):
-            peak = max(peak, reading.peak_history.peak_so_far)
-        if peak > 0:
-            return f"{peak / memory.GIB:.1f} GiB"
-    return "unavailable"
-
-
-def queue_lines(snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueSnapshot,
-                stop_at: float, host: str) -> list[str]:
-    if isinstance(snapshot, queue_snapshot.NoQueueSnapshot):
-        return ["Queue reading unavailable."]
-    at = snapshot.written_at
-    try:
-        written_at = store.utc_iso(at)
-    except (OSError, OverflowError, ValueError):
-        return ["Queue reading unavailable."]
-    relation = ("last reading before the stop" if at < stop_at
-                else "reading after the stop" if at > stop_at
-                else "reading at the stop")
-    lines = [f"Running queue steps from the {relation} ({written_at})."]
-    for step in snapshot.inputs.running:
-        if (records.execution_host(step, host) != host
-                or isinstance(step.measured, (records.CompilerServiceMemory, records.UnownedSliceMemory))):
-            continue
-        name = display_field(step.step)
-        folder = display_field(Path(step.folder).name) or "folder unknown"
-        pid = str(step.pid) if isinstance(step.pid, int) else "unknown"
-        lines.append(f"- {name} in {folder} (pid {pid}): promise {step.promise / memory.GIB:.1f} GiB, peak {step_peak(step)}")
+def queue_lines(directory: Path, stop_at: float) -> list[str]:
+    """Name each queue step that ran at the stop, from the admissions and ends in queue_times.jsonl."""
+    lower = stop_at - loan_starts.DEFAULT_LOOKBACK_HOURS * 3600
+    lines = [f"Queue steps that ran at the stop ({store.utc_iso(stop_at)})."]
+    for start in loan_starts.queue_starts(directory, lower, stop_at, running_only=True):
+        event = start.event
+        name = display_field(str(event.get("step") or "step unknown"))
+        folder = display_field(Path(str(event.get("folder") or "")).name) or "folder unknown"
+        pid = event.get("pid")
+        need = event.get("need")
+        need_text = f"{need / memory.GIB:.1f} GiB" if type(need) is int else "not recorded"
+        peak = f"{start.peak / memory.GIB:.1f} GiB" if start.peak is not None else "not recorded"
+        lines.append(f"- {name} in {folder} (pid {pid if type(pid) is int else 'unknown'}): need {need_text}, peak {peak}")
     if len(lines) == 1:
         lines.append("No running queue steps.")
     return lines
 
 
-def send_stop(host: str, stop: MemoryStop, snapshot: queue_snapshot.QueueSnapshot | queue_snapshot.NoQueueSnapshot,
-              killed: list[str] | HistoryUnreadable) -> bool:
+def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
     from scripts.build_queue.admission_service import send_admission_alert
 
     entry = stop.entry
     text = [f"Memory stop on {host} at {store.utc_iso(entry.at.timestamp())}.",
             f"{stop.source} killed {display_field(stop.command)} (pid {stop.pid})."]
     if killed is not HistoryUnreadable.QUEUE:
-        text.extend(queue_lines(snapshot, entry.at.timestamp(), host))
+        try:
+            text.extend(queue_lines(directory, entry.at.timestamp()))
+        except OSError:
+            text.append(HistoryUnreadable.QUEUE.value)
     if isinstance(killed, HistoryUnreadable):
         text.append(killed.value)
     elif killed:
@@ -205,9 +186,8 @@ def watch_once(host: str, now: float) -> None:
         stops = [stop for entry in entries if entry.cursor != cursor
                  and (stop := journal_stop(entry)) is not None]
         if stops:
-            snapshot = queue_snapshot.read_queue_snapshot(root / "admission")
             joined = join_killed_steps(root, host, entries[0].at.timestamp(), now, stops)
-            accepted = [send_stop(host, stop, snapshot,
+            accepted = [send_stop(host, stop, root / "admission",
                                   joined.get(stop.entry.cursor, []) if isinstance(joined, dict) else joined)
                         for stop in stops]
             if not all(accepted):

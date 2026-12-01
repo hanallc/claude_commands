@@ -99,7 +99,12 @@ def image_path(record: image_store.ImageRecord, file: str = "") -> str:
 
 
 def shown_files(record: image_store.ImageRecord) -> tuple[tuple[str, str], ...]:
-    """Return each image's label and file: a pair shows Before, then After; one image has no label."""
+    """Return each image's label and file: a pair shows Before, then After; a sequence shows each name in order.
+
+    One image has no label.
+    """
+    if "sequence" in record:
+        return tuple((step["name"], step["file"]) for step in record["sequence"])
     if "before" in record:
         return ("Before", record["before"]), ("After", record["file"])
     return ("", record["file"]),
@@ -159,8 +164,12 @@ def waiting_images(request: console.NewsRequest, *, status: change_page.Delivery
 
 def register(image: Path, title: str, owner: staff.StaffId, subject: str,
              *, look_for: tuple[str, ...] = (), before: Path | None = None,
-             list_item: str | None = None, two_halves: bool = False) -> image_store.ImageRecord:
-    """Register one image or a before and after pair for its staff owner."""
+             list_item: str | None = None, two_halves: bool = False,
+             sequence: tuple[tuple[Path, str], ...] = ()) -> image_store.ImageRecord:
+    """Register one image, a before and after pair, or a named sequence for its staff owner.
+
+    A sequence names every image in order, and image is its first image.
+    """
     title = title.strip()
     if title.splitlines() != [title]:
         raise ValueError("The image title must be one nonempty line.")
@@ -172,19 +181,29 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
         raise ValueError("Each --look-for value must be one nonempty line.")
     if staff.snapshot().by_id(owner) is None:
         raise ValueError(f"no staff record for owner {owner}")
-    if two_halves and before is not None:
+    if two_halves and (before is not None or sequence):
         raise ValueError("Use two halves with a single image.")
+    names = tuple(name.strip() for _, name in sequence)
+    if sequence and (len(sequence) < 2 or before is not None):
+        raise ValueError("Give two or more images for a sequence, and no before image.")
+    if any(name.splitlines() != [name] for name in names):
+        raise ValueError("Each --name value must be one nonempty line.")
+    if any(len(name) > limit for name in names):
+        raise ValueError(f"Each --name has at most {limit} characters.")
     layout: CaptionLayout = "single picture"
     if before is not None:
         layout = "before and after pair"
     elif two_halves:
         layout = "picture with two halves"
+    elif sequence:
+        layout = "sequence of images"
     caption = "\n".join((title, *(f"Look for: {line}" for line in lines)))
     console_text.require(caption, "image caption", caption_layout=layout)
+    console_text.require(names, "list field")
     keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
     return image_store.register_file(image, images_root(review_link.review_root().resolve()),
                                      title, str(owner), subject, look_for=lines, before=before,
-                                     list_item=list_item, list_keeper=keeper)
+                                     list_item=list_item, list_keeper=keeper, sequence=sequence)
 
 
 def delete(root: Path, identity: str) -> None:
@@ -250,14 +269,49 @@ def owner_names(record: staff.StaffSnapshot, identity: str) -> tuple[str, str]:
     return f"{member.name} ({member.kind})", member.name
 
 
-def picture(record: image_store.ImageRecord, label: str, file: str) -> str:
-    """Link one image to the shared zoom; show its pair label above it and in the zoom."""
+def zoom_link(record: image_store.ImageRecord, label: str, file: str, attributes: str = "") -> str:
+    """Link one image to the shared zoom; the zoom badge shows its label."""
     path = html.escape(image_path(record, file), quote=True)
     alt, *_ = record["title"].splitlines() or [""]
     zoom_label = f' data-image-zoom-label="{html.escape(label, quote=True)}"' if label else ''
-    linked = (f'<a data-image-zoom{zoom_label} href="{path}" target="_blank" rel="noopener"><img src="{path}" '
-              + f'alt="{html.escape(f"{label}: {alt}" if label else alt, quote=True)}" loading="lazy"></a>')
-    return f'<figure><figcaption>{label}</figcaption>{linked}</figure>' if label else linked
+    return (f'<a data-image-zoom{zoom_label}{attributes} href="{path}" target="_blank" rel="noopener"><img src="{path}" '
+            + f'alt="{html.escape(f"{label}: {alt}" if label else alt, quote=True)}" loading="lazy"></a>')
+
+
+def picture(record: image_store.ImageRecord, label: str, file: str) -> str:
+    """Link one image to the shared zoom; show its pair label above it and in the zoom."""
+    linked = zoom_link(record, label, file)
+    return f'<figure><figcaption>{html.escape(label)}</figcaption>{linked}</figure>' if label else linked
+
+
+def sequence_pictures(record: image_store.ImageRecord, steps: list[image_store.SequenceImage]) -> str:
+    """Show one image of a sequence with its place and name, the move buttons, and a strip of small pictures.
+
+    Every image is in one zoom group, so the zoom moves through the whole sequence too.
+    """
+    count, identity = len(steps), record["id"]
+    places = tuple(f"{index} of {count}: {step['name']}" for index, step in enumerate(steps, 1))
+    large = "".join(zoom_link(record, place, step["file"],
+                              f' data-sequence-image="{index}" data-sequence-label="{html.escape(step["name"], quote=True)}"'
+                              + (" hidden" if index else ""))
+                    for index, (place, step) in enumerate(zip(places, steps, strict=True)))
+    thumbs = "".join(
+        f'<li><button type="button" id="sequence-{identity}-{index}" data-sequence-show="{index}" '
+        + f'aria-label="Show image {html.escape(place, quote=True)}" aria-current="{str(index == 0).lower()}">'
+        + f'<img src="{html.escape(image_path(record, step["file"]), quote=True)}" alt="" loading="lazy"></button></li>'
+        for index, (place, step) in enumerate(zip(places, steps, strict=True)))
+    moves = tuple(f'<button type="button" id="sequence-{identity}-{name}" data-sequence-move="{step}" '
+                  + f'aria-label="Show the {name} image" aria-keyshortcuts="{key}"{" disabled" if step < 0 else ""}>'
+                  + f'{arrow}</button>'
+                  for step, name, key, arrow in ((-1, "previous", "ArrowLeft", "‹"), (1, "next", "ArrowRight", "›")))
+    return (f'<div class="image-sequence" id="sequence-{identity}" data-image-sequence tabindex="0" role="group" '
+            + f'aria-label="{count} images; the left and right arrow keys move between them">'
+            + f'<div class="sequence-bar">{moves[0]}<span class="sequence-place" aria-live="polite">'
+            + f'<b data-sequence-index>1</b> of {count}</span>{moves[1]}'
+            + f'<span class="sequence-name" data-sequence-name>{html.escape(steps[0]["name"])}</span>'
+            + '<span class="sequence-hint" aria-hidden="true"><kbd data-sequence-key="-1">←</kbd> '
+            + '<kbd data-sequence-key="1">→</kbd> to move</span></div>'
+            + f'<div data-image-zoom-group>{large}</div><ol class="sequence-strip">{thumbs}</ol></div>')
 
 
 def question_html(question: question_record.Question, open_questions: Mapping[str, QuestionSendState]) -> str:
@@ -300,7 +354,10 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
          list_records: ImageListRecords | None = None, confirmed: ConfirmedDrafts | None = None) -> str:
     """Render an image card with its title, details, and actions."""
     pair = "before" in record
-    pictures = "".join(picture(record, label, file) for label, file in shown_files(record))
+    if "sequence" in record:
+        pictures = sequence_pictures(record, record["sequence"])
+    else:
+        pictures = "".join(picture(record, label, file) for label, file in shown_files(record))
     added = datetime.fromisoformat(record["registered_at"])
     owner, name = owner_names(members, record["owner"])
     names = staff_names.for_page(names, members)
@@ -929,6 +986,25 @@ color:inherit;text-decoration:none;overflow-wrap:anywhere}
 [data-image-layout]{grid-template-columns:max-content minmax(0,1fr);column-gap:64px}
 [data-image-layout]>div{width:100%;max-width:1376px;justify-self:center}
 [data-images] article:not(.pair),[data-empty]{max-width:680px;margin-inline:auto}}
+.image-sequence{display:grid;gap:10px;outline:none}
+.image-sequence:focus-visible{outline:2px solid var(--accent);outline-offset:6px;border-radius:6px}
+.sequence-bar{display:flex;align-items:center;gap:10px;min-width:0;font-size:14px}
+.sequence-bar button{display:grid;place-items:center;flex:none;width:32px;height:32px;margin:0;padding:0;
+border:1px solid #8886;border-radius:6px;background:transparent;color:inherit;font-size:18px;line-height:1;cursor:pointer}
+.sequence-bar button:disabled{opacity:.35;cursor:default}
+.sequence-place{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sequence-name{min-width:0;color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sequence-hint{margin-left:auto;color:var(--ink-2);font-size:12px;white-space:nowrap}
+.sequence-hint kbd{display:inline-block;min-width:18px;padding:1px 5px;border:1px solid #8886;border-radius:4px;
+font:12px ui-monospace,monospace;text-align:center}
+@media (pointer:coarse){.sequence-hint{display:none}}
+@container (max-width:479px){.sequence-hint{display:none}}
+.sequence-strip{display:flex;gap:8px;margin:0;padding:2px;list-style:none;overflow-x:auto}
+.sequence-strip li{flex:none}
+.sequence-strip button{display:block;width:104px;margin:0;padding:0;border:2px solid transparent;border-radius:5px;
+background:none;cursor:pointer;opacity:.6}
+.sequence-strip button[aria-current=true]{border-color:var(--accent);opacity:1}
+[data-images] .sequence-strip img{border:0;border-radius:3px}
 </style>"""
 
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT
@@ -1137,7 +1213,62 @@ function syncAnswerRoutes(form, draft) {
     updateSendLabel(button);
   }
 }
+// A refresh replaces every card, so each sequence keeps its shown image here by its card id.
+const sequencePlaces = new Map();
+const macKeys = /Mac/.test(navigator.userAgentData?.platform || navigator.platform);
+function showSequence(box, index) {
+  const images = [...box.querySelectorAll('[data-sequence-image]')];
+  const place = Math.min(images.length - 1, Math.max(0, index));
+  sequencePlaces.set(box.id, place);
+  images.forEach((image, position) => { image.hidden = position !== place; });
+  box.querySelector('[data-sequence-index]').textContent = String(place + 1);
+  box.querySelector('[data-sequence-name]').textContent = images[place].dataset.sequenceLabel;
+  for (const button of box.querySelectorAll('[data-sequence-show]')) {
+    button.setAttribute('aria-current', String(Number(button.dataset.sequenceShow) === place));
+  }
+  for (const button of box.querySelectorAll('[data-sequence-move]')) {
+    const next = place + Number(button.dataset.sequenceMove);
+    button.disabled = next < 0 || next >= images.length;
+  }
+}
+function showSequences(root) {
+  for (const box of root.querySelectorAll('[data-image-sequence]')) {
+    if (macKeys) box.querySelectorAll('[data-sequence-key]').forEach(key => {
+      key.textContent = key.dataset.sequenceKey === '-1' ? '◀' : '▶';
+    });
+    showSequence(box, sequencePlaces.get(box.id) ?? 0);
+  }
+}
+// A button that turns off at the end of the sequence hands focus to the sequence, so the keys keep working.
+document.addEventListener('click', event => {
+  const control = event.target instanceof Element ? event.target.closest('[data-sequence-move],[data-sequence-show]') : null;
+  const box = control?.closest('[data-image-sequence]');
+  if (!box) return;
+  const place = 'sequenceShow' in control.dataset ? Number(control.dataset.sequenceShow)
+    : (sequencePlaces.get(box.id) ?? 0) + Number(control.dataset.sequenceMove);
+  showSequence(box, place);
+  if (control.disabled) box.focus({preventScroll: true});
+});
+document.addEventListener('keydown', event => {
+  const box = event.target instanceof Element ? event.target.closest('[data-image-sequence]') : null;
+  const step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+  if (!box || !step || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  event.preventDefault();
+  showSequence(box, (sequencePlaces.get(box.id) ?? 0) + step);
+});
+// The zoom moves through the whole sequence. When it closes, the card shows the last image that the zoom showed.
+document.addEventListener('close', event => {
+  if (!(event.target instanceof Element) || !event.target.matches('[data-image-zoom-dialog]')) return;
+  const box = document.activeElement?.closest('[data-image-sequence]');
+  const label = event.target.querySelector('[data-image-zoom-badge]')?.textContent;
+  const shown = box && [...box.querySelectorAll('[data-sequence-image]')]
+    .find(link => link.dataset.imageZoomLabel === label);
+  if (!shown) return;
+  showSequence(box, Number(shown.dataset.sequenceImage));
+  shown.focus({preventScroll: true});
+}, true);
 function bind(root) {
+  showSequences(root);
   for (const form of forms(root)) {
     const state = pictureState(imageId(form));
     syncAnswerRoutes(form, state.draft);
@@ -1349,8 +1480,10 @@ SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Register an image for the console's Images page, or delete one.")
     actions = parser.add_subparsers(dest="action", required=True)
-    add = actions.add_parser("register", help="copy an image or a before and after pair to the Images page")
-    _ = add.add_argument("--image", type=Path, help="the image file to copy")
+    add = actions.add_parser("register", help="copy an image, a before and after pair, or a sequence to the Images page")
+    _ = add.add_argument("--image", type=Path, action="append", default=[],
+                         help="the image file to copy; repeat it with --name for a sequence")
+    _ = add.add_argument("--name", action="append", default=[], help="the name of each sequence image, in --image order")
     _ = add.add_argument("--two-halves", action="store_true", help="the image shows two halves in one file")
     _ = add.add_argument("--before", type=Path, help="the before image of a pair; give --after with it")
     _ = add.add_argument("--after", type=Path, help="the after image of a pair; give --before with it")
@@ -1371,18 +1504,22 @@ def main(arguments: list[str]) -> int:
     try:
         if cast(str, args.action) == "register":
             change, phase = cast(str | None, args.change), cast(str | None, args.phase)
-            image, before, after = (cast(Path | None, args.image), cast(Path | None, args.before),
-                                    cast(Path | None, args.after))
-            if image is not None and before is None and after is None:
-                shown = image
-            elif image is None and before is not None and after is not None:
+            images, names = cast(list[Path], args.image), cast(list[str], args.name)
+            before, after = cast(Path | None, args.before), cast(Path | None, args.after)
+            sequence: tuple[tuple[Path, str], ...] = ()
+            if len(images) == 1 and not names and before is None and after is None:
+                shown = images[0]
+            elif len(images) > 1 and len(names) == len(images) and before is None and after is None:
+                shown, sequence = images[0], tuple(zip(images, names, strict=True))
+            elif not images and not names and before is not None and after is not None:
                 shown = after
             else:
-                parser.error("give --image, or --before and --after")
+                parser.error("give --image, two or more --image with one --name each, or --before and --after")
             record = register(shown, cast(str, args.title), staff.StaffId(cast(str, args.owner)),
                               f"Change {change}" if change is not None else f"Phase {phase}",
                               look_for=tuple(cast(list[str], args.look_for)), before=before,
-                              list_item=cast(str | None, args.list_item), two_halves=cast(bool, args.two_halves))
+                              list_item=cast(str | None, args.list_item), two_halves=cast(bool, args.two_halves),
+                              sequence=sequence)
             replaced = replace_older_copies(review_link.review_root().resolve(), record)
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
