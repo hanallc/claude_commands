@@ -41,7 +41,7 @@ from scripts.production.production_doc import (
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
-from scripts.production import production_log, record_store
+from scripts.production import new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -3032,6 +3032,8 @@ def main() -> int:
             _ = target.add_argument("--key", help="the full key of the selected item")
             if action == "reply":
                 _ = subcommand.add_argument("--text", required=True, help="your reply to the user's follow-up")
+                _ = subcommand.add_argument(new_item_answer.NEW_ITEM_OPTION, default="",
+                                            help=new_item_answer.NEW_ITEM_HELP)
         elif action == "ask":
             _ = subcommand.add_argument("--revise-title", default="", help="keep the review record from this former title")
             _ = subcommand.add_argument("--text", default="",
@@ -3106,6 +3108,8 @@ def main() -> int:
             words = cast(str, args.text) if action == "reply" else ""
             if action == "reply" and not words.strip():
                 raise RegistrationFailure(action, "the reply is empty")
+            if action == "reply":
+                words = new_item_answer.checked_text(words, cast(str, args.new_item))
             _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None)
             return 0
         if action == "questions-table":
