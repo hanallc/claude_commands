@@ -860,26 +860,10 @@ Six often-started tools load each module only in the function or command path th
 **Ruled out:**
 - Fewer starts in `scripts/production/staff_test_support.py`: `production/test_staff.py` checks real processes, and `call_main` refuses there because `StaffTestCase.machine()` patches `remote` and `process_table` names.
 
-### Phase 29 — List 643: a design that cuts the CPU of the test process itself  · status: todo
+### Phase 29 — List 643: a design that cuts the CPU of the test process itself  · status: done
 
-#### Work Order
-
-**Goal:** builds gets one design that cuts the CPU that each test process spends in itself: the imports of the test file, its fixtures and its test bodies. This part is about 37% of the profiled AWS CPU and is the largest open part of the List 643 gap.
-
-**Spec:**
-1. Profile from the saved `module_cost` tables and the gate index only. For each top module, split its AWS-scaled CPU into child process starts, the test process before the first test (imports), fixtures, and test bodies.
-2. Rank the shared causes across modules: test support modules that many test files import, shared fixtures (git fixture repositories, browsers, temporary trees), and repeated setup work.
-3. Design: the levers, each with its expected gain, its risk to each test and assert, and the AWS pair that proves it.
-4. Each test and assert stays. No config value changes without nate's go. No run and no code before builds accepts the design.
-
-**Files:**
-- `docs/plans/builds-testcut.md` — the profile and the design go in this phase
-
-**Workers:** none.
-
-**Constraints from prior phases:**
-- builds 12:47 EST Dec 1: start the design from the saved tables; send the design and its time. No run and no code before builds accepts it.
-- A gain counts only with its AWS pair (List 643 rules).
+#### As-built
+The design below profiles the test process from existing records and names levers D1, D2 and D3. It holds no code. builds accepted D1 and D2 (12:54 EST Dec 1); D3 waits for bob's order; the first-wave wait went to aws.
 
 #### Design — the test process itself (to builds, Dec 1)
 
@@ -924,3 +908,51 @@ The first-wave wait (item 3) is box time, not CPU. It goes to the owner of the A
 **6. What D1 and D2 give.** About 300 to 450 CPU s together, estimate. With the List 643 gap of about 3,300 s (8,894 to 5,597), the lever B and C pairs and D3 decide the rest.
 
 **7. Order.** D1 first, then D2. Each is about one day of work by testcut with subagents. D3 waits for bob's order.
+
+### Phase 30 — List 643: lighter imports in the shared test support (lever D1)  · status: todo
+
+#### Work Order
+
+**Goal:** the shared test support and the most-imported modules load fewer modules at import, so each test file that imports them starts with less CPU.
+
+**Spec:**
+1. In each module below, a module loads in the function or fixture that uses it. Names only for types go under `TYPE_CHECKING`.
+   - `scripts/production/staff_test_support.py`, `scripts/production/session_staff.py`, `scripts/agents/pane_record.py`, `scripts/herdr/herdr.py`
+   - `scripts/build_queue/admission_test_support.py`, `scripts/build_queue/queue_fixture.py`, `scripts/build_queue/admission_service.py`
+   - `scripts/copies/copies.py`, `scripts/copies/copies_test_support.py`
+   - `scripts/direct/verify_mac_offload_test_support.py`, `scripts/lint/memory_admit.py`
+2. A name that a test patches through the module, or that other code reads through the module, stays a top-level import.
+3. The stored snapshot form stays the same: a class keeps its module.
+4. Each test and assert stays. No config value changes.
+5. Proof: module counts at import of each module, before → after. builds runs one AWS pair of the test files that import the changed modules, with clean controls.
+
+**Files:**
+- the eleven modules above (`queue_fixture.py` added at the start: it brings 129 ms of the 206 ms import of `admission_test_support`)
+- `docs/plans/builds-testcut.md` — this phase
+
+**Workers:** Claude subagents, each in its own worktree from `worktrees.py make`, under nate's Dec 1 go.
+
+**Baseline (natedev, warm bytecode, Dec 1):** the 967 test files spend 328 s in imports; a median test file loads 117 repo modules (p90 245). Repo module bodies take 236 s of it. Dataclass creation is most of a large module's own time (for example `admission_records`: 115 dataclasses, 18 ms).
+
+**Constraints from prior phases:**
+- builds 12:54 EST Dec 1: each lever is its own tip with its own AWS pair. A patched name stays at the top.
+
+### Phase 31 — List 643: each git fixture repository is built once (lever D2)  · status: todo
+
+#### Work Order
+
+**Goal:** a test module builds each git fixture repository once in its test process, and each test gets its own copy.
+
+**Spec:**
+1. Targets, by git starts in one run: `production/test_merge_checkpoint_batch.py` 14,852, `copies/test_copies.py` 11,771, `production/test_merge_checkpoint.py` 11,417, `agents/test_shutdown_cli.py` 9,905, `build_targets/test_mac_linux.py` 9,856, `production/test_merge_checkpoint_promotion.py` 9,216, `style/test_style_footprint.py` 7,536, `style/test_style_ledger_findings.py` 6,524, `style/test_style_proposals.py` 6,498, `production/test_fast_track.py` 6,295, `worktree/test_worktrees.py` 6,265.
+2. A fixture builds its repository once (`setUpClass` or a module cache) and gives each test a copy (`cp -a`). One `git fast-import` call replaces a chain of `git add` and `git commit` calls where a test needs many commits.
+3. Each test keeps its own repository copy with the same commits, refs and config. No test sees the writes of another test.
+4. Each test and assert stays. No config value changes.
+5. Proof: builds runs one AWS pair of the changed modules, with clean controls.
+
+**Files:** the fixture helpers of the target modules, found at the phase start.
+
+**Workers:** Claude subagents, each in its own worktree from `worktrees.py make`, under nate's Dec 1 go.
+
+**Constraints from prior phases:**
+- builds 12:54 EST Dec 1: each lever is its own tip with its own AWS pair. Each test keeps its own repository copy; no test sees another test's writes.
