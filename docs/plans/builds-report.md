@@ -884,6 +884,7 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 - The hourly vault sync fetches `refs/heads/main:refs/remotes/mac/main`. With the global `fetch.prune true`, the full source name keeps the ref on each run.
 - A vault stop question passes `--production` with the name from `config/build_targets.conf` key `vault.question_production` (`natedev`), read at use.
 - Replies, printed text, stored state and the question text are unchanged.
+- List 1035 replaced `vault.question_production` with `vault.owner`, a showrunner staff ID. Staff resolves its current name, so a rename does not stop the question.
 
 **Files:**
 - `scripts/buildlog/vault_pull.py` — the fetch refspec; the production name from config.
