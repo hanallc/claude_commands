@@ -7703,6 +7703,10 @@ NO_MAC_OPEN_FILES: tuple[tuple[str, int, str], ...] = ()
 
 
 class MacCullTests(SweepCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.process_reads: list[frozenset[str]] = []
+
     def mirror(self) -> Path:
         return MacMirrorRoot.read(conf.read("mac_test")).local_path()
 
@@ -7727,9 +7731,16 @@ class MacCullTests(SweepCase):
 
         policy = sweep.MacFloor((str(mirror),), read_claims(0), mirror, busy)
         settings = sweep.MacCullSettings(conf.read("mac_test"), 48 * 3600)
+        self.process_reads = []
+
+        def lsof(prefix: str | tuple[str, ...], *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
+            self.assertTrue(require_complete)
+            self.process_reads.append(frozenset((prefix,) if isinstance(prefix, str) else prefix))
+            return tmp_sweep.ProcessUsesKnown(list(open_files))
+
         with (mock.patch.object(sweep, "free_bytes", side_effect=free),
               mock.patch.object(floor_claims, "read_claims", side_effect=read_claims),
-              mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown(list(open_files))),
+              mock.patch.object(tmp_sweep, "lsof_paths", side_effect=lsof),
               mock.patch.object(sweep, "mac_build_process_use", return_value=sweep.NoBuildProcessUse())):
             return sweep.cull_mac_floor(policy, settings, 1, 0, str(self.build_home), False,
                                         lint_settings=conf.read("lint"))
@@ -7869,6 +7880,33 @@ class MacCullTests(SweepCase):
         self.assertTrue(held_payload.is_file())
         self.assertTrue(held.parent.is_dir())
         self.assertTrue(leased_payload.is_file())
+
+    def repository_with_two_outputs(self, used: float) -> tuple[Path, Path, Path]:
+        """The mirror target and the ~/build main output of one repository: (mirror target, main, main's file)."""
+        mirror_tree, _ = self.output("sample", used)
+        tree, payload = cargo_target(self.build_home / "build", "sample", DEMO, used)
+        main = tree.parents[1] / "main"
+        _ = tree.parent.rename(main)
+        self.date_output(main, used)
+        return mirror_tree.parent, main, main / payload.relative_to(tree.parent)
+
+    def test_floor_reads_the_processes_once_for_all_outputs_of_a_repository(self) -> None:
+        target, main, _ = self.repository_with_two_outputs(time.time() - 4 * DAY)
+        outcome = self.cull(lambda _: int(not target.exists()))
+        self.assertEqual(outcome.status, 0)
+        self.assertFalse(target.exists())
+        self.assertTrue(main.is_dir())
+        both = frozenset({str(target), str(main)})
+        # The pass start and the held check read once for both outputs; the removal check reads its own output.
+        self.assertEqual(self.process_reads, [both, both, frozenset({str(target)})])
+
+    def test_an_open_file_in_one_output_keeps_every_output_of_the_repository(self) -> None:
+        target, main, opened = self.repository_with_two_outputs(time.time() - 4 * DAY)
+        outcome = self.cull(lambda _: 0, open_files=((str(opened), 1, "open for reading"),))
+        self.assertEqual(outcome.status, 0)
+        self.assertEqual(set(outcome.held_targets), {str(target), str(main)})
+        self.assertTrue(target.is_dir())
+        self.assertTrue(opened.is_file())
 
     def test_floor_keeps_open_files_and_uses_the_mirror_run_record(self) -> None:
         now = time.time()
@@ -8080,8 +8118,8 @@ class MacCullTests(SweepCase):
         os.utime(opened, (now - 3 * DAY, now - 3 * DAY))
         os.utime(later, (now - 2 * DAY, now - 2 * DAY))
 
-        def uses(path: str, *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
-            self.assertEqual(path, str(tree.parent))
+        def uses(path: tuple[str, ...], *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
+            self.assertEqual(path, (str(tree.parent),))
             self.assertTrue(require_complete)
             paths = [] if older.exists() else [(str(opened), 1, "open for reading")]
             return tmp_sweep.ProcessUsesKnown(paths)
