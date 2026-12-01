@@ -73,6 +73,116 @@ for arg in "${@:subcommand_index+1}"; do
     esac
 done
 
+# An agent runs its build commands through verify.sh, which places each step on an eligible target.
+# A direct call would become a queue job that only this host can take. An agent is a process in the
+# agents slice with a Claude or Codex process above it. The check reads the cgroup and the process tree,
+# so no variable turns it off: CARGO_WRAPPER_CGROUP_FILE can add the agents slice, never remove it.
+# The scripts in agent_scripts run cargo where they start. One passes when a bash process above this one
+# runs a copy equal to this checkout's script. run, bench, miri, install and mend keep the queue route.
+agent_scripts=(production/smoke_launch.sh release/update_workspace_deps.sh
+               new_rust_project/rust_generate.sh validate_and_push/validate_ci.sh)
+
+in_agents_slice() {
+    local file line
+    for file in /proc/self/cgroup "${CARGO_WRAPPER_CGROUP_FILE-}"; do
+        [[ -n "$file" && -r "$file" ]] || continue
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" != */app-agents.slice/* ]] || return 0
+        done < "$file"
+    done
+    return 1
+}
+
+# Succeed when the process runs a script of agent_scripts that is equal to this checkout's copy.
+runs_agent_script() {
+    local pid=$1 scripts_root=$2 argv=() script relative entry
+    mapfile -d '' -t argv < "/proc/$pid/cmdline" 2>/dev/null || return 1
+    [[ "${argv[0]-}" == bash || "${argv[0]-}" == */bash ]] || return 1
+    script=${argv[1]-}
+    [[ -n "$script" && "$script" != -* ]] || return 1
+    if [[ "$script" != /* ]]; then
+        script=$(readlink "/proc/$pid/cwd")/$script || return 1
+    fi
+    for relative in "${agent_scripts[@]}"; do
+        [[ "$script" == */"$relative" ]] || continue
+        # A startup file would run the caller's own commands inside the script's process.
+        while IFS= read -r -d '' entry; do
+            [[ "$entry" != BASH_ENV=* && "$entry" != ENV=* ]] || return 1
+        done < "/proc/$pid/environ"
+        [[ -r "$script" && "$(<"$script")" == "$(<"$scripts_root/$relative")" ]]
+        return
+    done
+    return 1
+}
+
+# Status 0: an agent script runs above this process. Status 1: an agent runs it. Status 2: neither.
+# The walk stays in this process's cgroup: a Claude or Codex tool call shares the cgroup of its session.
+agent_caller() {
+    local pid=$PPID own cgroup comm stat fields scripts_root
+    read -r own < /proc/self/cgroup || return 2
+    scripts_root=$(readlink -f -- "${BASH_SOURCE[0]}") || return 1
+    scripts_root=${scripts_root%/*/*}
+    while (( pid > 1 )); do
+        read -r cgroup < "/proc/$pid/cgroup" || return 1
+        [[ "$cgroup" == "$own" ]] || return 2
+        read -r comm < "/proc/$pid/comm" || return 1
+        case "$comm" in
+            claude|codex|codex-*) return 1 ;;
+        esac
+        runs_agent_script "$pid" "$scripts_root" && return 0
+        read -r stat < "/proc/$pid/stat" || return 1
+        fields=(${stat##*") "})
+        pid=${fields[1]}
+    done
+    return 2
+}
+
+verify_command() {
+    local verb=$1 package= filter= skip=0 seen_run=0 arg previous=
+    shift
+    for arg in "${@:subcommand_index+1}"; do
+        if (( skip )); then
+            skip=0
+            [[ -z "$package" && "$previous" =~ ^(-p|--package)$ ]] && package=$arg
+            continue
+        fi
+        previous=$arg
+        case "$arg" in
+            --) break ;;
+            --package=*) [[ -n "$package" ]] || package=${arg#--package=} ;;
+            -p?*) [[ -n "$package" ]] || package=${arg#-p} ;;
+            -*) if cargo_word_in "$arg" "${value_options[@]}" --test --bench --example --bin -E --filterset; then skip=1; fi ;;
+            run) if [[ "$subcommand" == nextest ]] && (( ! seen_run )); then seen_run=1; else [[ -n "$filter" ]] || filter=$arg; fi ;;
+            *) [[ -n "$filter" ]] || filter=$arg ;;
+        esac
+    done
+    local command="~/.claude/scripts/direct/verify.sh $verb"
+    [[ -z "$package" ]] || command+=" $package"
+    [[ "$verb" != test || -z "$filter" ]] || command+=" --filter $filter"
+    printf '%s' "$command"
+}
+
+if in_agents_slice; then
+    case "$subcommand" in
+        build|b) verb=build ;;
+        check|c) verb=check ;;
+        clippy|fix) verb=lint ;;
+        test|t|nextest) verb=test ;;
+        doc|d|rustdoc) verb=doc ;;
+        rustc) verb=check ;;
+        *) verb= ;;
+    esac
+    if [[ -n "$verb" ]]; then
+        agent_caller
+        agent_status=$?
+    fi
+    if [[ -n "$verb" && $agent_status == 1 ]]; then
+        printf 'cargo: an agent runs cargo %s through verify.sh, which places it on an eligible build target.\n' "$subcommand" >&2
+        printf 'Run: %s\n' "$(verify_command "$verb" "$@")" >&2
+        exit 2
+    fi
+fi
+
 # A builds.slice scope came from the build queue: a queued step or an editor.
 # Its Cargo calls start at once. A detached run lives under builds-detached.slice
 # and has no queue place, so its Cargo calls go to the queue.
@@ -91,6 +201,7 @@ if [[ -r "$cgroup_file" ]]; then
     done < "$cgroup_file"
 fi
 (( in_build_scope )) && exec "$real_cargo" "$@"
+
 
 # Read the layout settings that the fast path can verify.
 cargo_output_roots() {

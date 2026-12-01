@@ -1064,6 +1064,13 @@ def registry_assignments() -> dict[str, str]:
     return rows.get("assignments", {})
 
 
+def codex_work(assignments: dict[str, str]) -> list[str]:
+    """Codex rows the Claude switch can move; a function with no [<function>.claude] set stays on Codex."""
+    sections = models_registry.parse_registry(models_registry.registry_text())
+    return [key for key, family in assignments.items()
+            if family == "codex" and f"{key.partition('.')[0]}.claude" in sections]
+
+
 def edit_registry(editor: str, *args: str) -> str | None:
     """Run a validated registry editor and return its failure cause.
 
@@ -1175,7 +1182,7 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             route = role_map.NamedWorkersClaudeAccount(claude_account.label, hold.until)
         else:
             route = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-        on_codex = [key for key, family in registry_assignments().items() if family == "codex"]
+        on_codex = codex_work(registry_assignments())
         if on_codex:
             previous_route = role_map.read_role_map().workers_claude
             role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, reason, stamp))
@@ -2129,7 +2136,7 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
     from scripts.accounts import accounts
 
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-    mac_available = accounts.is_mac_claude_stop_authority()
+    mac_available = accounts.is_mac_stop_authority()
     mac_usage: dict[str, usage_store.StoredUsage] = {}
     log: list[str] = []
     if mac_available:
@@ -2233,7 +2240,7 @@ def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount],
             reset = evidence.current_reset(now)
             if not isinstance(reset, refusals.KnownReset):
                 break
-            weekly_zero = codex_hard_stop.ClaudeWeeklyZero(evidence.login, evidence.source.weekly.at)
+            weekly_zero = codex_hard_stop.WeeklyZero("Claude", evidence.login, evidence.source.weekly.at)
             request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protections[covered])
             lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
             try:
@@ -2376,7 +2383,8 @@ def _matching_cleanup(cleanups: dict[str, WeeklyZeroStopCleanup], home: Path, le
     return uuid.uuid4().hex
 
 
-def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> None:
+def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
+    """Stop the natedev Codex processes of an account at zero; return True when the stop is complete."""
     from scripts.accounts import accounts
 
     state: State | None = None
@@ -2460,10 +2468,10 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
         try:
             report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=save_signals)
         except AccountStopDeferred:
-            return
+            return False
         except (OSError, ValueError) as error:
             print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
-            return
+            return False
         if state is None:
             state = locks.enter_context(state_file(stop_on_mode_entry=False))
         cleanups = state.get("weekly_zero_stop_cleanups", {})
@@ -2472,13 +2480,48 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             if (request := cleanups.get(token)) is not None:
                 request["awaiting_exit"] = [entry for entry in request["awaiting_exit"]
                                             if ProcessLifetime(**entry) not in confirmed]
-        if not report.unverified and not report.failures and not report.awaiting_exit:
-            _ = state.get("weekly_zero_stop_accounts", {}).pop(str(owner.home), None)
         if captured:
             # Replace the request saved before the signal, even if the stop failed.
             _write_state(state)
 
     _log_account_stop(owner.label, report)
+    return not report.unverified and not report.failures and not report.awaiting_exit
+
+
+def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
+    """Stop the Mac Codex processes of an account natedev found at zero; return True when none is left."""
+    now = clock()
+    reading = refusals.stored_reading("codex", owner.login, now)
+    weekly = reading.weekly if isinstance(reading, (refusals.FreshReading, refusals.StaleReading)) else None
+    if not isinstance(weekly, refusals.ReadingWindow):
+        return False
+    if weekly.left != 0 or not isinstance(weekly.reset, refusals.KnownReset) or weekly.reset.at <= now:
+        return True
+    request = codex_hard_stop.MacCodexStopRequest(codex_hard_stop.WeeklyZero("Codex", owner.login, weekly.at))
+    lease = role_map.RequestChannelLease((weekly.reset.at - now).total_seconds())
+    try:
+        text = role_map.ssh_role_map(("codex-stop-local", request.encode()), machine="mac", lease=lease)
+        report = codex_hard_stop.decode_mac_stop_report(text)
+    except role_map.RemoteCommandRefused:
+        print(f"quota-alert: {owner.label}: Mac Codex stop not done; retry next pass.", flush=True)
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print(f"quota-alert: {owner.label}: Mac Codex stop not confirmed; retry next pass.", flush=True)
+        return False
+    _log_account_stop(f"{owner.label} on mac", report)
+    if report.failures or report.awaiting_exit or report.unverified:
+        print(f"quota-alert: {owner.label}: Mac Codex stop incomplete; retry next pass.", flush=True)
+        return False
+    return True
+
+
+def _end_weekly_zero_tracking(stopped: list[agent_accounts.KnownCodexAccount]) -> None:
+    """Stop tracking each account whose stops all reported done."""
+    with state_file(stop_on_mode_entry=False) as state:
+        tracked = state.get("weekly_zero_stop_accounts", {})
+        for owner in stopped:
+            if (prior := tracked.get(str(owner.home))) is not None and prior["login"] == owner.login:
+                del tracked[str(owner.home)]
 
 
 def _log_account_stop(label: str, report: codex_hard_stop.HardStopReport) -> None:
@@ -2589,14 +2632,21 @@ def _retry_weekly_zero_reports() -> None:
 @contextmanager
 def _weekly_zero_state(readings: CodexAlertPassReadings,
                        clock: Callable[[], datetime]) -> Generator[tuple[State, frozenset[str]]]:
+    from scripts.accounts import accounts
+
     with state_file(stop_on_mode_entry=False) as state:
         credit_accounts = agent_accounts.codex_credit_accounts()
         yield state, credit_accounts
         existing = set(state.get("weekly_zero_stop_cleanups", {}))
         exhausted = _exhausted_codex_accounts(state, readings, clock, credit_accounts)
 
-    for owner in exhausted:
-        _stop_codex_account(owner, clock)
+    # Keep an account tracked until each stop reports done, so a stale reading still retries.
+    stopped = [owner for owner in exhausted if _stop_codex_account(owner, clock)]
+    if exhausted and accounts.is_mac_stop_authority():
+        on_mac = [owner for owner in exhausted if _stop_codex_on_mac(owner, clock)]
+        stopped = [owner for owner in stopped if owner in on_mac]
+    if stopped:
+        _end_weekly_zero_tracking(stopped)
 
     _retry_weekly_zero_reports()
     if not existing and not exhausted:
@@ -3485,7 +3535,7 @@ def _route_refusal(notes: list[AgentNote], refusing_account: agent_accounts.Refu
             fallback = state["fallback"]
             try:
                 already = (not isinstance(fallback, NoCodexQuotaFallback)
-                           and not any(family == "codex" for family in registry_assignments().values()))
+                           and not codex_work(registry_assignments()))
             except OSError:
                 already = False
             log: list[str] = [no_room] if owns_role else []

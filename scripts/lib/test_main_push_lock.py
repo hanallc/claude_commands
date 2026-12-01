@@ -31,6 +31,16 @@ class MainPushLockRecordTests(unittest.TestCase):
     def lines(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.record.read_text().splitlines()]
 
+    def test_merge_running_is_true_only_while_a_merge_lock_is_held(self) -> None:
+        self.assertFalse(main_push_lock.merge_running(self.checkout))
+        with main_push_lock.merge_lock(self.checkout, "linus"):
+            self.assertTrue(main_push_lock.merge_running(self.checkout / ".git"))
+            self.assertTrue(main_push_lock.merge_running(self.checkout))
+        self.assertFalse(main_push_lock.merge_running(self.checkout))
+        with (self.checkout / ".git/main-push.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse(main_push_lock.merge_running(self.checkout))
+
     def test_each_hold_appends_holder_wait_and_hold_seconds(self) -> None:
         with main_push_lock.main_push_lock(self.checkout, "first"):
             time.sleep(0.05)

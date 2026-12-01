@@ -106,6 +106,7 @@ from scripts.build_queue.admission_records import (
     NeedSourceNotRecorded,
     NeedsMemory,
     NextStartAt,
+    RetryAfterMemoryStop,
     NoFloor,
     NoHeadroom,
     NoOrderHold,
@@ -1265,16 +1266,39 @@ def compiler_jobs(source: ScopeSource, proc: Path) -> tuple[tuple[CompilerJob, .
     return jobs, source if complete else records.NoSource()
 
 
+def sccache_service() -> Path:
+    return builds_slice_cgroup() / "sccache.service"
+
+
+def service_members(directory: Path) -> frozenset[int]:
+    """Read the process ids of a service cgroup."""
+    members = directory / "cgroup.procs"
+    check_memory_reading(members)
+    return frozenset(int(member) for member in members.read_text().split() if member.isdecimal())
+
+
+def scope_compiler_use(scope: Path, proc: Path = PROC) -> AnonymousRunUse | RunUseUnavailable:
+    """Read the compilers that sccache runs for one step scope: the same jobs that the step row counts."""
+    directory = sccache_service()
+    try:
+        pids = service_members(directory)
+    except FileNotFoundError:
+        return AnonymousRunUse(0)
+    except (OSError, ValueError) as error:
+        return RunUseUnavailable(f"{directory}: {error}")
+    jobs, _ = compiler_jobs(ScopeSource(directory, pids), proc)
+    return sum_swap_backed_use((AnonymousRunUse(0), *(job.use for job in jobs if job.scope == scope)))
+
+
 def sccache_memory(proc: Path = PROC) -> list[StepMemory]:
     """Charge the compiler service outside the step scopes. Each step counts its compiler jobs."""
-    directory = builds_slice_cgroup() / "sccache.service"
+    directory = sccache_service()
     try:
         reading = slice_working_set(directory)
         try:
-            members = (directory / "cgroup.procs").read_text().split()
+            pids = service_members(directory)
         except OSError:
             return [CompilerServiceMemory(reading.bytes, swap_bytes=reading.swap_bytes, pid=PidNotRecorded())]
-        pids = frozenset(int(member) for member in members if member.isdecimal())
         programs = member_programs(pids, proc, skip_unreadable=True)
         servers = [pid for pid, program in programs.items() if program == "sccache"]
         jobs, source = compiler_jobs(ScopeSource(directory, pids), proc)
@@ -1876,6 +1900,13 @@ def queue_wait_reason(decision: AdmissionDecision, need: int, available: int,
     return ReadyForAdmission()
 
 
+def memory_stop_retry_cause(cause: HeadCause, row: Waiter) -> HeadCause:
+    """Mark a memory wait of a retry after a memory stop, so the page names why it waits."""
+    if row.get("memory_kill_retry", False) and isinstance(cause, (MemoryPressure, NeedsMemory)):
+        return replace(cause, attempt=RetryAfterMemoryStop())
+    return cause
+
+
 @dataclass(frozen=True)
 class QueuedHead:
     waiter: Waiter
@@ -1933,8 +1964,10 @@ def ended_step_slot(row: Reservation, ended_at: float,
         step_project(waiter.get("repository_name", ""), row["repo"]) or absent,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
         caller_name=identity["session_name"] or absent)
+    finalization = row.get("finalization")
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
-                            ended_at + policy.timing.slot_gap_seconds, facts)
+                            ended_at + policy.timing.slot_gap_seconds, facts,
+                            ended_peak=finalization["peak"] if finalization is not None else 0)
 
 
 def between_steps(slot: RunSlot) -> BetweenStepsSlot:
@@ -2061,7 +2094,8 @@ def run_memories(inputs: QueueInputs) -> tuple[RunMemory, ...]:
     return tuple(groups.values())
 
 
-PROGRESS_STEPS = ("build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "test-affected", "cargo")
+PROGRESS_STEPS = frozenset({"build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "cargo"}
+                           | records.TEST_JOB_FAMILY)
 
 
 def reservation_profile_key(row: Reservation, host: str) -> str:
@@ -2251,7 +2285,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         need = row["need"]
         extra = max(0, need - held)
         reused = claim is not None
-        within = reused and need <= held
+        # A retry after a memory stop takes no slot loan: it waits for room and calm pressure (List 888).
+        within = reused and need <= held and not row.get("memory_kill_retry", False)
         remote_start_pending = owner in inputs.pending_remote_starts
         state = QueuedWaiter(row) if remote_start_pending else waiter_state(row)
         fresh = not estimate_expired(row, now, policy)
@@ -2475,7 +2510,8 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
             elif expired:
                 cause = EstimateExpired(row.get("estimated_at", now))
             else:
-                cause = cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities()))
+                cause = memory_stop_retry_cause(
+                    cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities())), row)
             if isinstance(cause, StartSpacingWait):
                 spacing_waits[owner] = cause.at
             reason = HeadAdmissionStatus(decision, row["need"], available, cause=cause) if first else cause

@@ -122,6 +122,13 @@ def space_groups(text: str) -> str:
     return "".join(lines)
 
 
+def _after_comments(lines: list[str], index: int) -> int:
+    """Give the last comment line directly below a section line, so a first row joins its comment block."""
+    while index + 1 < len(lines) and lines[index + 1].lstrip().startswith("#"):
+        index += 1
+    return index
+
+
 def replay(text: str, edits: list[RowChange], additive_catalog: bool) -> str:
     source = text.splitlines()
     current: dict[tuple[str, str], RegistryRow] = {}
@@ -133,7 +140,7 @@ def replay(text: str, edits: list[RowChange], additive_catalog: bool) -> str:
             current[address] = row
             addresses[index] = address
         elif not row.key and row.line.lstrip().startswith("["):
-            insert_after[row.section] = index
+            insert_after[row.section] = _after_comments(source, index)
     replacements = {(change.section, change.key):
                     additive_line(change, current) if additive_catalog and change.section in (
                         "codex.agents", "codex.families") else change.replacement

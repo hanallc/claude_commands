@@ -14,11 +14,12 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
+from contextvars import ContextVar
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
-from scripts.lib import conf_reads, names, registry_rows
+from scripts.lib import conf, conf_reads, names, registry_rows
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION_ENVIRONMENT
@@ -55,6 +56,8 @@ class FreshLaunchConfiguration(NamedTuple):
 
 
 FRESH_LAUNCH_CONFIGURATION = FreshLaunchConfiguration()
+_cli_launch_catalog = ContextVar[LaunchModelConfiguration | FreshLaunchConfiguration](
+    "cli_launch_catalog", default=FRESH_LAUNCH_CONFIGURATION)
 
 
 class RegistryEditBase(NamedTuple):
@@ -222,12 +225,16 @@ def optional_launch_snapshot(environment: Mapping[str, str] | None = None) -> La
 
 
 def launch_settings(section: str, key: str, family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                    configuration: LaunchModelConfiguration | None = None) -> LaunchSettings:
+                    configuration: LaunchModelConfiguration | FreshLaunchConfiguration = FRESH_LAUNCH_CONFIGURATION,
+                    ) -> LaunchSettings:
     """Read launch settings through the existing shell resolver.
 
     A named family reads that family's row; a writer passes its candidate text.
     """
-    configuration = launch_snapshot() if configuration is None else configuration
+    if isinstance(configuration, FreshLaunchConfiguration):
+        configuration = launch_snapshot()
+    if section == "cli":
+        return _cli_launch_settings(key, family, configuration)
     resolver = 'agents_resolve "$2.$3"' if family == "assigned" else '_agents_resolve_in_family "$2.$3" "$4"'
     resolver_arguments: list[str] = [] if family == "assigned" else [family]
     if section in ("producers", "producer_defaults"):
@@ -242,6 +249,24 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
                     '_agents_resolve_service_tier "$2.$3" "$4"')
     return _resolve_settings(configuration, resolver, [section, key, *resolver_arguments],
                              f"{section}.{key}")
+
+
+def _cli_launch_settings(key: str, family: Literal["claude", "codex", "assigned"],
+                         configuration: LaunchModelConfiguration) -> LaunchSettings:
+    selected: str = family
+    if family == "assigned":
+        assignments = {row.key: row.value for row in reversed(configuration.rows) if row.section == "assignments"}
+        selected = assignments.get(f"cli.{key}") or assignments.get("cli", "")
+    if selected not in ("claude", "codex"):
+        raise ValueError(f"cli.{key}: no valid CLI family in {configuration.path}")
+    setting = f"{key}.{selected}.model"
+    token = _cli_launch_catalog.set(configuration)
+    try:
+        pair = conf.read("cli").text(setting)
+    finally:
+        _cli_launch_catalog.reset(token)
+    return _resolve_settings(configuration, '_agents_resolve_pair "$2" "$3" "$4"',
+                             [f"cli.{key}", selected, pair], f"cli.{setting}")
 
 
 COMPACT_WINDOWS = "compact_windows"
@@ -309,7 +334,13 @@ def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> 
 
 def check_agent_value(registry: Path, context: str, family: Literal["claude", "codex"], value: str) -> None:
     """Check an agent value against the given catalog with the launch validator."""
-    configuration = RegistryEditBase(*_snapshot({}, "", registry))
+    if context.startswith("cli."):
+        configuration = _cli_launch_catalog.get()
+        if isinstance(configuration, FreshLaunchConfiguration):
+            configuration = LaunchModelConfiguration(*_snapshot(
+                os.environ, OPERATION_ENVIRONMENT[0], registry_path()))
+    else:
+        configuration = RegistryEditBase(*_snapshot({}, "", registry))
     resolver = ('AGENT_FAMILY="$3"; _agents_validate_pair "$2" "$3" "$4" && '
                 'AGENT_SERVICE_TIER=""')
     _ = _resolve_settings(configuration, resolver, [context, family, value], context)
@@ -526,13 +557,18 @@ def _on_main(target: SharedRegistry) -> bool:
     return _git(target.repository, "symbolic-ref", "--short", "HEAD") == "main"
 
 
-def publish_pending(registry: Path) -> bool:
-    """Publish rows that main does not have yet; return False at once when main is busy."""
+def publish_pending(registry: Path, *, leave_to_merge: bool = False) -> bool:
+    """Publish rows that main does not have yet; return False at once when main is busy.
+
+    With `leave_to_merge`, also return False while a merge runs: its push adds the rows to main.
+    """
     from scripts.lib import main_push_lock, waiting_rows
     path = registry.resolve()
     target = _publish_repository(path)
     if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
             or os.environ.get("MODELS_CONFIG_PUBLISH") == "0"):
+        return False
+    if leave_to_merge and main_push_lock.merge_running(target.repository):
         return False
     head = _git(target.repository, "show", f"HEAD:{REGISTRY_PATH}") + "\n"
     if not waiting_rows.move_marker(target.repository).exists() and not registry_rows.changes(head, registry_text(path)):
@@ -621,6 +657,9 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         return SavedRegistry(result, changed, RegistryPublication.DEFERRED)
     from scripts.lib import main_push_lock
     try:
+        if main_push_lock.merge_running(target.repository):
+            # Main must not move under a merge; its push publishes the rows.
+            return SavedRegistry(result, changed, RegistryPublication.DEFERRED, "the running merge adds the rows to main")
         with ExitStack() as locks:
             if _on_main(target):
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
@@ -724,6 +763,9 @@ class Arguments(argparse.Namespace):
     additive_catalog: bool = False
     launch: bool = False
     edit: bool = False
+    family: str = ""
+    task: str = ""
+    keys_only: bool = False
 
     def __init__(self) -> None:
         super().__init__()
@@ -732,7 +774,8 @@ class Arguments(argparse.Namespace):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("command", choices=("store", "catalog", "shell", "worker-window"))
+    _ = parser.add_argument("command", choices=(
+        "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "changed-rows"))
     _ = parser.add_argument("--launch", action="store_true")
     _ = parser.add_argument("--edit", action="store_true")
     _ = parser.add_argument("--registry", type=Path)
@@ -740,8 +783,32 @@ def main() -> int:
     _ = parser.add_argument("--after", type=Path, default=Path())
     _ = parser.add_argument("--description", default="update registry")
     _ = parser.add_argument("--additive-catalog", action="store_true")
+    _ = parser.add_argument("--family", choices=("codex", "claude"))
+    _ = parser.add_argument("--task", default="")
+    _ = parser.add_argument("--keys-only", action="store_true")
     arguments = parser.parse_args(namespace=Arguments())
     try:
+        if arguments.command == "cli-tier":
+            config = conf.read("cli")
+            key = f"{arguments.task}.codex.service_tier"
+            if config.effective_key(key) in config.keys():
+                print(config.text(key))
+            return 0
+        if arguments.command == "cli-rows":
+            config = conf.read("cli")
+            suffix = f".{arguments.family}.model"
+            for key in config.keys():
+                task = key.removesuffix(suffix)
+                if task == key or "." in task or task == "hand_made":
+                    continue
+                if arguments.keys_only:
+                    print(task)
+                else:
+                    value = config.origin(key, str, use_file_limits=False)
+                    if isinstance(value, conf.UnavailableValue):
+                        raise conf.Unusable(value.reason)
+                    print(f"{task}={value.value}")
+            return 0
         if arguments.command == "worker-window":
             configuration = LaunchModelConfiguration(*_snapshot(
                 os.environ, OPERATION_ENVIRONMENT[0], arguments.registry))
@@ -761,7 +828,10 @@ def main() -> int:
         conf_reads.record("models")
         before = arguments.before.read_text(encoding="utf-8")
         after = arguments.after.read_text(encoding="utf-8")
-        if arguments.command == "catalog":
+        if arguments.command == "changed-rows":
+            for row in registry_rows.changes(before, after):
+                print(f"[{row.section}] {row.key}")
+        elif arguments.command == "catalog":
             print(registry_rows.catalog_text(before, after), end="")
         else:
             text = store_registry(arguments.registry, before, after, arguments.description,

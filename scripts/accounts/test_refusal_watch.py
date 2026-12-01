@@ -168,6 +168,9 @@ class RefusalWatchTests(unittest.TestCase):
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
             "NOTIFIER_SESSIONS_DIR": str(self.home / "sessions"), "USER_ZONE": "America/New_York",
         }, clear=True)))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "agent_notes.conf",
+            "watchdog.dispatch_seconds=5\nwatchdog.recovery_seconds=240\n"
+            + "watchdog.pass_dispatch_seconds=30\nwatchdog.result_seconds=300\n")
         write_machine_config(Path(os.environ["CONF_DIR"]))
         for name in ("send", "postmaster", "codex_daemon", "shutdown"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config" / f"{name}.conf",
@@ -1600,19 +1603,23 @@ class RefusalWatchTests(unittest.TestCase):
             "selected_at": (NOW - timedelta(minutes=5)).isoformat()}}})
 
     @contextmanager
-    def mac_usage_job(self, natedev: Callable[..., str], *, refusal_part: str = "[parts.refusals]\ninterval_seconds = 120\ntimeout_seconds = 60\n") -> Generator[None]:
+    def mac_usage_job(self, natedev: Callable[..., str], *, refusal_schedule_present: bool = True) -> Generator[None]:
         """Run the Mac usage job with faked usage reads and a faked natedev."""
-        job_config = self.home / "agent_notes.toml"
-        _ = job_config.write_text("[mac_usage]\ninterval_seconds = 120\ncodex_interval_seconds = 1800\n" + refusal_part)
+        job_config = Path(os.environ["CONF_DIR"]) / "agent_notes.conf"
+        _ = write_config_fixture(job_config, "mac_usage.interval_seconds=120\nmac_usage.codex_interval_seconds=1800\n"
+                                 + "parts.refusals.interval_seconds=120\nparts.refusals.timeout_seconds=60\n")
+        if not refusal_schedule_present:
+            lines = job_config.read_text().splitlines(keepends=True)
+            _ = job_config.write_text("".join(line for line in lines if not line.startswith("parts.refusals.")))
         selection = agent_accounts.ClaudeAccountsInUse(
             agent_accounts.UnreadableIdentity(self.home / ".claude", "fixture"), False, (), frozenset())
-        with (patch.dict(os.environ, {"AGENT_NOTES_JOB_CONFIG": str(job_config)}),
-              patch.object(role_map, "is_role_map_host", return_value=False),
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=natedev),
               patch.object(role_map, "write_role_map", side_effect=AssertionError("the Mac wrote the role map")),
               patch.object(accounts, "set_group_account", side_effect=AssertionError("the Mac selected a group account")),
               patch.object(agent_notes, "datetime", WatchTime),
               patch.object(agent_notes, "_publish_mac_token", return_value=[]),
+              patch("scripts.whoami.github_unlock.publish"),
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
               patch.object(agent_notes, "refresh_usage", return_value=agent_notes.RefreshedUsage([], NOW, ())),
@@ -1682,14 +1689,15 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "group completion: fixture failure\n" * 2)
 
         errors = io.StringIO()
-        with (self.mac_usage_job(lambda *_arguments, **_options: self.plan(), refusal_part=""),
+        with (self.mac_usage_job(lambda *_arguments, **_options: self.plan(), refusal_schedule_present=False),
+              patch.object(conf, "_git", return_value=subprocess.CompletedProcess(["git"], 1, "", "")),
               patch.object(refusal_watch, "complete_local_groups") as complete,
               redirect_stderr(errors)):
             for seconds in (240, 270):
                 WatchTime.at = NOW + timedelta(seconds=seconds)
                 agent_notes.usage_only(poll_seconds=30)
         complete.assert_not_called()
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
         self.assertTrue(errors.getvalue().startswith("group completion: Invalid [parts.refusals] schedule."))
 
     def test_completion_keeps_a_by_hand_move_with_an_undated_selection(self) -> None:
@@ -1981,12 +1989,64 @@ class RefusalWatchTests(unittest.TestCase):
             _ = self.cli()
             _ = self.cli()
         delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-refused-unit-refusal-one")
+            key="quota-continue-refused-unit-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         self.assertEqual([row["kind"] for row in moves.read_moves()], ["waited", "wait ended"])
         self.assertEqual(stored_group_labels(path)["units"], "claude1")
         self.assertEqual(next_moves.read_next_moves(), (entry,))
         self.assertEqual(self.moves.calls, [])
         self.assertEqual(self.notifications, [])
+
+    def test_a_delivered_continuation_survives_an_interrupted_pass(self) -> None:
+        _ = self.groups()
+        _ = self.owner("refused-unit", host="unit")
+        _ = self.transcript("refused-unit", "You've hit your session limit")
+        reset = NOW + timedelta(minutes=19)
+        self.reading(SOURCE_LOGIN, 80, five=0, five_reset=reset)
+        _ = self.cli()
+        waited, = moves.read_moves()
+        self.assertEqual(waited["kind"], "waited")
+        self.next_entries(self.hold_rule())
+        WatchTime.at = reset
+
+        with patch.object(restart_support, "send_message", return_value=restart_support.MessageSent(kind="sent")) as delivery:
+            with (patch.object(refusal_watch, "_reading_values_fingerprint", side_effect=RuntimeError("fixture interruption")),
+                  self.assertRaisesRegex(RuntimeError, "fixture interruption")):
+                _ = self.cli()
+            saved = refusal_watch._load_state()["sessions"]["refused-unit"]  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual((saved["state"], saved["move_id"]), ("continued", waited["move_id"]))
+            code, _, error = self.cli()
+            self.assertEqual((code, error), (0, ""))
+        delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
+            key="quota-continue-refused-unit-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
+
+    def test_a_held_or_already_sent_continuation_counts_as_sent_and_is_not_sent_again(self) -> None:
+        _ = self.groups()
+        _ = self.owner("refused-unit", host="unit")
+        _ = self.transcript("refused-unit", "You've hit your session limit")
+        reset = NOW + timedelta(minutes=19)
+        self.reading(SOURCE_LOGIN, 80, five=0, five_reset=reset)
+        _ = self.cli()
+        waited, = moves.read_moves()
+        self.next_entries(self.hold_rule())
+        WatchTime.at = reset
+        earlier = message_send.key_window_skip_reason("quota-continue-refused-unit-refusal-one", "session:refused-unit",
+                                                      NOW.isoformat(), refusal_watch.CONTINUATION_REPEAT_MINUTES)
+        for kind, reason in (("kept", "saved for the next batch"), ("queued", "socket closed"),
+                             ("replaced", "replaced the held copy"), ("window skipped", earlier)):
+            with self.subTest(kind=kind):
+                state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
+                refusal_watch._set_transition(state, "refused-unit", "refusal-one", "waited", waited["move_id"])  # pyright: ignore[reportPrivateUsage]
+                refusal_watch._save_state(state)  # pyright: ignore[reportPrivateUsage]
+                held = {"kind": kind, "reason": reason}
+                with patch.object(restart_support, "send_message", return_value=held) as delivery:
+                    self.assertEqual(self.cli()[0], 0)
+                    self.assertEqual(self.cli()[0], 0)
+                delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
+                    key="quota-continue-refused-unit-refusal-one",
+                    repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
+                self.assertEqual(refusal_watch._load_state()["sessions"]["refused-unit"]["state"], "continued")  # pyright: ignore[reportPrivateUsage]
 
     def test_pending_head_waits_for_a_known_refusal_reset_and_continues_without_choosing_an_account(self) -> None:
         for window in ("five_hour", "weekly"):
@@ -2015,7 +2075,8 @@ class RefusalWatchTests(unittest.TestCase):
                     _ = self.cli()
                     _ = self.cli()
                     delivery.assert_called_once_with("session:" + identity, "Quota wait ended", "Continue where you stopped.",
-                        key="quota-continue-" + identity + "-refusal-one")
+                        key="quota-continue-" + identity + "-refusal-one",
+                        repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
                 self.assertEqual(stored_group_labels(path)["units"], "claude1")
                 self.assertEqual(next_moves.read_next_moves(), (entry,))
                 self.assertEqual(self.moves.calls, [])
@@ -4642,7 +4703,8 @@ class RefusalWatchTests(unittest.TestCase):
             _ = self.cli()
         self.assertIn("continued on its current account", output)
         delivery.assert_called_once_with("session:interrupted-wait", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-interrupted-wait-refusal-one")
+            key="quota-continue-interrupted-wait-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["waited", "wait ended"])
         self.assertEqual(entries[1]["move_id"], waited["move_id"])
@@ -4684,7 +4746,8 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(output.splitlines(), ["owner interrupted-unit-wait: continued on its current account"])
         delivery.assert_called_once_with("session:interrupted-unit-wait", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-interrupted-unit-wait-refusal-one")
+            key="quota-continue-interrupted-unit-wait-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         prepared.assert_not_called()
         placement.assert_not_called()
         pick.assert_not_called()
@@ -4756,7 +4819,8 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(output.splitlines(), ["owner no-room-wait: continued on its current account"])
         delivery.assert_called_once_with("session:no-room-wait", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-no-room-wait-refusal-one")
+            key="quota-continue-no-room-wait-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         prepared.assert_not_called()
         placement.assert_not_called()
         pick.assert_not_called()
@@ -4781,7 +4845,8 @@ class RefusalWatchTests(unittest.TestCase):
         with patch.object(restart_support, "send_message", return_value=restart_support.MessageSent(kind="sent")) as first_delivery:
             _ = self.cli()
         first_delivery.assert_called_once_with("session:same-reset", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-same-reset-refusal-one")
+            key="quota-continue-same-reset-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
 
         WatchTime.at = reset + timedelta(seconds=1)
         self.reading(SOURCE_LOGIN, 80, five=0, at=WatchTime.at, five_reset=reset)
@@ -4820,7 +4885,8 @@ class RefusalWatchTests(unittest.TestCase):
             _ = self.cli()
             _ = self.cli()
         delivery.assert_called_once_with("session:refused", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-refused-refusal-one")
+            key="quota-continue-refused-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["waited", "wait ended"])
         self.assertEqual(entries[0]["move_id"], entries[1]["move_id"])
@@ -4867,15 +4933,19 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.cli()
         WatchTime.at = reset
         with patch.object(restart_support, "send_message", side_effect=[
-            RuntimeError("socket unavailable\nextra detail"), restart_support.MessageQueued(kind="queued", reason="socket still closed"),
+            RuntimeError("socket unavailable\nextra detail"),
+            restart_support.MessageRejected(kind="rejected", reason="session refused"),
+            restart_support.MessageUnconfirmed(kind="unconfirmed", reason="socket still closed"),
             restart_support.MessageSent(kind="sent")]) as delivery:
             _, output, _ = self.cli()
             self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: socket unavailable"])
             _, output, _ = self.cli()
+            self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: session refused"])
+            _, output, _ = self.cli()
             self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: socket still closed"])
             _ = self.cli()
             _ = self.cli()
-        self.assertEqual(delivery.call_count, 3)
+        self.assertEqual(delivery.call_count, 4)
         self.assertEqual(self.moves.calls, [])
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited", "wait ended"])
 

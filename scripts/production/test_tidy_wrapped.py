@@ -142,7 +142,7 @@ class TidyWrappedTests(unittest.TestCase):
                        "REVIEW_LINKS_ROOT": str(self.root / "review")}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
         _ = self.enterContext(isolated_source_readers())
-        fields = "\n- **Merge branch:** main\n- **Log:** log.md\n"
+        fields = "\n- **Merge branch:** main\n"
         parent_doc = self.write(checkout / "parent.md", production("running") + fields)
         parent = fixture_member("showrunner", name="parent", doc=staff.LiveDoc(remote.local_machine(), parent_doc))
         child_doc = self.write(checkout / "child.md", production("running") + fields)

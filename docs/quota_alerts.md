@@ -1,6 +1,10 @@
 # Quota alerts: the receiver's protocol
 
-Natedev's agent-notes job checks Claude and Codex weekly readings. Its notes and quota parts have separate process limits in `config/agent_notes.toml`; quota uses the notes part's saved readings. Account notes have numbered labels, role lists, live-session counts and a `## Live sessions` table; an account is in use when it has a role or a live session.
+Natedev's agent-notes job checks Claude and Codex weekly readings.
+`config/agent_notes.conf` sets separate process limits for the notes and quota parts.
+The quota part uses the readings that the notes part saved.
+Account notes have numbered labels, role lists, live session counts and a `## Live sessions` table.
+An account is in use when it has a role or a live session.
 
 ## Claude: what happens next
 
@@ -269,7 +273,7 @@ Requests omit an unknown `reset`; waits carry a known reset.
 Refusal state stays in `refusals.json`, with one all-model record and one record for each model family for each account.
 The watcher records “Fable limit” as `weekly_fable`, even when the provider reports a generic weekly rate type.
 A Fable account pick or automatic group destination requires room in both weekly windows.
-The existing Claude usage response supplies the Fable window in `limits.weekly_scoped`.
+The existing Claude usage response supplies the Fable window as the `limits` list entry with `kind` `weekly_scoped` and `scope.model.display_name` `Fable`.
 The usage store saves it beside the all-model weekly and five-hour readings.
 The picker skips the account when that window is unavailable or expired.
 The watcher claims a fresh read for an automatic Fable move if either weekly window has reset.
@@ -304,6 +308,8 @@ If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
 Without room, or after a failed move, the pass routes Codex assignments to Claude.
+A row whose function has no Claude set stays on Codex and starts no switch.
+The Claude workers route file gets a write only when its stored values change.
 The pass checks every Codex account at weekly zero with credits off.
 The quota pass takes the workers move run lock without waiting.
 It skips the stop if the move holds the lock.

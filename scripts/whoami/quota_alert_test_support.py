@@ -54,8 +54,8 @@ REGISTRY = registry_text({
                               'design_roles': 'codex   # a trailing comment'}),
     'direct.codex': ExactRows({'impl': 'gpt-6-sol:high'}),
     'direct.claude': ExactRows({'impl': 'opus:high'}),
-    'cli.codex': ExactRows({'merge_branch': 'gpt-6-sol:high'}),
-    'cli.claude': ExactRows({'merge_branch': 'sonnet:high'}),
+    'cli.codex': ExactRows({}),
+    'cli.claude': ExactRows({}),
     'design_roles.codex': ExactRows({'reviewer': 'gpt-6-sol:xhigh'}),
     'design_roles.claude': ExactRows({'reviewer': 'opus:max'}),
     'codex.agents': ExactRows({'gpt-6-sol': 'low,medium,high,xhigh,max'}),
@@ -153,6 +153,13 @@ def fixture_configuration(root: Path) -> dict[str, str]:
     return environment
 
 
+def write_quota_cli_fixture(path: Path) -> None:
+    """Supply model rows for both CLI families in quota tests."""
+    _ = write_config_fixture(path,
+        "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high\n"
+        + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n")
+
+
 def select_fixture_registry(test: unittest.TestCase, root: Path) -> Path:
     """Select the fixture registry for both Python and shell readers."""
     _ = cast(object, test.enterContext(mock.patch.dict(os.environ, fixture_configuration(root))))
@@ -231,6 +238,7 @@ faults_to=natedev
 always=natedev
 """))
         _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
+        write_quota_cli_fixture(self.root / "config/cli.conf")
         (self.root / "catalog synced").touch()
 
     @staticmethod
@@ -464,6 +472,7 @@ faults_to=director
 always=director
 """))
         _ = write_registry(registry, base_text=REGISTRY)
+        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = self.enterContext(mock.patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(mock.patch.object(os, "uname", return_value=os.uname_result(
             ("Linux", "natedev", "fixture", "fixture", "x86_64"))))

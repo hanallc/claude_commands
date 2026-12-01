@@ -156,7 +156,7 @@ class UnitTransferFixture(StaffTestCase):
     def production_doc(self, production_name: str, _checkout: Path) -> str:
         return "\n".join(["# Production — " + production_name, "", "## Production Context", "",
                           f"- **Merge branch:** `{production_name}`",
-                          "- **Log:** `production.log`", "", "## Production rules", "", "Rules.", ""])
+                          "", "## Production rules", "", "Rules.", ""])
 
     def write(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

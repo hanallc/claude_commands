@@ -34,14 +34,14 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep, time, time_ns
 from typing import TYPE_CHECKING, Literal, TextIO, TypedDict, cast, final, override
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from scripts.aws_target import gate_box, ledger
-from scripts.build_queue import execution_identity
+from scripts.build_queue import admission_records, execution_identity
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.build_targets import target_config
 from scripts.build_targets.gate_targets import (
@@ -49,6 +49,7 @@ from scripts.build_targets.gate_targets import (
 )
 from scripts.buildlog import machine_facts, store
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state, eligibility
 from scripts.mac_test.claim_state import (
     FULL_BUNDLE_RETRY_SUFFIX as FULL_BUNDLE_RETRY_SUFFIX,
@@ -57,7 +58,8 @@ from scripts.mac_test.claim_state import (
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import (
-    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection,
+    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord,
+    RecordSelection, SuiteMode, TreeSelection,
 )
 from scripts.test_times import gate_record
 from scripts.test_times.gate_record import TYPE_CHECK_JOB
@@ -105,6 +107,7 @@ ARM_RECORD_PREFIX = 'mac-linux-armed'
 # The guest prints this line, with the attempt, before it starts the argv of a command request.
 RUN_START = 'mac-linux run start'
 GUEST_PROGRESS = 'mac-linux progress '
+GUEST_MEMORY = 'mac-linux memory '
 GUEST_REPORT = 'mac-linux report '
 # natedev prints each guest module record with this prefix when it arrives, so a long guest run shows its progress.
 GUEST_LOG_PREFIX = 'mac-linux: '
@@ -149,6 +152,10 @@ class GuestUnavailable(RuntimeError):
     """The guest cannot return a completed gate."""
 
 
+class GuestProbeBackoff(GuestUnavailable):
+    """Backoff stopped the probe before SSH."""
+
+
 class GuestArmNotSent(GuestUnavailable):
     """The guest received no arm command."""
 
@@ -184,6 +191,12 @@ class GuestCheckoutIdentity:
 @dataclass(frozen=True)
 class GuestCheckoutUnrecorded:
     """The call has no saved guest checkout identity."""
+
+
+@dataclass(frozen=True)
+class GuestSshIdentity:
+    ssh_hops: tuple[str, str]
+    account: str
 
 
 @dataclass(frozen=True)
@@ -242,21 +255,26 @@ esac
         return ('ssh', '-o', fixed_timeout, *options, mac, inner)
 
 
-def read_settings(registry: conf.ConfigRead) -> GuestSettings:
-    settings = conf.read(eligibility.mac_linux_target(registry).settings)
+def read_ssh_identity(settings: conf.ConfigRead) -> GuestSshIdentity:
     hops = settings.value('ssh.hops', str.split, recover_invalid=False)
-    connect_attempt_limit = settings.whole('ssh.connect_attempts')
     user = settings.text('guest.user', recover_invalid=False)
-    jobs = settings.value('test.jobs', int, recover_invalid=False)
-    limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
-    proof_wait = target_config.unreachable_wait_seconds(registry)
     if len(hops) != 2 or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', host) for host in hops):
         raise GuestUnavailable('ssh.hops must name two SSH aliases')
     if not re.fullmatch(r'[a-z_][a-z0-9_-]*', user):
         raise GuestUnavailable('guest.user must name a Linux user')
+    return GuestSshIdentity((hops[0], hops[1]), user)
+
+
+def read_settings(registry: conf.ConfigRead) -> GuestSettings:
+    settings = conf.read(eligibility.mac_linux_target(registry).settings)
+    identity = read_ssh_identity(settings)
+    jobs = settings.value('test.jobs', int, recover_invalid=False)
+    limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
+    proof_wait = target_config.unreachable_wait_seconds(registry)
+    connect_attempt_limit = settings.whole('ssh.connect_attempts')
     if jobs < 1 or limit < 1:
         raise GuestUnavailable('test.jobs and run.time_limit_seconds must be positive')
-    return GuestSettings((hops[0], hops[1]), user, jobs, limit, proof_wait, connect_attempt_limit)
+    return GuestSettings(identity.ssh_hops, identity.account, jobs, limit, proof_wait, connect_attempt_limit)
 
 
 def mac_linux_reservation(repo: Path, work: SuiteMode | StepJob,
@@ -368,6 +386,8 @@ class GuestRequest(GuestRunRequest):
     full: bool
     selection: list[str] | Literal['all']
     type_dirs: list[str]
+    # natedev's basedpyright as a pip requirement; the guest installs it, as the AWS box does.
+    type_checker: str
     module_time_limit_s: float
     run_time_limit_seconds: int
     jobs: int
@@ -648,12 +668,19 @@ def inner_connect_failure[Output: (bytes, str)](
 def retry_guest_connect[Output: (bytes, str)](
     run: Callable[[float], subprocess.CompletedProcess[Output]], deadline: float, *,
     attempt_limit: int, bundle_stream: bool = False, on_refusal: Callable[[], None] | None = None,
+    placement_probe: bool = False,
 ) -> subprocess.CompletedProcess[Output]:
     """Retry only when the inner SSH client could not connect."""
     diagnostic = ''
     attempts = 0
     while (remaining := deadline - monotonic()) > 0:
-        reply = run(remaining)
+        try:
+            reply = run(remaining)
+        except OSError as error:
+            # Placement records the earlier refusal as a completed probe.
+            if not placement_probe or not attempts:
+                raise
+            raise GuestConnectionFailed(f'{diagnostic}. Cannot launch SSH attempt {attempts + 1}: {error}') from error
         attempts += 1
         diagnostic = inner_connect_failure(reply, bundle_stream=bundle_stream)
         if not diagnostic:
@@ -664,7 +691,7 @@ def retry_guest_connect[Output: (bytes, str)](
             break
         sleep(CONNECT_RETRY_SECONDS)
     if not attempts:
-        raise GuestConnectAttemptsFailed('the guest connect deadline expired before SSH')
+        raise GuestConnectDeadlineBeforeLaunch('the guest connect deadline expired before SSH')
     suffix = 'attempt' if attempts == 1 else 'attempts'
     raise GuestConnectionFailed(f'{diagnostic} after {attempts} connect {suffix}')
 
@@ -705,7 +732,7 @@ def guest_probe() -> Generator[None]:
 
     started_ns = time_ns()
     if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
-        raise GuestUnavailable('guest unreachable during retry backoff')
+        raise GuestProbeBackoff('guest unreachable during retry backoff')
     try:
         yield
     except GuestConnectionFailed as error:
@@ -717,7 +744,7 @@ def guest_probe() -> Generator[None]:
 
 
 def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf,
-                    runner: GuestSshRunner | None = None) -> GuestMain | EmptyGuestMain:
+                    runner: GuestSshRunner | None = None, placement_probe: bool = False) -> GuestMain | EmptyGuestMain:
     shell = guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
     printf 'bwrap is absent from the guest PATH.\\n' >&2
@@ -731,7 +758,7 @@ fi'''
     with guest_probe():
         reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining),
                                                                    runner=runner),
-                                    deadline, attempt_limit=settings.connect_attempt_limit)
+                                    deadline, attempt_limit=settings.connect_attempt_limit, placement_probe=placement_probe)
         if reply.returncode:
             failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
             raise failure(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
@@ -789,6 +816,10 @@ class GuestPermissionUnknown(GuestTookNoRun):
 
 class GuestConnectAttemptsFailed(GuestTookNoRun):
     """The command did not connect before its deadline."""
+
+
+class GuestConnectDeadlineBeforeLaunch(GuestConnectAttemptsFailed):
+    """The connect deadline elapsed before SSH started."""
 
 
 class GuestConnectionFailed(GuestConnectAttemptsFailed):
@@ -2127,15 +2158,15 @@ def guest_used_bytes() -> int | None:
         return None
 
 
-def publish_guest_use(sidecar: Path, record: object) -> None:
-    """Publish a guest use record beside the placement sidecar for the Builds page row."""
+def publish_guest_use(sidecar: Path, attempt: str, record: object) -> None:
+    """Publish the use record for this guest attempt."""
     from scripts.build_queue import remote_use
 
     if not isinstance(record, dict):
         return
     fields = cast(dict[str, object], record)
     vcpus, used, pid = (positive_count(fields.get(name)) for name in ('vcpus', 'used', 'pid'))
-    remote_use.publish(sidecar, remote_use.RemoteUse(
+    admission_records.publish_guest_use(sidecar, attempt, remote_use.RemoteUse(
         remote_use.UnknownVcpus() if vcpus is None else vcpus,
         remote_use.UnknownUse() if used is None else used,
         remote_use.PidNotReported() if pid is None else pid, time()))
@@ -2168,6 +2199,7 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
     start_line = run_start_line(armed.attempt).encode()
     progress_prefix = GUEST_PROGRESS.encode()
     report_prefix = GUEST_REPORT.encode()
+    memory_prefix = GUEST_MEMORY.encode()
     sidecar = os.environ.get('BUILDLOG_PLACEMENT_SIDECAR', '')
     stdout, stderr = bytearray(), bytearray()
     reply_line = bytearray()
@@ -2210,6 +2242,15 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                 else:
                     if isinstance(record, str):
                         print(record, end='', flush=True)
+            elif reply_line.startswith(memory_prefix):
+                if connected and sidecar:
+                    with suppress(OSError, ValueError, TypeError, RecursionError, OverflowError):
+                        received_at = time()
+                        report = admission_records.parse_guest_memory_report(reply_line[len(memory_prefix):])
+                        if report['attempt'] == armed.attempt and report['resident_bytes'] >= 0:
+                            sample = admission_records.GuestMemorySample(attempt=dispatch.assignment.attempt,
+                                resident_bytes=report['resident_bytes'], read_at=received_at)
+                            atomic_file.atomic_sample(admission_records.guest_memory_path(Path(sidecar)), json.dumps(sample))
             elif not reply_line.startswith(progress_prefix):
                 stdout.extend(reply_line)
                 stdout.append(10)
@@ -2227,8 +2268,9 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                                 if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
                                     progress_profile.publish_counter(Path(sidecar), counter)
                                     last_counter = counter
-                            elif isinstance(record, dict):
-                                publish_guest_use(Path(sidecar), cast(dict[str, object], record).get('use'))
+                            elif connected and isinstance(record, dict):
+                                publish_guest_use(Path(sidecar), dispatch.assignment.attempt,
+                                                  cast(dict[str, object], record).get('use'))
             reply_line.clear()
         reply_line.extend(tail)
 
@@ -2774,7 +2816,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
 
 
 def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest, run: MacLinuxGateRun,
-                      samples: GuestGateSamples) -> None:
+                      samples: GuestGateSamples, record: RecordSelection) -> None:
     """Write the guest verdict and module times to the controller's Buildlog."""
     try:
         at = samples.start.at
@@ -2782,7 +2824,7 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
                                          samples.end.at, request['mode'])
         # The guest uses a fixed time limit. Keep its rows out of the shared time limit history.
         _ = row.pop('vcpus')
-        row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection='full',
+        row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection=record.name,
                    reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
                    max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
                    mac_load_end=samples.end.mac_load)
@@ -2804,14 +2846,15 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
         row['suites'] = suites
         gate_record.keep_failure_logs(ledger.text(row, 'id'), TARGET, at,
                                       cast(list[gate_record.ModuleRun], row['modules']), executions)
-        store.append_line(store.host_file(TARGET, at), row)
+        path = store.host_file(TARGET, at)
+        store.append_line(path, gate_record.row_with_kept_read_sets(row, path.parent))
     except Exception as error:
         gate_record.report_not_written(error)
 
 
 def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float | None,
-          selected: AllModules | TreeSelection, gate_job: StepJob | GateJobNotRecorded,
-          assignment: PlacementAssignment, type_dirs: Sequence[str] = ()
+          selected: AllModules | TreeSelection, record: RecordSelection | NoGateRecord,
+          gate_job: StepJob | GateJobNotRecorded, assignment: PlacementAssignment, type_dirs: Sequence[str] = ()
           ) -> MacLinuxGateRun | GuestNotStarted | GuestGateBlocked | str:
     """Run a gate on the assigned guest.
 
@@ -2955,6 +2998,7 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                                mode=mode.wire, full=full,
                                selection=list(selected.paths) if isinstance(selected, TreeSelection) else 'all',
                                type_dirs=relative_type_dirs,
+                               type_checker=(gate.type_checker_requirement() or '') if relative_type_dirs else '',
                                module_time_limit_s=module_time_limit_s, run_time_limit_seconds=run_time_limit_seconds,
                                jobs=settings.jobs, unit=unit)
         try:
@@ -2968,6 +3012,9 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                 settings = replace(settings, checkout_identity=identity)
                 launch = _record_guest_launch(assignment, claim, settings)
                 dispatch = GuestGateDispatch(assignment, consume_launch_permission(launch, assignment))
+                if sidecar := os.environ.get('BUILDLOG_PLACEMENT_SIDECAR'):
+                    with suppress(OSError):
+                        admission_records.publish_guest_cpu_count(Path(sidecar), assignment.attempt, request['jobs'])
                 run = transfer_source(repo, settings, source, request, dispatch)
         except GuestMissingPrerequisite:
             if dispatch is None:
@@ -2983,8 +3030,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
         completion = placement.AttemptCompleted((status or 1) if checkout_changed else status)
         if checkout_changed:
             return GuestGateBlocked('the checkout changed during the guest run')
-        if isinstance(selected, AllModules) and isinstance(dispatch.samples, GuestGateSamples):
-            record_guest_gate(repo, source, request, run, dispatch.samples)
+        if isinstance(record, RecordSelection) and isinstance(dispatch.samples, GuestGateSamples):
+            record_guest_gate(repo, source, request, run, dispatch.samples, record)
         return run
     except mac_run.MacRunRefused as error:
         return refused(str(error))
@@ -3434,24 +3481,27 @@ def run_guest(request_path: Path) -> int:
             environment['MAC_LINUX_GUEST_HOME'] = str(account_home)
             environment['MAC_LINUX_GUEST_BUILD_ROOT'] = str(build_root)
             environment['MAC_LINUX_GUEST_GATE_PARENT'] = str(gate_parent)
-            reply = os.dup(1)
+            return run_sandboxed_gate(tmp, request['jobs'], request_path, copy.path, environment, gate_parent=gate_parent)
+
+
+def run_sandboxed_gate(tmp: Path, jobs: int, request_path: Path, copy: Path, environment: dict[str, str],
+                       *, gate_parent: Path) -> int:
+    """Forward the gate's reply pipe to SSH. Send the gate's standard output to standard error."""
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, 'rb') as incoming, os.fdopen(write_fd, 'wb') as outgoing:
+        command = gate_entry_command(jobs, Path(__file__).resolve(), request_path, write_fd)
+        with subprocess.Popen(session_command(tmp, command, gate_parent=gate_parent), cwd=copy, env=environment,
+                              stdin=subprocess.DEVNULL,
+                              stdout=sys.stderr.fileno(),
+                              pass_fds=(*build_folders.held_build_folder_descriptors(), write_fd)) as child:
+            outgoing.close()
             try:
-                return run_sandboxed_gate(tmp, gate_entry_command(request['jobs'], Path(__file__).resolve(),
-                                                                  request_path, reply),
-                                          copy.path, environment, reply, gate_parent=gate_parent)
+                while chunk := incoming.read1():
+                    _ = sys.stdout.buffer.write(chunk)
+                    _ = sys.stdout.buffer.flush()
             finally:
-                os.close(reply)
-
-
-def run_sandboxed_gate(tmp: Path, command: Sequence[str], copy: Path, environment: dict[str, str],
-                       reply: int, *, gate_parent: Path) -> int:
-    """Run the gate in the sandbox with its standard output on standard error.
-
-    The gate sends progress, report lines, and the result through the reply descriptor.
-    """
-    return subprocess.run(session_command(tmp, command, gate_parent=gate_parent), cwd=copy, env=environment,
-                          stdin=subprocess.DEVNULL, stdout=sys.stderr.fileno(), check=False,
-                          pass_fds=(*build_folders.held_build_folder_descriptors(), reply)).returncode
+                incoming.close()
+            return child.wait()
 
 
 def session_command(tmp: Path, command: Sequence[str], *, gate_parent: Path) -> list[str]:
@@ -3503,6 +3553,89 @@ class GuestSuiteReportStream(TextIOBase):
                 self.pending = ''
 
 
+def guest_resident_bytes(pid: int, proc: Path = PROC_ROOT) -> int | None:
+    """Read the RSS of the gate and its descendants in the guest PID namespace."""
+    from scripts.lint.memory_admit import process_table, process_tree
+
+    try:
+        processes = process_table(proc)
+    except OSError:
+        return None
+    if pid not in processes:
+        return None
+    pages = 0
+    for member in process_tree({pid: processes[pid].start}, processes):
+        try:
+            resident = int((proc / str(member) / 'statm').read_bytes().split()[1])
+        except (OSError, ValueError, IndexError):
+            if member == pid:
+                return None
+        else:
+            pages += resident
+    return pages * os.sysconf('SC_PAGE_SIZE')
+
+
+@contextmanager
+def report_guest_memory(attempt: str, reply: int, reply_lock: Lock) -> Generator[None]:
+    """Send samples only when the reply pipe can accept them at once."""
+    try:
+        # Reopen the pipe so the regular reply writer keeps its blocking mode.
+        descriptor = os.open(f'/proc/self/fd/{reply}', os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        yield
+        return
+    stopped = Event()
+
+    def sample() -> None:
+        try:
+            while not stopped.is_set():
+                used = guest_resident_bytes(os.getpid())
+                if used is not None:
+                    record = admission_records.GuestMemoryReport(attempt=attempt, resident_bytes=used)
+                    line = (GUEST_MEMORY + json.dumps(record) + '\n').encode()
+                    if len(line) <= PIPE_BUF and reply_lock.acquire(blocking=False):
+                        try:
+                            if not stopped.is_set():
+                                with suppress(BlockingIOError):
+                                    _ = os.write(descriptor, line)
+                        finally:
+                            reply_lock.release()
+                _ = stopped.wait(admission_records.GUEST_MEMORY_INTERVAL_SECONDS)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+
+    try:
+        Thread(target=sample, name='guest memory', daemon=True).start()
+    except (OSError, RuntimeError):
+        os.close(descriptor)
+    try:
+        yield
+    finally:
+        stopped.set()
+
+
+def install_guest_type_checker(requirement: str) -> None:
+    """Find uv, then install natedev's basedpyright for this run, as the AWS box does.
+
+    The guest image has no basedpyright. A set GATE_BASEDPYRIGHT names the tool, as in gate.py, so nothing is installed.
+    """
+    from scripts.production import gate
+
+    for tool in (os.environ.get('GATE_UV', 'uv'), os.environ.get('GATE_BASEDPYRIGHT')):
+        if tool is not None and shutil.which(tool) is None:
+            raise GuestUnavailable(f'The guest cannot find the type-check tool {tool}.')
+    if 'GATE_BASEDPYRIGHT' in os.environ:
+        return
+    if not requirement:
+        raise GuestUnavailable('The gate request names no basedpyright version, because natedev cannot read its own.')
+    installed = gate.install_type_checker(requirement)
+    if isinstance(installed, str):
+        raise GuestUnavailable(f'The guest cannot install {requirement}: {installed}')
+    os.environ['GATE_BASEDPYRIGHT'] = str(installed)
+
+
 def run_copy(request_path: Path, reply: int) -> None:
     """Send the candidate's progress, report lines, and final result."""
     os.set_inheritable(reply, False)
@@ -3522,10 +3655,7 @@ def run_copy(request_path: Path, reply: int) -> None:
     if any(not path.is_relative_to(repo) for path in type_dirs):
         raise GuestUnavailable('A type-check path leaves the numbered copy.')
     if type_dirs:
-        for key, program in (('GATE_BASEDPYRIGHT', 'basedpyright'), ('GATE_UV', 'uv')):
-            tool = os.environ.get(key, program)
-            if shutil.which(tool) is None:
-                raise GuestUnavailable(f'The guest cannot find the type-check tool {tool}.')
+        install_guest_type_checker(request.get('type_checker', ''))
     descriptors = (int(os.environ[build_folders.NUMBERED_COPY_LOCK_ENV]), RUN_LOCK_FD)
     refs = subprocess.check_output(['git', 'rev-parse', 'HEAD', ORIGIN_MAIN, 'HEAD^{tree}'], cwd=repo,
                                    text=True, pass_fds=descriptors).splitlines()
@@ -3568,14 +3698,16 @@ def run_copy(request_path: Path, reply: int) -> None:
                 suites = gate.run_suites
                 if hasattr(gate, 'MacLinuxGuestGateParent'):
                     suites = partial(suites, suite_location=gate.MacLinuxGuestGateParent(gate_parent, home))
-                run = suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
-                             mode=SuiteMode(request['mode']), machine=machine,
-                             selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
-                             module_time_limit_s=request['module_time_limit_s'],
-                             time_limit=GateTimeLimit(request['run_time_limit_seconds']))
-            print(json.dumps({'attempt': request['attempt'], 'commit': commit, 'tree': tree, 'origin_main': origin_main,
-                              'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run)}),
-                  file=output)
+                with report_guest_memory(request['attempt'], reply, report.lock):
+                    run = suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
+                                 mode=SuiteMode(request['mode']), machine=machine,
+                                 selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
+                                 module_time_limit_s=request['module_time_limit_s'],
+                                 time_limit=GateTimeLimit(request['run_time_limit_seconds']))
+            with report.lock:
+                print(json.dumps({'attempt': request['attempt'], 'commit': commit, 'tree': tree, 'origin_main': origin_main,
+                                  'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run)}),
+                      file=output, flush=True)
     finally:
         copies.COMMAND_LOCKS.reset(token)
 

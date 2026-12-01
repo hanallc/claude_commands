@@ -25,6 +25,7 @@ class PromptPayload(TypedDict, total=False):
     session_id: str
     prompt: str
     agent_id: str
+    transcript_path: str
 
 
 def _record_typed_prompt() -> None:
@@ -39,6 +40,31 @@ def _record_typed_prompt() -> None:
             f"conversation-pause: typed stamp: {type(error).__name__}: {detail}",
             file=sys.stderr,
         )
+
+
+def _record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
+    """Append the typed prompt to the chained prompt record, then start the daily check and the one import.
+
+    Only a prompt to the session transcript in an account folder is recorded, so a hook call
+    from a test fixture never writes the live record.
+    """
+    try:
+        from datetime import UTC, datetime
+
+        from scripts.lib import prompt_ledger, transcripts
+
+        source = Path(transcript).resolve() if transcript else None
+        if source is None or source.stem != session_id or not transcripts.in_account_projects(source):
+            return
+        prompt_ledger.append(session_id, prompt, datetime.now(UTC))
+        prompt_ledger.start_daily_check()
+        from scripts.production import prompt_record
+
+        prompt_record.start_import_if_new()
+    except Exception as error:
+        lines = str(error).splitlines()
+        detail = lines[0] if lines else ""
+        print(f"conversation-pause: prompt record: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
 def _record_activity(session_id: str, source: str, prompt: str, record: staff.StaffSnapshot) -> None:
@@ -106,23 +132,9 @@ def main(*, budgeted: bool = False) -> None:
             lambda: conversation_pause.read_scheduled_prompts(session_id),
         )
         typed = source is conversation_pause.PromptSource.TYPED
+        if typed:
+            _record_in_ledger(session_id, prompt, payload.get("transcript_path", ""))
         now = conversation_pause.now_epoch()
-        if source in (conversation_pause.PromptSource.PEER, conversation_pause.PromptSource.SCHEDULED):
-            try:
-                kept = conversation_pause.keep_native_review_prompt(session_id, prompt, now)
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                print(f"review hold: {error}", file=sys.stderr)
-            else:
-                if kept:
-                    print(json.dumps({
-                        "decision": "block",
-                        "reason": "Kept for the end of the review.",
-                        "hookSpecificOutput": {
-                            "hookEventName": "UserPromptSubmit",
-                            "suppressOriginalPrompt": True,
-                        },
-                    }), flush=True)
-                    return
         if source is conversation_pause.PromptSource.SCHEDULED:
             conversation_pause.consume_scheduled_prompt(session_id, prompt)
         # Read the staff pointer so long waits retain the current run.
@@ -134,8 +146,25 @@ def main(*, budgeted: bool = False) -> None:
             from scripts.direct.progress_history import finish_turn_wait
 
             finish_turn_wait(run, session_id, source=source.name, prompt=prompt)
+        from scripts.message import review_hold
+        from scripts.production import staff
+
+        try:
+            review_hold.sweep_legacy_reviews(staff.local_snapshot)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"saved review messages: {error}", file=sys.stderr)
         if typed:
             _record_typed_prompt()
+            from scripts.hooks import review_hold_delivery
+
+            try:
+                review_hold_delivery.migrate_legacy_review(record, session_id)
+                key = review_hold_delivery.key_in(record, session_id)
+                if isinstance(key, review_hold.BatchRecipientKey):
+                    review_hold.record_user_prompt(key, now)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f"producer batch: {error}", file=sys.stderr)
+
         activity_source = {conversation_pause.PromptSource.TYPED: "UserTypedPrompt",
                            conversation_pause.PromptSource.PEER: "PeerPrompt",
                            conversation_pause.PromptSource.SCHEDULED: "ScriptPrompt",
@@ -154,14 +183,9 @@ def main(*, budgeted: bool = False) -> None:
                 mac_context = mac_files.context(prompt)
             except (OSError, ValueError, KeyError):
                 pass
-        emitted = False
-
-        def emit(held_messages: str = "") -> None:
-            nonlocal emitted
-            pause_context = "" if reply is conversation_pause.NoReply.NOTHING else reply.context
-            context = "\n\n".join(filter(None, (goal_context, pause_context, held_messages, mac_context, idle_context)))
-            if not context:
-                return
+        pause_context = "" if reply is conversation_pause.NoReply.NOTHING else reply.context
+        context = "\n\n".join(filter(None, (goal_context, pause_context, mac_context, idle_context)))
+        if context:
             result: dict[str, object] = {
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptSubmit",
@@ -171,21 +195,6 @@ def main(*, budgeted: bool = False) -> None:
             if isinstance(reply, conversation_pause.ShownToUser):
                 result["systemMessage"] = reply.system_message
             print(json.dumps(result), flush=True)
-            emitted = True
-
-        from scripts.hooks import review_hold_delivery
-        from scripts.message import review_hold
-
-        try:
-            key = review_hold.key_in(record, session_id)
-            if typed:
-                review_hold.record_user_prompt(key, now, emit, record_keys=review_hold_delivery.record_keys)
-            else:
-                review_hold.deliver_if_disabled(key, now, emit, record_keys=review_hold_delivery.record_keys)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f"review hold: {error}", file=sys.stderr)
-        if not emitted:
-            emit()
 
     if budgeted:
         run_hook_with_budget(process_prompt)

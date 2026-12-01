@@ -17,7 +17,7 @@ from typing import Protocol, cast, final, override
 from unittest.mock import call as mock_call
 from unittest.mock import patch
 from scripts.hooks import context_usage
-from scripts.lib import conf
+from scripts.lib import conf, session_folder
 from scripts.lib.file_module import load_file_module
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fault, write_config_fixture
@@ -183,8 +183,6 @@ class ContextNoticeTests(unittest.TestCase):
 
 
 class ContextMessageHook(Protocol):
-    DEBUG_LOG: Path
-
     def main(self) -> None: ...
     def message_enabled(self, configuration: conf.ConfigRead) -> bool: ...
 
@@ -192,6 +190,7 @@ class ContextMessageHook(Protocol):
 class ContextMessageSwitchTests(unittest.TestCase):
     root: Path = Path()
     transcript: Path = Path()
+    log: Path = Path()
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -210,10 +209,15 @@ class ContextMessageSwitchTests(unittest.TestCase):
         own = self.transcript.with_suffix("") / "subagents" / "agent-fixture-worker.jsonl"
         own.parent.mkdir(parents=True)
         _ = own.write_bytes(self.transcript.read_bytes())
-        self.hook.DEBUG_LOG = self.root / "debug.jsonl"
+        sessions = self.root / "session"
+        folder = sessions / "fixture"
+        folder.mkdir(parents=True)
+        session_folder.link(sessions, "fixture-session", folder)
+        self.log = folder / "context-hook-debug.jsonl"
         self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(self.root), "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k",
             "CLAUDE_CONTEXT_HOOK_MODE": "dynamic", "CLAUDE_CONTEXT_HOOK_DEBUG": "1",
+            session_folder.ROOT_ENV: str(sessions),
         }))
         _ = write_config_fixture(self.root / "context_usage.conf", "transcript.tail_bytes=524288\n")
 
@@ -235,10 +239,29 @@ class ContextMessageSwitchTests(unittest.TestCase):
             state.assert_not_called()
             build.assert_not_called()
         records = [cast(dict[str, object], json.loads(line))
-                   for line in self.hook.DEBUG_LOG.read_text(encoding="utf-8").splitlines()]
+                   for line in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([record["tokens"] for record in records], [160_000, 160_000])
         own = self.transcript.with_suffix("") / "subagents" / "agent-fixture-worker.jsonl"
         self.assertEqual([record["transcript_read"] for record in records], [str(self.transcript), str(own)])
+
+    def test_the_debug_log_is_off_by_default(self) -> None:
+        for value in (None, "0"):
+            with self.subTest(value=value):
+                environment = {key: text for key, text in os.environ.items() if key != "CLAUDE_CONTEXT_HOOK_DEBUG"}
+                if value is not None:
+                    environment["CLAUDE_CONTEXT_HOOK_DEBUG"] = value
+                with patch.dict(os.environ, environment, clear=True):
+                    _ = self.call()
+                self.assertFalse(self.log.exists())
+
+    def test_the_debug_log_needs_a_session_folder(self) -> None:
+        _ = self.call()
+        self.assertTrue(self.log.exists())
+        self.log.unlink()
+        payload = {"transcript_path": str(self.transcript), "session_id": "other-session"}
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))), patch("sys.stdout", io.StringIO()):
+            self.hook.main()
+        self.assertEqual(list(self.log.parent.parent.rglob("*.jsonl")), [])
 
     def test_on_retains_the_main_thread_and_subagent_messages(self) -> None:
         _ = write_config_fixture(self.root / "context_usage.conf", "message=on\n")
@@ -284,7 +307,7 @@ class ContextMessageSwitchTests(unittest.TestCase):
                                  [mock_call("context_usage")])
                 self.assertEqual(scan.call_args_list, [mock_call(self.transcript, count) for count in scans])
         records = [cast(dict[str, object], json.loads(line))
-                   for line in self.hook.DEBUG_LOG.read_text(encoding="utf-8").splitlines()]
+                   for line in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([record["tokens"] for record in records], [160_000, 160_000])
 
 
