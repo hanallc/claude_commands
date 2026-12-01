@@ -1034,7 +1034,8 @@ assert not g.check(Path(sys.argv[1]), g.Attempt('watchdog','session:a','same','f
         clock = [0.0]
         attempts: list[str] = []
         remaining_at_start: list[float] = []
-        limits = replace(self.limits, drain_timeout_seconds=90, notice_timeout_seconds=60)
+        # This test is about the drain budget, so a failed notice may try again at the next drain.
+        limits = replace(self.limits, drain_timeout_seconds=90, notice_timeout_seconds=60, notice_retry_seconds=0)
 
         def deliver(state: guard.SenderState, notice: guard.Notice, limits: guard.Limits) -> guard.NoticeOutcome:
             self.assert_notice(state, notice, limits)
