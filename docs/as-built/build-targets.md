@@ -63,6 +63,7 @@ A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECOR
 A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
 The configured default needs no proof. `--mac` and `--local` are not named machines.
+`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target. List 845 lets it pass with no showrunner only when the caller's cgroup is `claude-nightly.service` and the service finds the installed `mac_queue_run.py` on the caller's process chain. A session process is never in that cgroup, so a unit's Mac queue run still needs a showrunner. The flag alone proves nothing, and a `verify.sh --target mac` pin is still a named machine.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
