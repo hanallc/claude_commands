@@ -6061,9 +6061,15 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                         self.assertEqual(evaluate("performance.getEntriesByType('navigation')[0].type"), "reload")
 
                     result_url = json.dumps(f"{send_hold.HOLD_PATH}/{hold['hold']}")
-                    result = evaluate(f"""fetch({result_url}, {{cache:"no-store"}}).then(async response=>({{
- status:response.status,result:await response.json()
-}}))""")
+                    # The server answers 202 while the send waits; the page reads again, so the test does too.
+                    result = evaluate(f"""(async()=>{{
+ const end=Date.now()+60000;
+ for(;;){{
+  const response=await fetch({result_url}, {{cache:"no-store"}});
+  const answer={{status:response.status,result:await response.json()}};
+  if(answer.status!==202 || Date.now()>end) return answer;
+ }}
+}})()""")
                     self.assertIsInstance(result, dict)
                     saved = cast(dict[str, object], result)
                     self.assertEqual(saved["status"], 200, saved)
