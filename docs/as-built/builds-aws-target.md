@@ -920,8 +920,8 @@ The list holds every region of `spot_candidate_regions`, so a region that become
 The user, 2026-11-15: "i want all regions availble so if one becomes cheaper then it will immediatelyh start being used".
 `us-east-2` remains the home region for shared artifacts.
 The list can include other regions that the account policy permits.
-The gate ranks deployed types and public zones by the expected USD per run before launch.
-Equal costs retain the configured region, type, and zone order.
+The gate ranks deployed types and public zones by the Spot USD per hour before launch.
+Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
 A direct gate uses natedev or `mac-linux`.
 The prepared copy wrapper can pass an AWS assignment to the gate.
@@ -1528,10 +1528,14 @@ A variant that passes the median check can still need more time than the request
 The worker skips that variant and checks the next one.
 If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
-Within each group, variants with a current price come first, ranked by the expected USD per run.
-The user, 2026-11-14: "base our spot Requests on lowest price per run".
-If any variant has a current price, equal costs and unpriced variants follow the `instance_types` order, then input order.
+Within each group, variants with a current price come first, ranked by the lowest Spot USD per hour.
+A full or refused region goes to its capacity group, so the next cheapest region with room comes first.
+The user, 2026-11-30: "we need to be choosing the cheapest boxes in the world to run on".
+This rule replaces the 2026-11-14 rule to rank by the lowest price per run.
+The user, 2026-11-30: "let's use per hour until this becomes an optimization problem in the future".
+If any variant has a current price, equal prices and unpriced variants follow the `instance_types` order, then input order.
 If every variant lacks a current price, the worker preserves input order within each capacity group.
+The AWS page shows the expected USD per run for each variant; the rank does not use it.
 That cost includes the hourly Spot price times the expected box hours and the remote region transfer charge.
 It also includes regional extra seconds times `gate_wait_usd_per_minute`, divided by 60.
 `region_extra_gate_seconds={}` holds a JSON map from region names to measured extra seconds.
