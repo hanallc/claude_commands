@@ -15,6 +15,7 @@ If Send loses its reply, reopen New item in the same tab. Select Retry to recove
 
 1. With no arguments, run the CLI with no arguments. It shows the usage and exits 5. Show its output as is and stop.
 2. Split the arguments into the type, the assignee, the description and the extra. Keep nate's words as he wrote them.
+   A Bug or Enhancement asks for a mockup first. When nate says "no mockup", keep those words; the CLI then files No mockup.
    For `scheduled`, put the instruction, `Start`, and optional `Repeat` in the description.
    For other types, put the final time or order in the extra.
 3. Run the CLI with each part as a separate quoted argument.
