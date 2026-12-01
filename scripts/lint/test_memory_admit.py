@@ -4259,7 +4259,9 @@ class LiveMemoryTripwireTests(MemoryQueueFixture):
                     os.environ["BUILDLOG_LIVE_MEMORY_TRIPWIRE"] = setting
                 # Keep the default-path contract without reading host memory.
                 with patch.object(Path, "read_bytes", return_value=b"full avg10=0 total=0\n"):
-                    self.assertIsInstance(gate.read_pressure(policy=admission_policy_fixture()), admission_records.Pressure)
+                    self.assertIsInstance(gate.read_pressure(policy=admission_policy_fixture()),
+                                          (admission_records.NoPressureHold, admission_records.MemoryPressure,
+                                           admission_records.PressureUnavailable))
 
     def test_shell_refuses_live_meminfo_or_pressure_and_records_one_reading(self) -> None:
         for reading in ("/proc/meminfo", "/proc/pressure/memory"):
