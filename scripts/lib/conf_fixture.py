@@ -144,7 +144,6 @@ TEST_CONFIG_DEFAULTS = {
         "patterns.legacy-stable={purpose}\n"
         "repo_word.claude_commands=claude\n"
         "roots.gate=/dev/shm\n"
-        "roots.gate.nates-macbook-pro-2023=/private/tmp\n"
         "roots.copies=/tmp/claude/copies\n"
         "roots.session.natedev=/session\n"
         "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main\n"

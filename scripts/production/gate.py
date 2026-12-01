@@ -100,8 +100,7 @@ from scripts.production.gate_modules import GateRefused, discover_test_modules, 
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
-    MacGateCancellation as MacGateCancellation, MacGateExcludeFileMissing as MacGateExcludeFileMissing,
-    MacGateExclusions as MacGateExclusions, ModuleCoverage, SelectedModules as SelectedModules,
+    ModuleCoverage, SelectedModules as SelectedModules,
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
 )
 from scripts.production.affected_modules import (  # noqa: E402
@@ -231,13 +230,6 @@ class WholeMachine:
 
 
 @dataclass(frozen=True)
-class NativeMacGateParent:
-    """Use the native Mac gate's temporary root until it has a fixed build folder."""
-
-    path: Path
-
-
-@dataclass(frozen=True)
 class GateBoxParent:
     """Use the AWS gate box's memory root, so its suites do not wait on the box disk."""
 
@@ -257,7 +249,7 @@ class CheckoutTestRuns:
 
 
 CHECKOUT_TEST_RUNS = CheckoutTestRuns()
-GateSuiteLocation = CheckoutTestRuns | NativeMacGateParent | GateBoxParent | MacLinuxGuestGateParent
+GateSuiteLocation = CheckoutTestRuns | GateBoxParent | MacLinuxGuestGateParent
 SHARED_MACHINE = SharedMachine()
 
 
@@ -2017,7 +2009,7 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
             parent = location.path
             if parent.resolve() != parent or parent.is_relative_to(location.account_home.resolve()):
                 raise GateRefused(f"{parent}: the guest gate folder must be a directory outside the account home")
-        elif isinstance(location, (NativeMacGateParent, GateBoxParent)):
+        elif isinstance(location, GateBoxParent):
             parent = location.path
         else:
             parent = build_folders.test_runs_parent(repo, placement=build_folders.TestRunPlacement.GATE)

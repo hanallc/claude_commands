@@ -928,7 +928,7 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 os.close(reader)
                 os.close(writer)
 
-    def test_ended_gate_uses_the_installed_script_with_an_old_or_missing_callback(self) -> None:
+    def test_ended_run_uses_the_installed_script_with_an_old_or_missing_callback(self) -> None:
         for old_exists in (False, True):
             with self.subTest(old_exists=old_exists), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -939,20 +939,20 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 receipt = root / mac_queue_run.RECEIPTS / "stale.json"
                 receipt.parent.mkdir(parents=True)
                 _ = receipt.write_text("{}")
-                old = root / "old worktree/mac_gate.py"
+                old = root / "old worktree/mac_run.sh"
                 if old_exists:
                     old.parent.mkdir()
                     write_stdlib_tool(old, "raise SystemExit('The queue used the old callback')\n")
-                installed = root / ".claude/scripts/mac_test/mac_gate.py"
+                installed = root / ".claude" / mac_queue_run.MAC_RUN_SCRIPT
                 installed.parent.mkdir(parents=True)
                 write_stdlib_tool(installed, "import os, sys\nprint(os.environ['MAC_QUEUE_HOST'], *sys.argv[1:])\n")
-                attempt = root / "mac-gate-fixture"
+                attempt = root / "mac-run-fixture"
                 _ = (stale / "run.json").write_text(json.dumps({"lifecycle_script": str(old),
                     "arguments": [str(attempt), "1"], "host": "saved-mac"}))
                 result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
                                         text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(f"saved-mac cleanup-ended {stale / 'argv.json'} {attempt} 1", result.stdout)
+                self.assertIn(f"saved-mac cleanup {stale / 'argv.json'} {attempt} 1", result.stdout)
                 self.assertNotIn("cleanup of an ended run failed", result.stderr)
                 self.assertFalse(stale.exists())
                 self.assertFalse(receipt.exists())
@@ -973,11 +973,8 @@ else:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             environment = queue_fixture(root)
-            callback = root / "mac_gate.py"
-            installed = root / ".claude/scripts/mac_test/mac_gate.py"
-            installed.parent.mkdir(parents=True)
-            for script in (callback, installed):
-                write_stdlib_tool(script, lifecycle)
+            callback = root / "lifecycle_callback"
+            write_stdlib_tool(callback, lifecycle)
             command = self.command(root, "run")
             command[command.index("--"):command.index("--")] = ["--lifecycle-script", str(callback)]
             result = subprocess.run(command, env={**environment, "FAKE_CLEANUP_STATUS": "19"},
@@ -989,7 +986,7 @@ else:
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             called = str(saved.with_name("argv.json"))
             self.assertEqual((root / "cleanup_calls").read_text().splitlines(),
-                             [f"{callback} cleanup {called}", f"{installed} cleanup-ended {called}"])
+                             [f"{callback} cleanup {called}", f"{callback} cleanup {called}"])
             self.assertFalse(saved.exists())
 
     def test_each_worker_action_starts_through_the_script_without_the_queue_client(self) -> None:
@@ -1429,34 +1426,29 @@ if sys.argv[2] == "stop-checkout":
                     self.assertFalse(keep.exists())
                     self.assertEqual(status_file.read_text(), f"{int(disconnected)}\n")
 
-    def test_ended_gate_recovery_waits_for_slow_cleanup_and_retains_stalled_records(self) -> None:
-        ssh = python_stub("""\
-import os, select, sys
-
-keepalive = 'ServerAliveInterval=15' in sys.argv
-if keepalive and os.environ['MAC_LINK_LOST'] == '1':
-    select.select([], [], [], 0.1)
-    raise SystemExit(255)
-if not keepalive:
-    raise SystemExit('Missing SSH keepalives')
-select.select([], [], [], 0.9)
-print('mac_gate_cleaned')
-""")
+    def test_ended_run_recovery_waits_for_slow_cleanup_and_retains_stalled_records(self) -> None:
         for link_lost in (True, False):
             with self.subTest(link_lost=link_lost), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                environment = {**queue_fixture(root, ssh), "MAC_LINK_LOST": str(int(link_lost))}
+                environment = {**queue_fixture(root), "MAC_LINK_LOST": str(int(link_lost))}
                 _ = write_config_fixture(root / "config/mac_gate.conf", "terminate_grace_seconds=0.2\n")
                 _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.25\n")
                 stale = root / mac_queue_run.RUNS / "stale"
                 stale.mkdir(parents=True)
                 (stale / "lock").touch()
                 record = stale / "run.json"
-                _ = record.write_text(json.dumps({"lifecycle_script": "mac_gate.py", "host": "fake-mac",
-                                                  "arguments": [str(root / 'mac-gate-fixture'), '1']}))
-                installed = root / ".claude" / mac_queue_run.MAC_GATE_SCRIPT
+                _ = record.write_text(json.dumps({"lifecycle_script": "mac_run.sh", "host": "fake-mac",
+                                                  "arguments": [str(root / 'mac-run-fixture'), '1']}))
+                installed = root / ".claude" / mac_queue_run.MAC_RUN_SCRIPT
                 installed.parent.mkdir(parents=True)
-                installed.symlink_to(Path(__file__).with_name("mac_gate.py").resolve())
+                write_stdlib_tool(installed, """\
+import os, select
+
+if os.environ['MAC_LINK_LOST'] == '1':
+    select.select([], [], [], 0.1)
+    raise SystemExit(1)
+select.select([], [], [], 0.9)
+""")
                 with (mock.patch.dict(os.environ, environment, clear=True),
                       redirect_stderr(io.StringIO()) as errors):
                     mac_queue_run.clean_ended_runs(environment)

@@ -548,10 +548,19 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Spec:**
 1. Step 1 (now, read only): send builds the list of each part that goes (code files and functions, the test file list, the tests, the test count change), and the proof that each test run still has its route. Producer bob; ETA Dec 2 18:00 EST.
-2. Step 2: remove nothing before nate's yes, which bob asks for. Design questions go to bob.
+2. Step 2: nate approved the complete removal (bob tab, 20:57:06 EST Nov 30: "Do you want the complete old route removed, with its tests?" "2yes"). One tip carries the removal and the Phase 16 split (builds 20:58 EST).
+3. Limits from builds 20:58 EST: only tests whose subject is removed code go. A test that also covers natedev, mac-linux, AWS or `mac_queue_run.py` stays, or keeps that part. The Mac route for Rust work stays: `mac_queue_run.py`, Mac claims, `config/mac_gate.conf`.
 
 **Constraints from prior phases:**
 - builds 20:46 EST Nov 30. nate ordered the route off on Nov 21; no test run uses it since Nov 23.
-- The Phase 16 split adds two lines to `config/mac_gate_modules.txt`; if this phase removes the file, Phase 16 drops those lines.
+- The Phase 16 split needs no lines in `config/mac_gate_modules.txt` (builds 20:46 EST); this phase removes the file.
+
+**Removed in the tip:**
+- Files: `scripts/mac_test/mac_gate.py`, `scripts/mac_test/test_mac_gate.py`, `scripts/production/mac_gate_process.py`, `scripts/production/mac_route_test_support.py`, `config/mac_gate_modules.txt`.
+- Code: `NativeMacGateParent` and the Mac gate re-exports in `gate.py`; `MacGateRoute`, `MacGateCancellation`, `MacGateExclusions` and `MacGateExcludeFileMissing` in `gate_routes.py`; `copies.reconcile_remote_mirrors` with its helpers; the `cleanup-ended` callback in `mac_queue_run.py`.
+- Config: the key `roots.gate.nates-macbook-pro-2023` in `config/build_folders.conf`. Only `mac_gate.py` read it.
+- Tests: the 46 tests of `test_mac_gate.py`; in `test_gate_suites_mac.py` the 7 tests of the Mac child process; `test_mac_gate_reconciles_only_selected_mirrors_without_removal_markers` in `test_remote_copies.py`.
+- Test count: 54 fewer (46 + 7 + 1).
+- Kept with the Mac part removed: 5 renamed tests in `test_gate_suites_mac.py`, `test_sigterm_waits_for_linux_to_record_its_cpu_slot` without the Mac child, 3 tests in `test_mac_queue_run.py` on `mac_run.sh` or a custom callback, and the legacy roots test in `test_gate.py`.
 
 **Research so far:** 21 files on main name `mac_gate` (list in the session scratch `l943/files.txt`).

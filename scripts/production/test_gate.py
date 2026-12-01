@@ -170,11 +170,10 @@ class GateFolderGuardTests(unittest.TestCase):
             longest = max(len(os.fsencode(address)) + 1 for address in expected)
             self.assertLess(longest, 104)
 
-    def test_only_legacy_move_native_mac_and_guest_isolation_name_the_old_roots(self) -> None:
+    def test_only_legacy_move_and_guest_isolation_name_the_old_roots(self) -> None:
         # Split the search strings so this test cannot match its own declarations.
         memory = "/dev/" + "shm"
         gate_key = "roots." + "gate"
-        mac_key = gate_key + ".nates-macbook-pro-2023"
         root_reader = "configured_" + "gate_root"
         # List 542 tip B removes these lines.
         move_worker = {
@@ -182,11 +181,6 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
             ("scripts/lib/build_folders.py", f'return Path(_settings().text("{gate_key}"))'),
             ("scripts/disks/cleanup_old_folders.py", f"gate = build_folders.{root_reader}()"),
-        }
-        # The L365 follow-on removes these lines.
-        native_mac = {
-            ("config/build_folders.conf", f"{mac_key}=/private/tmp"),
-            ("scripts/mac_test/mac_gate.py", f'root = conf.read_or_repository("build_folders").text("{mac_key}")'),
         }
         guest_parent = {
             ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
@@ -226,8 +220,6 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lint/test_memory_test_support.py",
              r'f"roots.build={root}/build\nroots.build.natedev={root}/build\n' + gate_key + r'=/tmp/fixture\n",'),
             ("scripts/lib/conf_fixture.py", f'"{gate_key}={memory}' + r'\n"'),
-            ("scripts/lib/conf_fixture.py", f'"{mac_key}=/private/tmp' + r'\n"'),
-            ("scripts/lib/config_form_exceptions_test_support.py", f'"{mac_key}",'),
             ("scripts/aws_target/test_cloud_gate.py",
              "_ = write_config_fixture(conf.path('build_folders'), f'" + gate_key + r"={gate_jobs}\n')"),
             ("scripts/aws_target/test_cloud_gate.py",
@@ -253,7 +245,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # List 806: the test reads the shared memory files of test Chrome; it names no gate root.
         chrome_mentions = {("scripts/review_links/test_browser_test_support.py", 'DEV_SHM = "' + memory + '/"')}
-        allowed = (move_worker | native_mac | guest_parent | guest_isolation | removal_isolation | move_fixtures
+        allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
