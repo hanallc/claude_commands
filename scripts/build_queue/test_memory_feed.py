@@ -72,6 +72,12 @@ from scripts.review_links import staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.mac_test.claim_state import RepositoryScope
+from scripts.message.session_send_test_support import forbid_real_sender
+
+
+def setUpModule() -> None:
+    forbid_real_sender()
+
 
 REQUEST_TOKEN_DUMP = memory_feed.request_token_dump
 STEVIE_OUTPUT = memory_feed.stevie_output
