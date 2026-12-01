@@ -622,3 +622,25 @@ basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `re
 **Constraints from prior phases:**
 - builds 07:06 EST Dec 1: bug priority. Break the `copies` → `nightly_run` edge at its cause, by a plain move. Prove basedpyright 0 on the files. The `gate_pin` cycle is aws's fix (6e07655655).
 - nate's rule of 11-19: no type check on merges.
+
+### Phase 23 — List 643: a design that cuts the cost of tool starts, with a profile of the open 1604 CPU s  · status: todo
+
+#### Work Order
+
+**Goal:** builds gets one design that cuts the CPU of Python process starts in tests and tools. A profile of the full AWS test run shows where the open 1604 CPU s of the List 643 gap go. No code before builds accepts the design.
+
+**Spec:**
+1. Profile: rank the gate modules by median AWS CPU now (`show.py top --host aws`). Compare each with its Nov 19 cost. Name the growers that make up the open gap.
+2. Find the share of each top module that goes to new process starts and to imports in each start. Use the existing records first. A new measure run goes through the queue, and only on bob's order.
+3. Design: the levers that cut start cost across many modules (for example a shared start helper, a forked server, lighter imports at start), each with its expected gain, its risk to each test and assert, and how an AWS pair proves it.
+4. Each test and assert stays. No config value changes without nate's go.
+
+**Files:**
+- `docs/plans/builds-testcut.md` — the design and the profile go in this phase
+
+**Workers:** none.
+
+**Constraints from prior phases:**
+- builds 09:13 EST Dec 1: send the time of the design first, today. The design comes to builds before any code.
+- nate's announce: runs only by bob or whom nate tells.
+- A gain counts only with its AWS pair (List 643 rules).
