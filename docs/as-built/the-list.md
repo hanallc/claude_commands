@@ -28,6 +28,9 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
+A close of an Efficiency report item records `declined` in its source record while the record is open.
+A new owner of an open Efficiency report item records it as approved.
+The List saves the item first; a failed record write prints a warning and keeps the item as saved.
 If no item holds the key, Review uses the `Item` cell when it names an open item.
 If the cell has no open item, Review uses an open report for the same change or creates an item.
 When Review adds a report to an item, it keeps the New, Working, and Closed states.

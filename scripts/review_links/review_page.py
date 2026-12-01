@@ -90,15 +90,6 @@ def studio_question_open(item: ReviewItem) -> bool:
             and handoff.open_staff_question and 'answer' in item.actions)
 
 
-STUDIO_DECISIONS = ('approve', 'decline')
-
-
-def studio_decision_open(item: ReviewItem) -> bool:
-    """An open efficiency line takes Approve or Decline on its Studio item."""
-    return (isinstance(item.source, review_items.EfficiencySource) and item.state != ReviewState.DONE
-            and all(action in item.actions for action in STUDIO_DECISIONS))
-
-
 def card_url(key: str, *, studio_question: bool = False) -> str:
     values = {'body': key, 'view': ReviewBodyView.CARD.value}
     if studio_question:
@@ -283,12 +274,9 @@ class ReviewSnapshot:
             raise LookupError('This item is not in the current snapshot.')
         if view is ReviewBodyView.STUDIO_INLINE:
             handoff = item.exchange_handoff
-            if isinstance(item.moved_report, investigation.ListDestination) and studio_decision_open(item):
-                destination = item.moved_report
-            elif isinstance(handoff, review_items.FiledReviewExchange) and studio_question_open(item):
-                destination = handoff.destination
-            else:
+            if not isinstance(handoff, review_items.FiledReviewExchange) or not studio_question_open(item):
                 raise LookupError('This question is no longer open.')
+            destination = handoff.destination
             if studio_item != f'{destination.keeper}/L{destination.number}':
                 raise LookupError('This question is no longer open on this item.')
         body = self.render_body(item, self.assets, view=view)
@@ -1194,8 +1182,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
          names: staff_names.StaffNames | None = None, view: ReviewBodyView = ReviewBodyView.TABLE) -> str:
     inline = view is ReviewBodyView.STUDIO_INLINE
     studio_answer = view in (ReviewBodyView.STUDIO_QUESTION, ReviewBodyView.STUDIO_INLINE) and studio_question_open(item)
-    studio_decision = inline and studio_decision_open(item)
-    if ((review_items.on_list(item) and not studio_answer and not studio_decision) or item.state == ReviewState.DONE
+    if ((review_items.on_list(item) and not studio_answer) or item.state == ReviewState.DONE
             or (item.type == ReviewType.FOR_YOU and not item.actions)):
         return ''
     fields = {'row': item.key, 'token': change_browser.row_token(browser, item.key), 'revision': revision}
@@ -1214,8 +1201,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         labels.update(read='Got it', question=ASK_FOLLOW_UP_LABEL)
     elif validator:
         labels['question'] = 'Ask a question'
-    actions = ((('answer', 'question') if inline else ('answer',)) if studio_answer
-               else STUDIO_DECISIONS if studio_decision else item.actions)
+    actions = (('answer', 'question') if inline else ('answer',)) if studio_answer else item.actions
     for index, action in enumerate(actions):
         if (action == 'read' and isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                 and not item.unread_answer):
@@ -1238,7 +1224,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         if action == 'approve':
             closes.append(assignment)
     later = ''
-    if ((inline or not studio_answer) and not studio_decision and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
+    if ((inline or not studio_answer) and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
             and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item)):
         later = record_table.park_control('Later', field='later', action='outcome', value='later')
     words = ''
@@ -1549,7 +1535,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         body += inputs.assets.get('question-delivery:'+item.key, '')
     body += inputs.assets.get('submission:'+item.key, '')
     if inline:
-        if not (studio_question or studio_decision_open(item)):
+        if not studio_question:
             return CARD_ERROR.decode()
         return '<div data-review-body>'+body+'</div>'+actions
     footer = ('' if response is not None else '<p class="review-source">Owner: '+names.html(item.owner, owner)
@@ -1726,8 +1712,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                           ) -> review_actions.StudioQuestionTarget | NoStudioQuestion:
         if review_items.pending_list_move(current) is not investigation.NoListMove.ABSENT:
             raise review_items.ReviewRecordChanged(investigation.LIST_MOVE_PENDING)
-        studio_open = ((studio_question_open(current) and outcome in ('answer', 'question', 'later'))
-                       or (studio_decision_open(current) and outcome in STUDIO_DECISIONS))
+        studio_open = studio_question_open(current) and outcome in ('answer', 'question', 'later')
         if review_items.on_list(current) and not studio_open:
             raise review_items.ReviewRecordChanged('Open the report on the List.')
         if current.state == ReviewState.DONE:

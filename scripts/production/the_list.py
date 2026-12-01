@@ -112,6 +112,17 @@ class ReportKind(StrEnum):
     EFFICIENCY = "Efficiency"
 
 
+class ListDecision(StrEnum):
+    """Name what a List write tells the source record of an efficiency or proposal item."""
+
+    DECLINED = "declined"
+    APPROVED = "approved"
+
+
+# These modules import the List, so the List finds each one by its module name.
+DECISION_RECORDS = {ReportKind.EFFICIENCY: "scripts.nightly_review.efficiency_items"}
+
+
 class NoReportScope(StrEnum):
     NATIVE_RECORD = ""
 
@@ -5677,7 +5688,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if add_evidence:
             fields["evidence"] = changed.evidence
         return FieldChange("Updated", fields)
-    return _change(keeper, identity, edit, event, source, assigned_to=scope, page_action=title_edit)
+    return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=title_edit))
 
 
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
@@ -6023,8 +6034,33 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         return FieldChange("Closed", {"closing_words": words})
 
     producer_access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-    return _change(keeper, identity, edit, close_event, source,
-                   unread=False, page_action=notice, assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE).item
+    return _record_decision(_change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
+                                    assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE)).item
+
+
+def _record_decision(edit: ListEdit) -> ListEdit:
+    """Write a close of an efficiency or proposal item as a decline, and a new owner as an approval.
+
+    The List write is saved first. A failed record write leaves the item as saved and prints a warning.
+    """
+    if not isinstance(edit, SavedEdit) or not isinstance(report := edit.item.report, ListReport):
+        return edit
+    module = DECISION_RECORDS.get(report.kind)
+    if module is None:
+        return edit
+    if edit.item.state is ItemState.CLOSED and edit.before.state is not ItemState.CLOSED:
+        decision = ListDecision.DECLINED
+    elif edit.item.state is not ItemState.CLOSED and edit.item.owner != edit.before.owner:
+        decision = ListDecision.APPROVED
+    else:
+        return edit
+    record = cast(Callable[[ListItem, ListDecision], None], import_module(module).record_decision)
+    try:
+        record(edit.item, decision)
+    except (OSError, ValueError) as error:
+        print(f"L{edit.item.number}: the {report.kind.value.lower()} record keeps no {decision.value}: {error}",
+              file=sys.stderr)
+    return edit
 
 
 def reopen(keeper: staff.StaffId, identity: str, *, source: str,

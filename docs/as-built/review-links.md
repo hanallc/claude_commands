@@ -1424,9 +1424,11 @@ That file is keyed by the `E<n>` id and holds only the log and the mark, never a
 The item holds an Efficiency report with the line's Review key, so the Review page shows no card for it.
 An open line becomes a Working item; a closed line becomes a Closed item that names the ledger outcome.
 A rerun files only the lines that still have no item.
-An open efficiency item shows its proposal line in the Studio, and the inline Review card adds Approve and Decline.
-These two buttons act as they do on the Review card.
-A final ledger outcome closes the item, so Decline and a recorded `accepted` close it at once.
+The item has the standard item buttons and no Approve or Decline.
+While the line is open, a close of the item records the line as `declined` in the ledger.
+While the line is open, a new owner of the item records Approve with the owner's name in the line's Review log.
+A line that is already approved keeps its record when the item closes.
+A final ledger outcome closes the item, so a recorded `accepted` closes it at once.
 The ledger stays the record of each line and its outcome.
 The mark is `waiting` after Ask question and `done` after Approve or Send feedback.
 

@@ -5,8 +5,9 @@ Usage: efficiency_items.py move           print how many ledger lines move; writ
        efficiency_items.py move --write   file each ledger line that has no List item yet
 
 The ledger stays the record of each line and its outcome. The List item holds the line as an
-Efficiency report and links back to it, so the Review page shows no card for it. While the line is
-open, the Studio shows the proposal line with Approve and Decline. A closed line becomes a closed item.
+Efficiency report and links back to it, so the Review page shows no card for it. The item has the
+standard item buttons. While the line is open, a close of the item records the line as declined, and a
+new owner records it as approved. A closed line becomes a closed item.
 """
 from __future__ import annotations
 try:
@@ -18,8 +19,10 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.nightly_review import candidates
 from scripts.production import investigation, staff, the_list
-from scripts.review_links import review_actions, review_items, review_link
+from scripts.review_links import efficiency_reviews, review_actions, review_items, review_link
+from scripts.review_links.review_events import NoMark, ReviewMark
 
 TAG = the_list.Tag("efficiency")
 SOURCE = "efficiency ledger"
@@ -103,6 +106,30 @@ def move(*, write: bool) -> int:
     moving = count(unfiled(ledger_items(members)))
     print(f"{moving.open + moving.closed} efficiencies move: {moving.open} open, {moving.closed} closed.")
     return file_pending(members) if write else 0
+
+
+def record_decision(item: the_list.ListItem, decision: the_list.ListDecision) -> None:
+    """Write a close of the item as a decline, and a new owner as an approval, while the line is open.
+
+    A line with an outcome, or one already approved, keeps its record.
+    """
+    report = item.report
+    assert isinstance(report, the_list.ListReport)
+    ledger_text, _, number = report.evidence_key.removeprefix("efficiency/").rpartition("/")
+    ledger, index = Path(ledger_text), int(number)
+    identity = f"E{index + 1}"
+    with efficiency_reviews.ledger_lock(ledger):
+        lines = candidates.read_lines(ledger)
+        review = efficiency_reviews.read(ledger).get(identity, efficiency_reviews.EfficiencyReview())
+        if index >= len(lines) or candidates.open_candidate(lines[index]) is None or review.mark is ReviewMark.DONE:
+            return
+        if decision is the_list.ListDecision.DECLINED:
+            _ = candidates.record_outcome(identity, "declined", "", ledger)
+            _ = efficiency_reviews.record(ledger, identity, f"Decline: List item {item.number} closed", NoMark())
+        elif not isinstance(item.owner, the_list.UnassignedOwner):
+            owner = staff.snapshot().page_name(item.owner)
+            _ = efficiency_reviews.record(ledger, identity, f"Approve: List item {item.number} assigned to {owner}",
+                                          ReviewMark.DONE)
 
 
 def close_ledger_line(ledger: Path, index: int, line: str) -> None:
