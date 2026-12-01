@@ -6892,7 +6892,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(costs["records_start"], "2026-01-01")
         self.assertEqual(costs["price_day"], "2026-01-01")
         self.assertEqual(costs["today"], "2026-01-02")
-        self.assertEqual(costs["limits"], {"day_usd": "20.00", "month_usd": "400.00", "reserve_usd": "3.00"})
+        self.assertEqual(costs["limits"], {"day_usd": "20.00", "month_usd": "400.00"})
         today, billed = costs["days"]
         self.assertEqual(today["state"], "estimate")
         self.assertEqual(today["amount_usd"], "4.00")
@@ -7082,7 +7082,7 @@ const refresh = createPageRefresh(tick);
         install_cost_settings(account_fixture_path(self.root))
         actual = aws_costs.read_saved_costs(AWS_COST_TIME)
         self.assertEqual(actual, {**aws_costs.empty_costs(AWS_COST_TIME), "limits": {
-            "day_usd": "20.00", "month_usd": "400.00", "reserve_usd": "3.00"}})
+            "day_usd": "20.00", "month_usd": "400.00"}})
 
         book = write_aws_cost_fixture(self.root)
         book.path.unlink()
