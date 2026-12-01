@@ -24,8 +24,23 @@ def command_arguments(arguments: Sequence[str]) -> list[str]:
     return list(arguments)
 
 
+def aws_service_operation(arguments: Sequence[str]) -> tuple[str, str] | None:
+    """Give the service and operation of an aws command; each global option before them has one value."""
+    if not arguments or arguments[0] != 'aws':
+        return None
+    index = 1
+    while index < len(arguments) and arguments[index].startswith('--'):
+        index += 2
+    return (arguments[index], arguments[index + 1]) if index + 1 < len(arguments) else None
+
+
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    command = aws_service_operation(arguments)
+    if command is not None and command[0] == 's3api':
+        # Count each S3 request where it runs, before it starts, so a failed request counts too (List 947).
+        from scripts.aws_target.paid_calls import count_s3_request
+        count_s3_request(command[1], time.time())
     return subprocess.run(command_arguments(arguments), capture_output=capture_output, text=text, timeout=timeout,
                           check=check, env=env)
 
@@ -83,10 +98,6 @@ class AwsCli:
         return self if region == self.region else AwsCli(self.profile, region, self.timeout_s, self.execute)
 
     def _run(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:
-        if service == 's3api' and self.execute is execute_command:
-            # Count each real S3 request before it starts, so a failed request counts too (List 947).
-            from scripts.aws_target.paid_calls import count_s3_request
-            count_s3_request(operation, time.time())
         result = self.execute(['aws', '--profile', self.profile, '--region', self.region,
                                service, operation, *arguments, '--output', 'json'], capture_output=True, text=True,
                               timeout=timeout_s, check=False)

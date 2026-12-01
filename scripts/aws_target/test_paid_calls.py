@@ -11,7 +11,7 @@ from unittest import mock
 import unittest
 
 from scripts.aws_target import paid_calls
-from scripts.aws_target.aws_cli import AwsCli, execute_command
+from scripts.aws_target.aws_cli import AwsCli, aws_service_operation, execute_command
 
 DAY = 1768521600  # 2026-01-16 00:00 UTC
 
@@ -36,9 +36,14 @@ class PaidCallsTest(unittest.TestCase):
             paid_calls.count_s3_request('get-object', at, folder)
         self.assertEqual(sorted(path.name for path in folder.iterdir()), ['2026-01-15.count', '2026-01-16.count'])
 
-    def test_only_a_real_aws_command_counts(self) -> None:
+    def test_every_executor_counts_where_the_aws_command_runs(self) -> None:
         folder = self.make_folder()
         reply = subprocess.CompletedProcess[str]([], 0, '{}', '')
+
+        def without_profile(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            # The admin and plan wrappers remove the profile before the command runs.
+            command = [arguments[0], *arguments[3:]]
+            return execute_command(command, capture_output=True, text=True, timeout=5, check=False)
 
         def fake(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(arguments[5:7], ['s3api', 'get-object'])
@@ -47,9 +52,16 @@ class PaidCallsTest(unittest.TestCase):
                 mock.patch('scripts.aws_target.aws_cli.subprocess.run', return_value=reply), \
                 mock.patch('scripts.aws_target.aws_cli.time.time', return_value=DAY + 60):
             _ = AwsCli('profile', 'us-east-2', 5, execute_command).call('get-object', service='s3api')
+            _ = AwsCli('profile', 'us-east-2', 5, without_profile).call('put-object', service='s3api')
             _ = AwsCli('profile', 'us-east-2', 5, execute_command).call('describe-instances')
             _ = AwsCli('profile', 'us-east-2', 5, fake).call('get-object', service='s3api')
-        self.assertEqual(paid_calls.s3_requests(date(2026, 1, 16), folder), 1)
+        self.assertEqual(paid_calls.s3_requests(date(2026, 1, 16), folder), 2)
+
+    def test_the_service_and_operation_follow_the_global_options(self) -> None:
+        self.assertEqual(aws_service_operation(['aws', '--profile', 'p', '--region', 'r', 's3api', 'get-object', '--bucket', 'b']),
+                         ('s3api', 'get-object'))
+        self.assertEqual(aws_service_operation(['aws', '--region', 'r', 's3api', 'put-object']), ('s3api', 'put-object'))
+        self.assertIsNone(aws_service_operation(['git', 'status']))
 
 
 if __name__ == '__main__':
