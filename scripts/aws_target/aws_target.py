@@ -486,6 +486,13 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
             last = 0
         if not force and last and 0 <= now - last < configuration.whole('price_refresh_seconds'):
             return 0
+        # The stamp is the last scheduled read, written before the reads, so a read that fails or stops does not
+        # repeat within the refresh interval. A forced read leaves it, so the next hourly read still runs.
+        if not force:
+            _ = lock.seek(0)
+            _ = lock.truncate()
+            _ = lock.write(str(now))
+            lock.flush()
         api = scaler_snapshot_api(configuration, admin_secrets.credentials_file(), execute)
         document = read_snapshot(directory)
         prices = list(ledger.rows(document, 'prices'))
@@ -591,11 +598,6 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                     streak = replace(streak, notice_claimed=False)
                     save_snapshot()
                     print('aws_target: snapshot user notice remains pending', file=sys.stderr)
-        # The stamp is the last scheduled read. A forced read leaves it, so the next hourly read still runs.
-        if not force:
-            _ = lock.seek(0)
-            _ = lock.truncate()
-            _ = lock.write(str(now))
         if aws_unavailable and allow_aws_unavailable:
             print('aws_target: AWS not available', file=sys.stderr)
         return status or int(aws_unavailable and not allow_aws_unavailable)
@@ -664,20 +666,49 @@ def fetch_account_charges(api: AwsCli, start: int, end: int, now: int,
     return (*readings[:-1], replace(readings[-1], query_usd=read_usd * pages))
 
 
+def price_read_due(directory: Path, configuration: conf.ConfigRead, now: int) -> bool:
+    """Say if no Spot quota row is current and no scheduled price read started in the refresh interval.
+
+    The hourly read skips while AWS is off, so after AWS turns on the gate has no current quota row."""
+    try:
+        quotas = ledger.read_spot_quotas(directory)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        quotas = ()
+    if any(0 <= now - row.read_at <= configuration.whole('price_max_age_seconds') for row in quotas):
+        return False
+    try:
+        last = int((directory / 'spot-prices.lock').read_text().strip() or '0')
+    except FileNotFoundError:
+        last = 0
+    except (OSError, ValueError):
+        return False
+    return not (last and 0 <= now - last < configuration.whole('price_refresh_seconds'))
+
+
+def start_price_read(settings_path: Path, directory: Path) -> None:
+    """Start the hourly price read apart from the tick, because the read takes longer than the tick time limit."""
+    _ = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'snapshot', '--settings', str(settings_path),
+                          '--directory', str(directory)], stdin=subprocess.DEVNULL, start_new_session=True)
+
+
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
-                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time) -> None:
+                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
+                 start_read: Callable[[Path, Path], None] | None = None) -> None:
         self.settings_path = settings_path
         self.directory = directory
         self.execute = execute
         self.clock = clock
+        self.start_read = start_read
 
     def tick(self) -> None:
         if not isinstance(aws_switch(*machine_settings()), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
+        if price_read_due(self.directory, configuration, now):
+            (start_price_read if self.start_read is None else self.start_read)(self.settings_path, self.directory)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
                      configuration.number('aws_timeout_s'), self.execute)
         _ = self.refresh_charges(api, now)
