@@ -835,14 +835,8 @@ Two often-started tools import less at start, and six test files start 126 fewer
 
 ### Phase 27 — List 643: lighter imports on the verify.sh helper path (lever B)  · status: done
 
-#### Work Order
-
-**Goal:** each verify.sh run spends less CPU on imports in its helper process.
-
-**Spec:**
-1. Each tool on the helper path imports a module only in the function that uses it, and names that are only for types go under `TYPE_CHECKING`.
-2. The stored snapshot form stays the same. `snapshot_codec` reads type hints and `__module__`, so a class keeps its module.
-3. Each test and assert stays. No config value changes. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
+#### As-built
+Each tool on the verify.sh helper path imports a module only in the function that uses it, and names only for types are under `TYPE_CHECKING`. The stored snapshot form is the same: `snapshot_codec` reads type hints and `__module__`, so each encoded class keeps its module.
 
 **Module counts (new `sys.modules` entries, probe of the helper calls):**
 - `admission_client place-step`: 42 → 30. `cancel-placement` after it: 2 → 0.
@@ -855,28 +849,20 @@ Two often-started tools import less at start, and six test files start 126 fewer
 - `scripts/build_targets/build_targets.py` — `mac_linux` and `build_folders` only for an accepted guest step; `hana_placement` only for a Hana control target; `reserve` reads the assignment with `admission_wire`
 - `scripts/aws_target/hana_placement_adapter.py` — `HanaUnprovisioned` and `HanaLifecycleUnavailable` from `hana_box`, so `configured_route` does not load it
 - `scripts/mac_test/mac_test.py` — `user_zone`, `session_send` and `transfer_bytes` in the functions that use them
-- `docs/plans/builds-testcut.md` — this phase
 
-**Not changed:**
-- A small module for the memory config read: place-step uses `admission_records` in `step_request`, `process_start_time` and `_call`, and `step_estimator` imports it at the top. A split saves no module on the path, and a move changes the `__module__` of encoded classes.
-- `step_estimator.py`: the path uses each of its imports.
-- `reserve` with a view, explain or mine reply in its assignment file now fails with "invalid admission envelope". Nothing writes such a reply there.
+**Gotchas:**
+- `reserve` with a view, explain or mine reply in its assignment file fails with "invalid admission envelope". Nothing writes such a reply there.
 
-**Workers:** Claude subagents in worktrees from `worktrees.py make`, under nate's Dec 1 go.
+**Ruled out:**
+- A small module for the memory config read: place-step uses `admission_records` in `step_request`, `process_start_time` and `_call`, and `step_estimator` imports it at the top, so a split saves no module; a move changes the `__module__` of encoded classes.
+- Fewer imports in `step_estimator.py`: the path uses each of its imports.
 
 ### Phase 28 — List 643: lighter imports of the other tools, and shared test helpers  · status: done
 
-#### Work Order
+#### As-built
+Six often-started tools load each module only in the function or command path that uses it, and names only for types are under `TYPE_CHECKING`. The review launcher stub agent (`STUB_AGENT_EXEC`) is a bash script. It starts Python only for the `STUB_REVIEW_FINISH_FILE` wait and for a call record with an argument outside printable ASCII.
 
-**Goal:** the other often-started tools import less, and the shared test helpers start fewer Python processes.
-
-**Spec:**
-1. Lever B on `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py` and `scripts/production/gate.py`: each module loads in the function or command path that uses it; names only for types go under `TYPE_CHECKING`.
-2. `scripts/buildlog/mac_idle_alert.py` loads `zoneinfo` only for types.
-3. `review_launcher_test_support.py` `STUB_AGENT_EXEC` does its work in bash. Python starts only for the `STUB_REVIEW_FINISH_FILE` wait and for a call record with an argument outside printable ASCII.
-4. Each test and assert stays. No config value changes. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
-
-**Start costs (phase 23 table, AWS CPU s / starts / ms per start):** `models_registry.py` 80 / 479 / 167; `build_folders.py` 45 / 284 / 160; `assign.py` 42 / 51 / 832; `pass_record.py` 39 / 212 / 186; `gate.py` 35 / 35 / 1,006.
+**Start costs before this phase (AWS CPU s / starts / ms per start):** `models_registry.py` 80 / 479 / 167; `build_folders.py` 45 / 284 / 160; `assign.py` 42 / 51 / 832; `pass_record.py` 39 / 212 / 186; `gate.py` 35 / 35 / 1,006.
 
 **Module counts (new `sys.modules` entries or `-X importtime` lines, before → after):**
 - `models_registry.py`: `shell`, `worker-window`, `changed-rows`, `catalog`, `store` 149 → 121; `cli-tier`, `cli-rows` 149 → 138.
@@ -895,10 +881,11 @@ Two often-started tools import less at start, and six test files start 126 fewer
 - `scripts/direct/pass_record.py` — `transcripts`, `session_records`, `conf_reads`, `models_registry` and `remote` in their paths
 - `scripts/production/gate.py` — nightly, promote and sweep modules in their routes; `cloud_gate` only in a routed or cloud run
 - `scripts/direct/review_launcher_test_support.py` — bash stub agent
-- `docs/plans/builds-testcut.md` — this phase
 
-**Not changed:**
-- `scripts/production/staff_test_support.py`: its frequent starts are kept starts (`production/test_staff.py` checks real processes). `call_main` refuses there, because `StaffTestCase.machine()` patches `remote` and `process_table` names.
-- A name that a test patches or other code reads through the module stays at the top.
+**Gotchas:**
+- A name that a test patches, or that other code reads through the module, stays a top-level import.
+- `build_folders.py` is in `scripts/aws_target/hana_runtime.files`, so a change to its imports needs `test_hana_render.py`.
+- Almost every large test module imports `build_folders` and `models_registry`, so few clean AWS pair controls exist.
 
-**Workers:** four Claude subagents, one for each Files group above, each in its own worktree from `worktrees.py make`, under nate's Dec 1 go.
+**Ruled out:**
+- Fewer starts in `scripts/production/staff_test_support.py`: `production/test_staff.py` checks real processes, and `call_main` refuses there because `StaffTestCase.machine()` patches `remote` and `process_table` names.
