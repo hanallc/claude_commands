@@ -49,7 +49,7 @@ from scripts.lint.memory_test_support import write_config_fixture as write_confi
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 from scripts.lint import memory_admit as gate
 from scripts.production import gate as production_gate
-from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, SuiteMode
+from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -1956,7 +1956,8 @@ class PlacementTests(unittest.TestCase):
                       mock.patch.object(mac_linux, "_guest_queue_query", side_effect=send) as sent,
                       redirect_stderr(io.StringIO()) as errors):
                     verdict = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                        selected=ALL_MODULES, gate_job=StepJob("gate", "fixture"), assignment=assignment)
+                        selected=ALL_MODULES, record=RecordSelection("full"), gate_job=StepJob("gate", "fixture"),
+                        assignment=assignment)
                 self.assertEqual(errors.getvalue(), "")
                 if checkout_change:
                     self.assertEqual(verdict, GuestGateBlocked("the checkout changed during the guest run"))
@@ -3647,7 +3648,8 @@ class PlacementTests(unittest.TestCase):
                   mock.patch.object(client, "consume_permission", side_effect=consume),
                   self.assertRaisesRegex(mac_linux.GuestEndUnproven, "guest still running")):
                 _ = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                                    selected=ALL_MODULES, gate_job=StepJob("test-all", unit="fixture"), assignment=guest)
+                                    selected=ALL_MODULES, record=RecordSelection("full"),
+                                    gate_job=StepJob("test-all", unit="fixture"), assignment=guest)
             attempt = execution_identity.attempt_key(guest.episode, guest.attempt)
             fixture.restart()
             saved = fixture.server.assignments[attempt]
