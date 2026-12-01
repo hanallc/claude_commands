@@ -9226,6 +9226,13 @@ document.body.append(result);
         self.assertNotIn('data-state-note', cell(row(page, 2), "State"))
         self.assertIn('<small class="list-state-note state-needs-me" data-state-note="Needs me">'
                       + 'You: Name the tags &lt;you&gt; want</small>', cell(row(page, 5), "State"))
+
+        def detail(item: the_list.ListItem) -> str:
+            return str(list_page.saved_action_state(MORTY.id, item.id, include_detail=True).get("detail_html", ""))
+
+        self.assertIn('<div class="list-panel"><div><section class="list-needs-me" data-needs-me>'
+                      + '<p><strong>You:</strong> Name the tags &lt;you&gt; want</p></section>', detail(needs_me))
+        self.assertNotIn('data-needs-me', detail(blocked))
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
         self.assertEqual(cell(row(closed_rows, 4), "ETA").count(">—<"), 2)
 
