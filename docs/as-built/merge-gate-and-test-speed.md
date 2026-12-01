@@ -337,7 +337,8 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `instance_types` | `m7a.8xlarge m7a.4xlarge` | Select 32 vCPU before 16 vCPU. |
+| `instance_types.default` | `c7a.8xlarge m7a.8xlarge c7a.4xlarge` | Supply the types of a run with no `--box-type`; the order breaks an exact price tie. |
+| `instance_types.allowed_for_testing` | `c7a.4xlarge m7a.4xlarge` | Supply more types that only a `--box-type` run can name. |
 | `slots` | `9` | Supply the later queue limit. |
 | `lifetime_minutes` | `20` | Bound preparation, tests, and result delivery. |
 | `root_gib` | `40` | Hold the disposable system and checkout. |

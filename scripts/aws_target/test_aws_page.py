@@ -91,7 +91,7 @@ class PageCostFixture(ledger_test_support.CostFixture):
         self.configure_gate("""
 regions=us-east-1
 spot_candidate_regions=us-east-1
-instance_types=m7a.8xlarge
+instance_types.default=m7a.8xlarge
 price_compare_instance_types=c7a.8xlarge
 gpu_instance_types=g6.2xlarge
 hana_gpu_instance_types=g6.2xlarge
@@ -387,7 +387,7 @@ class AwsCombinedTableTests(PageCostFixture):
         config = self.root / 'cloud_gate.conf'
         self.configure_gate('max_gate_minutes=60\n')
         for key, value in (
-            ('spot_candidate_regions', ' '.join(reversed(regions))), ('instance_types', ' '.join(standard)),
+            ('spot_candidate_regions', ' '.join(reversed(regions))), ('instance_types.default', ' '.join(standard)),
             ('price_compare_instance_types', standard[1]), ('gpu_instance_types', gpu),
             ('hana_gpu_instance_types', gpu),
         ):
@@ -752,7 +752,7 @@ class AwsCombinedTableTests(PageCostFixture):
         read_words = conf.ConfigRead.words
 
         def words(settings: conf.ConfigRead, key: str) -> tuple[str, ...]:
-            if key in ('instance_types', 'price_compare_instance_types'):
+            if key in ('instance_types.default', 'instance_types.allowed_for_testing', 'price_compare_instance_types'):
                 return ()
             return read_words(settings, key)
 
@@ -1006,7 +1006,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         config = self.root / 'cloud_gate.conf'
         ledger_test_support.override_fixture_settings(config,
             f'regions={east} {west} {north}\nspot_candidate_regions={west} {east} {candidate_only}\n'
-            + f'instance_types={" ".join((*deployed_types, undeployed_type))}\n'
+            + f'instance_types.default={" ".join((*deployed_types, undeployed_type))}\n'
             + 'gate_wait_usd_per_minute=0.02\nmax_gate_minutes=12\n'
             + f'region_transfer_usd={json.dumps({east: 0.30, west: 0.08})}\n'
             + f'region_extra_gate_seconds={json.dumps({west: 30})}\n')
@@ -1181,7 +1181,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         region, small, large = 'us-east-2', 'c7a.4xlarge', 'c7a.8xlarge'
         self.text_setting('region', region)
-        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\ninstance_types={small} {large}\n'
+        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\ninstance_types.default={small} {large}\n'
                             + 'max_gate_minutes=20\ngate_wait_usd_per_minute=0\n')
         zone = region + 'a'
         _ = (self.state / 'gate-deployment.json').write_text(json.dumps({'regions': [

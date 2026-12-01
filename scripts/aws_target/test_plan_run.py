@@ -747,7 +747,8 @@ class GatePlanTests(CostFixture):
     def write_gate_configuration(self) -> None:
         _ = conf.path('cloud_gate').write_text(f'''\
 regions={' '.join(self.regions)}
-instance_types=m7a.8xlarge
+instance_types.default=m7a.8xlarge
+instance_types.allowed_for_testing=
 packages=git python3
 credential_file={self.credentials_path}
 hana_gpu_instance_types={GATE_HANA_GPU_TYPE}

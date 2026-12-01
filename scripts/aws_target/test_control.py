@@ -79,7 +79,7 @@ class ControlTests(CostFixture):
         _ = (self.root / 'build_steps.conf').write_text('names.gate=gate\n')
         values_path = self.root / 'cloud_gate.conf'
         self.configure_gate("""spot_candidate_regions=us-east-1 us-west-1 us-east-1
-instance_types=c7a.4xlarge m7a.2xlarge
+instance_types.default=c7a.4xlarge m7a.2xlarge
 price_compare_instance_types=m7a.8xlarge c7a.4xlarge
 gpu_instance_types=g6.2xlarge g4dn.xlarge
 hana_gpu_instance_types=g6.2xlarge g4dn.2xlarge
@@ -88,7 +88,7 @@ region_transfer_usd={"us-west-1":0.00015}
 """)
         values = conf.read(values_path)
         self.regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
-        self.standard = values.words('instance_types')
+        self.standard = values.words('instance_types.default')
         self.compare = tuple(size for size in values.words('price_compare_instance_types') if size not in self.standard)
         self.gpu = ('g6.2xlarge', 'g4dn.xlarge', 'g4dn.2xlarge')
         self.sizes = (*self.standard, *self.compare, *self.gpu)
@@ -1463,7 +1463,7 @@ class HoursCheckTests(CostFixture):
                        + '# range: 0.001..\nsnapshot_notification_timeout_s=5\n'
                        + '# range: 0..1\nbilled_hours_gap_max_ratio=0.15\n')
         self.configure_gate(
-                                 'instance_types=c7a.4xlarge\nprice_compare_instance_types=m7a.8xlarge\n'
+                                 'instance_types.default=c7a.4xlarge\nprice_compare_instance_types=m7a.8xlarge\n'
                                  + 'gpu_instance_types=g4dn.xlarge\nhana_gpu_instance_types=g6.2xlarge\n'
                                  + 'spot_candidate_regions=us-east-1 us-east-2\n'
                                  + '# range: 0..100\ngate_wait_usd_per_minute=0\n'
@@ -1472,7 +1472,7 @@ class HoursCheckTests(CostFixture):
         configuration = conf.read(self.settings)
         self.home = configuration.text('region')
         self.other = 'us-east-2'
-        self.size = conf.read_or_repository('cloud_gate').words('instance_types')[0]
+        self.size = conf.read_or_repository('cloud_gate').words('instance_types.default')[0]
         workload = self.root / 'hana_aws.conf'
         text_setting(workload, 'region', self.other)
         text_setting(workload, 'instance_type', 'm7a.2xlarge')

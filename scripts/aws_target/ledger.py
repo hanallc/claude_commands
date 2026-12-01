@@ -32,7 +32,8 @@ from scripts.lib import conf, user_zone
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
-    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, money, read_settings,
+    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, default_gate_types, money,
+    read_settings,
 )
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
@@ -232,7 +233,7 @@ class GateReservation:
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int) -> GateReservation:
     """Use the same booking terms for placement and the worker."""
     return GateReservation(attempt, now, expires, money(str(values.number('spot_max_usd_per_hour'))),
-        money(str(values.number('attempt_allowance_usd'))), instance_type=values.words('instance_types')[0])
+        money(str(values.number('attempt_allowance_usd'))), instance_type=default_gate_types(values)[0])
 
 
 def gate_charge_source(attempt: str) -> str:

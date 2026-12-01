@@ -115,6 +115,35 @@ builds assigned this at 10:12 EST Dec 1, bob's yes. It runs before the timing ph
 
 **Acceptance gate:** `HanaDiskCheckTests` in `test_aws_target.py` pass, basedpyright reports zero, and the checkpoint `--affected` run is green.
 
+### Phase l1051: default and testing gate types (List 1051)
+
+**Status:** done
+
+builds assigned this at 10:26 EST Dec 1. bob accepted the behavior at 10:33 EST. Tip by 15:00 EST.
+
+#### Work Order
+
+**Goal:** A `--box-type` run can name a type that normal runs never take.
+
+**Spec:**
+- nate: "we should be able to set defaults but they should never limit testing". nate: "possibly we don't ever want some machine types to be in the mix".
+- Rename the `cloud_gate` key `instance_types` to `instance_types.default`. Keep its value.
+- Add `instance_types.allowed_for_testing=c7a.4xlarge m7a.4xlarge`. An empty value is allowed.
+- These are working names. Rename them only on nate's word.
+- A run with no `--box-type` picks only from `instance_types.default`.
+- A `--box-type` run admits a type on either list. A type on neither list is refused before the run waits, and the reason names both lists.
+- Price reads, the AWS page price table and the stack's allowed types cover both lists.
+- The type order breaks an exact price tie: default types first, then testing types.
+- Make no live AWS call, no deploy and no config change outside these two keys.
+
+**Files:** `config/cloud_gate.conf`, `config/README.md`, `config/settings-orders.json`, `scripts/aws_target/config.py`, the `scripts/aws_target/` readers of the key, `scripts/lib/conf_fixture.py`, `scripts/aws_target/fixtures/cloud_gate.conf`, their tests, `docs/as-built/builds-aws-target.md`.
+
+**Workers:** none: no worker capacity, the director writes it.
+
+**State:** none. `gate-deployment.json` keeps its `instance_types` field: it records the stack's allowed types.
+
+**Acceptance gate:** named tests for the pin refusal, the run type choice and the stack types pass. basedpyright reports zero. The checkpoint `--affected` run is green.
+
 ### Phase 1: first number with existing code
 
 - Read the natedev buildlog for Hana step times of the last 14 days: wall time, CPU seconds and peak memory for each step.
