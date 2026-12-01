@@ -33,6 +33,20 @@ def refill_reader() -> ReaderSource:
     return ReaderSource(conf.read_or_repository("style_reader").text("reader"))
 
 
+class SelectionSource(StrEnum):
+    """The code that selects the next ticket and lists the queue."""
+
+    PYTHON = "python"
+    RUST = "rust"
+
+
+def refill_selection() -> SelectionSource:
+    """Read the configured selection source for the next refill."""
+    if source := os.environ.get("STYLE_TEST_SELECTION_SOURCE"):
+        return SelectionSource(source)
+    return SelectionSource(conf.read_or_repository("style_reader").text("selection"))
+
+
 def reader_protocol() -> int:
     """Read the required cargo-style protocol number."""
     return conf.read_or_repository("style_reader").whole("protocol")
