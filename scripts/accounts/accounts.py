@@ -96,6 +96,10 @@ def read_account_settings(
     return conf.read("accounts") if isinstance(configured, ReadCurrentAccountSettings) else configured
 
 
+def github_unlock_notice_days() -> int:
+    return read_account_settings().whole("github_unlock_notice_days")
+
+
 # Shared means Claude Code reads the entry as user content or cross-session
 # state. Everything not listed here stays private to one account.
 SHARED = (
@@ -5629,7 +5633,7 @@ def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_confi
                         colors: dict[str, str]) -> list[BoardRow]:
     weekly = row.weekly_left_percent
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
-    tone: BoardTone = "default" if not known else "error" if weekly < 10 else "warning" if weekly < 25 else "default"
+    tone: BoardTone = "default" if not known else "error" if weekly < 10 else "warning" if weekly < 25 else "success"
     left = f"{round(weekly)}%" if known else "—"
     reset = (compact_account_time(row.resets_at, reading.zone, reading.checked_at)
              if isinstance(row.resets_at, datetime) else "")
