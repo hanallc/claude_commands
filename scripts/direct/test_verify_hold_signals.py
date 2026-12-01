@@ -350,6 +350,7 @@ save_verify_exit_stderr
 exit_diagnostics="$RUN_LOG.exit-diagnostics"
 : > "$exit_diagnostics"
 interrupt_hold_wait() { printf 'hold diagnostic\n' >&2; }
+restart_verify_helper() { :; }
 release_token() { rm -- "$held_token"; }
 verify_cleanup() {
     printf '%*s\n' "${cleanup_diagnostic_width:-0}" 'cleanup diagnostic' >&2
