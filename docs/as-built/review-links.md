@@ -1461,6 +1461,26 @@ If the box contains text, Decline sends those words to the record owner.
 A proposal keeps its page log in the `review_log` front matter list and its page mark in `review_state`.
 An efficiency keeps them in `<ledger stem>.review.json` beside the ledger.
 That file is keyed by the `E<n>` id and holds only the log and the mark, never a copy of the ledger line.
+
+### Efficiencies and proposals on the List
+
+`scripts/review_links/decision_items.py move efficiency` and `move proposal` count what moves and write nothing.
+`move <kind> --write` files each ledger line or proposal that has no List item as a List item.
+An efficiency item gets the tag `efficiency`; a proposal item gets no tag (item 941).
+The item holds an Efficiency or Proposal report with the Review key, so the Review page shows no card for it.
+An open record becomes a New item with no ETA; a closed record becomes a Closed item that names its outcome.
+Each run also adds the `efficiency` tag to each efficiency item that an earlier move filed without it.
+Each run also closes the open List item of each record closed without an approval.
+A rerun files only the records that still have no item.
+The item has the standard item buttons and no Approve or Decline.
+While the record is open, a close of the item records the decline.
+An efficiency line becomes `declined` in the ledger; a proposal gets the answer `declined` with the closing words.
+While the record is open, a new owner of the item records Approve with the owner's name in the Review log.
+A proposal assigned to a unit director is approved for that unit, as Approve on the Review card does.
+An approved record keeps its item open, and a later close keeps the approval.
+A final ledger outcome closes an efficiency item, so a recorded `accepted` closes it at once.
+A proposal closed in another way, such as `/close_issue`, keeps its item open until the next move run.
+The ledger line or the proposal issue stays the record and its outcome.
 The mark is `waiting` after Ask question and `done` after Approve or Send feedback.
 
 ### Accounts page
