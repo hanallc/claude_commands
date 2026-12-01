@@ -859,3 +859,68 @@ Six often-started tools load each module only in the function or command path th
 
 **Ruled out:**
 - Fewer starts in `scripts/production/staff_test_support.py`: `production/test_staff.py` checks real processes, and `call_main` refuses there because `StaffTestCase.machine()` patches `remote` and `process_table` names.
+
+### Phase 29 — List 643: a design that cuts the CPU of the test process itself  · status: todo
+
+#### Work Order
+
+**Goal:** builds gets one design that cuts the CPU that each test process spends in itself: the imports of the test file, its fixtures and its test bodies. This part is about 37% of the profiled AWS CPU and is the largest open part of the List 643 gap.
+
+**Spec:**
+1. Profile from the saved `module_cost` tables and the gate index only. For each top module, split its AWS-scaled CPU into child process starts, the test process before the first test (imports), fixtures, and test bodies.
+2. Rank the shared causes across modules: test support modules that many test files import, shared fixtures (git fixture repositories, browsers, temporary trees), and repeated setup work.
+3. Design: the levers, each with its expected gain, its risk to each test and assert, and the AWS pair that proves it.
+4. Each test and assert stays. No config value changes without nate's go. No run and no code before builds accepts the design.
+
+**Files:**
+- `docs/plans/builds-testcut.md` — the profile and the design go in this phase
+
+**Workers:** none.
+
+**Constraints from prior phases:**
+- builds 12:47 EST Dec 1: start the design from the saved tables; send the design and its time. No run and no code before builds accepts it.
+- A gain counts only with its AWS pair (List 643 rules).
+
+#### Design — the test process itself (to builds, Dec 1)
+
+**Sources.** The 5 newest green full AWS runs on 32 vCPUs (8,894 CPU s median sum, 980 modules), the gate index, the saved `module_cost` tables (326 modules, 72% of the AWS CPU), and a static import graph of `scripts`. No new run.
+
+**1. Split of the profiled CPU (AWS-scaled).**
+- Child processes: 3,716 s (58%). Python tools 2,249 s, git 478 s (228,708 starts), browsers 416 s, other 309 s, shell 264 s.
+- The test process and its forks (`module_run.py`): 2,437 s (38%).
+- Fixtures outside tests: 180 s (3%).
+
+**2. The test process before and after its tests.** The AWS gate records the wall time of each module and the sum of its test times.
+- After the first wave, a module spends a median 0.7 s outside its tests: interpreter start, imports, `setUpModule` and `setUpClass`. The sum is about 700 s in each full run.
+- A test file loads a median 109 repo modules at import (p90 229, max 477). 176 test files load 200 or more.
+- The shared support modules that bring the most loads: `staff_test_support` (384 test files × 61 modules), `admission_test_support` (229 × 97), `copies` (367 × 56), `admission_service` (250 × 78), `verify_mac_offload_test_support` (147 × 125), `herdr` (432 × 40), `copies_test_support` (227 × 73), `session_staff` (446 × 37), `pane_record` (392 × 41), `memory_admit` (338 × 43).
+
+**3. The first wave on AWS.** The first 32 modules start together. Each one spends 26 to 30 s outside its tests; on a 16-vCPU box the first 16 spend about 12 s. On natedev the first wave spends 1 to 4 s. The CPU of most of these modules is the natedev CPU × 1.16, the same ratio as later modules, so the time is a wait, not CPU. It costs about 26 s of box time in each AWS run. The cause is not known: a lock that each module start takes, or a cold disk.
+
+**4. Inside the tests.** The test process and its forks spend about 2,200 s inside tests (2,437 s less about 0.7 s for each of the 326 modules). The records do not split this part. The modules with the most test-process CPU: `review_links/test_serve.py` 89 s, `agents/test_shutdown_cli.py` 66, `production/test_worker.py` 58, `build_queue/test_admission_service.py` 52, `production/test_gate.py` 47, `lib/test_source_scans.py` 41, `herdr/test_turn_end.py` 40, `lint/test_sweep.py` 40, `message/test_send.py` 38, `copies/test_copies.py` 37. The top 25 hold about 1,000 s.
+
+**5. Levers.**
+
+Lever D1 — lighter imports in the shared test support.
+- The support modules in item 2 import a module only in the function or fixture that uses it, as lever B did for the tools.
+- A name that a test patches through the module stays a top-level import.
+- Gain: 100 to 200 CPU s, estimate (part of the 700 s outside tests).
+- Proof: one AWS pair of the test files that import the changed support modules.
+
+Lever D2 — each git fixture repository is built once.
+- The modules with the most git starts: `production/test_merge_checkpoint_batch.py` 14,852, `copies/test_copies.py` 11,771, `production/test_merge_checkpoint.py` 11,417, `agents/test_shutdown_cli.py` 9,905, `build_targets/test_mac_linux.py` 9,856, `production/test_merge_checkpoint_promotion.py` 9,216, `style/test_style_footprint.py` 7,536, `style/test_style_ledger_findings.py` 6,524, `style/test_style_proposals.py` 6,498, `production/test_fast_track.py` 6,295, `worktree/test_worktrees.py` 6,265.
+- A fixture builds its repository once in each test process (`setUpClass` or a module cache) and gives each test a copy (`cp -a`). One `git fast-import` call replaces a chain of `git add` and `git commit` calls where a test needs many commits.
+- Each test still gets its own repository, with the same commits, refs and config.
+- Gain: about half of the 478 s of git CPU, plus the start cost in the test process: 200 to 250 CPU s, estimate.
+- Proof: one AWS pair of these modules.
+
+Lever D3 — a profile of the test process inside tests.
+- The largest part (item 4) has no split in the records. One queued cProfile run of the top 20 modules by test-process CPU (about 900 AWS s) names the hot functions.
+- It is a measure run, so it goes through the queue and only on bob's order. A cProfile share of a function called more than 1M times is an upper bound.
+- The levers from this profile come to builds as a new design.
+
+The first-wave wait (item 3) is box time, not CPU. It goes to the owner of the AWS gate runner: one probe of the module start on a box finds the wait.
+
+**6. What D1 and D2 give.** About 300 to 450 CPU s together, estimate. With the List 643 gap of about 3,300 s (8,894 to 5,597), the lever B and C pairs and D3 decide the rest.
+
+**7. Order.** D1 first, then D2. Each is about one day of work by testcut with subagents. D3 waits for bob's order.
