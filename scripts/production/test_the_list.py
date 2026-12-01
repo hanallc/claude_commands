@@ -203,6 +203,32 @@ class TheListTests(unittest.TestCase):
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
 
+    def test_reached_main_reads_the_state_and_the_states_before_a_close(self) -> None:
+        cases = {the_list.ItemState.WORKING: False, the_list.ItemState.BLOCKED: False,
+                 the_list.ItemState.DELIVERED: True, the_list.ItemState.DONE: True}
+        for state, expected in cases.items():
+            with self.subTest(state=state):
+                item = self.add(changes={"state": state})
+                self.assertIs(the_list.reached_main(item), expected)
+                closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+                self.assertIs(the_list.reached_main(closed), expected)
+
+    def test_description_defaults_to_the_report_words_until_nate_saves_one(self) -> None:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.\nKeep the rows.")
+        destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        item = the_list.load(destination.keeper, f"L{destination.number}")
+        self.assertEqual(the_list.item_description(item), "Check the change.\nKeep the rows.")
+        with self.assertRaisesRegex(the_list.ListError, "Write a description"):
+            _ = the_list.save_description(destination.keeper, item.id, "a" * 32, report.words, "  ")
+        with self.assertRaisesRegex(the_list.ListError, "The description changed"):
+            _ = the_list.save_description(destination.keeper, item.id, "a" * 32, "Older words", "New words")
+        self.assertEqual(the_list.load(destination.keeper, item.id), item)
+        saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, "A longer ask.\n\nTwo parts.")
+        self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
+        self.assertEqual(the_list.load(destination.keeper, item.id), saved)
+        self.assertEqual(the_list.item_description(self.add()), "")
+
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WAITING_FOR_NATE,
                                  "eta": the_list.EtaStatus.WAITING_FOR_NATE, "next_step": "Check the results."})

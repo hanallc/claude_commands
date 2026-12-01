@@ -90,6 +90,15 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
+FIXTURE_ETA = "Nov 16 15:00 EST"
+
+
+def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
+    """Read each linked item row as its item, on main, ETA and state cells."""
+    return [tuple(''.join(cell.itertext()) for cell in list(row)[:4])
+            for row in section.findall('ul/li') if row.get('data-link-head') is None]
+
+
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
  const observer=new MutationObserver(ready);
  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The item form did not load.'));},6000);
@@ -1423,8 +1432,9 @@ if(example.filterOn){
         parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
                                         + '</section>')
         self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 3 closed')
-        self.assertEqual([(row.findtext('a') or row.text, row.findtext('span')) for row in parsed.findall('ul/li')], [
-            ('#406 not found', None), ('#512 Close this check', 'Closed'), ('#713 Check the notice', 'Working'),
+        self.assertEqual(linked_rows(parsed), [
+            ('#406 not found', 'not yet', '—', ''), ('#512 Close this check', '—', '—', 'Closed'),
+            ('#713 Check the notice', 'not yet', FIXTURE_ETA, 'Working'),
         ])
 
     def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
@@ -1449,21 +1459,25 @@ if(example.filterOn){
         parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
                                         + '</section>')
         self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 6 closed')
-        rows = parsed.findall('ul/li')
-        self.assertEqual([(row.findtext('a') or row.text, row.findtext('span')) for row in rows], [
-            ('#210 Close this check', 'Closed'), ('#406 not found', None), ('#413 Check <this> & that', 'Working'),
-            ('#414 Check the dependency', 'Blocked'), ('#464 Ask for a decision', 'Waiting for nate'),
-            ('#467 Publish the result', 'Delivered'),
+        self.assertEqual(linked_rows(parsed), [
+            ('#210 Close this check', '—', '—', 'Closed'), ('#406 not found', 'not yet', '—', ''),
+            ('#413 Check <this> & that', 'not yet', FIXTURE_ETA, 'Working'),
+            ('#414 Check the dependency', 'not yet', FIXTURE_ETA, 'Blocked'),
+            ('#464 Ask for a decision', 'not yet', FIXTURE_ETA, 'Waiting for nate'),
+            ('#467 Publish the result', 'on main', '—', 'Delivered'),
         ])
-        anchors = parsed.findall('ul/li/a')
+        head = parsed.find('ul/li[@data-link-head]')
+        assert head is not None
+        self.assertEqual([''.join(cell.itertext()) for cell in head], ['Item', 'On main', 'ETA', 'State', ''])
+        anchors = parsed.findall('ul/li/span/a')
         self.assertTrue(all(anchor.attrib.get('aria-haspopup') == 'dialog' for anchor in anchors))
         numbers = (210, 406, 413, 414, 464, 467)
-        self.assertEqual([(button.attrib['aria-label'], button.text) for button in parsed.findall('ul/li/button')],
+        self.assertEqual([(button.attrib['aria-label'], button.text) for button in parsed.findall('ul/li/span/button')],
                          [(f'Unlink #{number}', 'Unlink') for number in numbers])
         self.assertEqual([anchor.attrib['href'] for anchor in anchors], [
             list_page.item_link(MORTY.id, number) + ('&reveal=1' if number == 210 else '') for number in numbers
         ])
-        for number, badge in zip((210, 413, 414, 464, 467), parsed.findall('ul/li/span'), strict=True):
+        for number, badge in zip((210, 413, 414, 464, 467), parsed.findall('ul/li/span/span[@class]'), strict=True):
             row = markup.split(f'data-number="{number}"', 1)[1].split('</tr>', 1)[0]
             self.assertIn(ElementTree.tostring(badge, encoding='unicode'), row)
 
@@ -1746,6 +1760,47 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
         _ = browser.command("Input.dispatchKeyEvent", {**fields, "type": "keyUp"}, browser.session)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_description_edits_scrolls_and_keeps_a_narrow_log(self) -> None:
+        long_words = "\n".join(f"Line {number} of the ask." for number in range(1, 21))
+        item = self.add("Describe the ask", number=1)
+        item = the_list.update(MORTY.id, item.id, {"description": long_words}, source="morty")
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleWait(()=>recordDetails(titleRow(1)).querySelector('[data-edit-description]'))")
+            self.assertEqual(self.title_eval(browser, """
+(() => {
+ const detail=recordDetails(titleRow(1)),box=detail.querySelector('[data-description-text]');
+ const log=detail.querySelector('.list-panel').lastElementChild.getBoundingClientRect().width;
+ return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,Math.round(log)];
+})()
+"""), [True, "auto", 340])
+            section = "recordDetails(titleRow(1)).querySelector('[data-description]')"
+            _ = self.title_eval(browser, f"{section}.querySelector('[data-edit-description]').click()")
+            self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const form=recordDetails(titleRow(1)).querySelector('[data-description-editor]');
+ return [form.hidden,document.activeElement===form.elements.description,form.elements.description.value];
+}})()
+"""), [False, True, long_words])
+            self.title_key(browser, "Escape")
+            self.assertIs(self.title_eval(browser, f"""
+ recordIsOpen(titleRow(1)) && {section}.querySelector('[data-description-editor]').hidden &&
+ document.activeElement==={section}.querySelector('[data-edit-description]')
+"""), True)
+            _ = self.title_eval(browser, f"""
+ {section}.querySelector('[data-edit-description]').click();
+ {section}.querySelector('textarea').select();
+""")
+            _ = browser.command("Input.insertText", {"text": "A short ask."}, browser.session)
+            _ = self.title_eval(browser, f"{section}.querySelector('[data-description-editor] button[type=submit]').click()")
+            _ = self.title_eval(browser, f"""
+ titleWait(()=>{section}?.dataset.description==='A short ask.' &&
+  {section}.querySelector('[data-description-editor]').hidden &&
+  {section}.querySelector('[data-description-text]').textContent.trim()==='A short ask.')
+""")
+        self.assertEqual(the_list.load(MORTY.id, item.id).description, "A short ask.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_title_pencil_and_escape(self) -> None:
         item = self.add("Review the Studio title", number=1)
         closed = self.add("A closed title", number=2)
@@ -1989,7 +2044,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
 
         self.check_list_browser_actions(r'''
  const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
- const lines=()=>[...links().querySelectorAll('li:not([hidden])')];
+ const lines=()=>[...links().querySelectorAll('li:not([hidden],[data-link-head])')];
  const heading=()=>links().querySelector('h3').textContent;
  const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
  check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
@@ -14139,6 +14194,43 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn('value="resend-Q1"', markup)
         self.assertEqual(len(transport.calls), 1)
         self.assertEqual(len(transport.receipts), 1)
+
+    def test_description_section_shows_the_ask_and_saves_an_edit(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Describe the ask", number=920)
+        before = "Show the ask <in detail>.\nIt can be long."
+        item = the_list.update(MORTY.id, item.id, {"description": before}, source="morty")
+
+        def section(entry: the_list.ListItem) -> str:
+            detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, entry), status=status,
+                                                  review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+            found = re.search(r'<section class="list-field-description".*?</section>', detail, re.S)
+            assert found is not None
+            self.assertLess(detail.index(found[0]), detail.index('class="list-field-state"'))
+            return found[0]
+
+        shown = section(item)
+        self.assertIn(f'data-description="{html.escape(before, quote=True)}"', shown)
+        self.assertIn("Show the ask &lt;in detail&gt;.", shown)
+        editor = re.search(r'data-request="([0-9a-f]{32})" data-token="([^"]+)"', shown)
+        assert editor is not None
+
+        def save(words: list[str]) -> tuple[object, list_page.SavedActionState | None]:
+            fields = {"keeper": MORTY.id, "id": item.id, "request": editor[1] + "." + "c" * 32, "token": editor[2],
+                      "action": "edit-description", "words": json.dumps(words), "until": ""}
+            return list_page.save_action(root, urlencode(fields), status, include_detail=True)
+
+        with self.assertRaisesRegex(the_list.ListError, "The description changed"):
+            _ = save(["Older words", "New words"])
+        _, state = save([before, "One ask.\n\nTwo parts."])
+        assert state is not None
+        self.assertEqual(state.get("description"), "One ask.\n\nTwo parts.")
+        self.assertIn("Two parts.", state.get("description_html", ""))
+        self.assertNotIn("detail_html", state)
+        self.assertEqual(the_list.load(MORTY.id, item.id).description, "One ask.\n\nTwo parts.")
+        closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+        self.assertNotIn("data-edit-description", section(closed))
 
     def test_a_title_edit_preserves_ready_sent_and_queued_questions(self) -> None:
         root = self.root / "reviews"
