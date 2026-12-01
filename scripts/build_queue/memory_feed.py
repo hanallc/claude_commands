@@ -344,7 +344,9 @@ def page_document(interval_seconds: float) -> str:
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
-    return page.replace('</head>', staff_names.script({}) + '</head>', 1)
+    # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
+    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
+    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
 
 
 page_html = page_document

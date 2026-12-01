@@ -332,6 +332,7 @@ class _GateAttemptCliTimings:
         self.directory: Path = directory
         self.gate_job: StepJob | GateJobNotRecorded = _saved_gate_job(request)
         self.clock: Callable[[], float] = clock
+        self.started_at: float = clock()
         self._pending: list[ledger.GateAwsCliCall] = []
 
     def timed_api(self, api: AwsCli) -> AwsCli:
@@ -356,6 +357,7 @@ class _GateAttemptCliTimings:
     def append(self, row: dict[str, object]) -> None:
         # Only the worker removes calls. Keep calls that complete during this append.
         calls = self._pending[:]
+        row[ledger.GATE_ATTEMPT_STARTED_FIELD] = self.started_at
         if calls:
             row[ledger.GATE_CLI_CALLS_FIELD] = [
                 {'service': call.service, 'operation': call.operation,
@@ -798,6 +800,13 @@ class GateWorker:
 
     def upload(self, bucket: str, key: str, path: Path) -> None:
         _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path), service='s3api')
+
+    def upload_all(self, bucket: str, uploads: Sequence[tuple[str, Path]]) -> None:
+        """Write the launch inputs at the same time; the box reads them only after run-instances."""
+        with ThreadPoolExecutor(max_workers=max(1, len(uploads))) as pool:
+            writes = [pool.submit(self.upload, bucket, key, path) for key, path in uploads]
+        for write in writes:
+            write.result()
 
     def download(self, bucket: str, key: str, path: Path) -> bool:
         try:
@@ -1409,15 +1418,18 @@ class GateWorker:
                     if isinstance(permission, CloudDeclined):
                         self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
                         return permission
-                    self.upload(bucket, gate_source.object_key(request), gate_source.archive_path(folder, request))
+                    uploads = [(gate_source.object_key(request), gate_source.archive_path(folder, request))]
                 elif request['source_key']:
-                    self.upload(bucket, ledger.text(request, 'source_key'), folder / 'source.bundle')
-                self.upload(bucket, 'requests/' + attempt + '.json', folder / 'request.json')
-                self.upload(bucket, 'requests/' + attempt + '.guest.py', guest)
+                    uploads = [(ledger.text(request, 'source_key'), folder / 'source.bundle')]
+                else:
+                    uploads = []
+                uploads += [('requests/' + attempt + '.json', folder / 'request.json'),
+                            ('requests/' + attempt + '.guest.py', guest)]
                 if seconds := recorded_module_seconds(cast(list[str], request['modules'])):
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
-                    self.upload(bucket, 'requests/' + attempt + '.module_seconds.json', timings)
+                    uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
+                self.upload_all(bucket, uploads)
         return self.launch(folder, request, deployment)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:

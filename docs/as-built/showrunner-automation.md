@@ -701,7 +701,7 @@ Unknown opened and updated times remain empty.
 Other time fields accept offset ISO times and read a date as local midnight.
 An empty optional time removes that time.
 
-1. Add an item with `the_list.py add --owner <showrunner staff id> --title <text> --source <source>`.
+1. Add an item with `the_list.py add --item-type <type> --owner <showrunner staff id> --title <text> --source <source>`.
 2. Use `add --number <n>` as morty to advance the sequence to a specified number.
 3. Change fields with `update --id L<n> --source <source>` and the corresponding field options.
 4. Park or unpark an item with `park --id L<n> --until <condition> --source <source>`.
