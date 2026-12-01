@@ -260,11 +260,14 @@ class AwsPageOutsideDailyLimitTests(unittest.TestCase):
         spend = aws_spend.Spend((outside,), Decimal(10), Decimal(400))
         tile = aws_page.day_tile('Today', '2026-11-30', spend, True)
         self.assertEqual(tile['usd'], '$0.75')
-        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs.'
-                                       + ' Not in this amount: 2 runs outside the daily limit, $1.25. Day total $2.00.')
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
+                                       + ' 2 outside. Day total $2.00.')
+        self.assertEqual((tile.get('inside'), tile.get('outside')),
+                         ('inside the daily limit', {'usd': '$1.25', 'label': 'outside the daily limit'}))
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
         plain = aws_page.day_tile('Today', '2026-11-30', replace(spend, days=(counted,)), True)
         self.assertNotIn('title', plain)
+        self.assertNotIn('outside', plain)
         self.assertNotIn('outside', plain['note'])
 
 

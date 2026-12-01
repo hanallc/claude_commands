@@ -1220,8 +1220,9 @@ The monthly limit still counts the run.
 
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
-On a day with marked runs, the AWS page spend day shows the cost that counts for the daily limit as its large number.
-Its note gives the count and cost of the marked runs and the day total, and its tooltip gives the words.
+On a day with marked runs, the AWS page spend day shows two amounts side by side, at the same size.
+The first is the cost inside the daily limit, and the second, in the warning color, is the cost outside it.
+Its note gives the count of runs inside and outside and the day total, and its tooltip gives the words.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
