@@ -328,8 +328,10 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A shrink changes the plan doc and can also change `<plan stem>-next.md`.
      A shrink with no paths in scope passes if a clean test merge leaves the fetched `origin/main` tree unchanged.
      The test merge uses the shrink's first parent as its base.
-     An as-built commit passes when every changed path is Markdown and the commit changes or deletes `docs/plans/<slug>.md`, from its `docs(<slug>): as-built` subject.
-     The plan in `.unit.toml` does not change that path, because the as-built step repoints it first.
+     An as-built commit passes when every changed path is Markdown and the commit changes or deletes `<plan folder>/<slug>.md`, from its `docs(<slug>): as-built` subject.
+     The plan folder is the folder of the plan in `.unit.toml`, for example `docs/cargo-tile` in a cargo-liner unit.
+     When the as-built step has pointed that plan at an as-built doc, the plan folder is beside the as-built folder: `docs/plans` for `docs/as-built`, `docs/<crate>` for `docs/<crate>/as-built`.
+     A standby or permanent unit uses `docs/plans`. A shrink finds its plan in the same folder.
      It also passes when that plan is absent on the production's merge branch and every changed path matches `docs/as-built/*.md`.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
