@@ -550,6 +550,8 @@ class AwsCombinedTableTests(PageCostFixture):
     const wanted = region => rows().find(row => row.cells[0].firstChild.textContent === region).cells[2];
     const pencil = () => document.querySelector("#price-table .amount-edit button");
     const save = () => [...document.querySelectorAll("#price-table .amount-edit button")].find(node => node.textContent === "Save");
+    // The page DOM is read at the load event. A timer runs after it, so wait only on promise steps.
+    const settle = async () => { for (let step = 0; step < 20; step += 1) await null; };
     check(wanted("eu-west-1").textContent === "32" && !save(), "Before an edit the cell shows the open AWS request");
     data.quota_amounts = {standard: {}, gpu: {"eu-west-1": 40}};
     drawPrices();
@@ -570,7 +572,7 @@ class AwsCombinedTableTests(PageCostFixture):
     field.dispatchEvent(new Event("input"));
     check(field.value === "256", "A field keeps only digits");
     save().click();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await settle();
     check(sent.length === 1 && JSON.stringify(sent[0]) === JSON.stringify(
       {version: 1, amounts: {standard: {}, gpu: {"us-east-1": 256}}}), "Save sends every field of the group");
     check(wanted("us-east-1").textContent === "256" && !save(), "After Save the cells show the saved amounts");
@@ -578,7 +580,7 @@ class AwsCombinedTableTests(PageCostFixture):
     wanted("us-east-1").querySelector("input").value = "0";
     wanted("us-east-1").querySelector("input").dispatchEvent(new Event("input"));
     save().click();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await settle();
     check(sent.length === 1 && document.querySelector("#amount-status").textContent
           === "Use a whole number of 1 or more for us-east-1.", "Zero is refused before a send");
 """, quota_history=(
