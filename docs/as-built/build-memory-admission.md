@@ -334,7 +334,7 @@ The Builds page shows both attempts in Running with the recorded job, unit, and 
 The Machine cell shows one bright Tux icon with a small Apple badge.
 The Apple badge has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
-The tooltip shows `Runs on` and `Named targets`.
+The tooltip shows `Runs on` and `Targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
 A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
@@ -373,7 +373,7 @@ One run has one box, so the box memory is the memory of the run (List 864).
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
 The memory column shows the used bar in the same form as a Mac or guest row, or `Used unavailable` before the first log push.
-The tooltip shows `Runs on`, `Named targets`, and Uses, Reading age and In queue cap `no`.
+The tooltip shows `Runs on`, `Targets`, and Uses, Reading age and In queue cap `no`.
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
@@ -2803,7 +2803,7 @@ The folder appears once the queue confirms that attempt.
 The page fits and positions the open hover again after a feed refresh.
 The AWS progress record has no working path.
 The CI summary and hand-made Mac Linux runs have no `Folder` field.
-The hover lists the other machines that the step named under `Named targets`.
+The hover shows the machines that the step named under `Targets`, as the Machine column icons.
 A waiting row's `Machine` cell shows one icon at half opacity for each machine that can take the step, in the feed's order.
 A waiting CI step has one target: the host machine, where the CI runners run (`memory_feed.ci_target_notes`). The running CI row shows the same machine.
 Its hover names those machines in words under `Runs on`, after the `Waits for` reason.

@@ -474,8 +474,17 @@ class MemoryHoverTests(unittest.TestCase):
             return " or ".join(f'<span class="machine" data-machine="{name}">{name}</span>' for name in names)
 
         self.assertIn(f"<dt>Runs on</dt><dd>{machines('mac-linux')}</dd>", rendered[3])
-        self.assertIn(f"<dt>Named targets</dt><dd>{machines('natedev', 'mac-linux', 'hana-aws')}</dd>", rendered[3])
-        self.assertIn(f"<dt>Named targets</dt><dd>{machines('Mac', 'natedev', 'mac-linux', 'hana-aws')}</dd>", rendered[4])
+        # The user, 11-30 (List 875): Targets show the Machine column icons, with no "or" words.
+        def target_icons(html: str) -> list[str]:
+            found = re.search(r'<dt class="target-icons">Targets</dt><dd class="target-icons">(.*?)</dd>', html)
+            assert found is not None
+            self.assertNotIn(" or ", found.group(1))
+            return re.findall(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]*role="img" aria-label="([^"]+)">',
+                              found.group(1))
+
+        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-aws"])
+        self.assertEqual(target_icons(rendered[4]), ["Mac", "natedev", "mac-linux", "hana-aws"])
+        self.assertNotIn("Named targets", rendered[3] + rendered[4])
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='name']"), "hana CI")
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='owner']"), "")
         self.assertEqual(step_text(root, ".//tr[@data-tip='row:fixture-run-1']/th[@class='step']"), "")
@@ -1402,6 +1411,33 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected + "Uses  1.0 GiB")
 
+    def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
+        # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
+        run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
+               "reserved": 0, "counted": 1, "queued": True, "keep_text": "", "started_at": 100, "machine": "claude-aws"}
+        lost = {"started_at": 100, "ended_at": 220, "ended_text": "13:02 EST", "aws_ended": True}
+        failed = {"started_at": 220, "ended_at": 0, "ended_text": "", "aws_ended": False}
+        current = {"started_at": 280, "ended_at": 0, "ended_text": "", "aws_ended": False}
+        expression = """[tooltipRows('row:fixture-run-0', data).filter(row => /^Machine|^Waiting for|^Total$/.test(row.label)
+          || row.kind === 'long').map(row => [row.label, row.value, row.kind]),
+          [durationMinutes(2), durationMinutes(1), durationMinutes(5)]]"""
+        def expected(lost_known: bool, forms: list[str]) -> list[list[str]]:
+            two, one, five = forms[0], forms[1], forms[2]
+            first = [f"{two}, ended by AWS at 13:02 EST" if lost_known else "time unknown, failed"]
+            waiting = [["Waiting for machines", one, "field"]] if lost_known else []
+            return [["Machine 1", *first, "machine-run"], ["Machine 2", f"{two}, running", "machine-run"], *waiting,
+                    ["Total", five, "sum" if lost_known else "field"],
+                    ["", "The run continued with the tests that had not passed", "long"]]
+
+        for runs, lost_known in (([lost, current], True), ([failed, current], False)):
+            with self.subTest(runs=runs):
+                rows, forms = cast(tuple[list[list[str]], list[str]], self.page_expression(
+                    expression, {"read_at": 400, "walk": [{**run, "machine_runs": runs}]}))
+                self.assertEqual(rows, expected(lost_known, forms))
+        hover = cast(list[str], self.page_expression("tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [run]}))
+        self.assertNotIn("Machine 1", hover[1])
+        self.assertNotIn("The run continued", hover[1])
+
     def test_cloud_hover_uses_the_table_stage_and_shows_location_and_progress(self) -> None:
         for stage, counter, expected in (
             ("testing", progress.ProgressCounter("modules", 852, 852), "Testing  852 of 852 modules"),
@@ -1863,7 +1899,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                          [("machine machine-icon run", "mac-linux", "mac-linux")])
         self.assertEqual("".join(running.itertext()).strip(), "")
         self.assertIn("Runs on  mac-linux", tip.splitlines())
-        self.assertIn("Named targets  natedev or mac-linux", tip.splitlines())
+        self.assertIn("Targets  natedev or mac-linux", tip.splitlines())
         self.assertIn("Testing  2 of 5 modules", tip.splitlines())
         self.assertIn("Done  40.0%", tip.splitlines())
         self.assertNotIn("Guest attempt", tip)

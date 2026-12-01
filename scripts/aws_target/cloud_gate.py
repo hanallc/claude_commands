@@ -739,6 +739,7 @@ class GateWorker:
         self.pause = pause
         self.dispatch = dispatch
         self.size_vcpus: int = 0
+        self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.kept_modules: int = 0
         self.price_read_evidence: tuple[dict[str, object], ...] = ()
         self._cli_timing: _GateAttemptCliTimings | _NoGateCliTiming = _NoGateCliTiming()
@@ -766,7 +767,8 @@ class GateWorker:
         """
         vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
         used, pid = log_box_use(log)
-        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region))
+        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region,
+                                                               spot=self.spot))
 
     def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
         now = int(self.clock())
@@ -1399,6 +1401,7 @@ class GateWorker:
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)
+        self.spot = request_spot_retry(request)
         api, apis = self.api, self.apis
         self._cli_timing = timing
         self.api = timing.timed_api(api)
@@ -2014,6 +2017,16 @@ def read_saved_request(repo: Path, path: Path, tree: str,
     return request
 
 
+def request_spot_retry(request: dict[str, object]) -> remote_use.SpotRetry | remote_use.NoSpotRetry:
+    """Read the Spot retry facts that the retry loop saved in the attempt request."""
+    boxes = ledger.rows(request, 'lost_boxes') if 'lost_boxes' in request else ()
+    lost = tuple(remote_use.LostMachine(float(str(box.get('launched_at', 0))), float(str(box.get('ended_at', 0))),
+                                        box.get('aws_ended') is True) for box in boxes)
+    if not lost:
+        return remote_use.NoSpotRetry()
+    return remote_use.SpotRetry(lost, float(str(request.get('box_started_at', 0))))
+
+
 def gate_attempt_command(operation: Literal['--worker', '--cleanup'], folder: Path,
                          directory: Path, sidecar: Path, *, stop_timeout: float,
                          dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> list[str]:
@@ -2472,6 +2485,9 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         request['module_time_limit_s'] = values.whole('lifetime_minutes') * 60
                     if retry_launch:
                         request['retry_launch'] = retry_launch
+                    if lost_boxes:
+                        # The Builds page tooltip shows the run time on each machine; this is when the new one began.
+                        _ = request.setdefault('box_started_at', time.time())
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id
                     publish_first_counter(reservation.sidecar, request)

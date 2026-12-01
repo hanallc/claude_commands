@@ -5633,6 +5633,14 @@ print('200', end='')
                 self.assertLessEqual(ledger.instant(lost[0], 'launched_at'), ledger.instant(lost[0], 'ended_at'))
                 self.assertEqual(lost[0]['kept'], [{'module': one, 'seconds': 3.5}] if expected == [two] else [])
                 self.assertEqual(cloud_gate.read(folders[1].parent / 'current.json')[cloud_gate.LOST_BOXES], lost)
+                # The user, 11-30 (List 875): the Builds page shows the run time on each machine.
+                self.assertEqual(cloud_gate.request_spot_retry(cloud_gate.read(folders[0] / 'request.json')),
+                                 remote_use.NoSpotRetry())
+                spot = cloud_gate.request_spot_retry(request)
+                assert isinstance(spot, remote_use.SpotRetry), spot
+                self.assertEqual(spot.lost, (remote_use.LostMachine(float(ledger.instant(lost[0], 'launched_at')),
+                                                                    float(ledger.instant(lost[0], 'ended_at')), True),))
+                self.assertGreaterEqual(spot.started_at, spot.lost[0].ended_at)
                 self.assertEqual(sorted((job.module, job.returncode) for job in outcome.run.jobs),
                                  [('test_one.py', 0), ('test_two.py', 0)])
                 self.assertTrue(outcome.run.passed)
