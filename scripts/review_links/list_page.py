@@ -664,18 +664,19 @@ def type_value(kind: the_list.ItemType | the_list.NoItemType) -> str:
     return NO_TYPE if isinstance(kind, the_list.NoItemType) else kind.value.lower()
 
 
-TYPE_VALUES = frozenset((*(type_value(kind) for kind in the_list.ItemType), NO_TYPE))
+TYPE_VALUES = frozenset(type_value(kind) for kind in the_list.ItemType)
 
 
-def type_chips(counts: Counter[str]) -> list[record_table.Chip]:
-    """Show All, then each type with its icon and count, then the items with no type."""
+def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip]:
+    """Show All, then each type with its icon and count, then No type while an item has no type (item 753)."""
     chips = [record_table.Chip("all", "All", counts["all"])]
     for kind in the_list.ItemType:
         value = type_value(kind)
         icon, color = page_frame.ITEM_TYPE_STYLES[value]
         label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>' + kind.value
         chips.append(record_table.Chip(value, label, counts[value]))
-    chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
+    if untyped:
+        chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
     return chips
 
 
@@ -3713,7 +3714,8 @@ class ListQuery:
 
     @classmethod
     def read(cls, query: str, items: list[ListRecord], producers: set[the_list.ItemOwner],
-             aliases: Mapping[str, str]) -> ListQuery:
+             aliases: Mapping[str, str], *, untyped: bool) -> ListQuery:
+        """Read the place query. A No type query counts only while an item has no type."""
         fields = {name: values for name, values in parse_qs(query, keep_blank_values=True).items()
                   if name in LIST_QUERY_FIELDS}
 
@@ -3735,7 +3737,7 @@ class ListQuery:
                 keys -= {item}
         kind = first("type")
         return cls({
-            "type": kind if kind in TYPE_VALUES else "",
+            "type": kind if kind in TYPE_VALUES or (untyped and kind == NO_TYPE) else "",
             "show": show if show in ListChip and show != ListChip.ALL else "",
             "owner": owner if owner and any(entry.item.owner == owner for entry in items) else "",
             "producer": producer if producer in producers else "",
@@ -3958,7 +3960,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     deadline_attr = f' data-park-deadline="{park_deadline}"' if park_deadline is not None else ''
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
-    selection = ListQuery.read(query, items, producers, aliases)
+    untyped = any(isinstance(the_list.item_type(entry.item), the_list.NoItemType) for entry in (*items, *closed))
+    selection = ListQuery.read(query, items, producers, aliases, untyped=untyped)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     tag_totals: Counter[str] = Counter()
     tag_all_count = 0
@@ -4126,7 +4129,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
-               + record_table.chip_row('Type', type_chips(chip_totals["type"]), selection.selected["type"] or "all")
+               + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'

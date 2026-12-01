@@ -4106,11 +4106,11 @@ class ActionTest(unittest.TestCase):
         args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
                 "--production", DOC)
         self.assertEqual(run(*args, "--matches", str(matches)),
-                         (0, "change-review/C76 | new open item | L3\nchange-review/C71 | new open item | L4\n"
-                          + "1 before the List\n2 link\n2 new open item\n", ""))
+                         (0, "change-review/C76 | new open item | L3 | Bug\nchange-review/C71 | new open item | L4 | Bug\n"
+                          + "1 before the List\n2 link\n2 new open Bug\n2 new open item\n", ""))
         opened = the_list.load(KEEPER_ID, "L3")
-        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED),
-                         ("Panels keep shields", ("change-review/C76",), False))
+        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED, opened.item_type),
+                         ("Panels keep shields", ("change-review/C76",), False, the_list.ItemType.BUG))
         rows = {row["#"]: row.get("Item") for row in (*change_review.review_snapshot(self.path).pending,
                                                       *change_review.review_snapshot(self.path).reviewed)}
         self.assertEqual(rows, {"C76": "L3", "C77": matched.id, "C70": change_review.BEFORE_LIST, "C71": "L4",
