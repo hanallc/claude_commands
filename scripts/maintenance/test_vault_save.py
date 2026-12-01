@@ -18,32 +18,28 @@ from uuid import uuid4
 
 from scripts.lib import land_main
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import vault_commit, vault_save
 from scripts.maintenance.settings import Part
 
 
 def job_config_fixture() -> str:
     parts = "".join(
-        f"[parts.{part.value}]\ninterval_seconds = 120\ntimeout_seconds = 60\n"
+        f"parts.{part.value}.interval_seconds=120\nparts.{part.value}.timeout_seconds=60\n"
         for part in Part if part not in (Part.LOGINS, Part.VAULT_SAVE)
     )
-    return """[job]
-interval_seconds = 120
-timeout_seconds = 120
-[parts.logins]
-interval_seconds = 120
-timeout_seconds = 45
-[parts.vault_save]
-interval_seconds = 180
-timeout_seconds = 30
-[vault]
-git_seconds = 8
-named_paths = 4
-[watchdog]
-dispatch_seconds = 5
-recovery_seconds = 20
-pass_dispatch_seconds = 10
-result_seconds = 25
+    return """job.interval_seconds=120
+job.timeout_seconds=120
+parts.logins.interval_seconds=120
+parts.logins.timeout_seconds=45
+parts.vault_save.interval_seconds=180
+parts.vault_save.timeout_seconds=30
+vault.git_seconds=8
+vault.named_paths=4
+watchdog.dispatch_seconds=5
+watchdog.recovery_seconds=20
+watchdog.pass_dispatch_seconds=10
+watchdog.result_seconds=25
 """ + parts
 
 
@@ -60,12 +56,10 @@ class VaultSaveTests(unittest.TestCase):
         self.origin = root / "origin"
         self.vault.mkdir(parents=True)
         self.origin.mkdir()
-        config = root / "agent_notes.toml"
-        _ = config.write_text(job_config_fixture())
+        _ = write_config_fixture(root / "agent_notes.conf", job_config_fixture())
         _ = (root / "main_push_lock.conf").write_text("# whole: 1..\nrecord_days=1\n")
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(root),
-            "AGENT_NOTES_JOB_CONFIG": str(config),
             "CONF_DIR": str(root),
         }, clear=True))
         _ = self.git("init", "-q", "-b", "main")

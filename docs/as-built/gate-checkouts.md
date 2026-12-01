@@ -420,6 +420,9 @@ Each path must match the merge branch or have a newer change on the merge branch
 
 After the merge-branch push, `merge_checkpoint.py` reads the worktree records and reports present worktrees.
 After promotion, it reads the current records and checks the branches of all absent worktrees.
+It checks a present worktree only when its record names this run's merge branch.
+It checks an absent worktree of the same repository whatever merge branch its record names, unless that merge branch is empty.
+A record can name a merge branch that origin no longer has.
 If the production has no promotion, both scans follow the push.
 It reports `Ended` or `Kept` in the `worktrees` step.
 It keeps a staff-held tree, a dirty tree, a different checked-out branch, and work that has not landed.

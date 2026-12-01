@@ -157,15 +157,16 @@ def capture_matches_page(root: Path, place: str, page: str) -> bool:
     return capture_page_key(root, place) == ("list" if new_item_dialog.is_list_submission_page(page) else page)
 
 
-def owned_document(content: bytes, page: str) -> bytes:
+def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> bytes:
     """Read the current owner when serving a console document."""
     try:
         members = staff.local_snapshot()
         owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
-        if isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE:
+        if (isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE
+                and not actions):
             return content
         return page_frame.with_owner(content, page, owner.shown, members, new_item_dialog.render,
-                                     recipient=owner.recipient)
+                                     recipient=owner.recipient, actions=actions)
     except (OSError, ValueError):
         pass
     return content
@@ -1682,7 +1683,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
                 return None
-            self.html_response(200, owned_document(content, "accounts"), cache_gzip=True)
+            self.html_response(200, owned_document(content, "accounts", accounts_page.page_actions()), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
             self.redirect(review_page.legacy_url(route.path, route.query))
@@ -3245,20 +3246,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if server.review_attempts.outcome(attempt, server.delivery_status) is ReviewSaveAttemptState.PENDING:
                 self.json_response(202, {"outcome": "pending"})
                 return
+            # Each reply goes out after retrying ends, so the next retry never meets this one as pending.
+            retried: ReviewSaveOutcome | None = None
+            words = ''
             with server.review_attempts.retrying(attempt) as receipt:
                 if receipt is ReviewSaveAttemptState.PENDING:
-                    self.json_response(202, {"outcome": "pending"})
-                    return
-                if (not isinstance(receipt, SavedReviewAttempt)
-                        or not isinstance(target := receipt.response_delivery, ResponseFeedbackDeliveryTarget)
-                        or not isinstance(delivery_id := receipt.delivery_id, str) or target.card_key != key):
-                    self.json_response(404, {"reason": "The saved Response delivery is unavailable."})
-                    return
-                retried = self.retry_review_delivery(server, attempt, receipt, target, delivery_id)
-                if not isinstance(retried, SavedReviewAttempt):
-                    self.review_attempt_reply(retried)
-                    return
-                result = {"outcome": "saved", **retried.reply_fields()}
+                    retried = receipt
+                elif (isinstance(receipt, SavedReviewAttempt)
+                        and isinstance(target := receipt.response_delivery, ResponseFeedbackDeliveryTarget)
+                        and isinstance(delivery_id := receipt.delivery_id, str) and target.card_key == key):
+                    retried = self.retry_review_delivery(server, attempt, receipt, target, delivery_id)
+                    words = target.words
         except ValueError as error:
             self.json_response(409, {"reason": str(error)})
             return
@@ -3266,11 +3264,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links Review delivery retry: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The saved delivery could not retry."})
             return
+        if retried is None:
+            self.json_response(404, {"reason": "The saved Response delivery is unavailable."})
+            return
+        if not isinstance(retried, SavedReviewAttempt):
+            self.review_attempt_reply(retried)
+            return
         try:
-            self.json_response(200, result)
+            self.json_response(200, {"outcome": "saved", **retried.reply_fields()})
         finally:
             if isinstance(failure := retried.delivery_outcome, ReviewDeliveryFailure):
-                _ = self.review_failure_fields(failure.message, key, target.words, failure.failure_attempt)
+                _ = self.review_failure_fields(failure.message, key, words, failure.failure_attempt)
 
     def review_save_attempt(self) -> str:
         attempt = self.headers.get(review_page.SAVE_ATTEMPT_HEADER, '')
@@ -3782,7 +3786,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if include_linked_reviews:
                 try:
-                    content += list_page.render_review_updates(server.root, members, server.list_review_records())
+                    content += list_page.render_review_updates(server.root, members, server.linked_review_updates(members))
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
@@ -4479,13 +4483,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
 
 class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
-    def linked_records(self) -> list_page.ImmediateReviewRecords:
-        """Return the published records without waiting for a build."""
+    def published(self) -> review_page.ReviewSnapshot | None:
+        """Return the published snapshot without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
-        if isinstance(snapshot, review_page.SnapshotUnavailable):
-            return list_page.LinkedReviewRead.FROM_DISK
-        return snapshot.records
+        return None if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot
+
+    def linked_records(self) -> list_page.ImmediateReviewRecords:
+        """Return the published records without waiting for a build."""
+        snapshot = self.published()
+        return list_page.LinkedReviewRead.FROM_DISK if snapshot is None else snapshot.records
+
+
+@dataclass(frozen=True)
+class StoredLinkedReviews:
+    """Keep one full Review read with the snapshot and staff rows it was read with."""
+
+    snapshot: review_page.ReviewSnapshot
+    members: tuple[staff.StaffRow, ...]
+    read: list_page.FullReviewRead
 
 
 @dataclass(frozen=True)
@@ -4524,6 +4540,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.studio_notice_recovery: threading.Thread | None = None
         self.branch_deletions: set[Path] = set()
         self.branch_deletions_lock: threading.Lock = threading.Lock()
+        self._linked_reviews_lock: threading.Lock = threading.Lock()
+        self._linked_reviews: StoredLinkedReviews | None = None
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         if mode is ServerMode.LIVE:
@@ -4792,6 +4810,21 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
             return cache.linked_records()
         return list_page.LinkedReviewRead.FROM_DISK
+
+    def linked_review_updates(self, members: staff.StaffSnapshot
+                              ) -> list_page.FullReviewRead | list_page.ImmediateReviewRecords:
+        """Reuse one full Review read until the Review snapshot changes."""
+        cache = self.review_cache
+        snapshot = cache.published() if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root else None
+        if snapshot is None:
+            return self.list_review_records()
+        with self._linked_reviews_lock:
+            stored = self._linked_reviews
+            if stored is None or stored.snapshot is not snapshot or stored.members != members.rows:
+                records = {review.key: review for review in list_page.read_linked_reviews(self.root, members=members)}
+                stored = StoredLinkedReviews(snapshot, members.rows, list_page.FullReviewRead(records))
+                self._linked_reviews = stored
+            return stored.read
 
     def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture, *, limit: int) -> bool:
         """Start the capture once, even if Send arrives first."""

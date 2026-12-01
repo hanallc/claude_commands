@@ -277,12 +277,14 @@ def read_counts(record: staff.StaffSnapshot, session_id: str) -> RenderRead[str]
         if line is None:
             try:
                 with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
+                    from scripts.production import record_store
                     from scripts.statusline import counts_row
 
-                    if owner is not None:
-                        _ = counts_row.write_unit(identity)
-                    else:
-                        _ = counts_row.write(instance)
+                    with record_store.shared_record_headers():
+                        if owner is not None:
+                            _ = counts_row.write_unit(identity)
+                        else:
+                            _ = counts_row.write(instance)
             except Exception:
                 # Keep the fallback output when the refresh fails.
                 sources.complete = False

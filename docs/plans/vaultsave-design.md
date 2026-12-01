@@ -133,7 +133,7 @@ Use temporary fixture repositories and a local bare remote for all tests.
 
 ## Configuration
 
-| New key in `config/agent_notes.toml` | Value and range |
+| New key in `config/agent_notes.conf` | Value and range |
 | --- | --- |
 | `parts.vault_save.interval_seconds` | Set to 180 seconds. Accept values from 60 through 3,600. |
 | `parts.vault_save.timeout_seconds` | Set to 60 seconds. Accept finite positive values. The job deadline can end the save sooner. |
