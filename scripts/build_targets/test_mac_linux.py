@@ -50,7 +50,7 @@ from scripts.lint.memory_test_support import write_config_fixture, write_private
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.production import affected_modules, checkpoint_gate, gate, land_runs
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection
+from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.test_checkpoint_gate import GatePlacementFixture
 from scripts.test_times.gate_record import NoGateTimeLimit, WallClockSpan
 
@@ -1531,9 +1531,10 @@ fi
                                      'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
               patch.object(tempfile, 'TemporaryDirectory', snapshot_index),
               patch.object(tempfile, 'TemporaryFile', side_effect=AssertionError('Keep the bootstrap in memory.'))):
+            record = RecordSelection('full') if isinstance(selected, AllModules) else NoGateRecord()
             result = mac_linux.route(self.repo, mode=mode, full=mode is SuiteMode.GATE, selected=selected,
-                                     module_time_limit_s=module_time_limit_s, gate_job=gate_job, assignment=self.placed,
-                                     type_dirs=type_dirs)
+                                     record=record, module_time_limit_s=module_time_limit_s, gate_job=gate_job,
+                                     assignment=self.placed, type_dirs=type_dirs)
         self.assertEqual(self.git('for-each-ref', 'refs/mac-linux'), '')
         return result
 
@@ -3027,7 +3028,8 @@ fi
 
     def test_a_targeted_run_without_the_natedev_module_list_fails_before_ssh(self) -> None:
         result = mac_linux.route(self.repo, mode=SuiteMode.TARGETED, full=False, selected=ALL_MODULES,
-                                 module_time_limit_s=3, gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
+                                 record=RecordSelection('full'), module_time_limit_s=3,
+                                 gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
         self.assertEqual(result, 'mac-linux: the targeted run has no module list from the natedev selection')
         self.assert_guest_clean()
 
@@ -3714,13 +3716,13 @@ with (patch.object(conf, 'read', read_config),
             'import sys',
             'from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED',
             'from scripts.build_targets import mac_linux',
-            'from scripts.production.gate_routes import ALL_MODULES, SuiteMode',
+            'from scripts.production.gate_routes import ALL_MODULES, RecordSelection, SuiteMode',
             'from scripts.build_queue import admission_wire',
             f'mac_linux.__file__ = {str(self.runner_repo / mac_linux.RUNNER_PATH)!r}',
             'mac_linux.consume_launch_permission = lambda claim, assignment: None',
             'mac_linux.report_guest_start = lambda armed, dispatch, **timing: None',
             'mac_linux.route(Path(sys.argv[1]), mode=SuiteMode.GATE, full=True, module_time_limit_s=3,',
-            '                selected=ALL_MODULES, gate_job=GATE_JOB_NOT_RECORDED,',
+            '                selected=ALL_MODULES, record=RecordSelection("full"), gate_job=GATE_JOB_NOT_RECORDED,',
             '                assignment=admission_wire.read_assignment(Path(sys.argv[2])).assignment)'))
         placement_file = self.root / 'assignment.json'
         admission_client.write_assignment(placement_file, wire.Assignment(self.placed))
@@ -3955,7 +3957,8 @@ with (patch.object(conf, 'read', read_config),
                   patch.object(mac_linux, 'prove_guest_end', wraps=mac_linux.prove_guest_end) as proof):
                 with self.assertRaises(mac_linux.GuestEndUnproven) as raised:
                     _ = mac_linux.route(self.repo, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                                        selected=ALL_MODULES, gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
+                                        selected=ALL_MODULES, record=RecordSelection('full'),
+                                        gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
                 first, = attempts
                 failure, = unproven
                 assert isinstance(failure, mac_linux.GuestEndUnproven), failure
@@ -5239,6 +5242,23 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(result.passed)
         self.assertEqual([job.module for job in result.jobs], ['test_first.py', 'test_second.py'])
         self.assertEqual(list((store.root() / mac_linux.TARGET).glob('*.jsonl')), [])
+
+    def test_affected_guest_run_records_affected_selection(self) -> None:
+        # List 1006: an --affected guest run writes one gate_run with selection "affected".
+        selection = affected_modules.AffectedSelection(
+            affected_modules.CertifiedBase(self.git('rev-parse', 'HEAD'), '2026-12-01T00:00:00Z'),
+            ('scripts/fixture/test_second.py',), (self.repo / 'scripts/fixture/test_second.py',))
+        ledger = Mock(reuse=Mock(return_value=False))
+        with (patch.dict(os.environ, {'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+              patch.object(gate, 'select_targeted_modules', return_value=(selection, ledger))):
+            result = gate.run_gate_suites(self.repo, mode=SuiteMode.TARGETED, module_time_limit_s=3,
+                                          target=gate.MacLinuxAssignment(self.placed))
+        self.assertTrue(result.passed)
+        self.assertEqual([job.module for job in result.jobs], ['test_second.py'])
+        row = self.recorded_guest_gate()
+        self.assertEqual((row['host'], row['step'], row['selection']), (mac_linux.TARGET, 'test-affected', 'affected'))
+        self.assertEqual([module['module'] for module in cast(list[dict[str, object]], row['modules'])],
+                         ['test_second.py'])
 
     def test_guest_saves_distinct_start_and_end_mac_load(self) -> None:
         start = time.time() - 2

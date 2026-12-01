@@ -577,6 +577,8 @@ def write_spot_prices(directory: Path, prices: Sequence[RegionalSpotPrice]) -> N
 
 
 GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
+# The wall time at which the worker started the attempt (List 781).
+GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
 
 
 @dataclass(frozen=True)
@@ -588,9 +590,15 @@ class GateAwsCliCall:
 
 
 @dataclass(frozen=True)
+class AttemptStartNotRecorded:
+    """A launch row written before the attempt start was recorded."""
+
+
+@dataclass(frozen=True)
 class GateAwsCliCallBatch:
     attempt: str
     calls: tuple[GateAwsCliCall, ...]
+    attempt_started_at: float | AttemptStartNotRecorded = AttemptStartNotRecorded()
 
 
 def _gate_launch_journal_newest_first(directory: Path) -> Iterator[tuple[float, dict[str, object]]]:
@@ -618,19 +626,20 @@ def _gate_launch_journal_newest_first(directory: Path) -> Iterator[tuple[float, 
         return
 
 
-def _strip_gate_cli_calls(row: dict[str, object]) -> dict[str, object]:
+def _strip_gate_timings(row: dict[str, object]) -> dict[str, object]:
     _ = row.pop(GATE_CLI_CALLS_FIELD, None)
+    _ = row.pop(GATE_ATTEMPT_STARTED_FIELD, None)
     return row
 
 
 def _ordinary_launch_rows(document: str) -> Iterator[dict[str, object]]:
     for line in document.splitlines():
-        yield _strip_gate_cli_calls(mapping(cast(object, json.loads(line))))
+        yield _strip_gate_timings(mapping(cast(object, json.loads(line))))
 
 
 def gate_launches_newest_first(directory: Path) -> Iterator[tuple[float, dict[str, object]]]:
     """Read launch results without offline call timings."""
-    return ((at, _strip_gate_cli_calls(row)) for at, row in _gate_launch_journal_newest_first(directory))
+    return ((at, _strip_gate_timings(row)) for at, row in _gate_launch_journal_newest_first(directory))
 
 
 def offline_gate_aws_cli_calls(directory: Path) -> Iterator[GateAwsCliCallBatch]:
@@ -642,8 +651,10 @@ def offline_gate_aws_cli_calls(directory: Path) -> Iterator[GateAwsCliCallBatch]
             calls = tuple(GateAwsCliCall(text(call, 'service'), text(call, 'operation'),
                           float(str(call['started_at'])), float(str(call['ended_at'])))
                           for call in rows(row, GATE_CLI_CALLS_FIELD))
+            started = (float(str(row[GATE_ATTEMPT_STARTED_FIELD])) if GATE_ATTEMPT_STARTED_FIELD in row
+                       else AttemptStartNotRecorded())
             if calls and all(isfinite(call.started_at) and isfinite(call.ended_at) for call in calls):
-                yield GateAwsCliCallBatch(text(row, 'attempt'), calls)
+                yield GateAwsCliCallBatch(text(row, 'attempt'), calls, started)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             continue
 
