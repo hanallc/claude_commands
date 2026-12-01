@@ -2877,8 +2877,6 @@ window.fetch=()=>new Promise(resolve=>{
  const down=()=>overlay().querySelector('[data-change-verdict="not works"]');
  down().click();
  await ready(()=>down().getAttribute('aria-pressed')==='true','the saved fault');
- check(recordDetails(overlay()).querySelector('.list-field-state').textContent.includes('Working'),
-       'The detail shows Working.');
  check(overlay().querySelector('.list-row .list-state').textContent==='Working' && overlay().dataset.state==='Working',
        'The row shows Working.');
 """)
@@ -3057,7 +3055,6 @@ window.fetch=()=>new Promise(resolve=>{
  await openLinked(2);
  const overlay=dialog.querySelector('[data-list-item]');
  check(overlay.querySelector('.list-row .list-state').textContent==='New','The header starts at New.');
- check(recordDetails(overlay).querySelector('.list-field-state').textContent.includes('New'),'The details start at New.');
 """)
             _ = the_list.update(MORTY.id, target.id, {'state': the_list.ItemState.WORKING}, source='morty')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
@@ -3065,8 +3062,6 @@ window.fetch=()=>new Promise(resolve=>{
  const overlay=dialog.querySelector('[data-list-item]');
  turn();
  await ready(()=>overlay.querySelector('[data-studio-change="sdlc/C1"] [data-new-answer]'),'the change answer');
- check(recordDetails(overlay).querySelector('.list-field-state').textContent.includes('Working'),
-       'The details show Working.');
  check(overlay.querySelector('.list-row .list-state').textContent==='Working' && overlay.dataset.state==='Working',
        'The header shows Working.');
 """)
@@ -4868,6 +4863,32 @@ window.fetch=()=>new Promise(resolve=>{
         ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
         self.assertIn("Linked reviews: question/morty/Q748", ordinary)
         self.assertEqual(list_page.linked_review_keys(saved), ("question/morty/Q748",))
+
+    def test_question_item_log_shows_no_field_that_repeats_the_question(self) -> None:
+        """List 1029: the log of a question item does not repeat the words of the question."""
+        words = "Why is the memory chart empty for the active build?"
+        item = self.add("Why is the memory chart empty")
+        item = the_list.update(MORTY.id, item.id, {"description": words, "next_step": "Read the chart."}, source="morty")
+        question = replace(item, native_question=the_list.NativeQuestionItem(
+            the_list.QuestionItemKind.FROM_NATE, "submission/question/repeat"))
+        self.assertEqual(list_page.asked_words(question), frozenset((words,)))
+        self.assertTrue(list_page.repeats_question("Why is the memory chart…", list_page.asked_words(question)))
+        self.assertFalse(list_page.repeats_question("Read the chart.", list_page.asked_words(question)))
+        log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
+        self.assertNotIn("Why is the memory chart", log)
+        self.assertIn("Read the chart.", log)
+        ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(), frozenset()).markup
+        self.assertIn(words, ordinary)
+
+    def test_open_item_body_shows_no_state_section(self) -> None:
+        """List 1030: the state pill in the row shows the state; the open item body does not repeat it."""
+        root = self.root / "reviews"
+        item = self.add("Show the state once", the_list.ItemState.WORKING)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root),
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertNotIn('class="list-field-state"', detail)
+        self.assertIn('class="list-field-eta"', detail)
 
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
@@ -9163,7 +9184,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                                   review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
             found = re.search(r'<section class="list-field-description".*?</section>', detail, re.S)
             assert found is not None
-            self.assertLess(detail.index(found[0]), detail.index('class="list-field-state"'))
+            self.assertLess(detail.index(found[0]), detail.index('class="list-field-eta"'))
             return found[0]
 
         shown = section(item)

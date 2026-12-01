@@ -3028,6 +3028,11 @@ The fallback preserves the route for recovery if the keeper returns before the c
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
 An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
+The question card shows the question, so the body omits a description with the same words.
+A latest status that repeats the question shows `Answered by <name>.` or nothing.
+The log omits each field whose value is the question or its start.
+The open item body has no State section; the state pill in the row shows the state (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
 A choice keeps the item number, its words and its log.
 The item becomes an ordinary item in **Working**, and its unread mark clears.

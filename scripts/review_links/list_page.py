@@ -499,15 +499,34 @@ def log_field_html(field: str, value: object, today: datetime, names: staff_name
     return field_html(field, value, today, names)
 
 
+def repeats_question(value: object, asked: frozenset[str]) -> bool:
+    """Item 1029: a text that is the question, or its start, repeats the question."""
+    text = value.strip().removesuffix("…").strip() if isinstance(value, str) else ""
+    return bool(text) and any(words.startswith(text) for words in asked)
+
+
+NO_ASKED_WORDS: frozenset[str] = frozenset()
+
+
+def asked_words(item: the_list.ListItem) -> frozenset[str]:
+    """Item 1029: the words of a question item's question, which its body and log show one time."""
+    if the_list.question_item(item) is the_list.NoQuestionItem.ORDINARY:
+        return frozenset()
+    texts = (the_list.item_description(item), *(exchange.question for exchange in item.filed_exchanges))
+    return frozenset(text.strip() for text in texts if text.strip())
+
+
 def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
-                   fields: Mapping[str, object], evidence_id: str, keeper: staff.StaffId) -> str:
+                   fields: Mapping[str, object], evidence_id: str, keeper: staff.StaffId,
+                   asked: frozenset[str] = NO_ASKED_WORDS) -> str:
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
     question: Literal["Question", "Answer"] | None = None
     if isinstance(content, the_list.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
-        visible_fields = [(field, value) for field, value in fields.items() if field != "schedule"]
+        visible_fields = [(field, value) for field, value in fields.items()
+                          if field != "schedule" and not repeats_question(value, asked)]
         if isinstance(schedule := fields.get("schedule"), (the_list.ScheduledRun, the_list.ScheduledSeries)):
             run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
@@ -598,6 +617,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     answer_entries: dict[str, the_list.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[the_list.ItemChange] = []
+    asked = asked_words(item)
     for index, (change, fields) in enumerate(zip(item.log, the_list.log_field_changes(item), strict=True)):
         content = change.what
         if isinstance(content, the_list.QuestionAnswered) and content.question_id in answers:
@@ -605,7 +625,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         elif isinstance(content, the_list.ReviewLinksChanged) and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
             continue
         elif not the_list.is_page_request_receipt(change):
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper)
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
             rows.append((change.time, markup))
             if ("://" in markup or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
                     and "://" in content.ask.why):
@@ -1911,6 +1931,16 @@ def list_answer_ids(item: the_list.ListItem, change_keys: frozenset[str]) -> fro
                      if not isinstance(answer, the_list.ReturnedAnswerId) or answer.source_key not in change_keys)
 
 
+def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames) -> str:
+    """Item 1029: the status of a question item says the state of its answer, never the question again."""
+    answered = [exchange for exchange in item.filed_exchanges if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
+    if not answered:
+        return ""
+    actor = answered[-1].answerer
+    who = actor.name if isinstance(actor, list_exchange.RecordedAnswerer) else owner_name(names.members, staff.StaffId(actor))
+    return f"Answered by {who}."
+
+
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
@@ -1920,24 +1950,33 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     log = item_log(entry, today, names, unread_answers)
     log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
     item = entry.item
+    question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
+    asked = asked_words(item)
+    latest_status = progress.latest_status
+    if question and (not latest_status.strip() or repeats_question(latest_status, asked)):
+        latest_status = answer_state_text(item, names)
     status_time = progress.status_time
-    status_stamp = " · " + time_html(status_time, today) if progress.latest_status and isinstance(status_time, datetime) else ""
+    status_stamp = " · " + time_html(status_time, today) if latest_status and isinstance(status_time, datetime) else ""
     delivered = the_list.delivered_status_lines(item)
     duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
-                                           and progress.latest_status.strip() == item.report.words.strip())
-    state_stamp = report_state_time(item, today)
+                                           and latest_status.strip() == item.report.words.strip())
     eta, _ = displayed_work(item, schedule)
-    question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
+    # Item 1030: the state pill in the row shows the state; the body does not repeat it.
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
         + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field])
         + (status_stamp if field == "latest_status" else "") + '</h3>'
         + (progress.next_step_html(link_urls=True) if field == "next_step" else field_html(field, value, today, names))
-        + (' · ' + state_stamp if field == "state" and state_stamp else '') + '</section>'
-        for field, value in (("state", item.state), ("eta", eta), ("latest_status", progress.latest_status),
+        + '</section>'
+        for field, value in (("eta", eta), ("latest_status", latest_status),
                              ("next_step", item.next_step), ("done_when", item.done_when))
         if (field != "latest_status" or not duplicate_status) and (field != "next_step" or progress.show_next_step)
         and (not question or value and value is not the_list.EtaStatus.NOT_ASKED))
+    # Item 1029: the question card shows the question, so the description does not repeat it.
+    if repeats_question(the_list.item_description(item), asked) and any(
+            exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
+            for exchange in item.filed_exchanges):
+        description = ''
     report = (review_page.list_report_details(
         item.report, words=the_list.item_description(item).strip() != item.report.words.strip())
         if isinstance(item.report, the_list.ListReport) else '')
@@ -4454,7 +4493,7 @@ background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 font-weight:700}
 .list-item-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
 .list-item-fields section{grid-column:span 2}
-.list-item-fields :is(.list-field-state,.list-field-eta){grid-column:auto}
+.list-item-fields .list-field-eta{grid-column:auto}
 @media(min-width:961px) and (max-height:650px){
  .list-item-fields :is(.list-field-next_step,.list-field-done_when){grid-column:auto}
  .list-item-fields h3{margin-top:8px}
