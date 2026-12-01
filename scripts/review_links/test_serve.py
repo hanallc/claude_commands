@@ -80,7 +80,7 @@ from scripts.review_links import (
     reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
-    accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
+    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
@@ -1549,6 +1549,7 @@ addEventListener('DOMContentLoaded', async () => {
         document = change_page.document("<h1>Console page</h1>")
         pages = {
             "accounts": accounts_page.PAGE_PATH,
+            "alerts": alerts_page.PAGE_PATH,
             "aws": f"/aws_page/{aws_page.PAGE_NAME}",
             "aws_machines": f"/aws_page/{machines_page.PAGE_NAME}",
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
@@ -1605,6 +1606,33 @@ addEventListener('DOMContentLoaded', async () => {
         for page, fixture in zip(pages, fixtures.values(), strict=True):
             with self.subTest(page=page):
                 self.assertEqual(fixture.results, [])
+
+    def test_alerts_page_serves_its_rows_and_saves_only_its_one_switch(self) -> None:
+        owner = fixture_member("producer", name="console-owner")
+        _ = write_config_fixture(conf.path("console"), f"page.alerts.owner={owner.id}\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        page = self.request(alerts_page.PAGE_PATH)
+        self.assertEqual(page.status, 200, page.body)
+        self.assertIn(b'data-page-owner="alerts"', page.body)
+        self.assertIn(b"data-alerts", page.body)
+        self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=on", origin=origin)[0], 403)
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=on", origin=origin), (200, b'{"switch": "on"}'))
+            for body in ("switch=maybe", "switch=on&switch=off", "other=on"):
+                with self.subTest(body=body):
+                    self.assertEqual(self.post(alerts_page.PAGE_PATH, body, origin=origin)[0], 400)
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=off")[0], 403)
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.args, (alerts_page.SWITCH_FILE, alerts_page.SWITCH_KEY, "on"))
+        with patch.object(console_tune, "publish_setting", return_value=console_tune.SaveFailed("tune refused")):
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=off", origin=origin),
+                             (503, b'{"reason": "tune refused"}'))
+        mark = {"level": "urgent", "name": "1 alert active"}
+        with (patch.object(alerts_page, "nav_alert", return_value=mark),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            reply = self.request("/console/for-you.json?view=console")
+        self.assertEqual(cast(dict[str, object], json.loads(reply.body))["alerts"], mark)
 
     def test_placement_disk_page_reads_its_file_on_each_request(self) -> None:
         owner = fixture_member("producer", name="console-owner")

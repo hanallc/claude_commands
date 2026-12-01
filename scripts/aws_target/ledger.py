@@ -29,6 +29,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, user_zone
+from scripts.alerts import active
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
@@ -2588,17 +2589,46 @@ def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate
     return tuple(days)
 
 
+# The Spending limit row on the Alerts page (scripts/alerts/registry.py).
+SPENDING_LIMIT_ALERT = 21
+
+
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
     # Keep the key active across every date that the message interface can represent.
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     _, _, period_key = event.event_id.partition(":")
+    notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
+              + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}.")
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
-                             f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
-                             + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}."),
-                            capture_output=True, text=True, timeout=event.timeout_s, check=False)
-    return send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+                             notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
+    delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    if delivered:
+        record_limit_alert(event, notice)
+    return delivered
+
+
+def limit_period_end(event: LimitEvent, zone: ZoneInfo) -> int:
+    """The end of the day or month that the limit event names, in the accounting zone."""
+    period, _, key = event.event_id.partition(":")
+    if period == "daily":
+        return period_bounds(date.fromisoformat(key), zone)[1]
+    year, month = (int(part) for part in key.split("-"))
+    return int(datetime(year + month // 12, month % 12 + 1, 1, tzinfo=zone).timestamp())
+
+
+def record_limit_alert(event: LimitEvent, notice: str) -> None:
+    """Show the spending limit as active on the Alerts page until its period ends."""
+    try:
+        zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
+        active.record(SPENDING_LIMIT_ALERT, active.ActiveAlert(
+            happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd} of ${event.limit_usd}.",
+            since=event.at, action="New AWS work drains to natedev. Runs on AWS finish.", notice=notice,
+            sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
+            until=limit_period_end(event, zone)))
+    except (OSError, ValueError, conf.Unusable) as error:
+        print(f"ledger: cannot record the Alerts page state: {error}", file=sys.stderr)
 
 
 def decision_record(decision: SpendingDecision) -> dict[str, object]:

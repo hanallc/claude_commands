@@ -74,10 +74,11 @@ class PageStatusTests(unittest.TestCase):
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
     def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
-        from scripts.review_links import (accounts_page, change_browser, images, investigations_page, list_page,
-                                          new_item_dialog, page_version, review_page)
+        from scripts.review_links import (accounts_page, alerts_page, change_browser, images, investigations_page,
+                                          list_page, new_item_dialog, page_version, review_page)
         pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
             ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
+            ("alerts", alerts_page.VERSION_PARTS, alerts_page.SCRIPT_VERSION),
             ("change browser", change_browser.VERSION_PARTS, change_browser.SCRIPT_VERSION),
             ("images", images.VERSION_PARTS, images.SCRIPT_VERSION),
             ("investigations", investigations_page.VERSION_PARTS, investigations_page.SCRIPT_VERSION),

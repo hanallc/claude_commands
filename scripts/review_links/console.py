@@ -39,7 +39,7 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -396,15 +396,18 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
         path = page.destination.path if isinstance(page.destination, AvailablePage) else ""
         label = html.escape(page.label)
         quota = available and page.identity == "accounts"
+        alerts = available and page.identity == "alerts"
         entries.append(f'<a class="nav-entry" href="?page={page.identity}" data-page="{page.identity}" '
                        + f'data-url="{html.escape(path, quote=True)}" data-title="{html.escape(page.title, quote=True)}" '
                        + f'aria-label="{label}' + ('' if available else ' — Not available') + '"'
-                       + (' aria-describedby="nav-quota"' if quota else '') + '>'
+                       + (' aria-describedby="nav-quota"' if quota else '')
+                       + (' aria-describedby="nav-alerts"' if alerts else '') + '>'
                        + icon_svg(page.icon) + f'<span class="entry-label">{label}'
                        + ('' if available else '<small>Not available</small>') + '</span>'
                        + ('<span class="new-mark" hidden>' + new_mark + '</span>' if available
                           else '<span class="unavailable-dot" aria-hidden="true"></span>')
-                       + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '') + '</a>')
+                       + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '')
+                       + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '') + '</a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
@@ -429,6 +432,8 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
         icons = {level: accounts_page.quota_icon(level)
                  for level in (accounts_page.QuotaLevel.WARNING, accounts_page.QuotaLevel.URGENT)}
         notifier = notifier.replace("/* Quota icons. */ {}", json.dumps(icons))
+    if any(page.identity == "alerts" and isinstance(page.destination, AvailablePage) for page in pages):
+        notifier = notifier.replace("/* Alert icon. */ ''", json.dumps(page_frame.icon_svg("octagon-alert")))
     content = content.replace("<!-- FOR YOU SCRIPT -->", page_frame.COPY_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + notifier)
     content = content.replace("<!-- FOR YOU COPY -->", page_frame.COPY_BUTTON)
     content = content.replace("<!-- FOR YOU REBUILD -->", icon_svg("refresh-cw"))
@@ -564,13 +569,21 @@ function createForYouNotifier(openCard){
   quota.dataset.quotaLevel=alert.level;
   quota.innerHTML=quotaIcons[alert.level] || '';
  }
+ const alertMark=document.getElementById('nav-alerts'),alertIcon=/* Alert icon. */ '';
+ function drawAlerts(alert){
+  if(!alertMark || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
+  alertMark.hidden=alert.level==='none';
+  alertMark.setAttribute('aria-label',alert.name);
+  if(!alertMark.firstChild) alertMark.innerHTML=alertIcon;
+  alertMark.dataset.alertLevel=alert.level;
+ }
  async function refresh(){
   if(reading || document.visibilityState!=='visible') return;
   reading=true;completionPending=false;
   try{
-   const response=await fetch('/console/for-you.json'+(quota ? '?view=console' : ''),{cache:'no-store'});
+   const response=await fetch('/console/for-you.json'+(quota || alertMark ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
-   drawQuota(value?.accounts_quota);
+   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
    unavailableSources=Array.isArray(value?.unavailable) ? value.unavailable : [];
    if(value?.available===false){last=null;stale=false;return;}
    if(!response.ok || value?.available!==true || !Number.isInteger(value.count) || value.count<0 || !Array.isArray(value.entries)) throw Error('Invalid action count.');
@@ -664,6 +677,9 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 #nav-quota svg{width:19px;height:19px;display:block}
 #nav-quota[data-quota-level=warning]{color:var(--warning)}#nav-quota[data-quota-level=urgent]{color:var(--error)}
 .collapsed #nav-quota{position:absolute;top:6px;left:31px;margin:0}.collapsed #nav-quota svg{width:13px;height:13px}
+#nav-alerts{display:grid;place-items:center;margin-left:auto}#nav-alerts svg{width:19px;height:19px;display:block}
+#nav-alerts[data-alert-level=warning]{color:var(--warning)}#nav-alerts[data-alert-level=urgent]{color:var(--error)}
+.collapsed #nav-alerts{position:absolute;top:6px;left:31px;margin:0}.collapsed #nav-alerts svg{width:13px;height:13px}
 .toggle{position:relative}#menu-new{position:absolute;top:4px;right:4px;left:auto;margin:0}#menu-new svg{width:11px;height:11px}
 .tooltip{display:none;position:absolute;left:calc(100% + 10px);top:50%;transform:translateY(-50%);padding:7px 11px;
 background:var(--text);color:var(--page);border-radius:6px;font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002;z-index:5;pointer-events:none}
