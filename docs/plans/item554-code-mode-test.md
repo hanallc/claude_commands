@@ -29,6 +29,7 @@ Source: investigation I100 (follow-up of List 495). All four cases are in `scrip
 - No Codex workers, for both units (nate, Dec 1 18:27 EST).
 - Record each step with `progress_history.py` as usual, so the times can be compared.
 - Record a step when you start each case and when its test passes (`case 1 start`, `case 1 done`, and so on), so the tokens of each case can be read.
+- Commit each of the four cases as its own commit when its test passes.
 - Send sdlc: the tip hash, the green log, and one line per case (cause, repair, test name).
 
 ## Measures (sdlc collects them)
