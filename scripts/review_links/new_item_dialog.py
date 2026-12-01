@@ -155,6 +155,16 @@ class SubmissionKind(StrEnum):
     BUG = "bug"
 
 
+# The server files these List types in the investigation store (List 1114 adds Task).
+type ListKind = Literal["enhancement", "task"]
+LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "task")
+
+
+def list_kind(value: object) -> ListKind | None:
+    """Read an Enhancement or Task kind; other values are not List kinds."""
+    return next((kind for kind in LIST_KINDS if kind == value), None)
+
+
 @dataclass(frozen=True)
 class ByItemId:
     value: str
@@ -414,7 +424,7 @@ class DefaultSubmissionNotice(StrEnum):
 
 @dataclass(frozen=True)
 class SubmissionNotice:
-    kind: SubmissionKind | Literal["feedback", "efficiency", "enhancement"]
+    kind: SubmissionKind | Literal["feedback", "efficiency"] | ListKind
     from_command: bool = False
 
 
@@ -442,7 +452,7 @@ def assignment_id(assignment: Assignment) -> staff.StaffId | None:
 @dataclass(frozen=True)
 class NewItemRequest:
     request_id: str
-    kind: SubmissionKind | Literal["enhancement"]
+    kind: SubmissionKind | ListKind
     recipient_id: staff.StaffId
     words: str
     evidence: Evidence
@@ -823,8 +833,12 @@ def _read_notice(value: object) -> Notice:
     from_command = fields.get("from_command", False)
     if not isinstance(from_command, bool):
         raise SubmissionError("Invalid submission notice source.")
-    if isinstance(kind, str) and (kind == "feedback" or kind == "efficiency" or kind == "enhancement"):
-        return SubmissionNotice(kind, from_command)
+    if kind == "feedback":
+        return SubmissionNotice("feedback", from_command)
+    if kind == "efficiency":
+        return SubmissionNotice("efficiency", from_command)
+    if (listed := list_kind(kind)) is not None:
+        return SubmissionNotice(listed, from_command)
     return SubmissionNotice(read_kind(kind), from_command)
 
 
@@ -834,7 +848,7 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     data = _mapping(value, "New item")
     page = _text(data.get("page", ""), "Console page", 32, allow_empty=True)
     kind_value = data.get("kind")
-    kind = "enhancement" if kind_value == "enhancement" else read_kind(kind_value)
+    kind = list_kind(kind_value) or read_kind(kind_value)
     notice = _read_notice(data.get("notice"))
     if isinstance(notice, SubmissionNotice):
         notice_kind = SubmissionKind.INVESTIGATION if notice.kind in ("feedback", "efficiency") else notice.kind
@@ -1003,7 +1017,7 @@ def read_request_id(value: object) -> str:
 
 
 def read_words(value: object, label: str, maximum: int | None = None, *,
-               kind: SubmissionKind | Literal["enhancement"] | None = None) -> str:
+               kind: SubmissionKind | ListKind | None = None) -> str:
     """Check the user's words before adding the Enhancement prefix."""
     if maximum is None:
         maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
@@ -1099,6 +1113,7 @@ KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
          (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
+         ("task", "Task", "list-checks"),
          (SCHEDULED_KIND, "Scheduled", "clock-alert"))
 
 
@@ -1776,9 +1791,12 @@ function bindDraft(dialog, fresh = false) {
   const producer = recipients.find(choice => choice.id === selectedRecipient);
   const assignee = assignees.find(choice => choice.id === selectedAssignee);
   const subject = producer?.name || 'The producer';
+  // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
+  const task = form.elements.kind.value === 'task';
   routeProducer.textContent = producer?.name || 'a producer';
-  routeAssignee.textContent = assignee?.name || subject + ' assigns it';
-  routeAssigned.hidden = !assignee;
+  routeAssignee.textContent = assignee?.name || (task ? subject : subject + ' assigns it');
+  routeAssigned.textContent = task ? 'does it' : 'assigned';
+  routeAssigned.hidden = !assignee && !task;
   changeAssignee.hidden = !producer || !assignees.length;
   if (changeAssignee.hidden) showAssigneeChoices(false);
  }

@@ -3906,18 +3906,20 @@ window.fetch = (path, options = {}) => {
         self.assertIn("18 GiB free for the next step · Queue cap 28 GiB", legacy)
         self.assertIn("Builds 10 GiB · Free RAM 30 GiB", legacy)
 
-    def test_render_mounts_one_dialog_with_six_types(self) -> None:
+    def test_render_mounts_one_dialog_with_seven_types(self) -> None:
         markup = new_item_dialog.render()
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
-        self.assertEqual(markup.count('type="radio" name="kind"'), 6)
+        self.assertEqual(markup.count('type="radio" name="kind"'), 7)
         self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
-        self.assertEqual(markup.count('<span data-button-face>'), 8)
+        self.assertEqual(markup.count('<span data-button-face>'), 9)
         self.assertNotIn('data-kind="feedback"', markup)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
         self.assertIn('class="lucide lucide-sparkles"', markup)
+        self.assertIn('data-kind="task"', markup)
+        self.assertIn('class="lucide lucide-list-checks"', markup)
         self.assertIn('<svg aria-hidden="true"', markup)
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
@@ -3999,7 +4001,8 @@ window.fetch = (path, options) => {
                                      "evidence": {"kind": "none"}, "images": []}
         cases = (({"kind": "bug"}, "Fix the row.\n\n" + new_item_dialog.MOCKUP_FIRST),
                  ({"kind": "enhancement", "mockup_first": False}, "Enhancement: Fix the row.\n\n" + new_item_dialog.NO_MOCKUP),
-                 ({"kind": "question", "mockup_first": False}, "Fix the row."))
+                 ({"kind": "question", "mockup_first": False}, "Fix the row."),
+                 ({"kind": "task", "mockup_first": True}, "Fix the row."))
         for extra, words in cases:
             with self.subTest(extra=extra):
                 request = new_item_dialog.read_request({**fields, **extra})

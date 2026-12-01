@@ -125,7 +125,8 @@ Below **Undo time**, the macOS-style switch **Show closed items in The Studio** 
 The server saves it in `.review-link-studio-closed.json` in the store folder. The switch moves at once; a refused save moves it back.
 When off, the Studio hides closed items, has no Closed chip, and counts no closed item. A link to a closed item in an open item still opens it.
 An open Studio takes a new switch state on its next refresh.
-The dialog offers Bug, Question, Proposal, Investigation, Enhancement, and Scheduled.
+The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.
+A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
