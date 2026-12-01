@@ -727,6 +727,8 @@ try {
       let targetId;
       let ws;
       let debuggerError;
+      // Set when the proof tab is attached; the stop reads the page state through it.
+      let readPageState;
       const pending = new Map();
       const events = new Map();
       const rejectPending = error => {
@@ -746,9 +748,14 @@ try {
         const lines = [`page proof stopped: debugger ${ws ? ['connecting', 'open', 'closing', 'closed'][ws.readyState] : 'not started'}`,
           `open DevTools requests: ${requests.length ? requests.join('; ') : 'none'}`,
           `open DevTools events: ${events.size ? [...events.keys()].join('; ') : 'none'}`];
+        lines.push(`queue move posts to the stub: ${queuePostCount}, last ${queuePost?.kind ?? 'none'}`);
         writeSync(2, lines.join('\n') + '\n');
         // The open requests fail, so the proof ends through its own cleanup.
-        rejectPending(new Error('The page proof was stopped.'));
+        const stop = () => rejectPending(new Error('The page proof was stopped.'));
+        if (!readPageState || ws?.readyState !== 1) return stop();
+        // Chrome still answers a new request beside one that waits; the guard's SIGKILL ends a page that does not.
+        readPageState().then(state => writeSync(2, `page state: ${JSON.stringify(state)}\n`),
+          error => writeSync(2, `page state unread: ${error.message}\n`)).finally(stop);
       });
       browserProof: try {
         const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
@@ -781,7 +788,7 @@ try {
         const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
           if (debuggerError) { reject(debuggerError); return; }
           const next = ++id;
-          const detail = method === 'Runtime.evaluate' ? JSON.stringify(params.expression.trim().slice(0, 160)) : '';
+          const detail = method === 'Runtime.evaluate' ? JSON.stringify(params.expression.trim().slice(0, 240)) : '';
           pending.set(next, {resolve,reject,method,detail,sent:Date.now()});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
@@ -790,6 +797,16 @@ try {
         ({targetId} = await send('Target.createTarget', {url:'about:blank',newWindow:true}));
         const {sessionId} = await send('Target.attachToTarget', {targetId,flatten:true});
         const call = (method,params) => send(method,params,sessionId);
+        // The page's own queue state, for the stop report: the status line, the move controls and the pending moves.
+        readPageState = async () => (await call('Runtime.evaluate', {returnByValue:true, expression:`({
+          path:location.pathname,
+          status:document.querySelector('#queue-status')?.textContent ?? null,
+          action:(button => button ? (button.hidden ? '' : button.textContent) : null)(document.querySelector('#queue-action')),
+          handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
+          drag:typeof queueDrag === 'undefined' ? null : Boolean(queueDrag),
+          moves:typeof queueMoves === 'undefined' ? null : queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+          ready:typeof displayedQueue === 'undefined' || !displayedQueue ? null : displayedQueue.queueReady !== false
+        })`})).result.value;
         // Only one window has the input focus; the focus checks need it in this window.
         await call('Emulation.setFocusEmulationEnabled', {enabled:true});
         const evaluate = async expression => {
