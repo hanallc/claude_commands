@@ -2225,21 +2225,55 @@ def tag_templates() -> str:
             + '<p data-tag-error role="status" hidden></p></section></template>')
 
 
-def tag_field(label: str, identity: str = "") -> str:
-    attribute = f' id="{identity}"' if identity else ''
-    return (f'<div class="list-tag-field"><input type="text" data-tag-input{attribute}'
+def tag_field(label: str) -> str:
+    return ('<div class="list-tag-field"><input type="text" data-tag-input'
             + f' aria-label="{label}" autocomplete="off" placeholder="+ tag">'
             + '<div data-tag-choices role="group" aria-label="Tag suggestions" hidden></div></div>')
 
 
 def tag_filter(counts: Counter[str], all_count: int, selected: frozenset[str]) -> str:
+    """Render the tag choices of the Tag pop-up, the most used tag first."""
     chips = tag_chip("All", "all", all_count, pressed=not selected) + ''.join(
         tag_chip(tag, "filter", counts[tag], pressed=tag in selected)
-        for tag in sorted(counts.keys() | selected, key=lambda tag: tag.encode("utf-16-be")))
+        for tag in sorted(counts.keys() | selected, key=lambda tag: (-counts[tag], tag.encode("utf-16-be"))))
     return record_table.labelled_chip_row(
-        "Tag", '<div data-tag-filter-chips>' + chips + '</div>' + tag_field("Filter by tag", "list-tag-search")
+        "Tag", '<div data-tag-filter-chips>' + chips + '</div>'
         + '<button type="button" data-tag-chip hidden></button>',
         chip_classes="list-tag-filter", chip_id="list-tag")
+
+
+def filter_picker(key: str, name: str, value: str, count: int, *, selected: bool, typing: str,
+                  input_id: str, choices: str) -> str:
+    """Render one Filter line pill with its pop-up to select or type a value."""
+    pop = f'list-{key}-picker'
+    state = ' data-picker-selected' if selected else ''
+    return (f'<div class="list-picker" data-picker="{key}"{state}><span class="list-picker-pill">'
+            + f'<button type="button" data-picker-open aria-expanded="false" aria-controls="{pop}">'
+            + f'<span class="list-picker-name">{name}</span><span data-picker-value>{html.escape(value)}</span>'
+            + f'<b data-picker-count>{count}</b><span class="list-picker-caret" aria-hidden="true">▼</span></button>'
+            + f'<button type="button" data-picker-clear aria-label="Clear the {name} filter"'
+            + f'{"" if selected else " hidden"}>✕</button></span>'
+            + f'<div class="list-picker-pop" id="{pop}" data-picker-pop hidden>'
+            + f'<input type="text" id="{input_id}" data-picker-input aria-label="{typing}" placeholder="{typing}"'
+            + ' autocomplete="off">' + choices + '</div></div>')
+
+
+def filter_line(owners: list[record_table.Chip], owner_selected: str, tag_counts: Counter[str],
+                tag_all_count: int, tags: frozenset[str], tag_selected_count: int) -> str:
+    """Render the one Filter line with the Owner pill and the Tag pill."""
+    owner = next((chip for chip in owners if chip.value == owner_selected), owners[0])
+    owner_name = html.unescape(re.sub(r'<[^>]*>', '', owner.label_html))
+    owner_picker = filter_picker(
+        "owner", "Owner", owner_name, owner.count or 0, selected=owner.value != "all", typing="Type an owner",
+        input_id="list-owner-type",
+        choices=record_table.chip_row('Owner', owners, owner_selected, encode_values=True))
+    tag_order = sorted(tags, key=lambda tag: tag.encode("utf-16-be"))
+    tag_picker = filter_picker(
+        "tag", "Tag", ', '.join(tag_order) or "All", tag_selected_count if tags else tag_all_count,
+        selected=bool(tags), typing="Type a tag", input_id="list-tag-search",
+        choices=tag_filter(tag_counts, tag_all_count, tags))
+    return ('<div class="record-filter-row list-filter-line"><span aria-hidden="true">Filter</span>'
+            + '<div role="group" aria-label="Filter">' + owner_picker + tag_picker + '</div></div>')
 
 
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
@@ -4021,6 +4055,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     tag_totals: Counter[str] = Counter()
     tag_all_count = 0
+    tag_selected_count = 0
     search = normalize_search_text(selection.words.strip(QUERY_WHITESPACE))
     owners: set[the_list.ItemOwner] = set()
     rows: list[str] = []
@@ -4065,6 +4100,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                             "owner": entry.item.owner, "producer": entry.item.producer},
             selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
         tag_all_count += matches_other_filters
+        tag_selected_count += matches_other_filters and matches_tags
         for tag in tags:
             tag_totals[tag] += matches_other_filters
         visible = matches_other_filters and matches_tags
@@ -4107,6 +4143,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                 "owner": entry.item.owner, "producer": entry.item.producer},
                 selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags))
         tag_all_count += counted
+        tag_selected_count += counted and matches_tags
         for tag in tags:
             tag_totals[tag] += counted
         # A Related to link opens its closed item before the Closed rows load.
@@ -4183,8 +4220,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls)
                + '<div data-record-filters>'
-               + tag_filter(tag_totals, tag_all_count, selection.tags)
-               + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
+               + filter_line(owner_chips, owner_selected, tag_totals, tag_all_count, selection.tags,
+                             tag_selected_count)
                + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
@@ -4270,6 +4307,44 @@ SCHEDULE_TEMPLATES = """
 
 
 TAG_STYLE = """
+.list-filter-line>div{align-items:center;gap:8px}
+.list-picker{position:relative;max-width:100%}
+.list-picker-pill{display:inline-flex;align-items:center;max-width:100%;box-sizing:border-box;min-height:28px;
+border:1px solid var(--line);border-radius:999px;background:var(--card)}
+.list-picker-pill:hover{border-color:var(--ink-3)}
+.list-picker-pill button{display:inline-flex;align-items:center;gap:6px;min-width:0;margin:0;padding:3px 10px;
+border:0;border-radius:999px;background:none;color:inherit;font:inherit;font-size:13px;line-height:1.35;cursor:pointer}
+.list-picker-pill [data-picker-value]{overflow-wrap:anywhere}
+.list-picker-pill b{font-variant-numeric:tabular-nums}
+.list-picker-name,.list-picker-caret,[data-picker-clear]{color:var(--ink-2)}
+.list-picker-caret{font-size:11px}
+[data-picker-selected] .list-picker-caret{display:none}
+[data-picker-selected] .list-picker-pill{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink);
+color:var(--filter-selected-ink)}
+[data-picker-selected] :is(.list-picker-name,[data-picker-clear]){color:inherit}
+.list-picker-pill [data-picker-open]+[data-picker-clear]{padding-inline:2px 10px}
+.list-picker-pill [data-picker-clear][hidden]{display:none}
+.list-picker-pill:has([aria-expanded=true]){border-color:var(--accent)}
+.list-picker-pop{position:absolute;z-index:20;top:calc(100% + 6px);left:0;box-sizing:border-box;
+width:min(39rem,calc(100vw - 32px));padding:8px;border:1px solid var(--line);border-radius:10px;
+background:var(--card);box-shadow:0 10px 28px rgba(0,0,0,.5)}
+.list-picker-pop[hidden]{display:none}
+.list-picker-pop [data-picker-input]{box-sizing:border-box;width:100%;margin:0 0 8px;padding:5px 9px;font:inherit;
+font-size:13px;border:1px solid var(--accent);border-radius:8px;background:var(--bg);color:var(--ink)}
+.list-picker-pop .record-filter-row{display:block;margin:0}
+.list-picker-pop .record-filter-row>span{display:none}
+.list-picker-pop #list-tag{display:block}
+.list-picker-pop :is(#list-owner,[data-tag-filter-chips]){display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));
+gap:2px 10px;max-height:min(60vh,24rem);overflow:auto}
+.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button{display:flex;align-items:baseline;gap:10px;min-height:28px;
+margin:0;padding:4px 8px;border:0;border-radius:6px;background:none;color:var(--ink);font-size:13px;text-align:start}
+.list-picker-pop [data-tag-filter-chips] [data-tag-empty]:not([aria-pressed=true]){opacity:.6}
+.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button:hover{background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button b{margin-inline-start:auto;color:var(--ink-2);font-weight:600}
+.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button[aria-pressed=true]{background:var(--filter-selected-bg);
+color:var(--filter-selected-ink)}
+.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button[aria-pressed=true] b{color:inherit}
+.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) [data-picker-miss]{display:none}
 .list-tag-controls,.list-row-tags,.list-tag-filter,
 [data-tag-filter-chips],[data-tag-editor-chips],[data-tag-undo-slot]{
 display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;max-width:100%}
@@ -4699,7 +4774,7 @@ const tagEditorTemplate=document.querySelector('#list-tag-editor').content;
 const undoNotices=document.querySelector('#list-tag-notices');
 const tagDrafts=new Map(),tagErrors=new Map(),tagSaves=new Map(),undoItems=new Map();
 const tagRequests=new Map();
-let tagCatalog=new Set(),tagCounts=new Map(),selectedTags=[],tagFilterText='';
+let tagCatalog=new Set(),tagCounts=new Map(),selectedTags=[],tagAllCount=0,selectedTagCount=0;
 let savedTagFilter='',savedTagSelection=[];
 const tagControlOrSurrogate=/[\p{Cc}\p{Cs}]/u;
 function listTagSelection(value){
@@ -4724,10 +4799,11 @@ function showListTagSelection(active,rows,matches){
  selectedTags=listTagSelection(active.filters.tag);
  const selection={...active,filters:{...active.filters,tag:''}};
  tagCatalog=new Set();tagCounts=new Map();
- let allCount=0;
+ let allCount=0,selectedCount=0;
  for(const row of rows){
   const tags=listTags(row),included=matches(row,selection);
   if(included) allCount++;
+  if(included && selectedTags.every(tag=>tags.includes(tag))) selectedCount++;
   for(const tag of tags){
    tagCatalog.add(tag);
    if(included) tagCounts.set(tag,(tagCounts.get(tag) ?? 0)+1);
@@ -4737,13 +4813,16 @@ function showListTagSelection(active,rows,matches){
  const all=chips.querySelector('[data-tag-all]');
  all.setAttribute('aria-pressed',String(!selectedTags.length));
  all.querySelector('b').textContent=allCount;
+ tagAllCount=allCount;selectedTagCount=selectedCount;
  const choices=new Set([...tagCatalog,...selectedTags]);
  for(const chip of chips.querySelectorAll('[data-tag-filter]')){
   if(!choices.has(chip.dataset.listTag)) chip.remove();
  }
  const existing=new Map([...chips.querySelectorAll('[data-tag-filter]')].map(chip=>[chip.dataset.listTag,chip]));
  let previous=all;
- for(const tag of [...choices].sort()){
+ // The most used tag comes first.
+ const order=[...choices].sort((one,two)=>(tagCounts.get(two) ?? 0)-(tagCounts.get(one) ?? 0) || (one<two ? -1 : one>two ? 1 : 0));
+ for(const tag of order){
   const count=tagCounts.get(tag) ?? 0;
   const chip=existing.get(tag) ?? listTagChip(tag,'filter',count);
   if(previous.nextElementSibling!==chip) previous.after(chip);
@@ -4835,16 +4914,8 @@ function bindTagField(field,{currentTags,choose,removeLast,writeText,create=fals
  });
 }
 function bindListTags(){
- const filter=content.querySelector('#list-tag'),field=filter.querySelector('.list-tag-field');
- const chips=filter.querySelector('[data-tag-filter-chips]');
- field.querySelector('input').value=tagFilterText;
- const choose=tag=>{
-  field.querySelector('input').value=tagFilterText='';
-  setListTagSelection([...new Set([...selectedTags,tag])]);
- };
- bindTagField(field,{currentTags:()=>selectedTags,choose,
-  removeLast:tag=>setListTagSelection(selectedTags.filter(value=>value!==tag)),
-  writeText:value=>tagFilterText=value});
+ const chips=content.querySelector('#list-tag [data-tag-filter-chips]');
+ const choose=tag=>setListTagSelection([...new Set([...selectedTags,tag])]);
  chips.addEventListener('click',event=>{
   const chip=event.target.closest('[data-tag-filter],[data-tag-all]');
   if(!chip) return;
@@ -4857,6 +4928,89 @@ function bindListTags(){
   if(chip) choose(chip.dataset.listTag);
  });
 }
+// L1018: the Filter line has an Owner pill and a Tag pill. Each pill opens a pop-up to select or type a value.
+let openPicker='',pickerText='';
+const pickerChoiceSelector='[data-filter-value],[data-tag-all],[data-tag-filter]';
+function pickerChoiceName(choice){
+ const label=choice.querySelector('[data-tag-label]');
+ if(label) return label.textContent.trim();
+ return [...choice.childNodes].filter(node=>node.nodeName!=='B').map(node=>node.textContent).join('').trim();
+}
+function matchPickerChoices(picker,text){
+ const words=text.trim().toLowerCase();
+ for(const choice of picker.querySelectorAll(pickerChoiceSelector))
+  choice.toggleAttribute('data-picker-miss',Boolean(words) && !pickerChoiceName(choice).toLowerCase().includes(words));
+}
+function showPicker(name,{focus=false}={}){
+ openPicker=name;
+ if(!name) pickerText='';
+ for(const picker of content.querySelectorAll('[data-picker]')){
+  const shown=picker.dataset.picker===name,pop=picker.querySelector('[data-picker-pop]');
+  const input=pop.querySelector('[data-picker-input]');
+  picker.querySelector('[data-picker-open]').setAttribute('aria-expanded',String(shown));
+  if(!shown){
+   if(pop.hidden) continue;
+   pop.hidden=true;input.value='';matchPickerChoices(picker,'');
+   continue;
+  }
+  input.value=pickerText;matchPickerChoices(picker,pickerText);
+  pop.hidden=false;
+  pop.style.removeProperty('left');
+  const box=pop.getBoundingClientRect(),edge=document.documentElement.clientWidth-16;
+  if(box.right>edge) pop.style.left=Math.max(16-box.left,edge-box.right)+'px';
+  if(focus) input.focus({preventScroll:true});
+ }
+}
+function showFilterPills(){
+ const setPill=(picker,value,count,selected)=>{
+  const shown=picker.querySelector('[data-picker-value]'),total=picker.querySelector('[data-picker-count]');
+  if(shown.textContent!==value) shown.textContent=value;
+  if(total.textContent!==String(count)) total.textContent=count;
+  picker.toggleAttribute('data-picker-selected',selected);
+  picker.querySelector('[data-picker-clear]').hidden=!selected;
+ };
+ const owners=content.querySelector('#list-owner');
+ const owner=owners.querySelector('[aria-pressed="true"]') ?? owners.querySelector('[data-filter-value="all"]');
+ setPill(content.querySelector('[data-picker="owner"]'),pickerChoiceName(owner),owner.dataset.filterCount,
+  owner.dataset.filterValue!=='all');
+ const tags=[...selectedTags].sort();
+ setPill(content.querySelector('[data-picker="tag"]'),tags.join(', ') || 'All',
+  tags.length ? selectedTagCount : tagAllCount,tags.length>0);
+}
+function bindFilterPickers(){
+ for(const picker of content.querySelectorAll('[data-picker]')){
+  const name=picker.dataset.picker,open=picker.querySelector('[data-picker-open]');
+  const pop=picker.querySelector('[data-picker-pop]'),input=pop.querySelector('[data-picker-input]');
+  const close=()=>{showPicker('');open.focus({preventScroll:true});};
+  open.addEventListener('click',()=>showPicker(openPicker===name ? '' : name,{focus:true}));
+  picker.querySelector('[data-picker-clear]').addEventListener('click',()=>{
+   if(name==='tag') setListTagSelection([]);
+   else content.querySelector('#list-owner [data-filter-value="all"]').click();
+   showPicker('');open.focus({preventScroll:true});
+  });
+  input.addEventListener('input',()=>{pickerText=input.value;matchPickerChoices(picker,input.value);});
+  pop.addEventListener('click',event=>{if(event.target.closest(pickerChoiceSelector)) queueMicrotask(close);});
+  pop.addEventListener('keydown',event=>{
+   if(event.isComposing) return;
+   const shown=[...pop.querySelectorAll(pickerChoiceSelector)].filter(choice=>!choice.hasAttribute('data-picker-miss'));
+   if(event.key==='Escape'){event.preventDefault();event.stopPropagation();close();}
+   else if(event.key==='Enter' && event.target===input){
+    event.preventDefault();
+    const words=input.value.trim().toLowerCase();
+    (shown.find(choice=>pickerChoiceName(choice).toLowerCase()===words) ?? shown[0])?.click();
+   }
+   else if(event.key==='ArrowDown' && event.target===input && shown.length){event.preventDefault();shown[0].focus();}
+  });
+  picker.addEventListener('focusout',event=>{
+   if(openPicker===name && event.relatedTarget && !picker.contains(event.relatedTarget)) showPicker('');
+  });
+ }
+ showFilterPills();
+ if(openPicker) showPicker(openPicker);
+}
+document.addEventListener('pointerdown',event=>{
+ if(openPicker && !event.target.closest?.('[data-picker="'+openPicker+'"]')) showPicker('');
+});
 function listTagEditor(item){return recordDetails(item)?.querySelector('[data-tag-editor]');}
 function tagRequest(key,keeper,id){
  const form=recordDetails(rowIn(content,key))?.querySelector('[data-feedback-form]');
@@ -6169,7 +6323,7 @@ const tableView=createRecordTable({content:()=>content,
   ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
   ...listTagSelection(filters.tag).map(tag=>'Tag: '+tag),
  ],
- firstFilter:root=>root.querySelector('#filter-owner-all'),
+ firstFilter:root=>root.querySelector('[data-picker="owner"] [data-picker-open]'),
  closeHiddenItem:changingFilters=>changingFilters || !saving,
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
@@ -6200,6 +6354,7 @@ const tableView=createRecordTable({content:()=>content,
   queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
   showListTagSelection(active,[...rows,...closedPending],matches);
+  showFilterPills();
   mountTitleControls(tableView.openItem);
   placeUndoNotices();
  },
@@ -6255,6 +6410,7 @@ function bindListControls(){
   retry.onclick=()=>void pageRefresh.refresh(true);
  content.querySelector('[data-retry-linked-read]')?.addEventListener('click',()=>void loadListCounts());
  bindListTags();
+ bindFilterPickers();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
  if(ownerNames.length){

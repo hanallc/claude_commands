@@ -1918,7 +1918,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
         if isinstance(item_type, the_list.ItemType):
             changes["item_type"] = item_type
-        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        item = the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        if isinstance(item_type, the_list.ItemType):
+            return item
+        # Item 753: only a record from before the type field has no type.
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
@@ -3301,10 +3307,14 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
+ // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
+ const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
+ ownerPicker.click();
  const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
  check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
   Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
   'The zero staff chips stay visible, enabled and dimmed.');
+ ownerPicker.click();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,
