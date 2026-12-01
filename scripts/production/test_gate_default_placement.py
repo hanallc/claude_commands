@@ -990,6 +990,34 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(guest.call_args.kwargs['type_dirs'], ('scripts',) if tools else ())
                 self.assertEqual(aws.call_count, int(target == 'aws'))
 
+    def test_guest_type_tools_read_the_printed_word_not_the_exit_status(self) -> None:
+        bash = shutil.which('bash')
+        assert bash is not None
+
+        class ExitZeroSettings:
+            """Like the Mac SSH hop: the command always exits 0."""
+
+            def command(self, shell: str) -> tuple[str, ...]:
+                return (bash, '-c', f'{shell}\nexit 0')
+
+        class FakeGuest:
+            def new_run_settings(self) -> ExitZeroSettings:
+                return ExitZeroSettings()
+
+        with TemporaryDirectory() as directory:
+            tools = Path(directory)
+            for present in (False, True):
+                if present:
+                    for name in ('basedpyright', 'uv'):
+                        _ = (tools / name).write_text('#!/bin/sh\n')
+                        (tools / name).chmod(0o755)
+                environment = {key: value for key, value in os.environ.items()
+                               if key not in ('GATE_BASEDPYRIGHT', 'GATE_UV')}
+                with (self.subTest(present=present),
+                      mock.patch.dict(os.environ, {**environment, 'PATH': str(tools)}, clear=True)):
+                    found = gate.guest_has_type_tools(cast(gate.MacLinuxGateRoute, cast(object, FakeGuest())))
+                self.assertEqual(found, present)
+
     def test_types_only_runs_no_test_module_on_each_target(self) -> None:
         box_types = gate.GateJobResult('types', 'basedpyright', 0, 0, '', kind=gate.GateJobKind.TYPE_CHECK)
         with TemporaryDirectory() as directory:
