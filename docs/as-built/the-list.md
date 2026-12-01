@@ -21,6 +21,7 @@ Needs me shows those instructions with **Works** and **Not fixed**.
 **Works** sets Delivered and writes the fixed Done status.
 How is the repair instruction. When is the time the item became Repaired. Proof is the time nate pressed Works.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
+A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
 
 Review files a Change when the user sends feedback or returns the change to a team.
 **Ask showrunner to check** files a Validation with the showrunner as owner.

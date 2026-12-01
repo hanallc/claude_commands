@@ -11920,7 +11920,7 @@ addEventListener('DOMContentLoaded', async () => {
                           "action": "remove", "words": "", "until": ""})
         detail = list_page.render_item_detail(self.root, list_page.ListRecord(keeper.id, item),
                                              status=change_page.DeliveryStatus(self.root), review_records={})
-        self.assertNotIn(b'<button name="action" value="remove">Close</button>', detail)
+        self.assertNotIn(b'<button name="action" value="remove">Close item</button>', detail)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)

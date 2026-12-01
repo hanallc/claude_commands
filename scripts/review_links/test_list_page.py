@@ -10442,14 +10442,15 @@ window.fetch=(url,options)=>{
                 delivered = the_list.load(MORTY.id, item.id)
                 self.assertEqual((delivered.state, delivered.state_entered),
                                  (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
-                self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
+                self.assertEqual((delivered.next_step, delivered.eta),
+                                 (the_list.NOTHING_OPEN, the_list.EtaStatus.DELIVERED))
                 live = shown_time(NOW + timedelta(minutes=3), labeled=True)
                 pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
                 self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
                                  + f"Proof: nate pressed Works on {pressed}.")
                 self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
                     "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
-                    "next_step": the_list.NOTHING_OPEN}))
+                    "next_step": the_list.NOTHING_OPEN, "eta": the_list.EtaStatus.DELIVERED}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")
@@ -12372,14 +12373,14 @@ window.fetch=async(_path,options={})=>{
   check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
-  const padding=item===row ? '8px' : '12px';
+  const padding=item===row ? '6px' : '12px';
   check(['[value=remove]','[data-later-toggle]'].every(selector=>
    getComputedStyle(pick(selector)).paddingInlineStart===padding),'The row uses its expected control padding.');
   if(item===row){
    const top=pick('[value=top]');
    check(top?.textContent==='Make top priority' && near(rectangle(top).top,remove.top),
     'The parked row shows Make top priority on the control row.');
-   check(near(park.left-rectangle(pick('[value=unpark]')).right,8),'parking controls are adjacent');
+   check(near(park.left-rectangle(pick('[value=unpark]')).right,6),'parking controls are adjacent');
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();

@@ -936,7 +936,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     recipient_name = owner_name(members, feedback_recipient(entry.item))
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
-    remove = ('<button name="action" value="remove">Close</button>'
+    remove = ('<button name="action" value="remove">Close item</button>'
               if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
     repair = ''
     if isinstance(entry.item.report, the_list.ListReport):
@@ -3924,8 +3924,11 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 [data-list-item][data-parked]:not([data-parked="false"])
  [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
  :is(.list-actions:not(.list-repair-actions)>button,.list-parking-actions>button,.list-park [data-later-toggle]){
- padding-inline:8px
+ padding-inline:6px
 }
+[data-list-item][data-parked]:not([data-parked="false"])
+ [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
+ .list-actions:not(.list-repair-actions){column-gap:6px}
 .list-tell>[data-send-status]:empty{display:none}
 [data-feedback-form] button[value="read"][aria-description]{position:relative}
 [data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after{
