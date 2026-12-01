@@ -1091,7 +1091,8 @@ verify_helper() {
         VERIFY_HELPER_STARTED=1
         local script="$VERIFY_START_DIR/verify_helper.py" input output
         [[ -f "$script" ]] || return 0
-        VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
+        # A restarted helper keeps the lock file of the stopped helper.
+        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
         coproc VERIFY_CALLS { exec "$VERIFY_START_DIR/../lib/py" "$script" "$VERIFY_HELPER_LOCK"; } 2>/dev/null
         VERIFY_HELPER_PID=${VERIFY_CALLS_PID:-}
         input=${VERIFY_CALLS[1]:-}
@@ -2422,6 +2423,19 @@ collect_hold_wait() {
     fi
 }
 
+# A signal to the verify process group also stops the helper, and a request that
+# the signal cuts leaves its reply for the next request. One new helper runs all
+# cleanup requests: a new Python process for each request made the exit slow.
+restart_verify_helper() {
+    if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null || true
+        wait "$VERIFY_HELPER_PID" 2>/dev/null || true
+    fi
+    exec 70>&- 71<&-
+    VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
+    verify_helper --start
+}
+
 interrupt_hold_wait() {
     local waiter_pid=$HOLD_WAITER_PID last_job_pid=${!:-}
     if [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]]; then
@@ -2436,13 +2450,8 @@ interrupt_hold_wait() {
                 [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$waiter_pid" >&2
             }
         fi
-        # Stop the helper before cleanup makes another request.
-        if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-            kill -TERM "$VERIFY_HELPER_PID" 2>/dev/null || true
-            VERIFY_HELPER_PID=""
-        fi
-        exec 70>&- 71<&-
-        VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT=""
+        # The placement request keeps the helper busy, so cleanup needs a new helper.
+        restart_verify_helper
         PLACEMENT_CLIENT_ACTIVE=0
     elif [[ -n "$waiter_pid" ]]; then
         kill -TERM "$waiter_pid" 2>/dev/null || true
@@ -4222,6 +4231,8 @@ hold_interrupted() {
         if [[ "$MAC_ONLY" == 1 ]]; then signal_name=TERM; fi
         collect_child "$HOLD_WAITER_PID" "$signal_name"
     fi
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait
     note_event interrupted "$SECONDS" 0 "" 0 "$code"
     exit "$code"
@@ -5140,6 +5151,8 @@ verify_interrupted() {
     trap '' INT TERM HUP
     EXIT_STATUS=$((128 + $1))
     finish_verify_temp_allocation
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait >&2
     stop_verify_step "$1"
     verify_cleanup interrupted >&2

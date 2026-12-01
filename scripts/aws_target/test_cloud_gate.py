@@ -2085,7 +2085,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.fake.launches, [arguments])
 
     def test_regional_reservations_share_one_daily_cap(self) -> None:
-        numeric_settings(self.settings, {'daily_limit_usd': '3.5'})
+        numeric_settings(self.settings, {'daily_limit_usd': '.5'})
         first = self.book.reserve_gate(self.settings, ledger.GateReservation(
             'east', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal('.02'), region='us-east-2'))
         second = self.book.reserve_gate(self.settings, ledger.GateReservation(
@@ -3879,13 +3879,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_combined_rust_cost_refuses_gate_before_launch(self) -> None:
         self.book.observe(ledger.InstanceObservation(int(self.now), 'running', 'fixture'))
-        self.advance(18 * 3600)
+        self.advance(20 * 3600)
         self.request['expires'] = int(self.now) + 1200
         self.assertEqual(self.execute(), {'status': 'fallback', 'reason': 'daily_limit'})
         self.assertEqual(self.fake.launches, [])
 
     def test_parallel_admissions_share_one_cost_reservation_lock(self) -> None:
-        self.costs({'daily_limit_usd': '4', 'limit_reserve_usd': '3'})
+        self.costs({'daily_limit_usd': '1'})
         def reserve(index: int) -> ledger.GateReserved | ledger.GateCapReached | ledger.GateAttemptEnded:
             return self.book.reserve_gate(self.settings, ledger.GateReservation(
                 str(index), int(self.now), int(self.now) + 3600, Decimal('.6'), Decimal(0)))
@@ -3895,7 +3895,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(self.book.read_snapshot().gate_reservations), 1)
 
     def test_future_reservation_checks_the_next_day_and_month(self) -> None:
-        self.costs({'daily_limit_usd': '4', 'monthly_limit_usd': '4', 'limit_reserve_usd': '3'})
+        self.costs({'daily_limit_usd': '1', 'monthly_limit_usd': '1'})
         boundary = instant('2026-01-31T23:59:59+00:00')
         result = self.book.reserve_gate(self.settings, ledger.GateReservation(
             'boundary', boundary, boundary + 3600, Decimal('1.1'), Decimal(0)))
@@ -3903,7 +3903,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
 
     def test_gate_reservation_also_restricts_rust_admission(self) -> None:
-        self.costs({'daily_limit_usd': '4', 'limit_reserve_usd': '3'})
+        self.costs({'daily_limit_usd': '1'})
         _ = self.book.reserve_gate(self.settings, ledger.GateReservation(
             'busy', int(self.now), int(self.now) + 3600, Decimal('.99'), Decimal(0)))
         self.book.observe(ledger.InstanceObservation(int(self.now), 'running', 'fixture'))
@@ -4347,7 +4347,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
         for limit in ('daily_limit_usd', 'monthly_limit_usd'):
             with self.subTest(limit=limit):
-                numeric_settings(self.settings, {'daily_limit_usd': '20', 'monthly_limit_usd': '400', limit: '3.5'})
+                numeric_settings(self.settings, {'daily_limit_usd': '20', 'monthly_limit_usd': '400', limit: '.5'})
                 requests = [{**self.request, 'attempt': limit + str(number)} for number in range(2)]
                 with mock.patch.object(cloud_gate.GateWorker, 'charges'), self.assertRaises(GateRefused):
                     aws_trial.reserve_trial(worker, requests)
@@ -6156,6 +6156,18 @@ print('200', end='')
         # Without natedev's type checker version, the box gets no type check and natedev runs it.
         self.assertEqual(unread.keys(), plain.keys())
 
+    def test_only_a_merge_gate_records_used_reads_and_only_before_the_first_green_one_of_the_day(self) -> None:
+        with mock.patch.object(gate, 'used_reads_due', return_value=True), redirect_stdout(StringIO()) as output:
+            due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800)
+            targeted = cloud_gate.prepare_request(self.repo, self.root / 'targeted', gate.SuiteMode.TARGETED, 1800)
+        with mock.patch.object(gate, 'used_reads_due', return_value=False):
+            done = cloud_gate.prepare_request(self.repo, self.root / 'done', gate.SuiteMode.GATE, 1800)
+
+        self.assertIs(due['record_used_reads'], True)
+        self.assertEqual(output.getvalue(), 'used reads: this run records them (no green merge gate run yet today)\n')
+        self.assertNotIn('record_used_reads', targeted)
+        self.assertNotIn('record_used_reads', done)
+
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:
         _ = gate.checked_git(self.repo, 'config', 'core.trustctime', 'false')
         source = self.repo / 'racy'
@@ -7650,7 +7662,7 @@ print('200', end='')
         self.assertTrue(self.admission.callers_released())
 
         checkout_account = self.settings.read_text()
-        numeric_settings(self.settings, {'daily_limit_usd': '1'})
+        numeric_settings(self.settings, {'daily_limit_usd': '.01'})
         checkout = self.repo / 'config'
         checkout.mkdir()
         for source in self.root.glob('*.conf'):

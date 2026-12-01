@@ -2074,6 +2074,10 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         # The box installs natedev's type checker and runs the check; natedev runs it when the result has none.
         request['type_dirs'] = list(type_dirs)
         request['type_checker'] = checker
+    if mode is gate.SuiteMode.GATE and gate.used_reads_due():
+        # bob, List 643, Dec 1: used reads cost about 14% of the test CPU, so one merge gate each day records them.
+        request['record_used_reads'] = True
+        print('used reads: this run records them (no green merge gate run yet today)', flush=True)
     return request
 
 

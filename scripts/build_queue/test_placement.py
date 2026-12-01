@@ -34,7 +34,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import limits_view, memory_feed, progress_profile
+from scripts.build_queue import cloud_progress, limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, only_admitted,
@@ -1098,6 +1098,38 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(decoded.reading.view.waiting, ())
             self.assertEqual(list(decoded.reading.ordered), [])
             self.assertIn(cloud.destination.host, [step.assignment_host for step in decoded.reading.view.running])
+
+    def test_an_aws_box_log_ends_the_natedev_fallback_place(self) -> None:
+        # List 1027: an AWS run keeps no memory place on natedev once its box proves the start.
+        with PlacementFixture(private_child_starts=True) as fixture:
+            request = scaler_gate_request(fixture)
+            cloud, _guest, local = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints, candidates=(cloud, local)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            binding, _folder = scaler_launch(fixture, request, assignment)
+            authorization, = fixture.server.handle_request(consume_permission("launch", assignment, binding.claim))
+            assert isinstance(authorization, wire.FirstAuthorization), authorization
+            _ = fixture.run_pass()
+            assignment_id = fixture.server.current_assignments[request.episode]
+            permission = fixture.server.assignments[assignment_id].permission
+            assert isinstance(permission, placement.PermissionConsumed), permission
+            assert isinstance(request.local, wire.LocalAdmissionContext)
+            sidecar = Path(request.local.sidecar)
+            kept: tuple[tuple[cloud_progress.CloudState, float], ...] = (
+                ("requesting", permission.consumed_at + 1), ("running", permission.consumed_at - 1))
+            for state, updated_at in kept:
+                with self.subTest(kept=state, updated_at=updated_at):
+                    cloud_progress.publish(sidecar, cloud_progress.CloudProgress(state, 32, 0, updated_at))
+                    _ = fixture.run_pass()
+                    saved = fixture.server.assignments[assignment_id]
+                    self.assertIsInstance(saved.remote_start_hold, records.RemoteStartHold)
+                    self.assertIn(request.episode, fixture.server.waiters)
+            cloud_progress.publish(sidecar, cloud_progress.CloudProgress("running", 32, 0, permission.consumed_at + 1))
+            _ = fixture.run_pass()
+            saved = fixture.server.assignments[assignment_id]
+            self.assertIsInstance(saved.remote_start_hold, records.RemoteStartHoldEnded)
+            self.assertNotIn(request.episode, fixture.server.waiters)
 
     def test_the_aws_limit_counts_a_run_on_a_scaler_target(self) -> None:
         with PlacementFixture(private_child_starts=True) as fixture:

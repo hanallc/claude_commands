@@ -1242,7 +1242,7 @@ class MemoryFeedTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "build_admission.conf",
                                  f"query_timeout_seconds={FIXTURE_GUEST_REPORT_SECONDS}\n")
         _ = write_config_fixture(self.root / "build_steps.conf",
-            "changes.default=no branch\nchanges.integrate={branch} branch\n"
+            "changes.integrate={branch} branch\n"
             + "names.integrate=integrate\nnames.test-affected=test affected\nnames.test=test\n"
             + "names.gate=gate\n")
         _ = write_config_fixture(self.root / "review_links.conf")
@@ -2693,7 +2693,8 @@ process.stdout.write(JSON.stringify({
                     self.assertEqual(job, expected)
                     notes = memory_feed.job_notes(job, names)
                     self.assertTrue(notes.get("about"))
-                    self.assertEqual(notes.get("changes"), "sdlc branch" if expected.step == "integrate" else "no branch")
+                    # nate, 12-01 (List 898): a job that only tests changes no branch, so its changes text is empty.
+                    self.assertEqual(notes.get("changes"), "sdlc branch" if expected.step == "integrate" else "")
             self.assertIsInstance(memory_feed.step_job("nextest", 10, proc), memory_feed.NotGateStep)
             self.assertIsInstance(memory_feed.step_job("gate", 99, proc), memory_feed.CommandUnreadable)
         for command, named in (
@@ -2790,13 +2791,12 @@ process.stdout.write(JSON.stringify({
         command.parent.mkdir()
         _ = command.write_bytes(b"python3\0gate.py\0--affected\0--full\0")
         _ = write_config_fixture(self.root / "build_steps.conf",
-                                 "names.test-all=test all\nabout.test-all=runs every test\nabout.gate-job=\n"
-                                 + "changes.default=no branch\n")
+                                 "names.test-all=test all\nabout.test-all=runs every test\nabout.gate-job=\n")
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
             page = memory_feed.reading()
         row, = page["waiters"]
-        # Every row has a description (b1ea3138c0); a run with no unit keeps the default changes text.
-        self.assertEqual(row.get("changes"), "no branch")
+        # Every row has a description (b1ea3138c0). A run that only tests has empty changes text (nate, 12-01, List 898).
+        self.assertEqual(row.get("changes"), "")
         self.assertEqual(row.get("about"), "runs every test")
         self.assertEqual(row["unit"], "")
         self.assertIn("test all", row["name"])
@@ -5229,6 +5229,26 @@ const refresh = createPageRefresh(tick);
         self.assertEqual([row.get("first_in_line", False) for row in page["waiters"]],
                          [row["pid"] == last_pid for row in page["waiters"]])
 
+    def test_fits_follows_the_walk_room_check(self) -> None:
+        # List 1027: the room a held remote start keeps makes the walk refuse a step that the free memory alone fits.
+        reading = with_wait_reason(reservation_reading(), admission_records.NeedsMemory())
+        captured = reading.explanation.room
+        assert isinstance(captured, admission_records.MemoryRoom)
+        waiter = reading.view.waiting[0]
+        self.assertLessEqual(waiter.need, captured.signed_room)
+        for passes in (False, True):
+            with self.subTest(passes=passes):
+                basis = admission_records.Fits() if passes else admission_records.DoesNotFit()
+                check = admission_records.RoomCheck(waiter.need, waiter.need if passes else waiter.need - 1, passes, basis=basis)
+                head = admission_records.HeadExplanation(waiter, admission_records.NeedSourceNotRecorded(),
+                    admission_records.AdmissionDecision("hold", 0, 0, 0, 0), check,
+                    admission_records.FreeCheck(captured.available, waiter.need, 0, 0, 0, True), False,
+                    cause=admission_records.NeedsMemory())
+                current = replace(reading, explanation=replace(reading.explanation, head=head))
+                with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)):
+                    first = memory_feed.reading()["waiters"][0]
+                self.assertIs(first.get("fits"), passes)
+
     def test_each_wait_reason_says_why_in_the_same_form(self) -> None:
         gib = admission_records.GIB
         decision = admission_records.AdmissionDecision("hold", 0, 0, 0, 0)
@@ -5540,7 +5560,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row["title"]["step"], title.format(caller=caller))
                     self.assertEqual(row["name"], name.format(caller=caller))
                     self.assertEqual(row.get("about"), "Runs 1 named test modules")
-                    self.assertEqual(row.get("changes"), "no branch")
+                    self.assertEqual(row.get("changes"), "")
 
         integration = self.gate_job_page("gate", ("python3", "gate.py"), showrunner=True)
         for rows in (integration["walk"], integration["waiters"]):
@@ -5552,7 +5572,7 @@ const refresh = createPageRefresh(tick);
         row, = [row for row in page["walk"] if row.get("kind") == "cloud"]
         self.assertEqual(row["name"], "devtools: test all")
         self.assertEqual(row.get("about"), "Runs every test module")
-        self.assertEqual(row.get("changes"), "no branch")
+        self.assertEqual(row.get("changes"), "")
         self.assertEqual(row.get("call"), "gate.py --tests-only --full")
 
     def owner_machine_page(self, owner: unit_labels.UnitLabels, *, ci: bool = False,
@@ -7027,7 +7047,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(costs["records_start"], "2026-01-01")
         self.assertEqual(costs["price_day"], "2026-01-01")
         self.assertEqual(costs["today"], "2026-01-02")
-        self.assertEqual(costs["limits"], {"day_usd": "20.00", "month_usd": "400.00", "reserve_usd": "3.00"})
+        self.assertEqual(costs["limits"], {"day_usd": "20.00", "month_usd": "400.00"})
         today, billed = costs["days"]
         self.assertEqual(today["state"], "estimate")
         self.assertEqual(today["amount_usd"], "4.00")
@@ -7217,7 +7237,7 @@ const refresh = createPageRefresh(tick);
         install_cost_settings(account_fixture_path(self.root))
         actual = aws_costs.read_saved_costs(AWS_COST_TIME)
         self.assertEqual(actual, {**aws_costs.empty_costs(AWS_COST_TIME), "limits": {
-            "day_usd": "20.00", "month_usd": "400.00", "reserve_usd": "3.00"}})
+            "day_usd": "20.00", "month_usd": "400.00"}})
 
         book = write_aws_cost_fixture(self.root)
         book.path.unlink()

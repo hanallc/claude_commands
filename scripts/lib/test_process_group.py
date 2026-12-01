@@ -463,6 +463,7 @@ stop_tree_watch() { :; }
 release_token() { :; }
 note_event() { :; }
 interrupt_hold_wait() { :; }
+restart_verify_helper() { :; }
 verify_cleanup() { :; }
 final_pass_finish() { :; }
 verify_helper() { :; }
