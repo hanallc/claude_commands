@@ -87,6 +87,7 @@ from scripts.accounts import outage_alerts
 if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
+    from scripts.build_targets.mac_linux import GuestSshIdentity
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
 
@@ -1884,6 +1885,14 @@ _MAC_HOST_PROBE_CYCLE: ContextVar[_MacHostProbeCycle | _ReadProviderPerKey] = Co
     "mac_host_probe_cycle", default=_ReadProviderPerKey())
 
 
+class GuestProbeResult(Enum):
+    """The result of the last completed placement probe for a guest."""
+
+    NEVER_PROBED = auto()
+    ANSWERED = auto()
+    NO_ANSWER = auto()
+
+
 @dataclass(frozen=True)
 class MacDiskRecovery:
     """The disk shortage and the thread that runs its sweep."""
@@ -1925,6 +1934,7 @@ class HostEvidenceWorker:
         self.interval: float = interval
         self.lock: threading.RLock = threading.RLock()
         self.observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
+        self.guest_probe_results: dict[GuestSshIdentity, GuestProbeResult] = {}
         self.guest_outages: dict[GuestProbeRoute, GuestProbeOutage] = {}
         self.dispatch_probes: dict[str, DispatchEvidenceProbe] = {}
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
@@ -1979,6 +1989,14 @@ class HostEvidenceWorker:
             if evidence is not None and evidence.saved == saved and isinstance(evidence.result, GuestDispatchPending):
                 return self.guest_outage(evidence.result.route)
             return None
+
+    def guest_evidence(self, key: placement.HostEvidenceKey, guest: GuestSshIdentity,
+                       check: Callable[[placement.HostEvidence], placement.HostEvidence]
+                       ) -> tuple[placement.HostEvidence, GuestProbeResult]:
+        """Read the guest evidence and the last probe result under the same lock."""
+        with self.lock:
+            current = self.observations.get(key, placement.HostEvidenceUnavailable(key, self.clock.now(), "not read"))
+            return check(current), self.guest_probe_results.get(guest, GuestProbeResult.NEVER_PROBED)
 
     def dispatch_pending(self, probe: DispatchEvidenceProbe) -> bool:
         """Keep the attempt until the worker confirms settlement."""
@@ -2136,6 +2154,13 @@ class HostEvidenceWorker:
         with self.lock:
             if self.stopped.is_set():
                 return False
+            if isinstance(evidence, MacLinuxProbeEvidence):
+                from scripts.build_targets.mac_linux import GuestSshIdentity
+
+                # A completed probe still counts after its policy key goes away.
+                identity = GuestSshIdentity(evidence.route.ssh_hops, evidence.route.guest_user)
+                self.guest_probe_results[identity] = (GuestProbeResult.ANSWERED
+                    if isinstance(evidence.eligibility, placement.AllowedHost) else GuestProbeResult.NO_ANSWER)
             if self.subscriptions.get(key) is not subscription:
                 return True
             if guest:
@@ -5617,7 +5642,8 @@ class AdmissionServer:
 
     def _request_mac_linux_evidence(self, request: wire.PlacementRequest,
                                     key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        from scripts.mac_test import claim_state, mac_test
+        from scripts.build_targets import mac_linux
+        from scripts.mac_test import claim_state, eligibility, mac_test
 
         now = self.clock.now()
         if (any(_holds_consumed_guest_slot(saved) for saved in self.assignments.values())
@@ -5635,14 +5661,34 @@ class AdmissionServer:
         if not isinstance(block, mac_test.NoMacBlock):
             return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion("blocked"))
         self.host_requests[key] = request
-        current = self.host_evidence(key)
-        if isinstance(current, placement.FreshHostEvidence):
-            if (current.observed_at > backoff.failed_at
-                    and current.eligibility != placement.TemporaryExclusion("mac_linux_backoff")):
+        lifetime = self._evidence_lifetime(key)
+
+        def check(current: placement.HostEvidence) -> placement.HostEvidence:
+            if not isinstance(current, placement.FreshHostEvidence):
                 return current
-            current = placement.StaleHostEvidence(key, current.observed_at, "mac_linux_reading_required")
+            if now - current.observed_at > lifetime:
+                return placement.StaleHostEvidence(key, current.observed_at, "provider evidence expired")
+            if (current.observed_at <= backoff.failed_at
+                    or current.eligibility == placement.TemporaryExclusion("mac_linux_backoff")):
+                return placement.StaleHostEvidence(key, current.observed_at, "mac_linux_reading_required")
+            return current
+
+        existing = self.host_readers.get(key)
+        current = check(existing.latest if existing is not None else self.host_observations.get(key,
+            placement.HostEvidenceUnavailable(key, now, "not read")))
+        if isinstance(current, placement.FreshHostEvidence):
+            return current
         if isinstance(self.last_usable_configuration, records.MemoryConfig):
-            _ = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
+            reader = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
+            try:
+                guest = mac_linux.read_ssh_identity(conf.read(eligibility.mac_linux_target(backoff.registry).settings))
+            except (mac_linux.GuestUnavailable, OSError, ValueError):
+                return current
+            latest, result = reader.worker.guest_evidence(key, guest, check)
+            if isinstance(latest, placement.FreshHostEvidence):
+                return latest
+            if guest.ssh_hops[1] == key.destination.host and result is GuestProbeResult.NO_ANSWER:
+                return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER))
         return current
 
     def _placement_evidence_key(self, request: wire.PlacementRequest,
@@ -6105,7 +6151,7 @@ class AdmissionServer:
             return MacDiskRecoveryPendingEvidence(*evidence, disk=disk_recovery.disk, probe_answered=probe_answered)
         return placement.FreshHostEvidence(*evidence, probe_answered=probe_answered)
 
-    def _read_mac_linux_guest(self, key: placement.HostEvidenceKey) -> placement.FreshHostEvidence:
+    def _read_mac_linux_guest(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
         from scripts.build_targets import mac_linux
         from scripts.mac_test import mac_test, offload
 
@@ -6119,8 +6165,8 @@ class AdmissionServer:
         declined = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
         try:
             settings = mac_linux.read_settings(backoff.registry)
-        except (OSError, ValueError, mac_linux.GuestUnavailable):
-            return placement.FreshHostEvidence(key, started_at, "", declined)
+        except (mac_linux.GuestUnavailable, OSError, ValueError) as error:
+            return placement.HostEvidenceUnavailable(key, started_at, str(error))
         if settings.ssh_hops[1] != key.destination.host:
             return placement.FreshHostEvidence(key, started_at, "",
                 placement.TemporaryExclusion("The configured SSH route names a different guest"))
@@ -6129,7 +6175,11 @@ class AdmissionServer:
             if self.closing.is_set():
                 raise offload.CaptureStopped
             _ = mac_linux.read_guest_main(settings, wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS,
-                                         runner=partial(offload.run_probe_ssh, errors="replace"))
+                                         runner=partial(offload.run_probe_ssh, errors="replace"), placement_probe=True)
+        except mac_linux.GuestProbeBackoff:
+            return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("mac_linux_backoff"))
+        except (mac_linux.GuestConnectDeadlineBeforeLaunch, OSError, ValueError) as error:
+            return placement.HostEvidenceUnavailable(key, started_at, str(error))
         except (mac_linux.GuestConnectionFailed, subprocess.TimeoutExpired):
             return MacLinuxProbeFailureEvidence(key, started_at, "", declined, route=route)
         except mac_linux.GuestUnavailable as error:
@@ -6142,8 +6192,8 @@ class AdmissionServer:
                         or message.startswith(prefix) and separator == ":"
                         and status.isascii() and status.isdecimal() and 0 < int(status) < 255)
             return MacLinuxProbeEvidence(key, started_at, "", declined, route=route, probe_answered=answered)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return placement.FreshHostEvidence(key, started_at, "", declined)
+        except subprocess.SubprocessError as error:
+            return placement.HostEvidenceUnavailable(key, started_at, str(error))
         return MacLinuxProbeEvidence(key, started_at, "", placement.AllowedHost(), route=route, probe_answered=True)
 
     def _observe_provider_execution(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,

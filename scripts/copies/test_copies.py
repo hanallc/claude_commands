@@ -20,6 +20,7 @@ import unittest
 from typing import ClassVar, TextIO, cast, final, override
 from unittest import mock
 
+from scripts.buildlog import record
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
@@ -1614,6 +1615,24 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(checkout.exists())
         self.assert_clone_project_removed(checkout, paths)
+
+    def test_mirror_removal_writes_one_row_with_the_size_removed(self) -> None:
+        checkout = copies.clone(self.source, "gate:remove-record")
+        copies.mark_mirror(checkout, "clone-owner", "hana", "fixture")
+        size = copies.mirror_blocks(checkout)
+        processes = copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset())
+        with (mock.patch.object(copies, "scan_mirror_processes", return_value=processes),
+              mock.patch.object(copies, "mirror_metadata_locks",
+                                return_value=nullcontext(floor_claims.ClaimSnapshot(frozenset()))),
+              mock.patch.object(record, "sweep_trim") as sweep_trim):
+            result = self.cli("mirror-remove", "--path", str(checkout), "--owner", "clone-owner",
+                              "--repository", "hana", "--session", "fixture")
+            again = self.cli("mirror-remove", "--path", str(checkout), "--owner", "clone-owner",
+                             "--repository", "hana", "--session", "fixture")
+        self.assertEqual((result.returncode, again.returncode), (0, 0), result.stderr + again.stderr)
+        self.assertFalse(checkout.exists())
+        self.assertGreater(size, 0)
+        sweep_trim.assert_called_once_with(str(checkout), size, "whole", "mirror removal", mock.ANY)
 
     def test_mirror_retry_keeps_authority_until_absent_source_cargo_recovery_finishes(self) -> None:
         checkout = copies.clone(self.source, "gate:mirror-recovery")

@@ -1674,6 +1674,25 @@ process.stdout.write($("leftover-rows").innerHTML);
                 row = memory_feed.held_place_row(kept, UTC, names)
                 self.assertEqual((row["verify"], row["step"]), expected)
 
+    def test_kept_place_of_a_gate_run_names_its_job_and_never_gate(self) -> None:
+        # List 834: nate saw "gate" as the step of a kept place. A run row shows its job, such as "test all".
+        names = read_step_names()
+        for job, shown in (("test-all", "test all"), ("test-modules", "test named"), ("test-affected", "test affected")):
+            for failed_step in ("gate", "test-affected"):
+                with self.subTest(job=job, failed_step=failed_step):
+                    kept = admission_records.HeldPlace("linus", "claude_commands", job, 85, 90, 1890,
+                        "4242-99", ("natedev",), 1, "failed", failed_step=failed_step, position=1)
+                    row = memory_feed.held_place_row(kept, UTC, names)
+                    self.assertEqual((row["verify"], row["step"], row["failed_step"]), ("", shown, shown))
+        # A gate run that saved no job shows no step, never the program name.
+        kept = admission_records.HeldPlace("linus", "claude_commands", "", 85, 90, 1890,
+            "4242-99", ("natedev",), 1, "failed", failed_step="gate", position=1)
+        row = memory_feed.held_place_row(kept, UTC, names)
+        self.assertEqual((row["step"], row["failed_step"]), ("", ""))
+        kept = admission_records.HeldPlace("linus", "claude_commands", "verify-lint", 85, 90, 1890,
+            "4242-99", ("natedev",), 1, "failed", failed_step="mend", position=1)
+        self.assertEqual(memory_feed.held_place_row(kept, UTC, names)["failed_step"], "mend")
+
     def test_kept_place_follows_a_ci_job_that_started_before_it(self) -> None:
         from scripts.build_queue import build_queue
 
@@ -7160,7 +7179,8 @@ class PageTextTests(unittest.TestCase):
                 self.assertNotIn(retired, (folder / name).read_text(encoding="utf-8").lower())
 
 
-KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3")
+KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
+              "U1", "U2")
 
 
 def debugger_answers(port: int) -> bool:
@@ -7362,6 +7382,12 @@ class BuildsPageProofTests(unittest.TestCase):
 
     def test_new_saved_kill_hides_the_refused_post_error(self) -> None:
         self.check_kill_cell("D3")
+
+    def test_undo_of_a_held_kill_keeps_the_run(self) -> None:
+        self.check_kill_cell("U1")
+
+    def test_a_held_kill_leaves_after_the_undo_time(self) -> None:
+        self.check_kill_cell("U2")
 
     def test_gate_flag_keeps_the_queue_rows_proof_mode(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--queue-rows")

@@ -49,7 +49,8 @@ Standalone named module tests use the same default targets as full gates.
 Direct gates can use natedev or `mac-linux`.
 The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
-The controller writes a gate record for a full-suite guest request in the `mac-linux` folder of Buildlog.
+The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
+The record selection is `full` or `affected`, as on natedev. A named run writes no record.
 The record includes module times and Mac load at the start and end.
 A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
@@ -504,7 +505,8 @@ clones, mktemp folders, scratchpad clones, scratch.py folders, other `/tmp`,
 Real budget and floor takes write one `sweep_trim` build-log row per affected
 target through `record.sweep_trim`. It records the host, absolute `folder`, UTC
 `at`, confirmed `bytes_freed`, `extent` (`whole` or `partial`) and `cause`
-(`budget take` or `floor take`). `whole` means none of the scanned build units
+(`budget take` or `floor take`). Mac session and mirror removals also write the causes
+`abandoned session` and `mirror removal`; the natedev readers skip them. `whole` means none of the scanned build units
 or incremental directories remain. Only successful last-link unlinks count as
 freed bytes; artifacts still linked from a clone free nothing. The floor writes
 the row before releasing the target's locks. Orphan cleanup alone writes no

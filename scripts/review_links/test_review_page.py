@@ -165,7 +165,7 @@ function fixtureSaveState(){
   start:time(animation.startTime),current:time(animation.currentTime),
   duration:animation.effect?.getComputedTiming().duration,target:animation.effect?.target?.className || ''}));
  return JSON.stringify({...page,animations,timeline:time(document.timeline.currentTime),
-  visibility:document.visibilityState,now:Math.round(performance.now()),trace:fixtureSaveTrace});
+  visibility:document.visibilityState,focus:document.hasFocus(),now:Math.round(performance.now()),trace:fixtureSaveTrace});
 }
 let onSaveRefresh,saveRefreshStep=0;
 function nextSaveRefresh(){
@@ -5438,7 +5438,9 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         def open_tab(send: Callable[..., object]) -> str:
             try:
                 original = window_handle(send('WebDriver:GetWindowHandle'), 'value')
-                tab = window_handle(send('WebDriver:NewWindow', type='tab'), 'handle')
+                # A tab opened in the background and then selected can keep a page that never paints,
+                # so its new animations stay pending.
+                tab = window_handle(send('WebDriver:NewWindow', type='tab', focus=True), 'handle')
                 if tab == original:
                     raise AssertionError('Firefox returned the original window as the new tab.')
                 _ = send('WebDriver:SwitchToWindow', handle=tab)
@@ -5946,7 +5948,9 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(()=>listConnected && list()?.readyState==='interactive' && aliasLink('questions'),
    'the connected interactive List document');
   aliasLink('questions').click();
-  await until(()=>review()!==failed && review().querySelector('[data-review-loading]'),'the second Review request');
+  // Firefox can keep the end of a held response unparsed, so wait for the loading document, not its last element.
+  await until(()=>review()!==failed && new URL(review().URL).pathname===REVIEW_PATH && review().readyState==='loading',
+   'the second Review request');
   check(review().readyState==='loading','The second Review document waits for the fixture.');
   check(frame.contentWindow.location.hash.startsWith('#') && !frame.contentWindow.location.search,
    'The alias reloads Review at a fragment URL.');
@@ -6027,12 +6031,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
 })();
 </script>"""
         for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
-                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key)):
+                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key),
+                            ('REVIEW_PATH', review_page.PAGE_PATH)):
             probe = probe.replace(name, json.dumps(value))
         shell_html = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+
                                    probe+'<img hidden src="/complete"></body>', 1).encode()
         review_head, review_body = review.split('</head>', 1)
-        review_start = (review_head+'</head><body><span hidden data-review-loading></span>').encode()
+        review_start = (review_head+'</head><body>').encode()
         review_end = review_body.removeprefix('<body>').encode()
         results: list[list[str]] = []
         review_requests: list[tuple[int, str]] = []
@@ -7803,7 +7808,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.addCleanup(cache.close)
         key = 'page-owner/C1'
         words = 'Check the dialog twice.'
-        linked = the_list.add_review_item(keeper.id, 'Check the dialog', owner=self.fixture.unit.id,
+        linked = the_list.add_review_item(keeper.id, 'Check the dialog', item_type=the_list.ItemType.TASK, owner=self.fixture.unit.id,
                                           producer=keeper.id, unit='', words='The existing List item.',
                                           evidence='', review_key=key, source='morty',
                                           reservation=self.fixture.temporary/'validation-number')

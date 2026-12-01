@@ -344,7 +344,9 @@ def page_document(interval_seconds: float) -> str:
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
-    return page.replace('</head>', staff_names.script({}) + '</head>', 1)
+    # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
+    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
+    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
 
 
 page_html = page_document
@@ -1222,11 +1224,14 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
                   else "same repository and job")
     verify = place.job.removeprefix("verify-") if place.job.startswith("verify-") else ""
-    step = build_row_step(place.failed_step, "", "", "", names)
+    # A run row names its job, such as "test all", and never its gate program (List 834).
+    job_name = "" if verify or not place.job else names.shown(place.job)
+    failed_step = job_name if place.failed_step in GATE_STEPS else place.failed_step
+    step = build_row_step(failed_step, "", "", "", names, what=job_name) if failed_step else ""
     row: HeldPlaceRow = {
         "kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
         "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
-        "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
+        "failed_step": public_queue_text(failed_step), "ended": place.ended, "match_rule": match_rule,
         "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
         "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
         "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}

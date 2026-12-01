@@ -1659,7 +1659,7 @@ class AnswerSourceTests(unittest.TestCase):
             "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(origin("request-1234567890")),
             "followups": [{"followup": "Which plan?", "reply": "Plan A.", "replied_at": FIRST_REPLY.isoformat()}],
         })
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="", review_key=key, source="nate via New item",
             reservation=self.root / "list-number")
         identity = f"L{number}"
@@ -1728,7 +1728,7 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native("unlinked-first", {"since": FILED, "text": "Which plan?", "question": "Which plan?",
             "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(origin(request)),
             "followup": {"text": "Which plan?", "sent": FILED}})
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=self.root / "legacy-number")
         row = the_list.unlink(KEEPER.id, f"L{number}", (key,), source="nate")
@@ -1792,7 +1792,7 @@ class AnswerSourceTests(unittest.TestCase):
             _ = (folder / "list-filing.json").write_text(json.dumps({
                 "keeper": KEEPER.id, "owner": OWNER.id, "producer": OWNER.id, "unit": "", "source": "nate via New item",
             }), encoding="utf-8")
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=(folder if reserved else self.root) / "list-number")
         source = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[1]
@@ -1909,7 +1909,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_unlinked_staff_question_files_on_its_original_item_through_planning_and_final_pass(self) -> None:
         key = self.native("original-staff-question", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
         native = the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key)
-        number = the_list.add_review_item(KEEPER.id, "Choose a plan", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Choose a plan", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=self.root / "staff-list-number")
         identity = f"L{number}"
@@ -2062,7 +2062,7 @@ class AnswerSourceTests(unittest.TestCase):
             ("original", "Which plan?", "Q1", "request-original"),
             ("second", "Which route?", "Q2", "request-second"),
         ))
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="", review_key=first, source="nate via New item",
             reservation=self.root / "list-number")
         item = the_list.link(KEEPER.id, f"L{number}", (second,), source="nate")

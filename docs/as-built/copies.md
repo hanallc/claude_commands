@@ -210,6 +210,9 @@ Both claim readers, the record lock, and the receipt read use the time left.
 An expired deadline keeps the mirror and any pending receipt.
 Authentication failures and remote removal refusals raise `RemoteMirrorKept`.
 Receipt-based mirror removal checks the current authority receipt while it holds the mirror lease.
+A mirror removal measures the tree with `du -sk` first.
+When the tree is gone and the size was not zero, it writes one `sweep_trim` build-log row.
+The row has the `mirror removal` cause and the `whole` extent. A failed write prints one line.
 Mirror hosts that do not own the staff record read it from natedev over SSH.
 A kept local tree prints one line, and retirement continues.
 The tmp sweep lists eligible local trees for vetted manual removal.

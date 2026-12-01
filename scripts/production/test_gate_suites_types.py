@@ -959,7 +959,7 @@ class NightlyPushTests(unittest.TestCase):
 
     def test_not_run_reason_fits_the_message_limit(self) -> None:
         from scripts.notify import push_texts
-        from scripts.notify.pushover import MESSAGE_MAX, phone_message_limit
+        from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
 
         run = gate.GateRun((), 0, 0)
         with self.execution(run) as sent, mock.patch.object(gate, "nightly_git", side_effect=OSError("word\n" * 2000)):

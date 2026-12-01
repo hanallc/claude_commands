@@ -1857,6 +1857,7 @@ A second click reverses that order.
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
 The rows go in this order: Tag, Owner, Type, Show.
 The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+The last chip, No type, has no icon and counts the items with no type.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
@@ -1871,10 +1872,10 @@ The other filters stay selected.
 The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
-The chip order is All, New, Working, Needs me, Blocked, Paused, Delivered, and Parked (item 941).
+The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
-Tags appear as chips under each item title.
+Tags appear as small filled pills under each item title, below the unit words. Each pill starts with #, for example #proposal.
 The Tag row counts open items that match the words and the other filters.
 The server applies the `tag` query before the first paint.
 The server and browser ignore query tags that contain control characters or lone surrogates.
@@ -1906,22 +1907,26 @@ Each item shows under one Show chip, which follows its state (item 941).
 New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
-Needs me also holds Answered items, because they wait for Nate to read the answer.
-An unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
+Answered holds question items in the Answered state and question items with an unread answer, open or closed.
+They wait for Nate to read the answer, and they do not count under Needs me.
+On any other item, an unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
 A question item with an open follow-up shows under Working, because the producer has the next move.
 Mark read clears the unread mark and applies the chip for the saved state.
 Parked holds items with an active park, no unread answer, and no open Go request.
-An unread answer on a parked item shows under Needs me until Mark read returns it to Parked.
+An unread answer on a parked item shows under Needs me, or Answered for a question item, until Mark read returns it to Parked.
 A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
 It shows under the chip for its state, then under Needs me, and Mark read returns it to Parked.
 The log order decides which came first.
 A question that Nate asks does not change the chip.
-Saved links with the retired Show values still open: `questions` and `answers` select Needs me.
+Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
 `producer-answering`, `waiting-answer`, and `morty-answering` select Working.
 `scheduled` selects New.
 `done` selects Closed.
 All includes every item, including parked and Closed items.
-The Closed rows load after the first paint (`?closed-rows=1`), so they do not slow the first paint.
+The page reads the Closed rows (`?closed-rows=1`) only when one can show (item 713).
+That is the Closed chip, a search, a link to a closed item, or no open row for the filters.
+Under All, the rows load when the reader comes near the end of the open rows.
+So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
@@ -1937,7 +1942,7 @@ Words break only at ASCII spaces and marks, so Python and the browser split the 
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
-The “need you” total uses the Needs me chip count.
+The “need you” total adds the Needs me and Answered chip counts.
 A zero-count chip stays visible and dimmed.
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
@@ -2735,8 +2740,15 @@ The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 Each row shows the item type as one icon before the title (item 941).
-`the_list.item_type` reads the type: the report kind, a question, or else a Task.
+`the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
+An item with none of these has no type and shows no icon. There is no default type.
 A failed change is a Bug and a validation is a Task.
+Each new item gets a type. `the_list.py add` requires `--item-type`, and a producer changes it with `update --item-type`.
+A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
+A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
+A change of type only keeps the unread mark of the item, as a tag change does.
+morty runs `the_list.py type-move` to give each item with no type the type that its title starts with.
+It writes nothing without `--write`, and it lists each item and the count that keeps no type.
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
 Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
 Delivered green and Closed dim gray.
@@ -2979,11 +2991,11 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 An open follow-up keeps an unparked question item under **Working** until it gets a reply.
 A question item in **Working** that waits for its first reply also stays under **Working**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item with no open follow-up under **Needs me**.
+An unread reply puts a question item with no open follow-up under **Answered**.
 This includes question items in **Closed** or **Needs me**.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
-The **Needs me** filter includes parked question items with an unread reply.
+The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
@@ -3074,7 +3086,7 @@ Publishing a row clears the marker so an initialized folder cannot accept a seco
 Source recovery checks the complete List before it writes the reserved row.
 The writer saves pending exchanges before it writes the List item.
 A new unread Review answer adds one log entry with its words, time, and author in the same save.
-The Studio shows **New answer** under **Needs me** while the reply mark remains.
+The Studio shows **New answer** under **Answered** while the reply mark remains.
 An ordinary item uses **Needs me**.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.
