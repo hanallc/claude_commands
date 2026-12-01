@@ -834,9 +834,12 @@ The record saves the command's process group as `command_group`.
 4. Check that the caller's stop route still applies.
 5. Save the stop reason and pane cancellation if both checks pass.
 6. Send TERM through pidfds to processes that still belong to the run slice.
-7. Give the processes the stop grace to exit.
+7. Give the processes the stop grace to exit. A slice with a registered AWS gate controller adds the longest controller stop limit. The stop prints the full wait.
 8. Write `1` to the slice's `cgroup.kill` if the slice is still populated.
 9. Confirm that `cgroup.events` reports `populated 0` or that the kernel removed the empty slice.
+10. Stop each registered gate controller. Wait for a submission that stops its own unit, up to the controller stop limit. A registry link that its holder removed after the listing counts as ended.
+
+The added wait lets a merge batch roll back and a gate step stop its AWS unit before KILL.
 
 An unreadable slice, a replacement directory, or a slice that stays populated after KILL produces an error.
 The record stays running until the supervisor or recovery can confirm that the slice is empty.
