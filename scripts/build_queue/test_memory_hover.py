@@ -161,7 +161,7 @@ def aws_cost_fixture() -> dict[str, object]:
     return {"zone": "America/New_York", "read_at": int(datetime(2026, 11, 18, 18, 43, tzinfo=UTC).timestamp()),
             "next_read_at": int(datetime(2026, 11, 19, 17, 43, tzinfo=UTC).timestamp()), "read_error": None,
             "price_day": "2026-11-17", "records_start": "2026-11-02", "today": "2026-11-19",
-            "limits": {"day_usd": "35.00", "month_usd": "400.00", "reserve_usd": "3.00"},
+            "limits": {"day_usd": "35.00", "month_usd": "400.00"},
             "days": days, "kept": {"month_usd": "28.20", "items": [
                 {"name": "Hana data disk", "month_usd": "27.20"},
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
@@ -3211,10 +3211,10 @@ process.stdout.write(JSON.stringify(steps));
     def test_aws_cost_hover_uses_the_label_and_value_grid(self) -> None:
         cases = (
             ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:day-limit', data))",
-             [("Daily limit", ""), ("Limit", "$35.00"), ("New work stops at", "$32.00"),
+             [("Daily limit", ""), ("Limit", "$35.00"),
               ("Starts again", "Thu Nov 19, 7:00 PM EST")]),
             ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:month-limit', data))",
-             [("Monthly limit", ""), ("Limit", "$400.00"), ("New work stops at", "$397.00"),
+             [("Monthly limit", ""), ("Limit", "$400.00"),
               ("Starts again", "Mon Nov 30, 7:00 PM EST")]),
             ("(awsPeriodTips.set('day', awsDateRange('Sun Nov 1', awsDate('2026-11-01'),"
              + " awsDate('2026-11-02'))), tooltipHtml('aws-cost:day', data))",
