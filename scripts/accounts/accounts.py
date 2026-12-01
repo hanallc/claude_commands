@@ -2802,8 +2802,9 @@ ACQUIRE_GROUP_SELECTION_CLAIM = AcquireGroupSelectionClaim()
 
 
 @contextmanager
-def claim_group_selection(group: ClaudeGroup) -> Generator[GroupSelectionClaim]:
-    with moves.group_move_lock(group) as claim:
+def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
+                          wait: moves.HandMoveWait | None = None) -> Generator[GroupSelectionClaim]:
+    with moves.group_move_lock(group, holder, wait) as claim:
         if claim is file_lock.LockResult.BUSY:
             raise GroupMoveBusy()
         yield GroupSelectionClaim(group)
@@ -2814,8 +2815,12 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
                       origin: MoveOrigin = HAND_ORIGIN, move_id: str = "",
                       keep_claim: ExitStack | None = None, reuse_current: bool = False,
                       prepare: Callable[[], None] | None = None,
-                      held_claim: GroupSelectionClaim | AcquireGroupSelectionClaim = ACQUIRE_GROUP_SELECTION_CLAIM) -> GroupTransition:
-    """Claim the selection and keep the claim through the move if the caller supplies a scope."""
+                      held_claim: GroupSelectionClaim | AcquireGroupSelectionClaim = ACQUIRE_GROUP_SELECTION_CLAIM,
+                      hand_wait: moves.HandMoveWait | None = None) -> GroupTransition:
+    """Claim the selection and keep the claim through the move if the caller supplies a scope.
+
+    A move by hand gives hand_wait: it waits for a task that holds the claim when no other move runs.
+    """
     from uuid import uuid4
 
     with ExitStack() as selection:
@@ -2824,7 +2829,7 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
             if held_claim.group != group:
                 raise AccountsError("accounts: the claim belongs to another group")
         elif local:
-            _ = selection.enter_context(claim_group_selection(group))
+            _ = selection.enter_context(claim_group_selection(group, wait=hand_wait))
         if prepare is not None:
             prepare()
         label = numbered_account_label(label, "claude").label
@@ -3736,7 +3741,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                 prepare_target()
             else:
                 _ = set_group_account(group, target, why=reason, keep_claim=claim, reuse_current=True,
-                                      prepare=prepare_target)
+                                      prepare=prepare_target, hand_wait=moves.HandMoveWait(group, target, initiator))
         except (GroupMoveBusy, GroupMoveTargetRefused) as error:
             return _record_hand_refusal(group, target, MoveRefused(str(error)), dry_run=dry_run,
                                         group=group, initiator=initiator)

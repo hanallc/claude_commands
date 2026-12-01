@@ -1705,7 +1705,8 @@ An invalid percent keeps the dialog open and shows **The settings were not saved
 **Move now** starts the CLI hand move in a detached process with the selected account as its target.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
-The Moves card shows the console origin and reports a refusal if another move holds the claim.
+The Moves card shows the console origin and reports a refusal if another move is active.
+When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
 The click leaves the next-move log unchanged. **No next move** disables the button.
 A failure shows a short message in the dialog and keeps the edits.
 Success closes the dialog and refreshes the board.

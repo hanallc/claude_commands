@@ -208,6 +208,16 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn('<div class="mv-current">', board)
         self.assertNotIn("data-move-active", board)
 
+    def test_a_move_by_hand_that_waits_for_the_quota_check_says_so(self) -> None:
+        row = moves.MoveMemberProgress(moves.MoveMember("producers", "producers"),
+                                       moves.MemberWaiting(AT, "the quota check", "claude7"), moves.MoveMemberKind.REQUEST)
+        waiting = moves.MoveProgress("d" * 32, "producers", "claude7", "", moves.MoveInitiator.CONSOLE, AT, (row,))
+        board = accounts_page.moves_board((waiting,), AT + timedelta(seconds=5), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn("data-move-active", board)
+        self.assertIn('<span class="next-muted">Now:</span> Waits for the quota check to end.', board)
+        self.assertNotIn("Another move is in progress", board)
+
     def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
@@ -4021,7 +4031,9 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(accounts.main(["console-group-move", "--log", str(output),
                                                 "--requester", "", "units", "claude2"]), 0)
             select.assert_called_once_with("units", "claude2", why="units moved by hand",
-                                           keep_claim=ANY, reuse_current=True, prepare=ANY)
+                                           keep_claim=ANY, reuse_current=True, prepare=ANY, hand_wait=ANY)
+            wait = cast(moves.HandMoveWait, select.call_args.kwargs["hand_wait"])
+            self.assertEqual((wait.group, wait.target, wait.initiator), ("units", "claude2", moves.MoveInitiator.CONSOLE))
             self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
 
     def test_two_detached_group_starts_refuse_the_second_before_selection(self) -> None:

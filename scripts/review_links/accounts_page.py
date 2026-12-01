@@ -1432,6 +1432,10 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
                       + f'<span class="next-muted"> · {timing}</span></p>'))
     else:
         lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span></p>')
+    for row in move.members:
+        if isinstance(row.state, moves.MemberWaiting):
+            lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> '
+                         + f'Waits for {html.escape(row.state.holder)} to end.</p>')
     if stopping:
         verb = "stops" if len(stopping) == 1 else "stop"
         names = html.escape(_joined([row.member.name for row, _ in stopping]))

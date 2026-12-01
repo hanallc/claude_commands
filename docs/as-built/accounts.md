@@ -830,6 +830,8 @@ The Accounts table shows the account, weekly quota, hourly rate, run-out time, r
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
+It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
 The scan excludes processes that no longer exist or belong to another user.
 For an unreadable process, the scan uses the executable link to identify Claude or another program.
@@ -1017,8 +1019,14 @@ The role-map authority takes the same group claim for console, terminal, and wat
 A move on the authority keeps the claim while it requests its members.
 The authority also takes the claim when it receives a selection from the Mac.
 The claim covers the selection change on natedev. The Mac member requests run after the claim ends.
-A busy claim refuses a hand move with **Another move is in progress. Try again when it ends.**
-The Moves card shows this message for a refused console request.
+Each claim holder writes its name into the lock file: `the quota check` for the quota pass, `a move` for all others.
+A hand move refuses with **Another move is in progress. Try again when it ends.** when a move holds the claim, or a console or hand move of the group is active.
+When the quota check holds the claim and no move is active, the hand move waits with no time limit, then starts.
+A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
+While it waits, its progress record has one request row in the `waiting` state with the holder's name.
+The Moves card shows **Now: Waits for the quota check to end.** for that row.
+The record goes when the wait ends; the move then writes its own record.
+The Moves card shows the refusal message for a refused console request.
 A watcher keeps its pending rule or refusal and tries again on its next pass.
 The watcher compares the account and transition under the claim before it writes a group decision.
 The claim does not yet cover inherited selections, member request admission, or the reset refresh.
