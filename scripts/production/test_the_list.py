@@ -4420,27 +4420,51 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", identity, "--item-type", "Bug", "--source", "morty")[0], 0)
         self.assertIs(the_list.load(MORTY.id, identity).item_type, the_list.ItemType.BUG)
 
-    def test_type_move_sets_the_title_type_only_with_write(self) -> None:
+    def test_likely_type_reads_the_title_then_the_commit_lead(self) -> None:
+        cases = {
+            ("Bug: the page is slow", ()): the_list.ItemType.BUG,
+            ("Unstable test: test_merge fails", ()): the_list.ItemType.BUG,
+            ("Should the queue keep its place?", ()): the_list.ItemType.QUESTION,
+            ("Why is the gate slow", ()): the_list.ItemType.INVESTIGATION,
+            ("Assess the context window", ()): the_list.ItemType.INVESTIGATION,
+            ("Test folders no longer go into memory", ()): the_list.ItemType.BUG,
+            ("Mockup of the Owner filter", ()): the_list.ItemType.PROPOSAL,
+            ("nate checks the new page", ()): the_list.ItemType.TASK,
+            ("Remove the old chip", ()): the_list.ItemType.TASK,
+            ("Remove the old chip: the page no longer shows it", ()): the_list.ItemType.BUG,
+            ("The page no longer shows the owner", ()): the_list.ItemType.BUG,
+            ("A test fixture for the queue", ()): the_list.ItemType.ENHANCEMENT,
+            ("The Studio row", ("fix(studio): keep the row",)): the_list.ItemType.BUG,
+            ("The Studio row", ("checkpoint(l1): x", "feat(studio): a row")): the_list.ItemType.ENHANCEMENT,
+            ("A wider box", ()): the_list.ItemType.ENHANCEMENT,
+        }
+        for (title, subjects), expected in cases.items():
+            with self.subTest(title=title, subjects=subjects):
+                self.assertIs(the_list.likely_type(title, subjects), expected)
+
+    def test_type_move_sets_the_likely_type_only_with_write(self) -> None:
         bug = self.add("Bug: the page is slow")
-        enhancement = self.add("Enhancement: a wider box")
+        enhancement = self.add("A wider box")
         typed = self.add("Bug: picked by its producer", changes={"item_type": the_list.ItemType.TASK})
-        _ = self.add("Plan the year")
+        proposal = self.add("Plan the year")
         before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
         expected = (
             "{heading}",
             "Bug: 1",
             "  L1 (morty) Bug: the page is slow",
             "Enhancement: 1",
-            "  L2 (morty) Enhancement: a wider box",
-            "No type after the move: 1",
+            "  L2 (morty) A wider box",
+            "Proposal: 1",
+            "  L4 (morty) Plan the year",
         )
-        dry = "\n".join(expected).format(heading="Item type move: 2 items change. Dry run: no record changes.")
+        dry = "\n".join(expected).format(heading="Item type move: 3 items change. Dry run: no record changes.")
         self.assertEqual(self.command("type-move"), (0, dry + "\n", ""))
         self.assertEqual({entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}, before)
-        written = "\n".join(expected).format(heading="Item type move: 2 items changed.")
+        written = "\n".join(expected).format(heading="Item type move: 3 items changed.")
         self.assertEqual(self.command("type-move", "--write"), (0, written + "\n", ""))
-        self.assertEqual([the_list.load(MORTY.id, item.id).item_type for item in (bug, enhancement, typed)],
-                         [the_list.ItemType.BUG, the_list.ItemType.ENHANCEMENT, the_list.ItemType.TASK])
+        self.assertEqual([the_list.load(MORTY.id, item.id).item_type for item in (bug, enhancement, typed, proposal)],
+                         [the_list.ItemType.BUG, the_list.ItemType.ENHANCEMENT, the_list.ItemType.TASK,
+                          the_list.ItemType.PROPOSAL])
         self.assertEqual(the_list.load(MORTY.id, bug.id).unread_since, bug.unread_since)
         self.assertEqual(self.command("type-move")[1].splitlines()[0],
                          "Item type move: 0 items change. Dry run: no record changes.")

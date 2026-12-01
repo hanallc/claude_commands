@@ -4775,9 +4775,14 @@ def raise_mac_open_file_limit() -> None:
 
 
 def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
-    """Trim only the registered mirror that the caller still leases."""
+    """Trim only the registered mirror that the caller still leases.
+
+    The trim stops before the next Cargo group at floor_sweep_timeout_s, the time natedev waits for it.
+    A natedev caller that ends at that limit leaves no trim on the Mac that holds the mirror lease.
+    """
     try:
-        mirror = MacMirrorRoot.read(conf.read("mac_test")).local_path()
+        mac_settings = conf.read("mac_test")
+        mirror = MacMirrorRoot.read(mac_settings).local_path()
         checkout = target.parent
         if target.name != "target" or checkout.parent != mirror:
             return 2
@@ -4794,6 +4799,7 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
                 return 1
+            deadline = time.monotonic() + mac_settings.number("floor_sweep_timeout_s")
             output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
             outputs = {output: observe_mac_output(output)}
             with mac_output_locks(outputs) as locks:
@@ -4801,7 +4807,9 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
                     print(display_field(f"output locks are busy (kept {target})"))
                     return 1
                 result = trim_mac_outputs(outputs, budget, recent_minutes, cause="budget take",
-                                          lint_settings=lint_settings, stop=lambda: False)
+                                          lint_settings=lint_settings, stop=lambda: time.monotonic() >= deadline)
+        if result.remaining_bytes > budget and time.monotonic() >= deadline:
+            print(display_field(f"trim time limit reached (kept {target})"))
         return int(bool(result.deletion.failures) or result.remaining_bytes > budget)
     except conf.Unusable as error:
         print(display_field(f"cannot read Mac trim settings: {error} (kept {target})"))

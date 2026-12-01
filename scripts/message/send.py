@@ -3921,7 +3921,7 @@ def matching_recipients(
     addressed = to.startswith(("session:", "worker:", "codex:"))
     if observed.problems and not addressed:
         return LocalRosterIncomplete(observed.diagnostics)
-    peer = roster.peer_roster(os.environ)
+    peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
     problems = [*observed.diagnostics, *peer.diagnostics]
     member = NoStaffRecipient() if native else _staff_recipient_match(to, membership, observed=[*observed.entries, *peer.entries])
     if isinstance(member, RecipientLookupFailed):
