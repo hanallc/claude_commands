@@ -4927,7 +4927,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, f"{item.id} Working\n", ""))
         when = shown_time(live, labeled=True)
         lines = ("How: Open New item at any scroll position.", "Where: Each console page, top right.",
-                 f"When: Live since {when}.")
+                 f"When: Delivered {when}.")
         unproved = the_list.load(MORTY.id, item.id)
         self.assertEqual((unproved.state, unproved.latest_status, unproved.next_step),
                          (the_list.ItemState.WORKING, "\n".join((the_list.NOT_PROVED, *lines)), "Build the button."))
@@ -4939,8 +4939,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, f"{item.id} Delivered\n", ""))
         delivered = the_list.load(MORTY.id, item.id)
         proof = "Proof: morty scrolled the live List page and saw the button."
-        self.assertEqual((delivered.state, delivered.latest_status, delivered.next_step),
-                         (the_list.ItemState.DELIVERED, "\n".join(("Done.", *lines, proof)), "Nothing is open."))
+        self.assertEqual((delivered.state, delivered.latest_status, delivered.next_step, delivered.eta),
+                         (the_list.ItemState.DELIVERED, "\n".join(("Done.", *lines, proof)), "Nothing is open.",
+                          the_list.EtaStatus.DELIVERED))
         self.assertEqual(the_list.delivered_status_lines(delivered), (*lines, proof))
         for change in (("--latest-status", "Shipped."), ("--next-step", "Watch it."),
                        ("--state", "Delivered", "--latest-status", "Shipped.")):
@@ -4955,6 +4956,74 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--latest-status", "Reopened.",
                                       "--source", "nate"), (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "Reopened.")
+
+    def test_deliver_writes_the_fixed_status_once_on_an_item_delivered_before_it(self) -> None:
+        item = self.add(changes={"state": the_list.ItemState.WORKING, "eta": START + timedelta(days=1)})
+        first = START + timedelta(hours=2)
+        with patch.object(the_list, "now", return_value=first):
+            _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
+                                                    "latest_status": "Ready for you"}, source="morty")
+        with patch.object(the_list, "now", return_value=first + timedelta(hours=5)):
+            _ = the_list.update(MORTY.id, item.id, {"title": "Deliver the page again"}, source="morty")
+        for change in (("--latest-status", "Shipped."), ("--next-step", "Watch it.")):
+            with self.subTest(change=change):
+                self.assertEqual(self.command("update", "--id", item.id, *change, "--source", "morty"),
+                                 (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open the page.", "--where", "The console.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.CONVERSION_PROOF}\n"))
+        with patch.object(the_list, "now", return_value=first + timedelta(days=1)):
+            self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open the page.", "--where",
+                                          "The console.", "--proof", "nate opened it.", "--source", "morty"),
+                             (0, f"{item.id} Delivered\n", ""))
+        converted = the_list.load(MORTY.id, item.id)
+        lines = ("How: Open the page.", "Where: The console.", f"When: Delivered {shown_time(first, labeled=True)}.",
+                 "Proof: nate opened it.")
+        self.assertEqual((converted.state, converted.latest_status, converted.next_step, converted.eta),
+                         (the_list.ItemState.DELIVERED, "\n".join(("Done.", *lines)), "Nothing is open.",
+                          the_list.EtaStatus.DELIVERED))
+        self.assertEqual(the_list.delivered_status_lines(converted), lines)
+        self.assertEqual(self.command("deliver", "--id", item.id, "--how", "a", "--where", "b", "--proof", "c",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "Shipped.", "--source", "morty"),
+                         (1, "", f"the_list: {the_list.FIXED_DELIVERY}\n"))
+        self.assertEqual(the_list.load(MORTY.id, item.id), converted)
+
+    def test_not_fixed_sets_a_delivered_report_item_to_working_with_nates_words(self) -> None:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C7", "Check the scroll.")
+        destination = the_list.file_report(MORTY.id, report, "Check the scroll", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        identity = f"L{destination.number}"
+        plain = self.add(changes={"state": the_list.ItemState.DELIVERED})
+        self.assertEqual(self.command("not-fixed", "--id", plain.id, "--words", "No.", "--reason", "It fails.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
+        _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="morty")
+        self.assertEqual(self.command("not-fixed", "--id", identity, "--words", "No.", "--reason", "It fails.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
+        repaired = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.REPAIRED,
+                                                        "next_step": "Scroll the List page."}, source="morty")
+        _ = the_list.check_report(MORTY.id, identity, the_list.ReportVerdict.WORKS, "", request="works-1",
+                                  revision=repaired.repair_revision)
+        delivered = the_list.load(MORTY.id, identity)
+        self.assertEqual((delivered.state, delivered.eta), (the_list.ItemState.DELIVERED, the_list.EtaStatus.DELIVERED))
+        words = "doesn't work - i can't even scroll to try the functionality - don't mark it as delivered"
+        for missing in (("--words", " ", "--reason", "It fails."), ("--words", words, "--reason", " ")):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.command("not-fixed", "--id", identity, *missing, "--source", "morty")[0], 1)
+        moment = START + timedelta(days=2)
+        with patch.object(the_list, "now", return_value=moment):
+            self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason",
+                                          "nate said it on the Review page", "--source", "morty"),
+                             (0, f"{identity} Working\n", ""))
+        reopened = the_list.load(MORTY.id, identity)
+        status = f'Not fixed: "{words}" nate said it on the Review page.'
+        self.assertEqual((reopened.state, reopened.latest_status, reopened.next_step, reopened.eta),
+                         (the_list.ItemState.WORKING, status, "", the_list.EtaStatus.NO_TIME_YET))
+        change = reopened.log[-1]
+        self.assertEqual((change.time, change.source, change.what), (moment, "morty", the_list.FieldChange(
+            "Updated", {"state": the_list.ItemState.WORKING, "latest_status": status, "next_step": "",
+                        "eta": the_list.EtaStatus.NO_TIME_YET})))
+        self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason", "Again.",
+                                      "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
 
     def test_park_until_delivered_through_the_cli(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})

@@ -5,6 +5,7 @@ from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 import os
+import pwd
 import re
 import subprocess
 import tempfile
@@ -69,6 +70,14 @@ def transcript_stems(root: Path) -> list[str]:
 def distinct_files(paths: Iterable[Path]) -> list[Path]:
     """Merge aliases in a small list of transcript matches."""
     return sorted({path.resolve() for path in paths})
+
+
+def in_account_projects(source: Path) -> bool:
+    """Whether a resolved transcript is in a project folder of a Claude account in the password-file home."""
+    projects = source.parent.parent
+    account = projects.parent
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    return projects.name == "projects" and account.name.startswith(".claude") and account.parent == home
 
 
 def transcript_source(path: Path) -> Path:
