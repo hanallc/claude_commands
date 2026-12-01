@@ -4067,6 +4067,16 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run(*args), (0, "5 saved before\n", ""), "a rerun changes nothing")
         self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 4)
 
+    def test_backfill_write_finds_every_owner_before_it_writes_a_list(self) -> None:
+        first = self.path.parent / "change-review - first.md"
+        second = self.path.parent / "change-review - second.md"
+        _ = first.write_text(LIST)
+        _ = second.write_text(LIST)
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--owner", "first=demo"),
+                         (1, "", "second/C76: no owner; give --owner second=<name>\n"))
+        self.assertEqual((first.read_text(), second.read_text()), (LIST, LIST))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
     def test_backfill_write_refuses_an_unsure_match_before_any_write(self) -> None:
         _ = self.path.write_text(LIST)
         matches = self.path.parent / "matches.tsv"

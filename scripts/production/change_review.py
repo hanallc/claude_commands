@@ -2525,6 +2525,15 @@ def save_item_cells(path: Path, cells: Mapping[str, str], production: Path) -> N
     _ = _edit(path, production, today(), write, lambda _: f"save the Item of {len(cells)} rows")
 
 
+@dataclass(frozen=True)
+class _NewChangeItem:
+    """A change row that gets a new open List item."""
+
+    title: str
+    key: str
+    owner: staff.StaffId
+
+
 def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Mapping[str, staff.StaffId],
                 matches: Mapping[str, str]) -> list[str]:
     """Link each change row to its List item, by the rules nate gave for List 753.
@@ -2533,16 +2542,17 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
     2. A row with no item and a closed verdict stays out of the List: its Item cell says "before the List".
     3. A row with no item and no closed verdict gets a new open item.
     A rerun changes nothing, because each row then names its item or "before the List".
+    Every row is planned, and every owner found, before the first write.
     """
     record = staff.snapshot()
     snapshots = {path: review_snapshot(path) for path in paths}
     links = _ChangeItems({path: snapshot.text for path, snapshot in snapshots.items()})
     repos = _item_repositories(repo, snapshots, record)
     router = change_routing.StaffRouting(record, {}, sources=[])
-    report: list[str] = []
     counts: Counter[str] = Counter()
+    plans: list[tuple[Path, list[tuple[str, str | _NewChangeItem]]]] = []
     for path, snapshot in snapshots.items():
-        cells: dict[str, str] = {}
+        plan: list[tuple[str, str | _NewChangeItem]] = []
         for row in (*snapshot.pending, *snapshot.reviewed):
             key = f"{_owner(path)}/{row['#']}"
             choice = links.propose(path, row, repos)
@@ -2554,16 +2564,25 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
                 raise ChangeReviewError(f"{key}: List item {identity} does not exist")
             if identity:
                 counts["link"] += 1
+                plan.append((row["#"], identity))
             elif closed_verdict(row.get("Verdict", "")):
-                identity = BEFORE_LIST
                 counts[BEFORE_LIST] += 1
+                plan.append((row["#"], BEFORE_LIST))
             else:
-                identity = _list_items_api().add_change_item(
-                    _change_item_title(row), owner=_backfill_owner(path, row, router, owners),
-                    review_key=key, source=BACKFILL_SOURCE)
                 counts["new open item"] += 1
-                report.append(f"{key} | new open item | {identity}")
-            cells[row["#"]] = identity
+                plan.append((row["#"], _NewChangeItem(_change_item_title(row), key,
+                                                      _backfill_owner(path, row, router, owners))))
+        plans.append((path, plan))
+    report: list[str] = []
+    for path, plan in plans:
+        cells: dict[str, str] = {}
+        for number, target in plan:
+            if isinstance(target, _NewChangeItem):
+                cells[number] = _list_items_api().add_change_item(target.title, owner=target.owner,
+                                                                  review_key=target.key, source=BACKFILL_SOURCE)
+                report.append(f"{target.key} | new open item | {cells[number]}")
+            else:
+                cells[number] = target
         if cells:
             save_item_cells(path, cells, production)
     return report + [f"{count} {name}" for name, count in sorted(counts.items())]
