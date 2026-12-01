@@ -191,7 +191,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
     def make_document(self, doc: Path, branch: str, log: str) -> Path:
         checkout = self.root / branch
         _ = self.git("worktree", "add", "-qb", branch, str(checkout))
-        enrolled_document(doc, checkout, log=log)
+        enrolled_document(doc, checkout)
         with (self.main / ".git/info/exclude").open("a") as stream:
             _ = stream.write(f"\n/{doc.name}\n/{log}\n")
         return checkout
@@ -331,7 +331,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
 
     def test_creation_routes_require_the_generated_proof_after_recovery(self) -> None:
         child = self.main / "child-production-live.md"
-        unit_checkout = self.make_document(child, "child", "child-LOG.md")
+        unit_checkout = self.make_document(child, "child", "child-log.md")
         _ = self.git("remote", "add", "origin", str(self.root / "fixture.git"))
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, self.environment, clear=True)))
         _ = self.enterContext(patch.object(production_doc, "GUARD_REPOSITORY", self.main))

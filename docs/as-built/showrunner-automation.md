@@ -30,7 +30,7 @@ The showrunner uses those results to decide the next action.
 Staff supplies unit membership, order, names, parents, and locations.
 Git supplies the current branch.
 `.unit.toml` supplies the plan, port, and responsibilities.
-Responsibilities name duties, such as nightly review; they do not restrict changed paths.
+Responsibilities name duties, such as build check; they do not restrict changed paths.
 Production documents contain no Units table.
 A plan has no production-name header; its unit's staff parent selects the production.
 `unit_lookup.doc_owner` resolves a document owner, and `StaffSnapshot.parent_of` resolves a parent.
@@ -638,12 +638,20 @@ States are `New`, `Working`, `Scheduled`, `Blocked`, `Needs me`, `Delivered`, `D
 Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
 
-Only `the_list.py deliver --id L<N> --how --where --proof` and the Studio **Works** button move an item to Delivered.
-`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Live since <time>.` and `Proof:`.
-The script takes the time from the clock. It sets the next step to `Nothing is open.`
+Only `the_list.py deliver --id L<N> --how --where --proof` moves an ordinary item to Delivered.
+A report item goes to Delivered when its repair is ready to check, and the Studio **Works** button closes it.
+`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Delivered <time>.` and `Proof:`.
+The script takes the time from the clock. It sets the next step to `Nothing is open.` and the ETA to `Delivered`.
+The Studio **Works** status says `When: Live since <time>`, with the time the report item became Delivered.
+An item that went Delivered without the fixed status gets it once from `deliver --proof`.
+That When line gives the time of the first log entry that set Delivered.
 Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
 `add` and `update` refuse `--state Delivered`.
 `update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
+`the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
+It accepts only a Delivered report item and sets it to Working.
+It writes the Studio button's state change under the producer's name, never as nate's click.
+The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
 To change a Delivered item, move it to another state first.
 A producer runs `deliver` only on items it produces.
 The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
@@ -1428,7 +1436,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
   Recording prints and flushes new entries before it publishes the complete ledger atomically. An interrupted print leaves them available on retry. A partial final candidate from an interrupted append is replaced on rerun; proposed, deferred, accepted, declined, done and relayed states count as recorded, including the dated outcomes written by `/next`.
   - **Order.** `rank` reads the tag: `N min` or `N h` is user-visible time, `N%` is a share of tokens, and a line with no tag or other words is unmeasured. Time comes before tokens, each largest first; unmeasured lines come last, in the ledger's order. `/next efficiency` takes its candidates and their order from this table.
   - **Pick.** Row one reads `recommended` only when its gain is measured; with nothing measured no row is marked.
-  - **Settings.** `config/nightly_review.conf` holds the nightly review's tunables: the state folders, the session and unit names, the review modes, the message sample size and history window, the table cell width, the note path and the command path. Each value is read when it is used. `XDG_STATE_HOME` and `NIGHTLY_REVIEW_NOTE` still override the state base and the note path.
+  - **Settings.** `config/nightly_review.conf` holds the candidate list's tunables: the state folders, the table cell width and the note path. The nightly review that wrote proposals was removed (List 917, 2026-11-30); the ledger and this list stay. Each value is read when it is used. `XDG_STATE_HOME` and `NIGHTLY_REVIEW_NOTE` still override the state base and the note path.
   - **Vault note.** `write_note(body)` rewrites `~/rust/hanadocs/nightly improvement list.md` after the table prints and after every `record` that exits 0; `NIGHTLY_REVIEW_NOTE`, read at each write, replaces the path. The note is the line `Read <YYYY-MM-DD HH:MM> <zone label> from the nightly review's ledger on <short host>. The nightly review rewrites this note; edits made here are lost.`, a blank line, then the table as printed or `no open candidates`. The read time is in the user's zone, and the host is `socket.gethostname()` up to its first dot. The write is a dot-named temp file in the note's folder, mode `0o644`, then `os.replace`. The ledger stays the one record and the note is a copy: nothing is written when the note's folder is missing or this machine holds no `ledger.md`, so a machine without the ledger never replaces natedev's note. Every step after the path is chosen sits in one `OSError` handler, the two existence checks included, because `Path.is_dir` and `Path.is_file` can raise: a failure prints `candidates: cannot write <path>: <error>` to stderr and leaves stdout and the exit status as they were. The note sits at the vault root, outside the excluded `showrunners/` folder, so the vault's Git sees every rewrite. A test keeps `NIGHTLY_REVIEW_NOTE` on a temp path, because the default is the live vault.
   - **`record <report>`.** The watcher runs it on `Nightly proposal ready: <path>`; the night is the report's folder name. It appends the proposal (`# <title>`, `**Target:**`, `**Gain per week:**`) and each item under `**Also found:**` or `**Noted:**`: a `- ` or numbered line, whose bold lead is its title and whose closing tag is its gain. A paragraph closes the item list, so a list of what was denied that night is no candidate. A line whose start (`- <night> <area>: <title>`) the ledger already holds is not written again: a second run adds nothing, and a decided line keeps its outcome. A report with no title or target exits 1 and writes nothing.
   - **`outcome E<n> <state>`.** Writes one outcome on ledger line n, the `E<n>` id that the Review page and `/next efficiency` show; an `<owner>/` prefix is allowed. The states are `accepted --applied '<repo> <sha>'` (`accepted <date>, applied (<repo> <sha>)`), `declined`, `deferred`, `done` (`done <date>`) and `relayed` (`relayed <date>`). Only an open line takes an outcome; the same outcome again prints `unchanged`. `--ledger <path>` selects another production's ledger; only the nightly review's own ledger rewrites the vault note. No session edits the ledger by hand.

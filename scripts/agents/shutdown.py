@@ -4186,7 +4186,7 @@ def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> sta
             locks.enter_context(production_log.log_lock(source))
         part = re.compile(rf"(^|[-_.]){re.escape(row.name)}(?=$|[-_.])")
         filename, replacements = part.subn(lambda match: match[1] + name, source.name)
-        if not replacements:
+        if not replacements or row.name == name:
             filename = f"{name}-log{source.suffix}"
         target = source.with_name(filename)
         if target == source:
@@ -4222,13 +4222,20 @@ def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> sta
         return renamed
 
 
+def log_name_differs(log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, name: str) -> bool:
+    """Say if a <name>-log.md log carries another name. A log with another file name, such as a handoff, stays."""
+    return (isinstance(log, staff.ShowrunnerLog) and log.path.name.endswith("-log.md")
+            and log.path.name != f"{name}-log.md")
+
+
 def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
     """Keep the old owner name until every worker pane has its new name."""
     client = herdr.Herdr(herdr.shared_session())
     if row.name != name:
         client.mark_tab_rename(row.id)
     worker_panes.rename_workers(replace(row, name=name), client)
-    if row.name != name and row.kind == "showrunner" and not isinstance(row.doc, staff.DocUnfilled):
+    if (row.kind == "showrunner" and not isinstance(row.doc, staff.DocUnfilled)
+            and (row.name != name or log_name_differs(row.showrunner_log, name))):
         if row.doc.machine != remote.local_machine():
             raise RenameRefused(f"{row.name}: the staff document must be on this machine to rename its log")
         return rename_showrunner_log(row, name, row.doc.path)

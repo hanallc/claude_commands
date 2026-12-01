@@ -245,7 +245,6 @@ The AWS costs table colors the Unit header and recorded staff names in the Unit 
 The Unit group control uses the role color before selection.
 An open AWS day applies role and staff-name color changes on the next Builds data reading.
 The refresh keeps focus on the same control in the open day.
-The Builds page uses the saved staff ID to color the name in the bump mark and tooltip.
 Disks colors staff session names in the Sessions table and its tooltips.
 The page uses the saved owner to color a session folder with a generated name.
 Each page render reads the current role colors.
@@ -748,20 +747,22 @@ The log then keeps at least 8 rem of height.
 
 The For you Type chip follows All.
 It uses the same action reader as the console notifier.
-It defaults to Open and keeps the Show, Owner, and Search controls.
-All includes withdrawn actions and their reasons.
+It uses Open and keeps the Owner and Search controls.
+Review excludes Done and Withdrawn actions from all views and counts.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Open actions show Done for both manual and automatic completion.
 Review shows the same confirmation for both methods.
 Done uses the signed Review form to complete the action through the action store.
-The saved action leaves Open and appears in Done and All at once.
+The saved action leaves Review when the store confirms completion.
 The same signed Done request can return the saved result again.
 The console refreshes its count after the save.
 The notifier opens the selected action in a live Review document and keeps its drafts.
 If the frame shows an error, the console reloads Review at the requested place.
 Rebuild cards show automatic completion and link to the Rebuilds details.
 Review shows source read failures in the For you view.
+The console badge keeps the count and entries from readable sources.
+The panel names the unavailable sources and offers **Retry**.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
@@ -833,6 +834,8 @@ This includes the Open read and the Review snapshot.
 When the allocator cannot read a named local document needed to find record folders, it refuses the allocation.
 Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
+The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
+The command checks the record owner and the saved ID and refuses an unreadable target.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
 An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
@@ -889,6 +892,7 @@ Owner names resolve against all known owners before the type and Show filters ap
 The address uses the resulting selection.
 Type and Show changes restore owners when their rows match again.
 The Show row offers All, Open, and Done below the Type row.
+The For you Type hides the Done chip.
 Old Waiting and Validating links select Open.
 Review expands legacy filter names in the query and fragment before it combines them.
 The query wins for names in LIST_QUERY_FIELDS that both sources supply.
@@ -919,8 +923,19 @@ If the index changes during the request, the browser accepts only a body with th
 The refresh keeps the open form when its body has the same version as the new index.
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
-All includes active Review records and all For you actions.
-Done shows completed For you actions.
+All includes active Review records and open For you actions.
+Old completed Change and Investigation links open the saved result or history.
+The filters-hide notice clears when the current filters include the item.
+Older Changes and Questions pages clear save notices when the item leaves the pending set.
+The reply command reads the selected Review record directly.
+An answer to a valid Change row skips a malformed row in the same list and keeps that row.
+Review skips unreadable records and offers **Retry**.
+Each source failure logs once and uses the existing Review save path to file a Bug for morty.
+Every reader names a record by its file and row, so one failure files one Bug.
+If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
+That case can file a duplicate Bug.
+Images and Branches show readable records and name the unavailable source beside **Retry**.
+The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
 **Send feedback** and **Does not work** file a Change on the List.
 Standalone change review links use the same filing path.
@@ -2044,7 +2059,7 @@ Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
-The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts.
+The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts. A bare path with plain spaces, such as a macOS `Application Support` screenshot path, ends at its file name (List 908).
 A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.
@@ -2286,8 +2301,8 @@ If a sender stopped after it wrote the send marker, recovery reuses the same mes
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
-The Close button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
-Close sits at the left edge of the open row above the four-line text box.
+The Close item button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
+Close item sits at the left edge of the open row above the four-line text box.
 Studio cancels native submission of its feedback forms before the script binds.
 The script blocks clicks in hidden rows and collapsed details.
 Close saves the exact text from the box as closing words and adds it after the closing line in the notice.
@@ -2883,6 +2898,13 @@ A link to another number leaves the reserved destination in use.
 The fallback preserves the route for recovery if the keeper returns before the claim.
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
+An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+A choice keeps the item number, its words and its log.
+The item becomes an ordinary item in **Working**, and its unread mark clears.
+Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
+Investigation, Proposal and Efficiency add the tag of the same name.
+The save sends no message. `the_list.make_work_item` refuses a closed item and an item that is not a question.
 An open follow-up keeps an unparked question item under **Working** until it gets a reply.
 A question item in **Working** that waits for its first reply also stays under **Working**.
 A closed staff question with an open follow-up files in **Working**.
@@ -3762,6 +3784,9 @@ After a visible Undo window, the browser waits for the remaining grace period be
 The page sets the countdown start time to the time it shows the toast. A busy page could otherwise start the countdown at an older frame time, so the countdown ends before its Undo time.
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
+A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
+A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
+A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 Nothing is saved and nothing is sent before the time ends.
 When `undo_seconds` is zero, the server does not hold the send and handles it at once.
 

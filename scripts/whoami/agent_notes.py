@@ -42,6 +42,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
+from scripts.whoami import github_unlock
 from scripts.whoami import mac_fallback_token
 from scripts.whoami import note_file
 from scripts.whoami import session_table
@@ -362,8 +363,11 @@ def apply(
 def update(*, include_warnings: bool = True) -> list[str]:
     from scripts.accounts import accounts
 
+    messages = _publish_github_unlock()
     workers_home = resolve_workers_home()
-    return list(update_alert_pass(accounts.claude_account_selection(), workers_home, include_warnings=include_warnings).messages)
+    messages.extend(update_alert_pass(accounts.claude_account_selection(), workers_home,
+                                     include_warnings=include_warnings).messages)
+    return messages
 
 
 def update_for_selection(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome) -> list[str]:
@@ -412,6 +416,16 @@ def _publish_mac_token() -> list[str]:
         mac_fallback_token.publish_metadata()
     except (OSError, ValueError):
         return ["Mac fallback token: could not publish metadata"]
+    return []
+
+
+def _publish_github_unlock() -> list[str]:
+    try:
+        result = github_unlock.publish()
+    except (OSError, ValueError):
+        return ["GitHub unlock: could not publish status"]
+    if isinstance(result, github_unlock.PeerReadFailed):
+        return [f"GitHub unlock: could not read status from {result.machine}"]
     return []
 
 
@@ -601,7 +615,7 @@ def usage_only(*, poll_seconds: float = 0) -> None:
     """Read due accounts, start renewal, and complete local group moves."""
     from scripts.accounts import accounts, refusal_watch
 
-    for line in _publish_mac_token():
+    for line in _publish_mac_token() + _publish_github_unlock():
         print(line)
 
     intervals = usage_only_intervals()
