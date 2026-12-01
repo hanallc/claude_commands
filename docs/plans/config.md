@@ -674,27 +674,16 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 
 **Binds later work:** each main join keeps main's behavior and reapplies the config moves; check each rerere file against both parents.
 
-### Phase 31 — Config Saves reach main through the merge  · status: todo
-**Depends on:** none (base: origin/linus after phases promoteproc 4dc01c5325)
-
-Source: List 851 / I209, nate chose A at 14:10 EST Nov 30 (via brain). Design page: review link 37e6a2/I209_config_saves.html.
-linus 14:11: config owns all of it, merge_checkpoint.py and promotion.py included.
-
-#### Work Order
-
-**Goal:** A Save, a `/tune` or a zone change writes the value live at once and puts the row on the waiting list, and does not push. The merge tool adds the waiting rows to main in its own push, under the main push lock it holds. A timer adds them when no merge runs. Main never moves under a merge because of a Save.
-
-**Spec:**
-
-1. **Save stops at the waiting list.** `tune.py`, `zone.py` and `live_settings._cli_edit` keep `stage_save` / `stage_credit_use`, the live write, the reader starts and `write_mac`. They do not call `live_settings.publish(..., wait=True)`. The command prints one line that the row reaches main with the next merge or the timer.
-2. **Merge lock in one place.** Move `merge_lock` (the `showrunner-merge-<name>.lock` flock in the git common directory) from `merge_checkpoint.py` to a library module that `live_settings` can import. Add `merge_running(checkout) -> bool`: true when any `showrunner-merge-*.lock` in the common directory is held (non-blocking probe). `merge_checkpoint` uses the moved lock.
-3. **Timer.** `live_settings.publish_waiting` returns at once with one line when `merge_running` is true. Otherwise it publishes as today (`publish(..., wait=False)`).
-4. **Merge push.** `merge_checkpoint.promote_local_checkout` (and the promotion path in `promotion.py`, if it pushes main itself) publishes the waiting rows after the promoted tip is on origin main, inside the same `main_push_lock` hold: `live_settings.publish(checkout, wait=True)` on the promoted main checkout. A publication failure is one report line; it never fails the promotion. The rows stay waiting for the timer.
-5. **Registry rows.** `/default_models`, set-model and producer writes follow the same rule when they publish at once today: write live, keep the row pending, publish through `models_registry.publish_pending` from the timer and the merge push. Decide from the code; state the call.
-6. **Docs.** The `/tune` command text, `config/README.md` (Live values, models.conf) and the settings as-built state the new flow. Search `docs/` and `commands/` for the old "commit on main and push at once" text.
-7. **Unchanged rules:** a value acts at once; only nate approves a value change; `settings_commits_only` stays (a resumed promotion can still meet a settings commit from the timer).
-
-**Acceptance gate:**
-- Tests: a tune writes live and leaves main unchanged; the timer skips while a merge lock is held and publishes when free; the merge promotion publishes waiting rows under its lock hold and a publication failure leaves the promotion green.
-- The queued `gate.py --affected` run passes.
-- basedpyright: 0 errors, 0 warnings on each changed Python file.
+### Phase 31 — Config Saves reach main through the merge  · status: done
+#### As-built
+- On main as 8e2d8c9647 (tip 22f6cb3eb0, batch bugM). Source: List 851 / I209, nate chose A.
+- `tune.py`, `zone.py` and `live_settings._cli_edit` write live, write the Mac and start readers. They do not commit or push. They print "main: waiting; the next merge or the notes timer adds this row".
+- `scripts/lib/main_push_lock.py` owns `merge_lock` (moved from `merge_checkpoint.py`) and adds `merge_running(checkout)`: true while any `showrunner-merge-*.lock` in the Git common directory is held.
+- The notes timer (`live_settings.publish_waiting`) skips while a merge runs.
+- `promotion.publish` and `publish_legacy_main` call `live_settings.publish_in_merge` after the destinations land, inside the main push lock hold. It publishes only rows of the promoted repository. A failure is one "settings: warning" line; the promotion stays green.
+- Registry rows: `save_registry` still publishes at once when no merge runs, because the Mac has no live write for registry rows. While a merge runs it returns `DEFERRED`; the merge push or the timer (`publish_pending(..., leave_to_merge=True)`) adds the rows.
+- An off-main checkout keeps a zone live and exits 0; the timer reports the refused publication.
+- `commands/tune.md`, `commands/zone.md`, `commands/default_models.md`, `config/README.md` and the as-built pages state the flow.
+**Gotchas:**
+- Tests that expected a Save to reach main at once now call `live_settings.publish(checkout, wait=True)` after the Save (`test_main_publish.publish`, `PUBLISH_WAITING_ROWS` in `test_models_conf_publish.py`).
+- A Save of the value that is already live is unchanged and publishes nothing.
