@@ -195,6 +195,12 @@ Rows that become Open before filing stay in Review.
 Replies to moved records appear on the List.
 The moved records stay out of Review counts and `/next`.
 Run the command again to finish a move that stopped before the source log was saved.
+`investigation_items.py move` counts the Review investigations that move and writes nothing.
+`investigation_items.py move --write` files each one as an Investigation report, so the item has the type Investigation and no tag.
+The item shows the question and, when it comes, the answer. A read investigation becomes a closed item.
+An investigation whose answer is already a List item keeps that item.
+The native record stays and records `moved to List item <n>`, so the Review page shows no card for it.
+Run the command again to finish an interrupted move.
 
 Select **Scheduled** to create a List item directly.
 Select the owner in **To**.
