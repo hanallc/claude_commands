@@ -222,7 +222,8 @@ __PAGE_FRAME_STYLE__
   .tip .program-memory { min-width: 0; }
 }
 .program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
-.seg-remote { background: var(--remote-memory); }
+/* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
+.seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
 /* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
    mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
