@@ -3658,6 +3658,9 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
+- Each preview has an × button. It deletes the image line from the box and the preview goes.
+- A click on a preview magnifies it in place, and a second click makes it small. Escape makes a magnified image small before the page gets the key.
+- A preview is a plain image, so the browser menu opens it in a new tab.
 - An image whose line nate deletes before the send stays in `pasted/`.
 
 ### Undo after Send
