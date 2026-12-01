@@ -10,6 +10,7 @@ import argparse
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from functools import lru_cache, partial
 import html
 import gzip
@@ -899,6 +900,10 @@ class ReviewHoldAbsent(Enum):
     DIRECT_SAVE = "direct save"
 
 
+class ReviewSaveNotInterrupted(Enum):
+    ACTIVE_OR_RECORDED = "active or recorded"
+
+
 class ReviewDeliveryFailureAbsent(Enum):
     NO_REPORTED_FAILURE = "no reported failure"
 
@@ -1045,6 +1050,12 @@ class ReservedResponseSave:
     def confirmed_save(self) -> SavedReviewAttempt:
         return SavedReviewAttempt(True, self.hold_id, self.delivery_id, self.response_delivery,
                                   ReviewDeliveryInProgress(self.failure_attempt))
+
+
+@dataclass(frozen=True)
+class InterruptedReviewSave:
+    since: datetime
+    hold_id: str | ReviewHoldAbsent
 
 
 class HoldOriginAttemptAbsent(Enum):
@@ -1248,6 +1259,19 @@ class ReviewSaveAttempts:
                     return receipt.hold_id
                 self._persist_pending(attempt, ReviewSaveAttemptState.PENDING)
         return ReviewHoldAbsent.DIRECT_SAVE
+
+    def interrupted(self, attempt: str) -> InterruptedReviewSave | ReviewSaveNotInterrupted:
+        """Find a save that started and ended with no recorded result."""
+        with self._lock:
+            record, receipt = self._record(attempt)
+            started = (receipt is ReviewSaveAttemptState.PENDING or isinstance(receipt, HeldReviewSave)
+                       and receipt.replay_started and receipt.replay_state is ReviewSaveAttemptState.PENDING)
+            if not started or record in self._active or record in self._unwritten:
+                return ReviewSaveNotInterrupted.ACTIVE_OR_RECORDED
+            # The start of the save is the last write of the receipt.
+            since = datetime.fromtimestamp(int(self._path(record).stat().st_mtime), UTC)
+            return InterruptedReviewSave(since, receipt.hold_id if isinstance(receipt, HeldReviewSave)
+                                         else ReviewHoldAbsent.DIRECT_SAVE)
 
     def finish(self, attempt: str, outcome: ReviewSaveOutcome) -> None:
         if attempt:
@@ -3280,6 +3304,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 elif outcome in (ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.UNKNOWN,
                                  ReviewSaveAttemptState.MISSING) and self.list_mark_read_saved(server, source, words):
                     outcome = SavedReviewAttempt(True)
+            elif (outcome is ReviewSaveAttemptState.PENDING
+                  and isinstance(interrupted := server.review_attempts.interrupted(attempt), InterruptedReviewSave)
+                  and self.review_save_logged(server, key, words, interrupted.since)):
+                outcome = SavedReviewAttempt(bool(words.strip()), interrupted.hold_id)
+                server.review_attempts.finish(attempt, outcome)
         except (OSError, ValueError) as error:
             print(f"review-links Review save outcome: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The save outcome is unavailable."})
@@ -3311,6 +3340,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, {"outcome": ReviewSaveAttemptState.UNKNOWN})
             case ReviewSaveAttemptState():
                 self.json_response(200, {"outcome": outcome})
+
+    @staticmethod
+    def review_save_logged(server: ReviewLinksServer, key: str, words: str, since: datetime) -> bool:
+        """Recover confirmation from the item's log if the attempt has no result."""
+        item = next((item for item in review_items.read(server.root, include_filed=True) if item.key == key), None)
+        return item is not None and any(event.who == 'nate' and event.time >= since and words.strip() in event.words
+                                        for event in item.log)
 
     @staticmethod
     def list_mark_read_saved(server: ReviewLinksServer, address: list_page.ListActionRequest, words: str) -> bool:

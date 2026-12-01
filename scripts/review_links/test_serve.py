@@ -10243,28 +10243,52 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         self.assertEqual(report['outcome'], 'missing')
 
-    def test_review_restart_keeps_a_pending_receipt_when_completion_cannot_persist(self) -> None:
+    def test_review_restart_recovers_a_save_when_completion_cannot_persist(self) -> None:
+        for held in (False, True):
+            with self.subTest(held=held):
+                self.check_review_save_with_lost_completion(held=held)
+
+    def check_review_save_with_lost_completion(self, *, held: bool) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         key = 'page-owner/C1'
         form = case.card_body(cache.get(), key, 'works', 'Keep these saved words.')
-        attempt = secrets.token_hex(16)
+        attempt, unsaved = secrets.token_hex(16), secrets.token_hex(16)
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         attempts = self.server.review_attempts
         write_atomic = atomic_file.write_text_atomic
 
         def fail_completion(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
-            if attempts.folder in path.parents and json.loads(text) != 'pending':
+            if attempts.folder in path.parents and '"outcome"' in text:
                 raise OSError('The completed receipt cannot be written.')
             write_atomic(path, text, new_file_mode=new_file_mode)
 
-        with patch.object(atomic_file, 'write_text_atomic', side_effect=fail_completion):
-            status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-        self.assertEqual(status, 200)
+        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        saved: dict[str, object] = {'outcome': 'saved', 'words_saved': True}
+        with (patch.object(atomic_file, 'write_text_atomic', side_effect=fail_completion),
+              patch.object(change_page, 'send_to_staff')):
+            if held:
+                saved['hold'] = hold_id = cast(str, self.held_http(
+                    'POST', review_page.PAGE_PATH, form.encode(), headers=headers)[2]['hold'])
+                self.assertTrue(self.server.send_holds.send_now(hold_id))
+                self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            else:
+                self.assertEqual(self.post(review_page.PAGE_PATH, form,
+                                           headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
+            self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertNotIn(key, cache.get().records)
         reopened = serve.ReviewSaveAttempts(attempts.folder)
+        _ = reopened.start_save(unsaved)
         with patch.object(self.server, 'review_attempts', reopened):
-            self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
+            self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'), (200, saved))
+            unsent = case.card_body(cache.get(), 'page-owner/C2', 'works', 'These words are not saved.')
+            self.assertEqual(self.review_save_report(unsent, unsaved, 'The connection dropped.'),
                              (202, {'outcome': 'pending'}))
+        restarted = serve.ReviewSaveAttempts(attempts.folder)
+        with patch.object(self.server, 'review_attempts', restarted):
+            self.assertIsInstance(restarted.outcome(attempt, self.server.delivery_status), serve.SavedReviewAttempt)
         self.assertEqual(investigation.records(morty.id), [])
+
 
     def test_lost_held_review_reply_uses_the_saved_outcome_after_expiry(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
