@@ -632,8 +632,12 @@ def fetch_account_charges(api: AwsCli, start: int, end: int, now: int,
                 quantity = ledger.mapping(metrics['UsageQuantity'])
                 if cost.get('Unit') != 'USD':
                     raise ValueError('Cost Explorer requires USD')
+                # AWS can send a usage group with an empty quantity Unit. The Unit is only a label, so keep it as ''.
+                unit = quantity.get('Unit', '')
+                if not isinstance(unit, str):
+                    raise ValueError('Cost Explorer usage unit is not text')
                 usage.append(ledger.UsageTypeCost(keys[0], conf.decimal(ledger.text(cost, 'Amount')),
-                                                  conf.decimal(ledger.text(quantity, 'Amount')), ledger.text(quantity, 'Unit')))
+                                                  conf.decimal(ledger.text(quantity, 'Amount')), unit))
             previous = days.get(day)
             combined: dict[str, ledger.UsageTypeCost] = {}
             for row in (*previous.usage_types, *usage) if previous else usage:
