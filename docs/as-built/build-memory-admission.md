@@ -839,6 +839,10 @@ The record also keeps a queue id and the session and folder of the failed run's 
 The view uses the queue rank, including priority, to place each kept row in the waiting order.
 A kept place is a member of the move line, so a move or a bump moves it as it moves a waiting step (List 835).
 The next run of the same key takes the kept place's place, and a moved kept place hands its move to that run.
+A `KeptPlaceEndRequest` from the service account ends one kept place by its queue id (List 1010).
+`admission_client.end_kept_place(kept_id, actor, words)` sends it; the Builds page Kill uses it.
+The request needs an actor and words. The `held_place_ended` line in `queue_times.jsonl` adds `killed_by` and `words`.
+A kept place that is already gone gives `Refused`.
 The service supplies the full waiting order for moves, including waiters without a display name.
 The Builds page uses that order to number the preview and the confirmed move.
 The Builds page shows the unit in its role color in the row label.

@@ -3956,10 +3956,32 @@ class AdmissionServer:
             self._depart_queue_id(records.kept_id(held))
         self.held_places = tuple(held for held in self.held_places if held not in ended)
         for held in ended:
-            gate.append_queue_time(self.state_dir, {"kind": "held_place_ended", "unit": held.unit,
-                "repository": held.repository, "job": held.job, "since": held.since, "failed_at": held.failed_at,
-                "ends_at": held.ends_at, "failed_run": held.failed_run,
-                "ended": held.ended}, now)
+            self._record_held_place_end(held, now, {})
+
+    def _record_held_place_end(self, held: records.HeldPlace, now: float, killed: dict[str, object]) -> None:
+        gate.append_queue_time(self.state_dir, {"kind": "held_place_ended", "unit": held.unit,
+            "repository": held.repository, "job": held.job, "since": held.since, "failed_at": held.failed_at,
+            "ends_at": held.ends_at, "failed_run": held.failed_run,
+            "ended": held.ended, **killed}, now)
+
+    def _end_kept_place(self, request: wire.KeptPlaceEndRequest) -> list[wire.Reply]:
+        """A Kill on the Builds page ends one kept place and records the actor and the words (List 1010)."""
+        key = "kept-place-end:" + request.request_id
+        previous = self.ledger.get(key)
+        if previous is not None:
+            return [previous.reply]
+        actor, words = request.actor.strip(), request.words.strip()
+        if not actor or not words:
+            return self._mutation_reply(key, wire.Refused("an actor and words are required; the kept place stays"))
+        held = next((place for place in self.held_places if records.kept_id(place) == request.kept_id), None)
+        if held is None:
+            return self._mutation_reply(key, wire.Refused("the kept place is gone"))
+        self._depart_queue_id(request.kept_id)
+        self.held_places = tuple(place for place in self.held_places if place is not held)
+        self._record_held_place_end(held, self.clock.now(), {"killed_by": actor, "words": words})
+        self.pass_stale = True
+        self._schedule_pass()
+        return self._mutation_reply(key, wire.Ok())
 
     def _order_since(self, since: float, run: wire.RunIdentity | wire.NoRun, job_start: records.CiJobStart) -> float:
         """Rank a step at the earliest of its arrival, the first step of its run, and the start of its CI job."""
@@ -8562,6 +8584,8 @@ done
             return "queue priority and head admission require the service account"
         if isinstance(request, (wire.QueueMoveRequest, wire.QueueUndoRequest)):
             return "queue moves require the service account"
+        if isinstance(request, wire.KeptPlaceEndRequest):
+            return "ending a kept place requires the service account"
         if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
             return ""
         key = (request.episode if isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest))
@@ -8831,6 +8855,8 @@ done
             return [wire.MineReply(published.view.reading)]
         if isinstance(request, (wire.QueueMoveRequest, wire.QueueUndoRequest)):
             return self._move_queue(request)
+        if isinstance(request, wire.KeptPlaceEndRequest):
+            return self._end_kept_place(request)
         key = request.episode if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)) else request.request_id
         replay = self.ledger.get(key)
         if replay is not None:
