@@ -8087,8 +8087,10 @@ addEventListener('DOMContentLoaded', async () => {
   const openRow=()=>page.querySelector('[data-number="504"]');
   const visibleRows=()=>page.querySelectorAll('tbody[data-list-item]:not([hidden])');
   const producer=CSS.escape('staff:'+openRow().dataset.producer);
+  // All shows Closed items too; their rows load after the first paint.
+  await until(()=>page.querySelector('[data-closed-row]'),'The Closed rows did not load.');
   page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
-  check(visibleRows().length===51,'The producer filter must show 51 items.');
+  check(visibleRows().length===52,'The producer filter must show 52 items.');
   const tell=async(realm,item,words)=>{
    const feedbackForm=()=>realm.recordDetails(item)?.querySelector('[data-feedback-form]');
    await until(feedbackForm,'The Tell form did not load.');
@@ -8114,7 +8116,7 @@ addEventListener('DOMContentLoaded', async () => {
   await until(toast,'Tell from the notice did not show Undo.');
   check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
   await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
-  check(studio().contentDocument===page && visibleRows().length===51,'The saved Tell keeps the filtered Studio.');
+  check(studio().contentDocument===page && visibleRows().length===52,'The saved Tell keeps the filtered Studio.');
 """), undo_seconds=2, extra_items=49)
         tells = [cast(str, call.args[2]) for call in send.call_args_list]
         self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
@@ -8384,7 +8386,8 @@ addEventListener('DOMContentLoaded', async () => {
         for number, title in (
             (493, "Umbrella items show their linked items and state."),
             (499, "The Review window shows its List item number."),
-            (504, "The Studio picture filters stay in view when you scroll."),
+            # The row's type icon takes title width, so a long title wraps past the 900 px console.
+            (504, "The Studio filters stay in view."),
         ):
             item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", number=number,
                                 changes={"next_step": "Read the change in the console."})
@@ -14027,8 +14030,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         visible, chips = self.list_filter_markup("?q=parked")
         self.assertEqual(visible, ["1"])
-        self.assertEqual(chips["show", "answers"], ("false", "1"))
-        self.assertEqual(chips["show", "needs-me"], ("false", "0"))
+        # Item 941: an unread answer shows under Needs me, not under Parked.
+        self.assertEqual(chips["show", "needs-me"], ("false", "1"))
         self.assertEqual(chips["show", "parked"], ("false", "0"))
 
     def test_list_drops_a_missing_linked_item_before_counting(self) -> None:
@@ -14037,11 +14040,11 @@ addEventListener('DOMContentLoaded', async () => {
         for keys, expected, all_count in (
                 ([missing], ["4", "5"], "5"), ([missing, f"{keeper}/L4"], ["4"], "1")):
             with self.subTest(keys=keys):
-                query = urlencode({"show": "working", "key": keys, "item": missing}, doseq=True)
+                query = urlencode({"show": "new", "key": keys, "item": missing}, doseq=True)
                 visible, chips = self.list_filter_markup("?" + query)
                 self.assertCountEqual(visible, expected)
                 self.assertEqual(chips["show", "all"], ("false", all_count))
-                self.assertEqual(chips["show", "working"], ("true", str(len(expected))))
+                self.assertEqual(chips["show", "new"], ("true", str(len(expected))))
 
     def test_list_without_a_query_keeps_the_plain_rows_and_counts(self) -> None:
         _ = self.add_list_filter_items()
@@ -14050,7 +14053,7 @@ addEventListener('DOMContentLoaded', async () => {
         for group in ("owner", "producer", "show"):
             self.assertEqual(chips[group, "all"], ("true", "5"))
         self.assertEqual(chips["show", "parked"], ("false", "3"))
-        self.assertEqual(chips["show", "working"], ("false", "2"))
+        self.assertEqual(chips["show", "new"], ("false", "2"))
 
     def test_list_reads_a_change_missing_from_a_partial_review_snapshot(self) -> None:
         case = self.review_fixture(changes=1)

@@ -11188,7 +11188,7 @@ window.fetch=async(_path,options={})=>{
   submit('106','remove');check(requests.length===1,'a second Remove press sends nothing');
   finishPost({item_state:'Closed',parked:'false'});await flush();await flush();
   check(row('106').hidden,'Remove stays outside Working after success');
-  await choose('all','106');check(visible()==='','Remove keeps the item out of All');
+  await choose('all','106');check(visible()==='106','Remove keeps the item in All as Closed');
   check(row('106').querySelector('.list-state').textContent==='Closed','Remove updates the state text');
   await choose('working','105');row('105').querySelector('.list-toggle').click();
   const refused=submit('105','remove');check(row('105').hidden,'a refused Remove hides the row while pending');
@@ -12903,7 +12903,8 @@ window.fetch=async(_path,options={})=>{
         initial = page()
         _ = the_list.reopen(MORTY.id, 'L13', source='nate')
         added = page()
-        _ = the_list.close(MORTY.id, 'L12', 'The work has finished.', source='nate')
+        # Item 941: All keeps a Closed row, so only a deleted record leaves the page.
+        (the_list.folder(MORTY.id) / 'L12.md').unlink()
         removed_above = page()
         _ = the_list.update(MORTY.id, 'L14', {
             'title': 'The refreshed title above the open row uses enough words to wrap across several lines.',
@@ -12913,7 +12914,7 @@ window.fetch=async(_path,options={})=>{
             'latest_status': 'The fresh List result. ' + 'The producer reports another completed check. ' * 12,
         }, source='morty')
         fresh = page()
-        _ = the_list.close(MORTY.id, 'L15', 'The work has finished.', source='nate')
+        (the_list.folder(MORTY.id) / 'L15.md').unlink()
         removed = page()
         steps = r'''
  const findRow=()=>document.querySelector('[data-number="15"]');
