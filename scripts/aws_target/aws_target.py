@@ -690,8 +690,7 @@ class AccountRefresh:
             settings = read_settings(self.settings_path)
             return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
 
-        return measurement.read_charges(self.settings_path, self.directory, now, fetch,
-                                        after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
 
 
 def refused_key_code(error: Exception) -> str:

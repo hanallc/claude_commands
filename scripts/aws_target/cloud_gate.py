@@ -34,7 +34,7 @@ from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import aws_error_code
-from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, fetch_account_charges
+from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
 from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
     gate_regions, read_settings)
 from scripts.aws_target.run_cost import GateLaunchVariant as GateLaunchVariant
@@ -768,18 +768,9 @@ class GateWorker:
         used, pid = log_box_use(log)
         remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region))
 
-    def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
-        now = int(self.clock())
-        def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
-            policy = read_settings(self.settings_path)
-            try:
-                readings = fetch_account_charges(self.api, start, end, now, policy.cost_explorer_read_usd)
-            except ledger.ChargeReadError as error:
-                record_query(error.query_usd)
-                raise
-            record_query(sum((reading.query_usd for reading in readings), Decimal(0)))
-            return readings
-        _ = self.book.refresh_charges(self.settings_path, now, fetch)
+    def charges(self) -> None:
+        """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
+        _ = self.book.saved_charges(self.settings_path)
 
     def upload(self, bucket: str, key: str, path: Path) -> None:
         _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path), service='s3api')

@@ -510,7 +510,7 @@ The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
-Both the controller and the gate worker use one Cost Explorer reader.
+Only the hourly account refresh reads Cost Explorer. A gate start and a trial use the saved bills and make no paid read.
 It requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`, and reads every page.
 It excludes `Credit` and `Refund` records, so the amounts show usage before credits.
 It uses no tag filter and needs no tag activation or deployment change.
