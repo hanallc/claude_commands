@@ -6186,7 +6186,6 @@ class FinishedWorktree:
     source: Path
     unit_folder: Path
     path: Path
-    snapshot: staff.StaffSnapshot
 
 
 class _FinishedWorktreeRule(Protocol):
@@ -6236,7 +6235,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
             for path in finished:
-                rows.append(FinishedWorktree(source, unit_folder, path, snapshot))
+                rows.append(FinishedWorktree(source, unit_folder, path))
                 print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
                 if isinstance(plan, removal_guard.RemovalList):
                     _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
@@ -6244,13 +6243,19 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
 
 
 def remove_finished_worktree(row: FinishedWorktree) -> int:
-    """Check the worktree again, then remove it with git worktree remove, which refuses a changed worktree."""
+    """Check the worktree again with a new staff record, then remove it with git worktree remove.
+
+    git worktree remove refuses a changed worktree. The staff record is read again because a unit can take the
+    worktree as its home after the list is made.
+    """
+    from scripts.production import staff as staff_record
     from scripts.worktree import worktree_records
 
     try:
         still = finished_worktree_rule().finished_unit_worktrees(
-            row.source, row.unit_folder, row.unit_folder.name, row.snapshot, keep_unstarted=True)
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+            row.source, row.unit_folder, row.unit_folder.name, staff_record.snapshot(), keep_unstarted=True)
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff_record.StaffAbsent,
+            staff_record.StaffRefused) as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
         return 1
     if row.path not in still:

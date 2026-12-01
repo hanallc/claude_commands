@@ -179,6 +179,22 @@ class FinishedWorktreeTests(unittest.TestCase):
         records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)
 
+    def test_remove_mode_keeps_a_worktree_that_became_a_unit_home_after_the_list(self) -> None:
+        units = self.workspace / "proof/unit"
+        listed = sweep.finished_worktree_rows
+
+        def list_then_move_home(
+                plan: removal_guard.RemovalList | removal_guard.ListMode) -> list[sweep.FinishedWorktree]:
+            rows = listed(plan)
+            staff = Path(os.environ["STAFF_FILE"])
+            _ = staff.write_text(staff.read_text().replace(str(units / "home"), str(units / "landed")))
+            return rows
+
+        with mock.patch.object(sweep, "finished_worktree_rows", list_then_move_home):
+            printed = self.sweep("remove")
+        self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
+        self.assertTrue((units / "landed/.git").exists())
+
 
 PROOF = """
 from pathlib import Path
