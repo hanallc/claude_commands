@@ -2778,6 +2778,7 @@ Each new item gets a type. `the_list.py add` requires `--item-type`, and a produ
 A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
 A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
 A change of type only keeps the unread mark of the item, as a tag change does.
+A Closed item takes `update --item-type` and stays Closed. Each other change to a Closed item needs a reopen first.
 morty runs `the_list.py type-move` to give each item with no type its most likely type (item 753).
 It writes nothing without `--write`, and it lists each item under its type.
 `the_list.likely_type` reads the title with rule words, and type-move and the List 753 backfill both use it:

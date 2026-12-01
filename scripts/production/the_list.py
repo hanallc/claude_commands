@@ -6286,8 +6286,13 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     def require_related(number: int) -> None:
         _ = read_reference(number)
 
+    # A type is a label, not work: a Closed item takes a new type and stays Closed (morty, 12-01).
+    type_only = (set(changes) == {"item_type"} and not schedule_edits and not add_evidence
+                 and isinstance(page_edit, NoPageRequest))
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        _open(item)
+        if not type_only:
+            _open(item)
         if isinstance(page_edit, PageRequest):
             if page_edit.action == "edit-description":
                 if item_description(item) != page_edit.form_words:
@@ -6295,7 +6300,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             elif item.title != page_edit.form_words:
                 raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
-        if state is ItemState.CLOSED:
+        if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
         if delivery is DeliveryRule.SCRIPTED and item.state is ItemState.DELIVERED:
             raise ListError(FIXED_DELIVERY)

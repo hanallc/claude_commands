@@ -4451,6 +4451,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", identity, "--item-type", "Bug", "--source", "morty")[0], 0)
         self.assertIs(the_list.load(MORTY.id, identity).item_type, the_list.ItemType.BUG)
 
+    def test_a_closed_item_takes_a_type_and_stays_closed(self) -> None:
+        item = self.add("Bug: the page is slow")
+        closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+        code, _, error = self.command("update", "--id", item.id, "--item-type", "Task", "--source", "morty")
+        self.assertEqual((code, error), (0, ""))
+        typed = the_list.load(MORTY.id, item.id)
+        self.assertIs(typed.item_type, the_list.ItemType.TASK)
+        self.assertIs(typed.state, the_list.ItemState.CLOSED)
+        self.assertEqual((typed.closed, typed.unread_since), (closed.closed, closed.unread_since))
+        code, _, error = self.command("update", "--id", item.id, "--item-type", "Bug", "--title", "New words",
+                                      "--source", "morty")
+        self.assertNotEqual(code, 0)
+        self.assertIn("reopen the Closed item", error)
+        with self.assertRaisesRegex(the_list.ListError, "reopen the Closed item"):
+            _ = the_list.update(MORTY.id, item.id, {"title": "New words"}, source="morty")
+        self.assertEqual(the_list.load(MORTY.id, item.id), typed)
+
     def test_likely_type_reads_the_title_then_the_commit_lead(self) -> None:
         cases = {
             ("Bug: the page is slow", ()): the_list.ItemType.BUG,
