@@ -393,3 +393,10 @@ Plan:
 5. The as-built doc and the producer message skills describe the showrunner rule.
 
 Base: phase 32 tip 22ddf73d9a, so the tip in the linus merge line stays as is.
+
+### Phase 921 — A folder move reads a moved production doc at its new path (List 921)  · status: tip A e46ed6dc58 sent to linus; tip B a4d652c5f4 in gate order
+
+linus 17:20 EST Nov 30: own the move fix, first priority. linus 17:22: name the root cause first; no guard; each reader resolves the doc at the time of use. bob 17:44 and 17:59 add the ended background tasks and the conversation file folders.
+
+1. Tip A e46ed6dc58 (branch postmaster-movedoc): the folder move checks workers against the current staff record; the merge batch reads the parent production doc again when its path moved.
+2. Tip B a4d652c5f4 (same branch): the move names each background task it ends and tells the restarted session; the move and each Claude restart put the session's conversation file in the project folder of its launch folder.
