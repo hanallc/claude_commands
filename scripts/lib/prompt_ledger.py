@@ -1,10 +1,11 @@
 """Keep a chained record of the prompts nate types (List 923).
 
-The UserPromptSubmit hook appends one line for each typed prompt: the session id,
-the prompt sha256, the time and the sha256 of the line before it. A change to an
-old line breaks the chain. The record holds no prompt text. One file holds each
-month, and no part deletes a month file. behavior_request accepts a typed quote
-only when the record has a line for it.
+Each line holds the session id, the prompt sha256, the time, the source and the
+sha256 of the line before it. The UserPromptSubmit hook writes typed lines, and
+prompt_record writes queued and imported lines. A change to an old line breaks the
+chain. The record holds no prompt text. One file holds each month, and no part
+deletes a month file. behavior_request accepts a quote only when the record has a
+line for it.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -37,7 +38,12 @@ SUFFIX = ".jsonl"
 LOCK_NAME = ".lock"
 CHECKED_NAME = ".checked.json"
 TAIL_BYTES = 4096
-KEYS = frozenset({"session_id", "prompt_sha256", "time", "previous"})
+KEYS = frozenset({"session_id", "prompt_sha256", "time", "previous", "source"})
+# Typed lines come from the prompt hook, queued lines from the conversation file, imported lines from the
+# one import at deploy, and console lines from a Go button press (List 232).
+SOURCES = frozenset({"typed", "queued", "imported", "console"})
+QUOTE_SOURCES = frozenset({"typed", "queued", "imported"})
+EXTRA_KEYS = {"imported": frozenset({"imported_at"}), "console": frozenset({"item", "action", "signature"})}
 
 
 class Line(TypedDict):
@@ -45,6 +51,17 @@ class Line(TypedDict):
     prompt_sha256: str
     time: str
     previous: str
+    source: str
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One prompt to record: the time is when nate gave the words, not when the line is written."""
+    session_id: str
+    prompt: str
+    moment: datetime
+    source: str = "typed"
+    imported_at: datetime | None = None
 
 
 class Checked(TypedDict):
@@ -81,10 +98,13 @@ def parse(text: str) -> Line | None:
         value = cast(object, json.loads(text))
     except ValueError:
         return None
-    if not isinstance(value, dict) or frozenset(cast(dict[str, object], value)) != KEYS:
+    if not isinstance(value, dict):
         return None
     fields = cast(dict[str, object], value)
-    if not all(isinstance(item, str) for item in fields.values()):
+    source = fields.get("source")
+    if (not isinstance(source, str) or source not in SOURCES
+            or frozenset(fields) != KEYS | EXTRA_KEYS.get(source, frozenset())
+            or not all(isinstance(item, str) for item in fields.values())):
         return None
     return cast(Line, cast(object, fields))
 
@@ -105,23 +125,46 @@ def _locked(folder: Path) -> Generator[None]:
         yield
 
 
-def append(session_id: str, prompt: str, moment: datetime, folder: Path | None = None) -> None:
-    """Append the line for one typed prompt under the record lock."""
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="milliseconds")
+
+
+@contextmanager
+def writing(folder: Path | None = None) -> Generator[Callable[[Entry], None]]:
+    """Hold the record lock and yield a function that appends one entry to the chain."""
     folder = folder or directory()
     with _locked(folder):
         files = month_files(folder)
-        previous = next((text for path in reversed(files) if (text := _last_line(path))), "")
-        line = json.dumps({"session_id": session_id, "prompt_sha256": digest(prompt),
-                           "time": moment.astimezone(UTC).isoformat(timespec="milliseconds"),
-                           "previous": digest(previous) if previous else GENESIS}, sort_keys=True)
-        # A clock that goes back keeps the line in the newest file, so the file order stays the chain order.
-        target = max([folder / f"{moment.astimezone(UTC):%Y-%m}{SUFFIX}", *files])
-        handle = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            _ = os.write(handle, f"{line}\n".encode())
-            os.fsync(handle)
-        finally:
-            os.close(handle)
+        last = [next((text for path in reversed(files) if (text := _last_line(path))), "")]
+        # The file follows the time of the write, so the file order stays the chain order.
+        target = max([folder / f"{_now():%Y-%m}{SUFFIX}", *files])
+
+        def write(entry: Entry) -> None:
+            fields = {"session_id": entry.session_id, "prompt_sha256": digest(entry.prompt),
+                      "time": _stamp(entry.moment), "source": entry.source,
+                      "previous": digest(last[0]) if last[0] else GENESIS}
+            if entry.imported_at is not None:
+                fields["imported_at"] = _stamp(entry.imported_at)
+            line = json.dumps(fields, sort_keys=True)
+            handle = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                _ = os.write(handle, f"{line}\n".encode())
+                os.fsync(handle)
+            finally:
+                os.close(handle)
+            last[0] = line
+
+        yield write
+
+
+def append(session_id: str, prompt: str, moment: datetime, folder: Path | None = None) -> None:
+    """Append the line for one typed prompt under the record lock."""
+    with writing(folder) as write:
+        write(Entry(session_id, prompt, moment))
 
 
 def chain(folder: Path) -> tuple[list[Break], list[str]]:
@@ -181,16 +224,16 @@ class Index:
     def current(cls) -> Index:
         return cls(directory(), match_seconds())
 
-    def _load(self, month: str) -> None:
-        if month in self.read:
+    def _load(self, path: Path) -> None:
+        if path.name in self.read:
             return
-        self.read.add(month)
+        self.read.add(path.name)
         try:
-            text = (self.folder / f"{month}{SUFFIX}").read_text(errors="replace")
+            text = path.read_text(errors="replace")
         except OSError:
             return
         for raw in text.splitlines():
-            if (line := parse(raw)) is None:
+            if (line := parse(raw)) is None or line["source"] not in QUOTE_SOURCES:
                 continue
             try:
                 moment = datetime.fromisoformat(line["time"])
@@ -202,8 +245,11 @@ class Index:
     def has(self, session_id: str, prompt: str, moment: datetime) -> bool:
         """Whether a line records this prompt in this session within the match seconds of `moment`."""
         window = timedelta(seconds=self.seconds)
-        for edge in (moment - window, moment + window):
-            self._load(f"{edge.astimezone(UTC):%Y-%m}")
+        # A line is written at or after its time, so only month files from that month on can hold it.
+        first = f"{(moment - window).astimezone(UTC):%Y-%m}"
+        for path in month_files(self.folder):
+            if path.stem >= first:
+                self._load(path)
         return any(abs(recorded - moment) <= window for recorded in self.times[(session_id, digest(prompt))])
 
 

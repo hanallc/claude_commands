@@ -6,6 +6,7 @@ import os
 import pwd
 import threading
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib import prompt_ledger
+from scripts.production import prompt_record
 
 START = datetime(2026, 11, 30, 23, 59, 50, tzinfo=UTC)
 TODAY = date(2026, 11, 30)
@@ -36,8 +38,14 @@ class PromptLedgerTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
 
     def add(self, count: int, start: datetime = START, session: str = "s1") -> None:
+        """Append prompts, each written at its own time."""
         for number in range(count):
-            prompt_ledger.append(session, f"prompt {number}", start + timedelta(seconds=number))
+            moment = start + timedelta(seconds=number)
+            with self.clock(moment):
+                prompt_ledger.append(session, f"prompt {number}", moment)
+
+    def clock(self, moment: datetime) -> AbstractContextManager[object]:
+        return patch.object(prompt_ledger, "_now", return_value=moment)
 
     def lines(self, name: str) -> list[str]:
         return (self.folder / name).read_text().splitlines()
@@ -54,7 +62,8 @@ class PromptLedgerTests(unittest.TestCase):
 
     def test_a_clock_that_goes_back_keeps_writing_the_newest_file(self) -> None:
         self.add(12)
-        prompt_ledger.append("s1", "late", START - timedelta(days=3))
+        with self.clock(START - timedelta(days=3)):
+            prompt_ledger.append("s1", "late", START - timedelta(days=3))
         self.assertEqual(len(self.lines("2026-11.jsonl")), 10)
         self.assertEqual(len(self.lines("2026-12.jsonl")), 3)
         self.assertEqual(prompt_ledger.check(self.folder, TODAY), [])
@@ -91,10 +100,11 @@ class PromptLedgerTests(unittest.TestCase):
                 prompt_ledger.append(session, f"{session} {number}", START - timedelta(days=1))
 
         writers = [threading.Thread(target=write, args=(f"s{index}",)) for index in range(4)]
-        for writer in writers:
-            writer.start()
-        for writer in writers:
-            writer.join()
+        with self.clock(START - timedelta(days=1)):
+            for writer in writers:
+                writer.start()
+            for writer in writers:
+                writer.join()
         self.assertEqual(len(self.lines("2026-11.jsonl")), 100)
         self.assertEqual(prompt_ledger.check(self.folder, TODAY), [])
 
@@ -123,6 +133,27 @@ class PromptLedgerTests(unittest.TestCase):
             self.assertEqual(prompt_ledger.main(["daily"]), 1)
         alert.assert_called_once()
 
+    def test_each_source_takes_only_its_own_keys(self) -> None:
+        base = {"session_id": "s1", "prompt_sha256": "a" * 64, "time": "2026-11-30T20:00:00.000+00:00",
+                "previous": prompt_ledger.GENESIS}
+        console = {"item": "L923", "action": "go", "signature": "fixture"}
+        for fields, valid in (({**base, "source": "typed"}, True), ({**base, "source": "queued"}, True),
+                              ({**base, "source": "imported", "imported_at": base["time"]}, True),
+                              ({**base, "source": "imported"}, False),
+                              ({**base, "source": "typed", "imported_at": base["time"]}, False),
+                              ({**base, "source": "console", **console}, True),
+                              ({**base, "source": "console"}, False), ({**base, "source": "agent"}, False), (base, False)):
+            with self.subTest(fields=fields):
+                self.assertEqual(prompt_ledger.parse(json.dumps(fields)) is not None, valid)
+
+    def test_a_console_line_is_no_quote(self) -> None:
+        self.folder.mkdir()
+        fields = {"session_id": "s1", "prompt_sha256": prompt_ledger.digest("go"), "time": START.isoformat(),
+                  "previous": prompt_ledger.GENESIS, "source": "console", "item": "L923", "action": "go",
+                  "signature": "fixture"}
+        _ = (self.folder / f"{START:%Y-%m}.jsonl").write_text(json.dumps(fields) + "\n")
+        self.assertEqual(prompt_ledger.chain(self.folder)[0], [])
+        self.assertFalse(prompt_ledger.Index.current().has("s1", "go", START))
 
     def test_the_prompt_hook_records_only_a_prompt_to_an_account_transcript(self) -> None:
         hook = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
@@ -132,11 +163,13 @@ class PromptLedgerTests(unittest.TestCase):
         transcript.parent.mkdir(parents=True)
         transcript.touch()
         with (patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))),
-              patch.object(prompt_ledger, "start_daily_check") as daily):
+              patch.object(prompt_ledger, "start_daily_check") as daily,
+              patch.object(prompt_record, "start_import_if_new") as start_import):
             for session, path in (("s1", ""), ("s1", str(home / "s1.jsonl")), ("s2", str(transcript)),
                                   ("s1", str(transcript))):
                 record(session, "typed words", path)
         daily.assert_called_once()
+        start_import.assert_called_once()
         lines = [cast(dict[str, str], json.loads(line))
                  for path in prompt_ledger.month_files(self.folder) for line in path.read_text().splitlines()]
         self.assertEqual([(line["session_id"], line["prompt_sha256"]) for line in lines],

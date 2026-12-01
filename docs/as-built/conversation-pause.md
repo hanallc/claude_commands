@@ -46,7 +46,7 @@ The Stop hook imports this module in its worker and calls:
 mark_reply_ended(session_id: str, now: int) -> None
 ```
 
-It also maintains the scheduled-prompt record. Both hooks skip subagents. A retried Stop with `stop_hook_active` does not mark another reply end.
+It also maintains the scheduled-prompt record and writes the queued lines of the prompt record (`worker-holds.md`). Both hooks skip subagents. A retried Stop with `stop_hook_active` does not mark another reply end.
 
 On natedev, the hook finds file paths that start with `/Users/` in typed prompts.
 Quote a path that has punctuation followed by a space.

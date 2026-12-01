@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record when a session reply finishes during an update pause."""
+"""Record when a session reply finishes during an update pause, and the prompts nate queued in the turn."""
 
 from __future__ import annotations
 try:
@@ -25,7 +25,26 @@ class StopPayload(TypedDict, total=False):
     session_id: str
     agent_id: str
     stop_hook_active: bool
+    transcript_path: str
     session_crons: list[ScheduledWakeup]
+
+
+def _record_queued(session_id: str, transcript: str) -> None:
+    """Add the prompts nate typed during the turn to the prompt record (List 923)."""
+    try:
+        from pathlib import Path
+
+        from scripts.lib import transcripts
+        from scripts.production import prompt_record
+
+        source = Path(transcript).resolve() if transcript else None
+        if source is None or source.stem != session_id or not transcripts.in_account_projects(source):
+            return
+        prompt_record.record_queued(source)
+    except Exception as error:
+        lines = str(error).splitlines()
+        detail = lines[0] if lines else ""
+        print(f"conversation-pause: prompt record: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
 def main(*, budgeted: bool = False) -> None:
@@ -35,6 +54,7 @@ def main(*, budgeted: bool = False) -> None:
     session_id = payload.get("session_id", "")
     if not session_id:
         return
+    _record_queued(session_id, payload.get("transcript_path", ""))
     wakeups = payload.get("session_crons", [])
     records_scheduled_prompts = "session_crons" in payload and (
         bool(wakeups) or scheduled_prompts_path(session_id).exists()

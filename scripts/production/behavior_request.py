@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
 from datetime import date, datetime
 import json
 from pathlib import Path
@@ -10,17 +9,11 @@ import re
 import subprocess
 from typing import cast
 
-from scripts.agents import catch_up
 from scripts.lib import prompt_ledger, transcripts
 from scripts.lib.showrunner_state import state_root
-from scripts.production import record_store, staff, the_list, update_registration
+from scripts.production import prompt_record, record_store, staff, the_list, update_registration
+from scripts.production.nate_turns import NateWords, queued_turn, typed_turn
 from scripts.review_links import review_events
-
-
-@dataclass(frozen=True)
-class NateWords:
-    text: str
-    time: datetime
 
 
 # Keep initials, common abbreviations, and ellipses within a sentence.
@@ -48,103 +41,6 @@ def complete_quotes(text: str, normalized_quotes: dict[str, str]) -> Iterator[st
             yield original
 
 
-# Exclude rows with these flags or keys.
-NOT_TYPED_FLAGS = ("isSidechain", "isMeta", "isCompactSummary", "isSynthetic", "isVisibleInTranscriptOnly")
-NOT_TYPED_KEYS = frozenset({"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
-                            "turnCompanion", "pastedContents"})
-# The fields Claude Code writes in a queued_command attachment for a prompt typed during a turn.
-QUEUED_PROMPT_FIELDS = frozenset({"type", "prompt", "source_uuid", "delivery_id", "commandMode", "origin",
-                                  "timestamp", "humanTurn", "imagePasteIds", "inlinedImagePaths"})
-
-
-def _not_typed(fields: dict[str, object]) -> bool:
-    return any(fields.get(key) for key in NOT_TYPED_FLAGS) or not fields.keys().isdisjoint(NOT_TYPED_KEYS)
-
-
-def typed_turn(row: object) -> Iterator[NateWords]:
-    if not isinstance(row, dict):
-        return
-    fields = cast(dict[str, object], row)
-    if (fields.get("type") != "user" or fields.get("origin") != {"kind": "human"}
-            or fields.get("turnOrigin") != "human" or fields.get("promptSource") not in ("typed", "queued")
-            or _not_typed(fields)):
-        return
-    message = fields.get("message")
-    moment = _zoned_timestamp(fields.get("timestamp"))
-    if not isinstance(message, dict) or moment is None:
-        return
-    message = cast(dict[str, object], message)
-    if message.get("role") != "user" or "source" in message:
-        return
-    yield from _prompt_words(message.get("content"), moment)
-
-
-def queued_turn(row: object) -> Iterator[NateWords]:
-    """Read a prompt Nate typed while the session worked.
-
-    Claude Code writes it only as a queued_command attachment. A peer message has
-    origin kind peer and isMeta, and a task result has kind task-notification, so
-    neither has origin kind human with humanTurn true.
-    """
-    if not isinstance(row, dict):
-        return
-    fields = cast(dict[str, object], row)
-    attachment = fields.get("attachment")
-    if fields.get("type") != "attachment" or not isinstance(attachment, dict) or _not_typed(fields):
-        return
-    attachment = cast(dict[str, object], attachment)
-    if (attachment.get("type") != "queued_command" or attachment.get("origin") != {"kind": "human"}
-            or attachment.get("humanTurn") is not True or attachment.get("commandMode") != "prompt"
-            or attachment.keys() - QUEUED_PROMPT_FIELDS):
-        return
-    row_time = _zoned_timestamp(fields.get("timestamp"))
-    if row_time is None:
-        return
-    moment = _zoned_timestamp(attachment["timestamp"]) if "timestamp" in attachment else row_time
-    if moment is None:
-        return
-    prompt = attachment.get("prompt")
-    # Claude Code includes a delivery ID when it queues a prompt with parts.
-    delivery_id = attachment.get("delivery_id")
-    if isinstance(prompt, str) or (isinstance(delivery_id, str) and delivery_id):
-        yield from _prompt_words(prompt, moment)
-
-
-def _zoned_timestamp(stamp: object) -> datetime | None:
-    if not isinstance(stamp, str):
-        return None
-    try:
-        moment = datetime.fromisoformat(stamp)
-    except ValueError:
-        return None
-    return moment if moment.utcoffset() is not None else None
-
-
-def _prompt_words(content: object, moment: datetime) -> Iterator[NateWords]:
-    if isinstance(content, str):
-        words = content
-    elif isinstance(content, list):
-        parts: list[str] = []
-        for part in cast(list[object], content):
-            if not isinstance(part, dict):
-                return
-            fields = cast(dict[str, object], part)
-            match fields:
-                case {"type": "text", "text": str(text)} if len(fields) == 2:
-                    parts.append(text)
-                case {"type": "image", "source": dict()} if len(fields) == 2:
-                    continue
-                case _:
-                    return
-        words = "\n".join(parts)
-    else:
-        return
-    if (re.search(rf"<(?:pasted_content|{catch_up.GENERATED_TAGS})(?:\s|>)", words, flags=re.I)
-            or words.lstrip().startswith(catch_up.GENERATED_PREFIXES)):
-        return
-    yield NateWords(words, moment)
-
-
 def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
     """Yield each prompt Nate typed with whether it counts: a typed turn counts only with a prompt record line."""
     source = transcripts.transcript_source(path).resolve()
@@ -154,17 +50,24 @@ def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
         return
     session_id = transcripts.uncompressed_path(source).stem
     record: prompt_ledger.Index | None = None
+    refreshed = False
     with transcripts.open_transcript(source) as stream:
         for line in stream:
             try:
                 row = cast(object, json.loads(line))
             except (ValueError, UnicodeError):
                 continue
-            # One transcript row alone can be written by any agent; the hook line shows that nate typed it.
+            # One transcript row alone can be written by any agent; a record line shows that nate typed it.
             for words in typed_turn(row):
                 record = record or prompt_ledger.Index.current()
                 yield words, record.has(session_id, words.text, words.time)
-            yield from ((words, True) for words in queued_turn(row))
+            for words in queued_turn(row):
+                record = record or prompt_ledger.Index.current()
+                if not refreshed and not record.has(session_id, words.text, words.time):
+                    # The Stop hook adds queued lines at the end of a turn; a quote from this turn needs them now.
+                    prompt_record.record_queued(source)
+                    record, refreshed = prompt_ledger.Index.current(), True
+                yield words, record.has(session_id, words.text, words.time)
 
 
 def transcript_words(path: Path) -> Iterator[NateWords]:

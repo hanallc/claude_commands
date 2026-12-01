@@ -43,7 +43,7 @@ def _record_typed_prompt() -> None:
 
 
 def _record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
-    """Append the typed prompt to the chained prompt record, then start the daily chain check.
+    """Append the typed prompt to the chained prompt record, then start the daily check and the one import.
 
     Only a prompt to the session transcript in an account folder is recorded, so a hook call
     from a test fixture never writes the live record.
@@ -58,6 +58,9 @@ def _record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
             return
         prompt_ledger.append(session_id, prompt, datetime.now(UTC))
         prompt_ledger.start_daily_check()
+        from scripts.production import prompt_record
+
+        prompt_record.start_import_if_new()
     except Exception as error:
         lines = str(error).splitlines()
         detail = lines[0] if lines else ""
