@@ -188,8 +188,6 @@ When admission refuses publication, the creator leaves the copy and reports its 
 Scratch hand-over keeps the source record when admission refuses the destination owner.
 Admission, discovery, and cleanup treat equivalent UUID spellings as one owner.
 An implicit clone has a local task record.
-The Mac gate uses the installed clone command to create and register a task-owned clone on the Mac.
-The Mac gate also publishes a mirror record on the sender.
 The sender saves the mirror lease path before publication.
 If a marker remains after interruption, cleanup checks the host, path, and task in the registry while it holds the mirror lease.
 Busy removal names the holder session and mirror path.
