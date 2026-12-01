@@ -4525,10 +4525,27 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
             review_keys: tuple[str, ...] = ()) -> ListEdit:
-    """Save one edit and its log entry under the write lock.
+    """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     """
+    result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
+                            assigned_to=assigned_to, question_move=question_move, action_words=action_words,
+                            follow=follow, review_keys=review_keys)
+    if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
+        _start_followers(keeper, result.item)
+    return result
+
+
+def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, datetime], ListItem],
+                   what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
+                   unread: bool | Callable[[ListItem], bool],
+                   page_action: PageItemNotice | PageRequest | NoPageRequest,
+                   assigned_to: staff.StaffId | AllItems,
+                   question_move: QuestionMove,
+                   action_words: str,
+                   follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
+                   review_keys: tuple[str, ...]) -> ListEdit:
     store = _store(keeper)
     _ = store.path(identity)
     with store.locked():
@@ -5601,6 +5618,39 @@ def reached_main(item: ListItem) -> bool:
     return item.state is ItemState.CLOSED and any(
         isinstance(change.what, FieldChange) and change.what.fields.get("state") in _ON_MAIN_STATES
         for change in item.log)
+
+
+# An After link is a blocked_by entry with this condition (List 941): the item waits until the item before is done.
+AFTER_CONDITION = "Delivered"
+_BEFORE_DONE_STATES = _ON_MAIN_STATES | {ItemState.CLOSED}
+FOLLOW_SOURCE = "the List"
+
+
+def after_numbers(item: ListItem) -> tuple[int, ...]:
+    """Give the numbers of the items that this item follows."""
+    return tuple(dependency.number for dependency in item.blocked_by if dependency.condition == AFTER_CONDITION)
+
+
+def before_done(item: ListItem) -> bool:
+    """Tell if an item before ends its wait: it is Delivered, Done, Repaired or Closed."""
+    return item.state in _BEFORE_DONE_STATES
+
+
+def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
+    """Move each Blocked item that follows only done items to Working."""
+    items = {item.number: item for item in records(keeper, include_closed=True)}
+    for follower in items.values():
+        befores = after_numbers(follower)
+        if (follower.state is not ItemState.BLOCKED or done.number not in befores
+                or len(befores) != len(follower.blocked_by)):
+            continue
+        if all(number in items and before_done(items[number]) for number in befores):
+            _ = _change(keeper, follower.id, _start_follower, FieldChange("Updated", {"state": ItemState.WORKING}),
+                        FOLLOW_SOURCE)
+
+
+def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
+    return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
 
 
 def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:

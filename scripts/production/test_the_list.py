@@ -213,6 +213,31 @@ class TheListTests(unittest.TestCase):
                 closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
                 self.assertIs(the_list.reached_main(closed), expected)
 
+    def test_an_item_after_two_items_starts_when_both_are_done(self) -> None:
+        first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
+        second = self.add("Second item", changes={"state": the_list.ItemState.WORKING})
+        after = the_list.ItemDependency
+        both = self.add("Waits for both", changes={
+            "state": the_list.ItemState.BLOCKED,
+            "blocked_by": (after(first.number, the_list.AFTER_CONDITION), after(second.number, the_list.AFTER_CONDITION))})
+        one = self.add("Waits for the first", changes={
+            "state": the_list.ItemState.BLOCKED, "blocked_by": (after(first.number, the_list.AFTER_CONDITION),)})
+        other = self.add("Waits for a free condition", changes={
+            "state": the_list.ItemState.BLOCKED,
+            "blocked_by": (after(first.number, the_list.AFTER_CONDITION), after(second.number, "the vault is saved"))})
+
+        def states() -> tuple[the_list.ItemState, ...]:
+            return tuple(the_list.load(MORTY.id, item.id).state for item in (both, one, other))
+
+        blocked, working = the_list.ItemState.BLOCKED, the_list.ItemState.WORKING
+        _ = the_list.update(MORTY.id, first.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertEqual(states(), (blocked, working, blocked))
+        moved = the_list.load(MORTY.id, one.id).log[-1]
+        self.assertEqual((moved.source, moved.what), (the_list.FOLLOW_SOURCE,
+                                                       the_list.FieldChange("Updated", {"state": working})))
+        _ = the_list.close(MORTY.id, second.id, "Not needed.", source="morty")
+        self.assertEqual(states(), (working, working, blocked))
+
     def test_description_defaults_to_the_report_words_until_nate_saves_one(self) -> None:
         report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.\nKeep the rows.")
         destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
