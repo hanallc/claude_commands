@@ -1242,7 +1242,7 @@ class MemoryFeedTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "build_admission.conf",
                                  f"query_timeout_seconds={FIXTURE_GUEST_REPORT_SECONDS}\n")
         _ = write_config_fixture(self.root / "build_steps.conf",
-            "changes.default=no branch\nchanges.integrate={branch} branch\n"
+            "changes.integrate={branch} branch\n"
             + "names.integrate=integrate\nnames.test-affected=test affected\nnames.test=test\n"
             + "names.gate=gate\n")
         _ = write_config_fixture(self.root / "review_links.conf")
@@ -2662,7 +2662,8 @@ process.stdout.write(JSON.stringify({
                     self.assertEqual(job, expected)
                     notes = memory_feed.job_notes(job, names)
                     self.assertTrue(notes.get("about"))
-                    self.assertEqual(notes.get("changes"), "sdlc branch" if expected.step == "integrate" else "no branch")
+                    # nate, 12-01 (List 898): a job that only tests changes no branch, so its changes text is empty.
+                    self.assertEqual(notes.get("changes"), "sdlc branch" if expected.step == "integrate" else "")
             self.assertIsInstance(memory_feed.step_job("nextest", 10, proc), memory_feed.NotGateStep)
             self.assertIsInstance(memory_feed.step_job("gate", 99, proc), memory_feed.CommandUnreadable)
         for command, named in (
@@ -2759,13 +2760,12 @@ process.stdout.write(JSON.stringify({
         command.parent.mkdir()
         _ = command.write_bytes(b"python3\0gate.py\0--affected\0--full\0")
         _ = write_config_fixture(self.root / "build_steps.conf",
-                                 "names.test-all=test all\nabout.test-all=runs every test\nabout.gate-job=\n"
-                                 + "changes.default=no branch\n")
+                                 "names.test-all=test all\nabout.test-all=runs every test\nabout.gate-job=\n")
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
             page = memory_feed.reading()
         row, = page["waiters"]
-        # Every row has a description (b1ea3138c0); a run with no unit keeps the default changes text.
-        self.assertEqual(row.get("changes"), "no branch")
+        # Every row has a description (b1ea3138c0). A run that only tests has empty changes text (nate, 12-01, List 898).
+        self.assertEqual(row.get("changes"), "")
         self.assertEqual(row.get("about"), "runs every test")
         self.assertEqual(row["unit"], "")
         self.assertIn("test all", row["name"])
@@ -5529,7 +5529,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row["title"]["step"], title.format(caller=caller))
                     self.assertEqual(row["name"], name.format(caller=caller))
                     self.assertEqual(row.get("about"), "Runs 1 named test modules")
-                    self.assertEqual(row.get("changes"), "no branch")
+                    self.assertEqual(row.get("changes"), "")
 
         integration = self.gate_job_page("gate", ("python3", "gate.py"), showrunner=True)
         for rows in (integration["walk"], integration["waiters"]):
@@ -5541,7 +5541,7 @@ const refresh = createPageRefresh(tick);
         row, = [row for row in page["walk"] if row.get("kind") == "cloud"]
         self.assertEqual(row["name"], "devtools: test all")
         self.assertEqual(row.get("about"), "Runs every test module")
-        self.assertEqual(row.get("changes"), "no branch")
+        self.assertEqual(row.get("changes"), "")
         self.assertEqual(row.get("call"), "gate.py --tests-only --full")
 
     def owner_machine_page(self, owner: unit_labels.UnitLabels, *, ci: bool = False,
