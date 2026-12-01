@@ -1955,6 +1955,8 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
     match reason:
         case admission_records.MachineChoiceWait():
             return "machine choice"
+        case admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()):
+            return admission_records.reason_phrase(reason, ())
         case admission_records.NeedsMemory():
             return "memory"
         case admission_records.BehindHead():
@@ -1963,6 +1965,8 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return "Cargo token"
         case admission_records.StartSpacingWait():
             return "its turn"
+        case admission_records.MemoryPressure(attempt=admission_records.RetryAfterMemoryStop()):
+            return admission_records.reason_phrase(reason, ())
         case admission_records.MemoryPressure():
             return "memory pressure"
         case placement.CargoFolderWait():
