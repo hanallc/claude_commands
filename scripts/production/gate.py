@@ -4586,10 +4586,12 @@ class MacLinuxGateRoute(Protocol):
     def new_run_settings(self) -> GuestToolSettings | GuestNotStartedOutcome | str: ...
 
 
-# The Mac SSH hop gives exit status 0 for each command, so the guest prints this word when it finds both tools.
+# The Mac SSH hop gives exit status 0 for each command, so the guest prints this word when it finds the tools.
+# The guest installs natedev's basedpyright with uv for each run; a set GATE_BASEDPYRIGHT names the tool to use instead.
 GUEST_TYPE_TOOLS_FOUND = 'type-tools-found'
-GUEST_TYPE_TOOLS_PROBE = ('command -v "${GATE_BASEDPYRIGHT:-basedpyright}" >/dev/null && '
-                          + f'command -v "${{GATE_UV:-uv}}" >/dev/null && echo {GUEST_TYPE_TOOLS_FOUND}')
+GUEST_TYPE_TOOLS_PROBE = ('command -v "${GATE_UV:-uv}" >/dev/null && '
+                          + '{ [ -z "${GATE_BASEDPYRIGHT:-}" ] || command -v "$GATE_BASEDPYRIGHT" >/dev/null; } && '
+                          + f'echo {GUEST_TYPE_TOOLS_FOUND}')
 
 
 def guest_has_type_tools(guest: MacLinuxGateRoute) -> bool:
