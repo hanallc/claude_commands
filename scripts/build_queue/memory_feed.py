@@ -3852,10 +3852,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.resolved_target(run, members.members, processes)
-            if isinstance(target, kill_action.NoStopRoute):
-                # A Verify call that copies.py runs stops through that run (List 1010 row d).
-                target = kill_action.copies_verify_target(run, members.members, processes)
+            target = kill_action.queued_target(run, members.members, processes)
         except (OSError, ValueError):
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference

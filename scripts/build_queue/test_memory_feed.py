@@ -4979,13 +4979,21 @@ const refresh = createPageRefresh(tick);
         run = kill_action.GateRunCandidate(4242, "77", "session", "verify.sh")
         target = kill_action.GateKillTarget(run, kill_action.GateChild(4243, "78", "verify.sh"), staff.StaffId("unit"),
                                             "report, a unit director", "report", "unit director")
-        routes: tuple[tuple[kill_action.GateKillTarget | kill_action.NoStopRoute, str | None], ...] = (
-            (target, run.reference), (kill_action.NoStopRoute(), None))
-        for route, expected in routes:
+        # List 1010 row b: a Verify call that a session shell started stops by TERM to its top verify.sh.
+        leader = kill_action.GateRunCandidate(4243, "78", "session", "verify.sh")
+        session = kill_action.GateKillTarget(leader, kill_action.GateChild(4243, "78", "verify.sh"),
+                                             staff.StaffId("unit"), "report, a unit director", "report", "unit director")
+        none = kill_action.NoStopRoute()
+        routes: tuple[tuple[kill_action.GateKillTarget | kill_action.NoStopRoute,
+                            kill_action.GateKillTarget | kill_action.NoStopRoute, str | None], ...] = (
+            (target, none, run.reference), (none, session, leader.reference), (none, none, None))
+        for route, session_route, expected in routes:
             with (self.subTest(expected=expected),
                   mock.patch.object(memory_feed, "host_name", return_value="natedev"),
-                  mock.patch.object(kill_action, "resolved_target", return_value=kill_action.NoStopRoute()),
-                  mock.patch.object(kill_action, "copies_verify_target", return_value=route) as copies):
+                  mock.patch.object(kill_action, "resolved_target", return_value=none),
+                  mock.patch.object(kill_action, "copies_verify_target", return_value=route) as copies,
+                  mock.patch.object(kill_action, "session_cargo_target", return_value=none),
+                  mock.patch.object(kill_action, "session_verify_target", return_value=session_route)):
                 page = self.verify_call_page()
             running, = [row for row in page["walk"] if "verify" in row]
             self.assertEqual(running.get("kill_ref"), expected)

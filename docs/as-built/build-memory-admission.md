@@ -2427,6 +2427,11 @@ The cargo wrapper becomes `queue_place.py`, which holds the queue place; Cargo a
 Kill needs a live `queue_place.py` holder outside a detached scope and with no detached record.
 No `verify.sh`, `copies.py`, `gate.py`, `validate_ci.sh` or `ci_cargo_front.py` can be above it; each owns its own stop.
 The server stops the holder's tree through pidfds, as for a row outside the queue, and checks the route again at confirmation.
+A Verify call that a session shell started has no detached record, so it stops by one TERM to its top `verify.sh` (List 1010).
+The top `verify.sh` is the highest `verify.sh` above the step holder, with no `copies.py` or other stop owner above it.
+It must be outside a detached scope and have no detached record.
+`verify.sh` stops its step on TERM and ends with 143; the row shows **Stopped** when that `verify.sh` ends.
+`kill_action.queued_target` picks the route of a queued row in this order: detached record, `copies.py` run, session Cargo tree, session Verify call.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the reservation's session ID and the current staff record.
 

@@ -128,7 +128,10 @@ def candidate(step: admission_records.RunningStep, reservation: admission_record
 
 @dataclass(frozen=True)
 class GateRunCandidate:
-    """A copies.py run whose gate.py child runs a test run (List 1010)."""
+    """A run that stops by one TERM to a checked process (List 1010).
+
+    It is a copies.py run with a gate.py or verify.sh child, or a verify.sh that a session shell started.
+    """
 
     row_pid: int
     row_start: str
@@ -185,9 +188,9 @@ class KillTarget(Generic[_QueuedKill]):
 
 @dataclass(frozen=True)
 class GateChild:
-    """TERM goes to the checked child of copies.py: gate.py settles its claim, or verify.sh stops its step.
+    """TERM goes to one checked process: gate.py settles its claim, or verify.sh stops its step.
 
-    copies.py then removes its copy and ends.
+    Under copies.py, copies.py then removes its copy and ends. A session verify.sh is itself the run.
     """
 
     pid: int
@@ -746,10 +749,16 @@ def session_cargo_route(run: KillCandidate,
     return OutsideCommandTree() if tree and all(map(process_allows_kill, tree)) else NoStopRoute()
 
 
+def session_caller(members: staff.StaffSnapshot, session: str) -> staff.StaffRow | None:
+    """The one staff row of the session. No row, or more than one, means no recipient and no Kill."""
+    caller = members.by_current_session(session)
+    return caller if caller is not None and sum(row.current_session == session for row in members.rows) == 1 else None
+
+
 def session_cargo_target(run: KillCandidate, members: staff.StaffSnapshot,
                          processes: dict[int, memory_admit.ProcessIdentity]) -> TreeKillTarget | NoStopRoute:
-    caller = members.by_current_session(run.session)
-    if caller is None or sum(row.current_session == run.session for row in members.rows) != 1:
+    caller = session_caller(members, run.session)
+    if caller is None:
         return NoStopRoute()
     route = session_cargo_route(run, processes)
     return route if isinstance(route, NoStopRoute) else TreeKillTarget(run, route, *notice_recipient(members, caller))
@@ -757,8 +766,8 @@ def session_cargo_target(run: KillCandidate, members: staff.StaffSnapshot,
 
 def resolved_target(run: KillCandidate | VerifiedVerifyCall, members: staff.StaffSnapshot,
                     processes: dict[int, memory_admit.ProcessIdentity]) -> KillTarget | NoStopRoute:
-    caller = members.by_current_session(run.session)
-    if caller is None or sum(row.current_session == run.session for row in members.rows) != 1:
+    caller = session_caller(members, run.session)
+    if caller is None:
         return NoStopRoute()
     route = (verify_call_route(run, caller.id, processes) if isinstance(run, VerifiedVerifyCall)
              else stop_route(run, caller.id, processes))
@@ -795,8 +804,8 @@ def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.Pr
 
 def gate_target(run: GateRunCandidate, members: staff.StaffSnapshot,
                 processes: dict[int, memory_admit.ProcessIdentity], child: str = "gate.py") -> GateKillTarget | NoStopRoute:
-    caller = members.by_current_session(run.session)
-    if caller is None or sum(row.current_session == run.session for row in members.rows) != 1:
+    caller = session_caller(members, run.session)
+    if caller is None:
         return NoStopRoute()
     route = gate_child_route(run, processes, child)
     if isinstance(route, NoStopRoute):
@@ -823,6 +832,56 @@ def copies_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
             return target if isinstance(target, GateKillTarget) and target.route.pid == pid else NoStopRoute()
         pid = process.parent
     return NoStopRoute()
+
+
+def session_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
+                          processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
+    """A Verify call that a session shell started stops by one TERM to its top verify.sh (List 1010 row b).
+
+    verify.sh stops its step on TERM and ends; the row shows Stopped when that verify.sh ends.
+    """
+    caller = session_caller(members, run.session)
+    if caller is None or not process_stop.supported() or not live(run.holder_pid, run.holder_start):
+        return NoStopRoute()
+    leader = 0
+    pid = run.holder_pid
+    while (process := processes.get(pid)) is not None:
+        command = program(pid, processes)
+        if command in OWN_STOP_PROGRAMS | {"copies.py"}:
+            return NoStopRoute()
+        if command == "verify.sh":
+            leader = pid
+        parent = processes.get(process.parent)
+        if parent is None or int(parent.start) > int(process.start):
+            break
+        pid = process.parent
+    if not leader:
+        return NoStopRoute()
+    start = processes[leader].start
+    try:
+        if (gate_ancestor(leader, processes) or in_detached_scope(leader)
+                or not isinstance(detached_record(leader), NoDetachedRecord)):
+            return NoStopRoute()
+    except (OSError, ValueError):
+        return NoStopRoute()
+    return GateKillTarget(GateRunCandidate(leader, start, run.session, "verify.sh"),
+                          GateChild(leader, start, "verify.sh"), *notice_recipient(members, caller))
+
+
+def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: dict[int, memory_admit.ProcessIdentity],
+                  ) -> KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute:
+    """Pick the stop route of one queued row (List 1010).
+
+    The order is: the detached record, the copies.py run, the session Cargo tree, then the session Verify leader.
+    """
+    target: KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute = resolved_target(run, members, processes)
+    if isinstance(target, NoStopRoute):
+        target = copies_verify_target(run, members, processes)
+    if isinstance(target, NoStopRoute):
+        target = session_cargo_target(run, members, processes)
+    if isinstance(target, NoStopRoute):
+        target = session_verify_target(run, members, processes)
+    return target
 
 
 def live_gate_targets() -> dict[str, GateKillTarget]:
@@ -873,11 +932,7 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     for run in candidates:
         if counts[run.reference] != 1:
             continue
-        target: KillTarget | GateKillTarget | TreeKillTarget | NoStopRoute = resolved_target(run, members, processes)
-        if isinstance(target, NoStopRoute):
-            target = copies_verify_target(run, members, processes)
-        if isinstance(target, NoStopRoute):
-            target = session_cargo_target(run, members, processes)
+        target = queued_target(run, members, processes)
         if not isinstance(target, NoStopRoute):
             result[target.candidate.reference] = target
     return result
@@ -1251,7 +1306,7 @@ class KillActions:
         return action
 
     def _advance_gate_run(self, action: SavedKillAction, route: GateChild) -> SavedKillAction:
-        """Send TERM once to the checked child of copies.py; the stop is done only when the copies.py run ends."""
+        """Send TERM once to the checked process; the stop is done only when the run (copies.py or verify.sh) ends."""
         run = action.run
         if not isinstance(run, GateRunCandidate):
             return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
