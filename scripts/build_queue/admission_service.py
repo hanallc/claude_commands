@@ -63,7 +63,7 @@ from scripts.build_targets.execution_transport import ExecutionTransport, HanaGp
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
 from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
-from scripts.message import unit_labels
+from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
 from scripts.production import staff
 from scripts.production.gate_routes import SuiteMode
@@ -9093,7 +9093,7 @@ done
             session = identity["session_id"]
             if not recorded_unit and session:
                 recorded_unit = gate.queue_unit(recorded_unit, session, gate.priority_labels([session]))
-            if recorded_unit in (unit_labels.OWNER_NOT_RECORDED, "—"):
+            if recorded_unit in (OWNER_NOT_RECORDED, "—"):
                 recorded_unit = ""
             return place if recorded_unit == unit else "the step no longer belongs to this unit"
         return "the step left the queue"
