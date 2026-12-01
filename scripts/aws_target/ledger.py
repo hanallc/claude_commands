@@ -689,6 +689,28 @@ class ChargeRead:
         return self.actual_usd - self.estimated_usd
 
 
+@dataclass(frozen=True)
+class ChargeReadFailure:
+    """A Cost Explorer read that failed. The pages AWS answered still count in the daily spend."""
+    at: int
+    reason: str
+    query_usd: Decimal
+
+
+class ChargeReadError(ValueError):
+    """A Cost Explorer read failed after AWS answered pages that cost query_usd."""
+
+    def __init__(self, reason: str, query_usd: Decimal) -> None:
+        super().__init__(reason)
+        self.query_usd: Decimal = query_usd
+
+
+class AfterFailedRead(Enum):
+    """What a charge refresh does when the last Cost Explorer read failed."""
+    REUSE_LAST_GOOD = 'reuse last good'
+    READ_AGAIN = 'read again'
+
+
 class InvalidChargeFilePolicy(Enum):
     SKIP = 'skip'
     REJECT = 'reject'
@@ -855,6 +877,7 @@ class LedgerEvidence:
     hana_attempts: list[hana_result.HanaAttemptCharge] = field(default_factory=list)
     gate_quota_refusals: list[GateQuotaRefusal] = field(default_factory=list)
     unstarted_hana_generations: frozenset[int] = frozenset()
+    charge_read_failures: list[ChargeReadFailure] = field(default_factory=list)
 
     def builder_observations(self) -> list[InstanceObservation]:
         return sorted((row for row in self.observations if row.state != 'unknown'), key=lambda row: row.at)
@@ -1178,6 +1201,9 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             GateQuotaRefusal(SpotQuotaPool(text(item, 'region'), SpotQuotaClass(text(item, 'quota_class'))),
                             instant(item, 'live_vcpus_at_refusal'), instant(item, 'at'))
             for item in rows(row, 'gate_quota_refusals') if 'at' in item]
+    if 'charge_read_failures' in row:
+        evidence.charge_read_failures = [ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')))
+                                         for item in rows(row, 'charge_read_failures')]
     for inventory in evidence.inventories:
         names = [resource.name for resource in inventory.resources]
         if not names and not inventory.builder_removed or len(set(names)) != len(names):
@@ -1254,6 +1280,9 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
             {'region': row.pool.region, 'quota_class': row.pool.quota_class.value,
              'live_vcpus_at_refusal': row.live_vcpus_at_refusal, 'at': row.at} for row in state.gate_quota_refusals]}
            if state.gate_quota_refusals else {}),
+        **({'charge_read_failures': [{'at': row.at, 'reason': row.reason, 'query_usd': str(row.query_usd)}
+                                     for row in state.charge_read_failures]}
+           if state.charge_read_failures else {}),
         'gate_reservations': [
             {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
@@ -1338,7 +1367,10 @@ def _charge_window(state: LedgerEvidence, now: int, window_start: int
 def _explorer_charges(state: LedgerEvidence, settings: SpendingSettings, window_start: int, pricing_end: int,
                       inventory_at: int, readings: Sequence[CostReconciliation]) -> Iterator[ChargedInterval]:
     interval = settings.cost_explorer_interval_seconds
-    origin = state.charge_refresh_at + interval if state.charge_refresh_at else inventory_at
+    # The next scheduled read follows the last read, good or failed.
+    last_read = max((row.at for row in state.charge_read_failures), default=state.charge_refresh_at)
+    last_read = max(last_read, state.charge_refresh_at)
+    origin = last_read + interval if last_read else inventory_at
     first_read = origin + max(0, (window_start - origin + interval - 1) // interval) * interval
     for at in range(first_read, pricing_end, interval):
         yield ChargedInterval(at, at, settings.cost_explorer_read_usd, "scheduled Cost Explorer read", "explorer")
@@ -1346,6 +1378,9 @@ def _explorer_charges(state: LedgerEvidence, settings: SpendingSettings, window_
         for reading in readings:
             yield ChargedInterval(reading.period_start, reading.period_start, reading.query_usd,
                                              "confirmed Cost Explorer read", "explorer")
+    for failure in state.charge_read_failures:
+        if failure.query_usd:
+            yield ChargedInterval(failure.at, failure.at, failure.query_usd, "failed Cost Explorer read", "explorer")
 
 
 def _charges(state: LedgerEvidence, settings: SpendingSettings, now: int, *,
@@ -1493,7 +1528,8 @@ def costs_from_evidence(state: LedgerEvidence, settings: SpendingSettings, now: 
         gate_reservations=[r for r in state.gate_reservations if r.at <= pricing_end],
         hana_compute=[r for r in state.hana_compute if r.at <= pricing_end],
         hana_storage=[r for r in state.hana_storage if r.at <= pricing_end],
-        unstarted_hana_generations=state.unstarted_hana_generations)
+        unstarted_hana_generations=state.unstarted_hana_generations,
+        charge_read_failures=[r for r in state.charge_read_failures if r.at <= pricing_end])
     return _charges(snapshot, settings, now, current_window=current_window, require_fresh=False,
                     window=window, pricing_end=pricing_end)
 
@@ -3078,9 +3114,13 @@ class CostLedger:
         state.charge_refresh_at = max(state.charge_refresh_at, reading.at)
         self._save(state)
 
-    def refresh_charges(self, settings_path: Path, now: int,
-                        fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
-        """Refresh recent account bills through the shared schedule and recovery lock."""
+    def refresh_charges(self, settings_path: Path, now: int, fetch: Callable[[int, int], Sequence[ChargeRead]], *,
+                        after_failure: AfterFailedRead = AfterFailedRead.REUSE_LAST_GOOD) -> ChargeRead | MeasurementUnavailable:
+        """Refresh recent account bills through the shared schedule and recovery lock.
+
+        A failed read keeps the last good bill. After a failed read, only a READ_AGAIN caller (the hourly
+        account refresh) pays for a new read, so gate starts make no paid read until a read succeeds.
+        """
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
         day = charge_period_day(now)
@@ -3089,9 +3129,11 @@ class CostLedger:
         start -= (settings.cost_explorer_watch_days - 1) * 86400
         with self._locked() as state:
             newest = max((self.directory / 'charges').glob('*.json'), default=None)
+            last_good: ChargeRead | MeasurementUnavailable = MeasurementUnavailable('No account bill was read')
             if newest is not None:
                 previous = read_charge(newest)
                 if previous.account_bill:
+                    last_good = previous
                     # Recover every day from the last query before applying its schedule.
                     complete = True
                     for offset in range(settings.cost_explorer_lookback_days):
@@ -3107,7 +3149,17 @@ class CostLedger:
                             complete = False
                     if complete and now < previous.at + settings.cost_explorer_interval_seconds:
                         return previous
-            readings = fetch(start, end)
+            failed_at = max((row.at for row in state.charge_read_failures), default=0)
+            if after_failure is AfterFailedRead.REUSE_LAST_GOOD and failed_at > state.charge_refresh_at:
+                return last_good
+            try:
+                readings = fetch(start, end)
+            except Exception as error:  # Any failed read keeps the last good bill; the hourly refresh reads again.
+                query_usd = error.query_usd if isinstance(error, ChargeReadError) else Decimal(0)
+                state.charge_read_failures.append(ChargeReadFailure(now, str(error) or type(error).__name__, query_usd))
+                self._save(state)
+                print(f'aws_target: Cost Explorer read failed: {error!r}', file=sys.stderr)
+                return last_good
             estimate_state = replace(state)
             saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                             for reading in readings if reading.day >= lookback_day]

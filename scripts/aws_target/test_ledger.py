@@ -1836,6 +1836,36 @@ class LedgerTests(CostFixture):
             ledger.CompleteDayAmount(start, end, Decimal(2)),
         ))
 
+    def test_a_failed_charge_read_keeps_the_last_good_bill_and_counts_its_fee(self) -> None:
+        """List 947: a failed read keeps the last good bill, and only the hourly refresh pays for a new read."""
+        self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
+                    'cost_explorer_interval_seconds': '60'})
+        start = self.start
+        end = start + 86400
+        self.inventory(start)
+        self.observe(start, 'stopped')
+        bill = ledger.ChargeRead('2026-01-15', end + 1, start, end, Decimal(2), Decimal(0), Decimal(0))
+        self.write_complete_bill_fixture(bill)
+        at = end + 61
+        failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
+        self.assertEqual(self.book.refresh_charges(self.settings, at, failing), bill)
+        failure = ledger.ChargeReadFailure(at, 'Unit: expected nonempty text', Decimal('0.01'))
+        self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
+        costs = ledger.costs_from_evidence(self.book.read_snapshot(), config.read_settings(self.settings), at + 1)
+        self.assertIn(ledger.ChargedInterval(at, at, Decimal('0.01'), 'failed Cost Explorer read', 'explorer'),
+                      costs.intervals)
+
+        # A gate start after the failure makes no paid read.
+        self.assertEqual(self.book.refresh_charges(self.settings, at + 120, failing), bill)
+        failing.assert_called_once()
+
+        # The hourly refresh reads again, and a good read ends the failure mark.
+        good = mock.Mock(return_value=(bill,))
+        _ = self.book.refresh_charges(self.settings, at + 180, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        _ = self.book.refresh_charges(self.settings, at + 300, good)
+        self.assertEqual(good.call_count, 2)
+        self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
+
     def test_bill_settlement_requires_a_positive_whole_live_setting(self) -> None:
         key = 'cost_explorer_unchanged_reads'
         for value in ('0', '-1', '1.5'):
