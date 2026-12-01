@@ -977,24 +977,17 @@ Dropped by builds before code (14:56 EST Dec 1). No tip.
 - `eq=False`, `repr=False`, `NamedTuple` and late hub imports change behavior. `slots=True` makes creation slower.
 - A fork parent that imports the common modules once (62 to 107 s ceiling): about 1% of the run, and it changes the test runner (builds, 14:56 EST Dec 1).
 
-### Phase 33 — List 1095: linus merge runs can run outside the daily limit  · status: todo
+### Phase 33 — List 1095: linus merge runs can run outside the daily limit  · status: done
 
-#### Work Order
+#### As-built
+Tip 8674524f6 on branch `testcut-l1095` (from origin/main dbad92b372), sent to builds at 16:54 EST Dec 1. Source: nate (bob tab, about 14:37 EST Dec 1): "One other exception can be merge runs for the linus production - they should be allowed to break through the cap also".
 
-**Goal:** a merge checkpoint run can carry nate's words outside the daily limit to its gate, as `gate.py --outside-daily-limit` does.
+- `merge_checkpoint.py` takes `--outside-daily-limit "<words>"` in a single run, a `--batch` run and a `--from-child` hand-off. Each gate.py command of the run's Merge tests gets the flag and the words, so reruns, base checks, batch module probes and bump gates carry them.
+- A run whose Merge tests are not gate.py stops before any merge with a refusal. With no flag, each command word stays as it was.
+- Only the linus production uses it; that is a showrunner rule, not a code check.
+- Proof: `--affected` on AWS, 742 of 981 modules green, about 10 min on the box, with the override under nate's go.
 
-**Source:** nate (bob tab, about 14:37 EST Dec 1): "One other exception can be merge runs for the linus production - they should be allowed to break through the cap also". builds (producer bob), 14:42 EST Dec 1.
-
-**Spec:**
-1. `merge_checkpoint.py` takes `--outside-daily-limit "<words>"`, in a single run and in `--batch`.
-2. The gate step that the run submits carries the same flag and words, so the queue and the AWS ledger treat it as they treat `gate.py --outside-daily-limit`.
-3. With no flag, each command word stays as it is now.
-4. Only the linus production uses it; that is a showrunner rule, not a code check.
-5. Each test and assert stays. No config change.
-
-**Files:** `scripts/production/merge_checkpoint.py`, `scripts/production/checkpoint_gate.py` and the path between them, found at the phase start; their tests.
-
-**Workers:** one Claude subagent in its own worktree from `worktrees.py make`, under nate's Dec 1 go. Its own tip, on a branch from origin/main.
+**Gotcha:** a new copies.py submit replaces each waiting run of the same unit, repository and job kind (all test jobs are one kind) that has no grant and no current AWS assignment (`admission_service.py` `_take_place`). A replaced run's wrapper can still append its `exit=` line to a log path that a new submit reuses.
 
 ### Phase 34 — List 643: Python child processes for each test module (measurement)  · status: done
 
@@ -1058,19 +1051,57 @@ No repo change. The ranking went to builds at 16:25 EST Dec 1 (source: builds, 1
 - The AWS box sends back only the gate record and one log (boot, gate, timeline). A profile on the box needs a measure branch that writes a short summary of each module into that log.
 - The newest full runs have a median of 7,777 AWS s over 980 modules; one run (gate-11fedfb3) has 4,686 s; the median of 5 is robust to it.
 
-### Phase 37 — List 643: the D3 measure branch, a profile of the test process on one AWS box  · status: todo
+### Phase 37 — List 643: the D3 measure branch, a profile of the test process on one AWS box  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` ade4f9851 (from origin/main dbad92b372; never merges). Source: builds, 15:56 EST Dec 1; bob's order 16:22 EST; nate's go in the testcut pane.
+
+- `module_run.py` profiles each gate module's test load and run with `cProfile.Profile(time.process_time)` and writes the top 30 by own CPU; `gate.py` `finish_gate_job` prints them with the prefix `profile| ` into the box log.
+- Run: eu-north-1, c7a.8xlarge, 20 modules, all green; profile 2,738 s own CPU. The result went to builds at about 17:05 EST Dec 1.
+- Largest named lever (L1): `conf_reads.shifted_values` has no cache, and every gate module turns on shift tracing (`module_run.py` line 1165), so each conf read scans each line again. 1.43M calls, 125 s cumulative profiled in 10 of the 20 modules (59 s in `review_links/test_serve`). Estimate 50 to 75 AWS s in those 10 modules.
+- Not named: file and path work in stdlib leaves (`_io.open` 1.97M calls, `posix.open` 824K, `unlink` 744K, `realpath` 608K, about 10M pathlib constructions). An own-time summary cannot name their callers.
+
+**Gotchas:**
+- cProfile about doubles the CPU, mostly on tiny calls. The share of a function with millions of tiny calls is an upper bound.
+- Under the profiler `review_links/test_serve` was red once (a tearDown "Directory not empty" after 524 s) and green on its rerun alone.
+
+### Phase 38 — base red: agents/test_stop_resume load flake  · status: todo
 
 #### Work Order
 
-**Goal:** a profile of the test process of the top 20 modules by AWS CPU, from one AWS run of a measure branch that never merges.
+**Goal:** `agents/test_stop_resume.py` `MoveNowTests.test_deadline_sends_both_terms_during_a_free_rows_start` passes under load, with the deadline it tests kept.
 
-**Source:** builds, 15:56 EST Dec 1: "D3 is next. Design the measure branch now (a top-30 own-time summary per module in the box log, never merged) and send it to me before any submit. The submit waits for bob's order on D3."
+**Source:** builds, 17:07 EST Dec 1 (base red for linus, from typesafe on linus's order): "Make the test wait on the event, not on a fixed short time; keep the deadline it tests." Proof: base 579c0d0164, 4 direct runs FAIL, pass, FAIL, pass at load average 55 to 63; `self.assertTrue(escalated.wait(5))` fails in subtests `slow_step='prepare'` and `'start'`.
 
 **Spec:**
-1. Branch `testcut-d3-profile` from origin/main, in a worktree from `worktrees.py make`. It never merges.
-2. `scripts/test_times/module_run.py` `run_module`: when `GATE_MODULE_TEMP_DIR` is set, the test load and run go under `cProfile.Profile(time.process_time)`. A `finally` block writes the top 30 functions by own CPU to `<GATE_MODULE_TEMP_DIR>/profile-top.txt`.
-3. `scripts/production/gate.py` `finish_gate_job`: before the folder clean-up, print `profile-top.txt` with the module name, each line prefixed `profile| `. On the box, gate stdout is `gate.log`, which the controller copies into the local run log.
-4. One submit only after builds' go and bob's order: `gate.py --tests-only`, the 20 modules of the design, c7a.8xlarge in eu-north-1, `--outside-daily-limit "nate standing override: claude_commands test speed"`.
-5. After the result: delete the remote branch, and put the worktree on the removal list.
+1. Find what the 5 s wait guards. Change only the test's wait, not the product deadline.
+2. Each test and assert stays. No config change.
+3. A small tip on its own branch from origin/main; a green `--affected` run with the override.
 
-**Files:** `scripts/test_times/module_run.py`, `scripts/production/gate.py` (measure branch only).
+**Files:** `scripts/agents/test_stop_resume.py`, and its test support if the wait lives there.
+
+### Phase 39 — List 643: L1, cache the shift marks of a conf text  · status: todo
+
+#### Work Order
+
+**Goal:** each conf text is scanned for shift marks one time, as `conf._parsed` parses it one time.
+
+**Source:** builds, 17:07 EST Dec 1: "Then L1, the shifted_values cache, as a phase, with a pair on the 10 modules."
+
+**Spec:**
+1. `scripts/lib/conf_reads.py`: cache the shift marks of a text (an `lru_cache` of a tuple of `ShiftedValue`, keyed by the text). `shifted_values` keeps its result.
+2. No behavior change; each test and assert stays.
+3. A pair on AWS of the 10 modules where `shifted_values` is in the top 30, with the override.
+
+### Phase 40 — List 643: D3b, the callers of the top stdlib leaves  · status: todo
+
+#### Work Order
+
+**Goal:** name the callers behind the file and path work of phase 37.
+
+**Source:** builds, 17:07 EST Dec 1: "D3b (top 5 callers of the top 8 stdlib leaves, one box run) runs beside L1; go."
+
+**Spec:**
+1. On `testcut-d3profile` (never merges): from the profile's sub-call entries, print the top 5 callers of each of the top 8 stdlib leaves by own CPU.
+2. One box run of the same 20 modules, with the override. Each submit only when the previous run of the unit shows running.
+3. After the result: delete the remote branch, and put the worktree on the removal list.
