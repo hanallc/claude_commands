@@ -37,8 +37,6 @@ from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import footer_counts, investigation, session_labels, staff
 from scripts.production.issues import ALL_FIELDS, Issue
 from scripts.rebuild import need
-from scripts.hooks import review_hold_delivery
-from scripts.message import review_hold
 from scripts.review_links import for_you, new_item_dialog
 from scripts.agents import remote
 from scripts.statusline import adhoc_items, assignment, counts_row, rebuild_row
@@ -951,74 +949,6 @@ class AdhocItemsTests(unittest.TestCase):
                     else:
                         self.assertFalse(path.exists())
 
-    def test_zero_prints_one_list_in_sent_order_and_removes_it(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "config"
-            config.mkdir()
-            _ = write_config_fixture(config / "send.conf", "review_hold=on\nreview_hold_idle_minutes=30")
-            env = {"HOME": directory, "CONF_DIR": str(config), "USER_ZONE": "America/New_York",
-                   "CLAUDE_CODE_SESSION_ID": "review-session"}
-            first = datetime(2026, 11, 19, 17, 5, tzinfo=timezone.utc).timestamp()
-            with patch.dict(os.environ, env):
-                review_hold.set_count("review-session", 3, first, self.fail,
-                    record_keys=review_hold_delivery.record_keys)
-                for item in (review_hold.ReviewMessage("Pat · build", first + 60, "Second report.", "codex:pat"),
-                             review_hold.ReviewMessage("Lee · test", first, "First report.\nMore detail.", "session:lee")):
-                    with review_hold.route("review-session", item, urgent=False,
-                             record_keys=review_hold_delivery.record_keys) as result:
-                        assert isinstance(result, review_hold.OpenReview)
-                        result.keep(item)
-                command = [sys.executable, str(Path(adhoc_items.__file__)), "0"]
-                result = subprocess.run(command, text=True, capture_output=True, check=True)
-                held_file = Path(directory) / ".local/state/adhoc_review/.holds/review-session.held.md"
-                header, entries = held_file.read_text(encoding="utf-8").split("\n\n", 1)
-                self.assertRegex(header, r"^Released at \d\d:\d\d:\d\d E[SD]T$")
-                self.assertEqual(result.stdout, review_hold.held_notice(2, held_file, header) + "\n")
-                self.assertEqual(entries,
-                    "1. Lee · test\n   Sent: 12:05 EST\n   Sender native id: session:lee\n   First report.\n   More detail.\n\n"
-                    + "2. Pat · build\n   Sent: 12:06 EST\n   Sender native id: codex:pat\n   Second report.\n")
-                self.assertEqual(result.stderr, "")
-                again = subprocess.run(command, text=True, capture_output=True, check=True)
-                self.assertEqual(again.stdout + again.stderr, "")
-
-    def test_session_start_recovers_the_saved_list_once_as_hook_context(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "config"
-            config.mkdir()
-            _ = write_config_fixture(config / "send.conf", "review_hold=on\nreview_hold_idle_minutes=30")
-            with patch.dict(os.environ, {"HOME": directory, "CONF_DIR": str(config), "USER_ZONE": "UTC"}):
-                repo = Path(adhoc_items.__file__).parents[2]
-                settings = cast(dict[str, object], json.loads((repo / "settings.json").read_text()))
-                hooks = cast(dict[str, list[dict[str, object]]], settings["hooks"])
-                group = next(item for item in hooks["SessionStart"] if item["matcher"] == "startup|resume|clear|compact")
-                registered = cast(list[dict[str, str]], group["hooks"])
-                self.assertTrue(any(command["command"].endswith('/session-start-review-hold.py"')
-                                    for command in registered))
-                at = datetime(2026, 11, 19, 16, 20, tzinfo=timezone.utc).timestamp()
-                review_hold.set_count("review-session", 3, at, self.fail,
-                    record_keys=review_hold_delivery.record_keys)
-                message = review_hold.ReviewMessage("Drew", at, "A saved report.")
-                with review_hold.route("review-session", message, urgent=False,
-                         record_keys=review_hold_delivery.record_keys) as result:
-                    assert isinstance(result, review_hold.OpenReview)
-                    result.keep(message)
-                command = [sys.executable, str(repo / "scripts/hooks/session-start-review-hold.py")]
-                held_file = Path(directory) / ".local/state/adhoc_review/.holds/review-session.held.md"
-                payload = json.dumps({"session_id": "review-session", "source": "resume",
-                                      "hook_event_name": "SessionStart"})
-                reply = subprocess.run(command, input=payload, text=True, capture_output=True, check=True)
-                header = held_file.read_text(encoding="utf-8").splitlines()[0]
-                self.assertRegex(header, r"^Released at \d\d:\d\d:\d\d UTC$")
-                self.assertEqual(cast(object, json.loads(reply.stdout)), {"hookSpecificOutput": {
-                    "hookEventName": "SessionStart",
-                    "additionalContext": review_hold.held_notice(1, held_file, header),
-                }})
-                self.assertIn("1. Drew\n   Sent: 16:20 UTC\n   Sender native id: unavailable\n   A saved report.\n",
-                              held_file.read_text(encoding="utf-8"))
-                self.assertEqual(reply.stderr, "")
-                again = subprocess.run(command, input=payload, text=True, capture_output=True, check=True)
-                self.assertEqual(again.stdout + again.stderr, "")
-
     def test_row_omits_invalid_or_nonpositive_counts_and_an_empty_session(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
             path = Path(directory) / ".local/state/adhoc_review/review-session"
@@ -1824,6 +1754,35 @@ class RoleTests(ConfiguredShellTests):
         self.assertEqual(lines[0].split(" | ")[0], "unassigned")
         self.assertEqual(lines[1], "claude4")
 
+
+# The counts path imports each of these modules inside the function that uses it, and no render runs those functions.
+COUNTS_PATH_UNLOADED = (
+    "scripts.direct.phase_table", "scripts.direct.progress_history", "scripts.lib.scratch",
+    "scripts.production.producer_map", "scripts.production.production_admission", "scripts.review_links.change_page",
+    "scripts.review_links.images", "scripts.review_links.page_question", "scripts.usage.agents_log",
+    "scripts.worktree.worktrees",
+)
+
+
+@final
+class CountsPathImportTests(unittest.TestCase):
+    """A counts refresh loads only the modules that it runs."""
+
+    def test_the_counts_path_leaves_the_deferred_modules_unloaded(self) -> None:
+        # review_items loads answer_sources when a render applies the List handoffs.
+        command = """import sys
+from pathlib import Path
+with open(Path(sys.argv[1]) / "scripts/lib/package_root.py") as package_root:
+    exec(package_root.read(), {"__file__": package_root.name})
+from scripts.statusline import assignment, counts_row
+from scripts.review_links import answer_sources
+print("\\n".join(name for name in sys.argv[2:] if name in sys.modules))
+"""
+        root = Path(__file__).resolve().parents[2]
+        result = subprocess.run([str(root / "scripts/lib/py"), "-I", "-c", command, str(root), *COUNTS_PATH_UNLOADED],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), [], "a top-level import loads these modules on the counts path again")
 
 
 class OutstandingItem(TypedDict):

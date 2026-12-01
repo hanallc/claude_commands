@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Read and record holds on worker starts."""
+"""Record holds on worker starts after the source verifies Nate's words."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -7,101 +7,15 @@ except FileNotFoundError:
     pass
 
 import argparse
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 import sys
-from typing import cast
 import uuid
 
 from scripts.lib import atomic_file, conf, file_lock
-
-
-@dataclass(frozen=True)
-class Hold:
-    """Record the verified words and times for a worker hold."""
-
-    id: str
-    scope: str
-    quote: str
-    source: Path
-    verified_date: date
-    start: datetime
-    end: datetime
-
-    def refusal(self) -> str:
-        return f'a hold of nate is in force until {self.end.isoformat()}: "{self.quote}"; no worker starts'
-
-
-def _registry_path() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "holds.json"
-
-
-def _scope(value: str) -> str:
-    if value in ("workers", "codex"):
-        return value
-    if value.startswith("account:"):
-        name = value.removeprefix("account:")
-        if name and not any(character.isspace() for character in name):
-            return value
-    raise ValueError("scope must be workers, codex, or account:<name>")
-
-
-def _zoned_time(value: str) -> datetime:
-    try:
-        moment = datetime.fromisoformat(value)
-    except ValueError:
-        raise ValueError("use an ISO 8601 time with a zone") from None
-    if moment.utcoffset() is None:
-        raise ValueError("use an ISO 8601 time with a zone")
-    return moment
-
-
-def _record(value: object) -> Hold:
-    if not isinstance(value, dict):
-        raise ValueError("expected a hold object")
-    fields = cast(dict[str, object], value)
-
-    def required(key: str) -> str:
-        field = fields.get(key)
-        if not isinstance(field, str) or not field.strip():
-            raise ValueError(f"missing or invalid {key} in a hold")
-        return field
-
-    return Hold(
-        required("id"), _scope(required("scope")), required("quote"), Path(required("source")),
-        date.fromisoformat(required("verified_date")), _zoned_time(required("start")), _zoned_time(required("end")),
-    )
-
-
-def _read_registry(path: Path) -> list[Hold]:
-    try:
-        entries = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return []
-    if not isinstance(entries, list):
-        raise ValueError("expected a list of holds")
-    return [_record(entry) for entry in cast(list[object], entries)]
-
-
-def in_force(now: datetime) -> list[Hold]:
-    """Read the holds that apply at the given time."""
-    path = _registry_path()
-    try:
-        return [hold for hold in _read_registry(path) if hold.start <= now < hold.end]
-    except (OSError, ValueError) as error:
-        print(f"warning: cannot read {path}: {error}", file=sys.stderr)
-        return []
-
-
-def blocking(kind: str, account: str, now: datetime) -> Hold | None:
-    """Return the first hold that applies to this worker start."""
-    scopes = {"workers", f"account:{account}"}
-    if kind == "codex":
-        scopes.add("codex")
-    return next((hold for hold in in_force(now) if hold.scope in scopes), None)
+from scripts.production import hold_registry
+from scripts.production.hold_registry import Hold
 
 
 def _write_registry(path: Path, entries: list[Hold]) -> None:
@@ -122,23 +36,25 @@ def _verified_date(source: Path, quote: str) -> date:
 
     verified = behavior_request.verified_dates(source, {quote}).get(quote)
     if verified is None:
+        if behavior_request.unrecorded_quotes(source, {quote}):
+            raise ValueError(f"{source}: {behavior_request.UNRECORDED_QUOTE}")
         raise ValueError(f"{source}: the source does not verify Nate's quote")
     return verified
 
 
 def _add(scope: str, quote: str, source: Path, until: str, now: datetime) -> Hold:
-    end = _zoned_time(until)
+    end = hold_registry.zoned_time(until)
     if end <= now:
         raise ValueError("--until must be after the current time")
     max_hours = conf.read("holds").whole("max_hours")
     if end - now > timedelta(hours=max_hours):
         raise ValueError(f"--until cannot be more than {max_hours} hours from now")
-    scope = _scope(scope)
+    scope = hold_registry.checked_scope(scope)
     verified = _verified_date(source, quote)
-    path = _registry_path()
+    path = hold_registry.registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_suffix(".lock")):
-        entries = _read_registry(path)
+        entries = hold_registry.read_registry(path)
         for entry in entries:
             if (entry.scope, entry.quote, entry.source, entry.end) == (scope, quote, source, end):
                 atomic_file.sync_folder(path.parent)
@@ -150,10 +66,10 @@ def _add(scope: str, quote: str, source: Path, until: str, now: datetime) -> Hol
 
 def _end(hold_id: str, quote: str, source: Path) -> None:
     _ = _verified_date(source, quote)
-    path = _registry_path()
+    path = hold_registry.registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.with_suffix(".lock")):
-        entries = _read_registry(path)
+        entries = hold_registry.read_registry(path)
         remaining = [hold for hold in entries if hold.id != hold_id]
         if len(remaining) == len(entries):
             raise ValueError(f"{hold_id}: no hold has this id")
@@ -184,7 +100,7 @@ def main(arguments: list[str] | None = None) -> int:
     args = parser.parse_args(arguments, namespace=Arguments())
     now = datetime.now(timezone.utc)
     if args.command == "list":
-        for hold in in_force(now):
+        for hold in hold_registry.in_force(now):
             print(f'{hold.id} {hold.scope} until {hold.end.isoformat()} "{hold.quote}" ({hold.source})')
         return 0
     source = args.source.expanduser().absolute()

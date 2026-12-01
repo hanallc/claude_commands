@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from importlib import import_module
+from typing import Protocol, cast
 from uuid import uuid4
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire
@@ -32,6 +34,27 @@ from scripts.lib.build_steps import (
 )
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state
+
+
+class RunPin(Protocol):
+    """The gate.py box type and region pin of one run (List 931)."""
+
+    @property
+    def pinned(self) -> bool: ...
+
+    def words(self) -> str: ...
+
+
+class _GatePinModule(Protocol):
+    def command_pin(self, command: Sequence[str]) -> RunPin: ...
+
+    def read_pin_refusal(self, pin: RunPin) -> str | None: ...
+
+
+def _gate_pin_module() -> _GatePinModule:
+    # gate_pin reaches this module through run_cost and copies, so a static import makes a cycle.
+    # The Hana guest runs this module without gate_pin.py, so only a pin command loads it.
+    return cast(_GatePinModule, cast(object, import_module('scripts.aws_target.gate_pin')))
 
 
 class FirstStepRefused(RuntimeError):
@@ -367,12 +390,29 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
         return placement.GateTargets((), ())
     names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
-        return caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
+        selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
+    else:
+        eligible = eligible_gate_targets(source, arguments)
+        if isinstance(eligible, NoEnabledTarget):
+            raise FirstStepRefused(eligible.reason)
+        selected = eligible
+    pin = _gate_pin_module().command_pin(arguments)
+    return selected if not pin.pinned else pinned_gate_targets(selected, pin)
 
-    selected = eligible_gate_targets(source, arguments)
-    if isinstance(selected, NoEnabledTarget):
-        raise FirstStepRefused(selected.reason)
-    return selected
+
+def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placement.GateTargets:
+    """Keep only the AWS targets for a pinned run, or refuse a pin that no AWS target can take (List 931)."""
+    from scripts.lib.build_steps import gate_target_kind
+
+    if (refusal := _gate_pin_module().read_pin_refusal(pin)) is not None:
+        raise FirstStepRefused(refusal)
+    reason = f'gate.py {pin.words()} runs only on AWS'
+    previous = dict(selected.exclusions)
+    names = tuple(name for name in selected.names if gate_target_kind(name) not in ('natedev', 'mac-linux'))
+    if not names:
+        raise FirstStepRefused(f"{reason}: {previous.get('aws', 'AWS is not a target of this run')}")
+    return placement.GateTargets(names, tuple((machine, previous.get(machine, reason))
+        for machine in placement.GATE_MACHINES if machine != 'aws'), selected.caller_supplied)
 
 
 @contextmanager
@@ -404,12 +444,12 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, natedev_only_reason, scaler_candidate
+    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
     if flag is not None:
-        reason = natedev_only_reason(flag)
+        reason = home_only_reason(flag)
         if "natedev" not in targets.names:
             raise FirstStepRefused(reason)
         targets = targets.restrict(("natedev",), reason)
@@ -449,10 +489,19 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         local=queue_place.local_context(local))
 
 
-def assignment_matches_source(assignment: placement.PlacementAssignment, source: Path) -> bool:
-    """Check the current checkout against the assignment source key."""
+def source_mismatch(assignment: placement.PlacementAssignment, source: Path) -> str | None:
+    """Check the current checkout against the assignment source key.
+
+    A mismatch gives both keys and the read result, so the refusal saves them; a match gives None.
+    """
     key = treekey.tree_key(str(source))
-    return key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key)
+    if key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key):
+        return None
+    placed = assignment.source_key
+    placed_text = (f'placement key {placed.key}' if isinstance(placed, execution_identity.SourceKeyKnown)
+                   else f'placement key unavailable ({placed.reason})')
+    read_text = f'checkout key {key}' if key is not None else 'checkout key read failed'
+    return f'{placed_text}, {read_text}'
 
 
 def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, targets: tuple[str, ...]
@@ -474,8 +523,8 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
         raise FirstStepRefused('the placement owner has a different gate job')
     if targets and assignment.destination.target not in targets:
         raise FirstStepRefused('the placement target is outside the caller target list')
-    if not assignment_matches_source(assignment, source):
-        raise FirstStepRefused('the requested source does not match the placement source')
+    if (mismatch := source_mismatch(assignment, source)) is not None:
+        raise FirstStepRefused(f'the requested source does not match the placement source: {mismatch}')
     status = client.placement_status(assignment.episode, assignment.attempt).status
     if (not isinstance(status, KnownPlacementStatus) or status.assignment != assignment
             or not isinstance(status.state, placement.CurrentAssignment)):

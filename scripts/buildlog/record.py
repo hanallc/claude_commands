@@ -94,7 +94,6 @@ from scripts.buildlog.repository import (
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 if TYPE_CHECKING:
     from scripts.aws_target import hana_result
-    from scripts.aws_target.config import MeasurementUnavailable
 
 
 __all__ = ["_target_hosts"]
@@ -1411,41 +1410,6 @@ def ssh_attempt(attempt: SshAttempt) -> None:
     })
 
 
-@dataclass(frozen=True)
-class AttemptResult:
-    """The attempt result holds repository, slot, outcome, completion, and cleanup evidence."""
-    repo_identity: str
-    slot: int
-    outcome: str
-    completion: str
-    cleanup: str
-    unresolved_count: int | MeasurementUnavailable
-    evidence_at: float
-
-
-def read_attempt_results(target: str) -> tuple[AttemptResult, ...]:
-    """Read the latest repository slot results from host month files."""
-    from scripts.aws_target.config import MeasurementUnavailable
-
-    latest: dict[tuple[str, int], AttemptResult] = {}
-    for path in sorted(store.root().glob('*/[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl')):
-        for row in store.locked_rows(path):
-            if row.get('kind') != 'ssh_attempt' or row.get('target') != target:
-                continue
-            count = row.get('unresolved_count')
-            at = float(str(row.get('evidence_at')))
-            slot = int(str(row.get('slot')))
-            if not math.isfinite(at) or at < 0 or slot < 0:
-                raise ValueError('invalid attempt evidence')
-            result = AttemptResult(str(row.get('repo_identity', 'unknown')), slot,
-                                   str(row.get('outcome', 'unavailable')), str(row.get('completion', 'missing')),
-                                   str(row.get('cleanup', 'unconfirmed')),
-                                   count if type(count) is int and count >= 0 else MeasurementUnavailable('process count is unavailable'), at)
-            key = result.repo_identity, result.slot
-            if key not in latest or latest[key].evidence_at <= at:
-                latest[key] = result
-    return tuple(latest[key] for key in sorted(latest))
-
 def hold_event(args: list[str]) -> None:
     from scripts.build_targets.target_config import SshTarget, read_targets
 
@@ -1504,7 +1468,7 @@ def floor_scan(free_after_scan: int, floor: int, idle_targets: list[IdleFloorTar
 
 
 def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"],
-               cause: Literal["budget take", "floor take"], at: float) -> None:
+               cause: Literal["budget take", "floor take", "abandoned session", "mirror removal"], at: float) -> None:
     host = store.host_name()
     store.append_line(store.host_file(host, at), {
         "kind": "sweep_trim", "v": RECORD_VERSION,

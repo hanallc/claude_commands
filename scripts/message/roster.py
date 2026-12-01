@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.lib import unit_runs  # noqa: E402
+from scripts.lib import ssh_text, unit_runs  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
@@ -1617,11 +1617,11 @@ def peer_snapshot(environment: Mapping[str, str],
     """Read only the peer, decoding states immediately at the ssh boundary."""
     host = remote.other_machine()
     command = ["ssh", "-o", "BatchMode=yes", host,
-               '\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot']
+               '\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot --gzip']
     try:
         # Send only the supplied document. Never consume the caller's stdin.
         done = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False,
-                              input=authority.encode() if isinstance(authority, PeerAuthority) else None,
+                              input=ssh_text.pack(authority.encode()) if isinstance(authority, PeerAuthority) else None,
                               stdin=None if isinstance(authority, PeerAuthority) else subprocess.DEVNULL,
                               env={key: value for key, value in environment.items()
                                    if key not in {"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"}})
@@ -1630,7 +1630,7 @@ def peer_snapshot(environment: Mapping[str, str],
         lines = why.splitlines()
         return PeerNotReached(host, lines[0] if lines else type(error).__name__)
     try:
-        result = RosterSnapshot.decode(done.stdout).result
+        result = RosterSnapshot.decode(ssh_text.unpack(done.stdout)).result
     except (ValueError, TypeError):
         detail = (done.stderr or "invalid roster snapshot").strip().splitlines()
         return PeerNotReached(host, detail[0] if detail else "invalid roster snapshot")
@@ -1638,6 +1638,15 @@ def peer_snapshot(environment: Mapping[str, str],
                 if isinstance(problem, UnreadableSessionRecordProblem) else f"{host}: {problem}"
                 for problem in result.problems]
     return Roster(result.entries, problems, [f"{host}: {warning}" for warning in result.warnings])
+
+
+def peer_authority(membership: staff.StaffSnapshot) -> PeerAuthority | ReadPeerAuthority:
+    """Supply this machine's staff document, so the peer does not read its own staff."""
+    try:
+        return PeerAuthority(membership, role_map.read_role_map(),
+                             session_staff.RowResolver(membership).production_document_facts())
+    except role_map.RoleMapUnavailable:
+        return READ_PEER_AUTHORITY
 
 
 def peer_roster(environment: Mapping[str, str],
@@ -1666,11 +1675,7 @@ def roster(environment: Mapping[str, str], scope: RosterScope, *,
             local.problems[:0] = problems
             return local
         case AllMachines():
-            try:
-                authority = PeerAuthority(membership, role_map.read_role_map(),
-                                          session_staff.RowResolver(membership).production_document_facts())
-            except role_map.RoleMapUnavailable:
-                authority = ReadPeerAuthority()
+            authority = peer_authority(membership)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 peer = pool.submit(peer_roster, environment, authority)
                 with session_staff.supplied_production_facts(
@@ -1841,14 +1846,16 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--here", action="store_true", help="read this machine only")
     _ = parser.add_argument("--all", action="store_true", help="include closed workers; hide them by default")
     _ = parser.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--gzip", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args(argv)
+    packed = getattr(arguments, "gzip", False) is True
     input_problems: list[str] = []
     with ExitStack() as reads:
         if getattr(arguments, "snapshot", False) is True and not sys.stdin.isatty():
             try:
                 document = sys.stdin.read()
                 if document.strip():
-                    authority = PeerAuthority.decode(document)
+                    authority = PeerAuthority.decode(ssh_text.unpack(document) if packed else document)
                     _ = reads.enter_context(staff.supplied_snapshot(authority.membership))
                     _ = reads.enter_context(role_map.supplied_role_map(authority.accounts))
                     _ = reads.enter_context(session_staff.supplied_production_facts(authority.documents))
@@ -1857,7 +1864,8 @@ def main(argv: list[str]) -> int:
         result = roster(os.environ, ThisMachine() if getattr(arguments, "here", False) is True else AllMachines())
     result.problems[:0] = input_problems
     if getattr(arguments, "snapshot", False) is True:
-        print(RosterSnapshot(result).encode())
+        reply = RosterSnapshot(result).encode()
+        print(ssh_text.pack(reply) if packed else reply)
         return 1 if result.problems else 0
     raw_kind = getattr(arguments, "kind", None)
     kind = raw_kind if raw_kind in ("claude", "codex") else None

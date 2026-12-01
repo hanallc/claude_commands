@@ -18,9 +18,10 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.direct import assign, phase_table
 from scripts.direct.assign_claude_test_support import direct_launcher_helpers
 from scripts.direct.findings_test_support import invoke_findings
-from scripts.direct.recorder_fixture import communicate_launcher, invoke_recorder
+from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.direct.test_phase_reservation import make_fixture_worktree, model_worktree_environment
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.process_supervisor import launch
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
@@ -364,11 +365,11 @@ class AssignLauncherFixture(unittest.TestCase):
         return subprocess.CompletedProcess(arguments, result.returncode, result.stdout, result.stderr)
 
     def run_command(self, command: list[str]) -> subprocess.CompletedProcess[str]:
-        """Run the command in a process group that the test owns."""
-        with subprocess.Popen(command, env=os.environ.copy(), cwd=ROOT, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
-            output, errors = communicate_launcher(child)
-            return subprocess.CompletedProcess(command, child.returncode, output, errors)
+        """Run the command in a process session that the test owns."""
+        with launch(command, env=os.environ.copy(), cwd=ROOT, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+            return subprocess.CompletedProcess(command, child.wait(), output, errors)
 
     def successful(self, role: str = "implement", *options: str,
                    execution: AssignmentExecution = DEFAULT_ASSIGNMENT_EXECUTION) -> subprocess.CompletedProcess[str]:

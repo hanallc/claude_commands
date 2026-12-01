@@ -23,7 +23,8 @@ from scripts.production import promotion
 from scripts.production.checkpoint_gate import CiRecord as CiRecord, InvalidCiRecord, NoCiRecord, Stop, read_ci_record
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
-from scripts.production.merge_checkpoint import git, live_file_refusal, merged_checkpoints, merge_lock
+from scripts.lib.main_push_lock import merge_lock
+from scripts.production.merge_checkpoint import git, live_file_refusal, merged_checkpoints
 
 
 # These job names come from cargo-liner's CI workflow. The change filters

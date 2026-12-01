@@ -403,7 +403,10 @@ Each group includes the folder, latest role, weighted usage, waiting usage, and 
 The context query orders requests by `(at, turn_key)` and compares `input + cache_read` with each request's model limit.
 The script prints nothing when no alert applies.
 
-- **Units**: each folder's unit comes from the `## Units` tables of every registered showrunner's production doc and of `--production-docs`, longest worktree first, else the folder's last component, else `unknown`.
+- **Units.** The watch first resolves each folder through local staff membership.
+  It then checks staff unit worktrees from registered showrunners and the report's production scope, longest path first.
+  `--production-docs DIR` selects staff document paths for the report scope.
+  The watch uses `unknown` for a missing or unmatched folder.
 - **Wait alert**. A unit needs at least 1,000,000 weighted tokens from Codex workers in the window.
   The watch reads `alert.max_wait_share` from `config/waste_watch.conf` once per pass.
   If the limit is unusable, the watch reports the fault on stderr, skips wait alerts, sends context alerts, and exits with status 1.
@@ -577,7 +580,7 @@ No job runs the command on a schedule. nixos 03c7c81 removed `modules/common/tra
 `scripts/lib/transcripts.py` owns the seekable binary reader for both forms.
 Decompression uses zstd and temporary disk storage rather than holding the transcript in memory.
 Usage collection, context economy, and screenshot reports use it.
-Reply review, nightly review, and Codex pacing use it.
+Reply review and Codex pacing use it.
 Inventory and build-launch collection also use it.
 The folder audit uses it for transcript discovery, creation commands, and session start times.
 The screenshot report sends the same reader source to the Mac.
@@ -588,7 +591,6 @@ Active hooks, `production/worker_admission.py`, and worker lifecycle readers ret
 Recent worker transcripts stay plain through the age rule.
 `message/sessions.py` and `message/rca.py` locate active sessions and do not parse historical transcripts.
 `shot_report/transcripts.py` retains `rg` only for plain-file candidate selection; its archive selection and parsing use the shared reader.
-`nightly_review` sends selected paths to the reply review subprocess, which uses the shared reader.
 The remaining `rg` subprocesses in `production/waiting.py` and `style/candidate_generators.py` inspect checkout files rather than transcripts.
 
 Claude Code 2.1.319's `nt` cleanup keeps subagent folders while the parent transcript remains in the project's file set.

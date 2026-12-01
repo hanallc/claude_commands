@@ -64,9 +64,9 @@ cli_agent_run() {
             models_agent_environment
             program="$(_agents_program claude)" || return 1
             if [[ -z "$invocation" ]]; then
-                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}"
+                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}"
             fi
-            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec "$program" "${agent_args[@]}" -- "/$invocation"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}" -- "/$invocation"
             ;;
     esac
 }

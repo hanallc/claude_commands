@@ -69,13 +69,7 @@ class InternalLiteral:
     reason: str
 
 
-_TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
-
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
-    ReaderException(
-        "scripts/accounts/accounts.py", ("accounts.toml",),
-        "Read tunables from config/accounts.toml.", _TOML_PHASE,
-    ),
     ReaderException(
         "scripts/accounts/new_account.py", ("statusline.conf",),
         "Read the original rows of config/statusline.conf before adding an account color.",
@@ -101,18 +95,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/maintenance/herdr_upkeep.py", ("herdr_upkeep.toml",),
-        "Read tunables from config/herdr_upkeep.toml.", _TOML_PHASE,
-    ),
-    ReaderException(
-        "scripts/maintenance/settings.py", ("agent_notes.toml",),
-        "Read tunables from config/agent_notes.toml.", _TOML_PHASE,
-    ),
-    ReaderException(
-        "scripts/message/session_records.py", ("session_retries.toml",),
-        "Read tunables from config/session_retries.toml.", _TOML_PHASE,
-    ),
-    ReaderException(
         "scripts/statusline/statusline.sh", ("statusline.conf", "user_zone.conf"),
         "Read the zone in POSIX sh and pass the full color file to jq for color lookups.",
         ExceptionLifetime.PERMANENT,
@@ -127,7 +109,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
             ("scripts/lib/names.py", "config/names.toml"),
             ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
-            ("scripts/mac_test/mac_gate.py", "config/mac_gate_modules.txt"),
             ("scripts/orphans/orphans.py", "config/orphans_expected.json"),
         )
     ),
@@ -149,8 +130,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
 VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
     VariableException("MODELS_CONFIG_FILE", "Keep the exact registry path in a newly launched Claude worker.",
                       ExceptionLifetime.PERMANENT),
-    VariableException("HERDR_UPKEEP_CONFIG", "Select config/herdr_upkeep.toml.", _TOML_PHASE),
-    VariableException("AGENT_NOTES_JOB_CONFIG", "Select config/agent_notes.toml.", _TOML_PHASE),
     VariableException("CODEX_CONFIG_FILE", "not a config file", ExceptionLifetime.PERMANENT),
 )
 
@@ -167,10 +146,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/accounts/accounts.py", "_MODEL_CACHE_ENTRY_BYTES",
         "Keep a fixed size ceiling for each cached scan entry.",
-    ),
-    InternalLiteral(
-        "scripts/accounts/moves.py", "EARLIER_MOVE_LIMIT",
-        "Keep only the three most recent completed move records.",
     ),
     InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
@@ -195,6 +170,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/hana_result.py", "RESULT_MAX_BYTES",
         "The Hana result sender and receiver share this message size limit.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_JOURNAL_TAIL_BYTES",
+        "Use a fixed sample of the previous journal tail to check for an append.",
     ),
     ExternalLiteral(
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
@@ -257,6 +236,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Limit the search for the nearest Claude process to six processes.",
     ),
     InternalLiteral(
+        "scripts/lib/prompt_ledger.py", "TAIL_BYTES",
+        "Read the last line of a month file from a fixed tail.",
+    ),
+    InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),
@@ -277,12 +260,12 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
     ExternalLiteral(
-        "scripts/notify/pushover.py", "TITLE_MAX",
-        "The Pushover Message API sets the title character limit.",
+        "scripts/notify/phone_footer.py", "MESSAGE_MAX",
+        "The Pushover Message API sets the message character limit.",
     ),
     ExternalLiteral(
-        "scripts/notify/pushover.py", "MESSAGE_MAX",
-        "The Pushover Message API sets the message character limit.",
+        "scripts/notify/pushover.py", "TITLE_MAX",
+        "The Pushover Message API sets the title character limit.",
     ),
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
@@ -337,7 +320,6 @@ DATA_FILES: tuple[FileException, ...] = tuple(
         "config/settings-orders.json",
         "config/bake_textures_example.json",
         "config/rust_roots.txt",
-        "config/mac_gate_modules.txt",
         "config/acknowledgements.txt",
         "config/context_deferral_patterns.txt",
     )
@@ -345,15 +327,7 @@ DATA_FILES: tuple[FileException, ...] = tuple(
 
 DATA_SUFFIXES: tuple[str, ...] = (".md",)
 
-PENDING_TOML_FILES: tuple[FileException, ...] = tuple(
-    FileException(path, "Tunable values still use TOML.", RemoveInPhase("TOML tunables to .conf"))
-    for path in (
-        "config/herdr_upkeep.toml",
-        "config/session_retries.toml",
-        "config/agent_notes.toml",
-        "config/accounts.toml",
-    )
-)
+PENDING_TOML_FILES: tuple[FileException, ...] = ()
 
 FORMAT_FILES: tuple[FileException, ...] = ()
 
@@ -405,7 +379,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "prefixes.verify-hold",
             "prefixes.verify-tree",
             "removal.path_templates.nates-macbook-pro-2023",
-            "roots.gate.nates-macbook-pro-2023",
         )),
         ("build_steps", "The build steps use hyphenated step names.", ExceptionLifetime.PERMANENT, (
             "about.between-steps",
@@ -497,18 +470,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
 
 SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
-)
-
-COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
-    FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
-    for stem, reason in (
-        ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_steps", "Some key blocks lack a comment."),
-        ("console", "Some key blocks lack a comment."),
-        ("memory_feed", "Some numeric rows lack a limit line."),
-        ("models", "Some key blocks lack comments or numeric limits."),
-        ("production", "Some numeric rows lack a limit line."),
-    )
 )
 
 BLANK_LINE_FILES: tuple[FileException, ...] = ()

@@ -24,7 +24,7 @@ from scripts.console_text import check as console_text
 
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, record_store, staff
+from scripts.production import change_routing, delivery_state, new_item_answer, record_store, staff
 from scripts.production.issues import Issue, header_fields, located_numbered_note
 from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import ReviewLog
@@ -99,6 +99,7 @@ class ListFilingMode(Enum):
     NEW_REPORT = "new report"
     MOVE_BUG = "move and close the old Bug"
     MOVE_WAIT = "move and keep the native reply open"
+    MOVE_INVESTIGATION = "move and keep the investigation state"
 
 
 class NoListMove(Enum):
@@ -110,7 +111,7 @@ LIST_MOVE_PENDING = "A move to the List is pending."
 
 @dataclass(frozen=True)
 class PendingListMove:
-    mode: Literal[ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT]
+    mode: Literal[ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT, ListFilingMode.MOVE_INVESTIGATION]
     destination: ListDestination | NoListDestination = NoListDestination.ABSENT
 
 
@@ -710,8 +711,8 @@ def file_on_list(path: Path, write_list_item: Callable[[Investigation], ListDest
             if not resume_move or mode is not pending.mode:
                 raise InvestigationError(LIST_MOVE_PENDING)
         else:
-            if isinstance(item.list_destination, ListDestination) or (mode is not ListFilingMode.NEW_REPORT and
-                                                                      item.state == InvestigationState.READ):
+            if isinstance(item.list_destination, ListDestination) or (
+                    mode in (ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT) and item.state == InvestigationState.READ):
                 return item
             if mode is ListFilingMode.MOVE_WAIT and item.state != InvestigationState.OPEN:
                 return item
@@ -894,6 +895,7 @@ def main(argv: list[str] | None = None) -> int:
     respond = subcommands.add_parser("answer")
     _ = respond.add_argument("--id", required=True)
     _ = respond.add_argument("--text", required=True)
+    _ = respond.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
     _ = respond.add_argument("--owner", default="")
     read = subcommands.add_parser("read")
     _ = read.add_argument("--id", required=True)
@@ -920,7 +922,8 @@ def main(argv: list[str] | None = None) -> int:
                              record) as identity:
                 print(identity, flush=True)
         elif command == "answer":
-            _ = answer(owner, cast(str, args.id), cast(str, args.text))
+            _ = answer(owner, cast(str, args.id), new_item_answer.checked_text(cast(str, args.text),
+                                                                                cast(str, args.new_item)))
         elif command == "read":
             _ = mark_read(owner, cast(str, args.id))
         else:

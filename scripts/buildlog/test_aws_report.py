@@ -508,6 +508,8 @@ class AwsReportTests(MeasurementFixture):
 
     def test_daily_charge_reconciliation_changes_cost_once_and_shows_its_difference(self) -> None:
         _ = write_config_fixture(self.root / 'build_targets.conf', 'sync.hosts.aws=aws-build\n')
+        # One read settles the bill here; the test is about the bill row, not the settle rule.
+        numeric_settings(self.settings, {'cost_explorer_unchanged_reads': '1'})
         at = NOW + 86400
         result = measurement.read_charges(self.settings, self.state, at, self.charge_fetch(Decimal(3)))
         reading = narrow(self, result, measurement.ChargeRead)

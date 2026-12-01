@@ -14,7 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from typing import final, override
+from typing import cast, final, override
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.agents import remote
@@ -264,7 +264,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
         integration = self.root / "integration"
         _ = self.git(self.checkout, "worktree", "add", str(integration), "integration")
         doc = self.checkout / "docs/plans/cargo-liner-production-live.md"
-        legacy = "- **Log:** `production.log`\n"
+        legacy = "# Cargo-liner production\n"
         declared = legacy + f"- **Merge checkout:** `{integration}`\n"
         current_doc = doc if enrolled else integration / doc.name
         self.write(current_doc, declared if enrolled else legacy)
@@ -477,7 +477,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
             command = [sys.executable, str(Path(gate.__file__)), "--repo", str(self.checkout),
                        "--merge-branch", "integration", "--promote-only", "--main-repo", str(self.main),
                        "--ssh", str(self.bin / "ssh"), "--production", "quiet"]
-            _ = publish_after_contender(self, self.main, self.origin, command, self.environment, cwd=self.root)
+            result = publish_after_contender(self, self.main, self.origin, command, self.environment, cwd=self.root)
+            self.assertEqual(cast(list[str], result.args)[:2], [sys.executable, str(Path(gate.__file__))])
             self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
 
     def test_promote_only_promotes_the_pushed_merge_branch_without_a_gate(self) -> None:
@@ -610,8 +611,10 @@ sys.meta_path.insert(0, NoRepositoryModules())
         with self.subTest(config="merge_gate.conf"):
             _ = (self.unit / "config/gate.conf").rename(self.unit / "config/merge_gate.conf")
             older = self.commit(self.unit, "use the old gate config path")
+            with self.assertRaises(GateRefused) as refused:
+                gate.check_promotion(self.unit, older)
             self.assertIn("cannot read live state: state_reader: stderr: stored rows need conversion; run its conversion",
-                          gate.live_state_refusal(self.unit, older))
+                          str(refused.exception))
 
     def test_promotion_runs_the_target_tree_state_check(self) -> None:
         self.write(self.unit / "config/gate.conf",
