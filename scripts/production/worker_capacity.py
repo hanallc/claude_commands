@@ -8,6 +8,11 @@ Other stops use pane proof before they signal a worker.
 No command starts workers again. When capacity returns, quota_alert.py sends
 the notice, and the next assign of a unit director starts its worker.
 
+A sweep that leaves a worker not proved stopped, or a pane close uncertain,
+records that it is owed. Each quota pass runs the sweep again while the mode
+stays on, so a worker that ends later loses its pane. A director gets a report
+again only when its text changes.
+
 A detached run outside the stopped process tree can continue.
 Its result goes to the director.
 """
@@ -358,12 +363,41 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
         return WorkerNotStopped(state.row.name, " ".join(str(error).split()))
 
 
+def _owed_reports(path: Path) -> dict[str, str]:
+    """The reports that the last sweep delivered, by recipient, when that sweep left work owed."""
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): text for key, text in cast(dict[object, object], value).items() if isinstance(text, str)}
+
+
+def _leaves_work_owed(outcome: WorkerStopped | WorkerNotStopped) -> bool:
+    """A worker that can still run, or a pane that may not have closed, needs another sweep."""
+    if isinstance(outcome, WorkerNotStopped):
+        return True
+    return outcome.pane is not None and outcome.pane.close == "uncertain"
+
+
 def stop() -> int:
-    """Stop local Codex workers in no-worker mode."""
+    """Stop local Codex workers in no-worker mode; one sweep runs at a time."""
+    owed = quota_state.worker_stop_owed_path()
+    owed.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(owed.with_name(f".{owed.name}.lock"), wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return 0
+        return _sweep(owed)
+
+
+def _sweep(owed: Path) -> int:
     sweep = StopSweep()
     if not sweep.active():
+        owed.unlink(missing_ok=True)
         print("No-worker mode ended during the stop.", flush=True)
         return 0
+    reported = _owed_reports(owed)
     record = staff.snapshot()
     parents = session_staff.pane_parents(record)
     observed = worker_panes.observe_parents(parents, record)
@@ -372,10 +406,14 @@ def stop() -> int:
     targets = [(parent, state) for parent in parents for state in observed[parent.id]
                if isinstance(record.backends.get(state.row.id), staff.CodexBackend)]
     if not targets:
+        owed.unlink(missing_ok=True)
         return 0
     delivered = True
+    open_work = False
     faults: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+    sent: dict[str, str] = {}
+    # Each stop has a fixed deadline; too many pane reads at once make the stops miss it.
+    with ThreadPoolExecutor(max_workers=min(len(targets), conf.read("shutdown").whole("worker.stop_parallel"))) as pool:
         pending: dict[Future[WorkerStopped | WorkerNotStopped | StopSkipped], staff.StaffRow] = {}
         by_parent: dict[staff.StaffId, list[Future[WorkerStopped | WorkerNotStopped | StopSkipped]]] = {}
         for parent, state in targets:
@@ -390,22 +428,39 @@ def stop() -> int:
             del by_parent[parent.id]
             outcomes = [result for item in siblings
                         if isinstance(result := item.result(), (WorkerStopped, WorkerNotStopped))]
+            open_work = any(map(_leaves_work_owed, outcomes)) or open_work
             faults.extend(_fault_lines(parent, outcomes))
             if (text := report_text(outcomes)) and sweep.active():
+                if reported.get(str(parent.id)) == text:
+                    sent[str(parent.id)] = text
+                    continue
                 for line in [f"{parent.name}:", *text.splitlines()]:
                     print(line, flush=True)
                 if sweep.active():
-                    delivered = _send(str(parent.id), text) and delivered
+                    if _send(str(parent.id), text):
+                        sent[str(parent.id)] = text
+                    else:
+                        delivered = False
     if faults and sweep.active():
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
         for line in [heading, *faults]:
             print(line, file=sys.stderr, flush=True)
         recipient = showrunners.load_settings()["faults_to"]
-        if sweep.active():
-            delivered = _send(recipient, text) and delivered
+        if reported.get(recipient) == text:
+            sent[recipient] = text
+        elif sweep.active():
+            if _send(recipient, text):
+                sent[recipient] = text
+            else:
+                delivered = False
     if not sweep.active():
+        owed.unlink(missing_ok=True)
         print("No-worker mode ended during the stop.", flush=True)
+    elif open_work:
+        atomic_file.write_text_atomic(owed, json.dumps(sent), new_file_mode=0o600)
+    else:
+        owed.unlink(missing_ok=True)
     return 0 if delivered and not faults else 1
 
 

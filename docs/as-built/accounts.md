@@ -594,6 +594,12 @@ An unfinished Claude switch or failed restoration retains the flag until recover
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
 When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
 That command uses pane proof to stop the Codex workers of local parents.
+It runs at most `worker.stop_parallel` stops (`config/shutdown.conf`) at the same time, so each stop finishes inside its deadline.
+One stop runs at a time; a second start returns at once.
+A stop that leaves a worker not proved stopped, or a pane close uncertain, writes `quota_worker_stop_owed.json` beside the quota state.
+Each quota pass starts the stop again while that record exists, so a worker that ends later loses its pane.
+The record holds the delivered reports; a later stop sends a director a report again only when its text changes.
+The stop deletes the record when it leaves nothing open or when the mode ends.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
 The quota pass checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.

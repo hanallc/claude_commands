@@ -11,6 +11,8 @@ Apply <PrepareSession/> when no run remains.
 
 The no-capacity broadcast stops every Codex worker on the machine; you stop none yourself.
 `worker_capacity.py` sends you one stop report when it changed a worker of yours.
+While a worker is not proved stopped or a pane close is uncertain, each quota pass runs the stop again.
+You get a new report only when its text changes. A worker that ends later has its pane closed.
 - `Stopped` names each worker whose process it stopped.
 - `Passes ended as canceled` names each worker whose open pass it ended. Continue that work from the worktree as a director activity; do not redispatch the pass.
 - `Pass stays open` names a pass that it could not end, with the cause. Tell your showrunner.

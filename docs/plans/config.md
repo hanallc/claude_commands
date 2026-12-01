@@ -445,6 +445,7 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
   - `config/gate.conf`: `rerun.max_failed_modules=8` (`# whole: 0..`) and `nightly.type_line_bytes=512` (`# whole: 3..4096`).
   - `config/production.conf`: `record_store.history_cache_entries=128` (`# whole: 1..`) and `worker.history_bytes=65536` (`# whole: 1..1048576`).
   - `config/shutdown.conf`: `worker.stop_attempts=2` (`# whole: 1..`).
+  - `config/shutdown.conf`: `worker.stop_parallel=4` (`# whole: 1..`); the no-capacity sweep's stops at the same time.
   - `config/direct.conf`: `plan_history.max_rate_factor=2.0` (`# range: 1..`) and `board.max_note_chars=72` (`# whole: 1..900`).
   - `config/orphans.conf` (new, with a `config/README.md` section): `corpus.max_file_bytes=2000000` (`# whole: 1..`).
 - `gate.py` `_run_suites` reads `rerun.max_failed_modules` and `memory_stop_reruns` at every gate start, before hold recovery and before any module. An unusable value raises `GateRefused` with the diagnostic. Only ordinary reruns use the rerun limit; memory retries keep their own count, and hold recovery runs with the limit at 0.
