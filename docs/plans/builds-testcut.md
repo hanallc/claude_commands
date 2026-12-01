@@ -496,7 +496,14 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 5. The first run assigns the open errors.
 6. Order: the tip with the verb keeps `gate.py --nightly` working. nate runs the hand step after that tip is on main. A second small tip then removes `gate.py --nightly` and `nightly_result_modules`. So no 03:00 run calls a removed flag.
 
-**Files:** `scripts/copies/copies.py`, `scripts/production/gate.py`, `scripts/aws_target/gate_box.py`, their tests, `docs/as-built/merge-gate-and-test-speed.md`.
+**Files:**
+- `scripts/copies/copies.py`
+- `scripts/copies/test_copies.py`
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/gate_box.py`
+- `scripts/aws_target/test_gate_box.py`
+- `docs/as-built/merge-gate-and-test-speed.md`
 
 **Workers:** none.
 
@@ -505,6 +512,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 **Constraints from prior phases:**
 - nate 15:33 EST via builds: List 899. nate 16:14 EST: no placement rule of its own; normal configured queue behavior.
 - Each new or changed config key goes to builds for nate's go before it is written.
+- Phase 20: basedpyright on main's scripts is 0/0 with `reportImportCycles` on (865a6eb8b8). A red on the first daily run is a new regression.
 
 **Acceptance gate:** a fixture run of the verb places through the queue and reports type errors per unit. A red and a failed start each send a message. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
 
@@ -528,7 +536,13 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Measure (Nov 30, from AWS run records):** 71 of 707 runs tested a tree that had a pass before they started. They used 5.2 box h (about 2.4 USD). 54 were merge line subset runs, 14 were affected runs, 3 were full runs. The module-set rule decides how many of the 71 a pass covers.
 
-**Files:** `scripts/production/gate.py`, `scripts/aws_target/cloud_gate.py`, the Builds page source, their tests, `docs/as-built/merge-gate-and-test-speed.md`.
+**Files:**
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/cloud_gate.py`
+- `scripts/aws_target/test_cloud_gate.py`
+- `scripts/build_queue/queue_view.py` — the Builds page rows
+- `docs/as-built/merge-gate-and-test-speed.md`
 
 **Workers:** none.
 
@@ -555,6 +569,17 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 - builds 20:46 EST Nov 30. nate ordered the route off on Nov 21; no test run uses it since Nov 23.
 - The Phase 16 split needs no lines in `config/mac_gate_modules.txt` (builds 20:46 EST); this phase removes the file.
 
+**Files:**
+- `scripts/production/gate.py`
+- `scripts/production/gate_routes.py`
+- `scripts/copies/copies.py`
+- `scripts/mac_test/mac_queue_run.py`
+- `scripts/production/test_gate_suites_mac.py`
+- `scripts/copies/test_remote_copies.py`
+- `config/build_folders.conf`
+
+**Workers:** none.
+
 **Removed in the tip:**
 - Files: `scripts/mac_test/mac_gate.py`, `scripts/mac_test/test_mac_gate.py`, `scripts/production/mac_gate_process.py`, `scripts/production/mac_route_test_support.py`, `config/mac_gate_modules.txt`.
 - Code: `NativeMacGateParent` and the Mac gate re-exports in `gate.py`; `MacGateRoute`, `MacGateCancellation`, `MacGateExclusions` and `MacGateExcludeFileMissing` in `gate_routes.py`; `copies.reconcile_remote_mirrors` with its helpers; the `cleanup-ended` callback in `mac_queue_run.py`.
@@ -567,31 +592,36 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 ### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `reportImportCycles` on and no check made weaker.
+basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `reportImportCycles` on and no check made weaker.
+- The single errors are fixed: the Herdr fake, `vault.project_rule_roots`, the `Pressure` assert, the `merge_lock` imports and an unused keyword parameter.
+- Four moves of used code to modules below the cycle remove the cyclic set:
+  - The producer clone admission is `producer_creation.admit_clone`. `staff.admit_producer_clone` keeps the staff write. The staff CLI verb runs through `producer_creation.cli_admit_clone`, so the remote protocol is the same as the move and live verbs.
+  - The Claude flag parser is in `lib/claude_flags.py`.
+  - `codex_thread_host` is in `lib/agent_program.py`.
+  - The hold reads are in `hold_registry.py`. The `holds.py` command stays.
+- `lib/session_folder.py` ships in the Hana guest and imports `lib/claude_flags.py`. The guest marks that import as not shipped, because the guest does not run `claude_launch`.
 
-**Spec:**
-1. Fix the single-change errors and warnings (done in `testcut-types` 7edd0acec): the Herdr fake, `vault.project_rule_roots`, the `Pressure` assert, the `merge_lock` imports and the unused keyword parameter.
-2. basedpyright counts every import edge: an import inside a function and an import under `TYPE_CHECKING` each count. On main, 180 modules form one cyclic set. After the first move below, only three more edges keep a cycle.
-3. Remove each edge by a move of the used code to a module below the cycle, one move per commit. Each test and assert stays.
-   - The producer clone admission moves from `staff.py` to `producer_creation.admit_clone`. `staff.admit_producer_clone` keeps the staff write. The staff CLI verb runs through `producer_creation.cli_admit_clone`, as the move and live verbs do, so the remote protocol is the same (d455a37198).
-   - The Claude flag parser moves from `herdr/pane_launch.py` to `lib/claude_flags.py` (06990bee98).
-   - `codex_thread_host` moves from `staff_sources.py` to `lib/agent_program.py` (dd8016c503).
-   - The hold reads move from `holds.py` to `hold_registry.py`; the `holds.py` command stays (dd2e365111).
-4. Prove 0 errors with the whole check on the Mac (natedev runs out of node heap under the 2 GB probe cap), then run `--affected`.
+**Files:**
+- `scripts/agents/producer_creation.py` — the producer clone admission and its CLI verb
+- `scripts/lib/claude_flags.py` — the Claude flag parser
+- `scripts/lib/agent_program.py` — `codex_thread_host`
+- `scripts/production/hold_registry.py` — the hold reads
 
-**Constraints:** builds 01:17 EST Dec 1: one tip, after the L899 green log and the List 943 rejoin; keep `reportImportCycles` on; weaken no check. nate's rule of 11-19: no type check on merges.
+**Gotchas:**
+- basedpyright counts an import inside a function and an import under `TYPE_CHECKING` as cycle edges.
+- The whole check needs more node heap than the 2 GB probe cap gives on natedev. Prove it on the Mac.
 
 ### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a Firefox test start under load reads the Marionette port, never an empty port file.
+`marionette_port(root, process, deadline)` in `browser_test_support.py` waits until `MarionetteActivePort` holds the port text, and returns the port. `Firefox` and `MarionetteFirefox` both use it. The deadline and the exit check stay, and each raises with the Firefox log. A test in `test_browser_test_support` starts with the empty file.
 
-**Spec:**
-1. Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and then writes the port in one separate write call. The helpers waited only for the file to exist, so a read between the two calls got `''` (bugU batch, 378 s under load).
-2. `marionette_port` in `browser_test_support.py` waits until the file holds the port text. `Firefox` and `MarionetteFirefox` both use it. The deadline and the exit check stay.
-3. `test_browser_test_support` starts with the empty file. The old wait fails it with the bugU `ValueError`.
+**Files:**
+- `scripts/review_links/browser_test_support.py` — `marionette_port`
+- `scripts/review_links/test_browser_test_support.py` — the empty-file start test
 
-**Constraints:** builds 03:30 EST Dec 1: before the List 943 rejoin; no longer limit; no skip.
+**Gotchas:**
+- Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and writes the port in a separate write call. A wait for the file alone reads `''`.
