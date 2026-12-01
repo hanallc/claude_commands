@@ -1203,6 +1203,7 @@ From builds (not the user), 2026-11-12 23:00 EST, relaying two user items on C15
 #### As-built
 
 - `config/memory_feed.conf` holds eight colors as six hex digits: `remote_memory_light`/`_dark` and `machine_{natedev,mac,aws}_light`/`_dark`. `memory_feed.FeedConfiguration.colors` reads them once and checks each value; `memory.json` carries them as `colors` (`PageColors`, by theme).
+- The user, 2026-11-30 (List 893): the page draws `remote_memory` bars at 35% opacity (`color-mix` in the page CSS), so text that a bar meets stays clear. Local bars stay solid.
 - `memory_live.html` draws a Mac or AWS used bar in the remote color, colors the Machine text by machine, and shows a Done column after Stage in the Running and Waiting tables (`—` without a percent). The "N% done" text under the bar is gone, and the Mac note is the last tooltip line, on one line.
 - `scope_activity.py` adds `WaitingServiceJob` and `UnmatchedServiceJob`; `ServiceJobState` is the closed union. `memory_admit.service_job_state` matches each `Runner.Worker` process tree against reservation pids (Running), then waiter pid and start time (Waiting), else Unmatched. `memory_admit.py` and `admission_service.py` both classify through it; `admission_records.py` and `queue_evidence.py` read every state.
 - `build_ci_row` sets `admitted` only for `RunningServiceJob`, so a hana CI row shows in Running only for a matched reservation. A waiting job stays in the Waiting table. CI amounts, `duplicate_use`, the taken total and the cap do not change.
@@ -2042,10 +2043,10 @@ As built:
 
 - `placeMemoryBars` draws each local bar (build tools, CI, used, reserved, Free) with `capBox`. It cuts the bar at the cap line. A cut bar gets the `over-cap` class: square right corners and a 3px cap-colored end. Mac and cloud rows keep their own scale.
 - With a cap, a wait bar ends at the room end or the cap line, whichever is first. A need larger than the cap stops at the cap line.
-- When build reserves do not fit under the cap (`build_missing_bytes` > 0), the Running header reads "X of Y GiB taken · Z GiB over cap" in the cap color. The feed's taken is cap minus free, so the page adds the uncovered reserve: X counts each full build reserve, so X − Y = Z. The user asked on 2026-11-16 how "28.0 of 28.0 GiB taken" could be 1 GiB over the cap; now it reads "29.0 of 28.0".
-- The header tooltip reads Builds + Build reserved (full) = Taken, then "That is Z GiB over the Y GiB queue cap, so nothing is free."
+- When build reserves do not fit under the cap (`build_missing_bytes` > 0), the taken bar under the Memory bar shows "X taken" and "Z over cap" (List 891, below). The feed's taken is cap minus free, so the page adds the uncovered reserve: X counts each full build reserve, so X − Y = Z. The user asked on 2026-11-16 how "28.0 of 28.0 GiB taken" could be 1 GiB over the cap; now it reads 29.0 taken over a 28.0 GiB cap.
+- The taken bar tooltip reads Builds + Build reserved (full) = Taken, then "That is Z GiB over the Y GiB queue cap, so nothing is free."
 - The Queue cap legend stays as it is: the feed defines the cap as Builds + covered Build reserved + Free, so its rows always add to the total. The Shortfall row already names the uncovered reserve.
-- Tests: `memory_page_proof.mjs` adds two readings. In the first, build tools grow past the cap and one wait needs cap + 10 GiB; the proof checks that no local bar ends past the cap line and the cut bar's cap-colored end. The legend sum check skips this reading, because live data cannot produce it. In the second, the running build reserves all of free plus 1 GiB; the proof checks the header text and color, that every number in the header and tooltip adds up within 0.1 GiB, and that the base reading names no over-cap amount.
+- Tests: `memory_page_proof.mjs` adds two readings. In the first, build tools grow past the cap and one wait needs cap + 10 GiB; the proof checks that no local bar ends past the cap line and the cut bar's cap-colored end. The legend sum check skips this reading, because live data cannot produce it. In the second, the running build reserves all of free plus 1 GiB; the proof checks the taken bar numbers and color, that every number on the bar and in its tooltip adds up within 0.1 GiB, and that the base reading shows no over-cap part.
 
 ### Tipfix — Step tooltip labels never break inside a word · status: done
 
@@ -2075,3 +2076,26 @@ As built:
 - Keys (working names, not on main before bob's yes): `mac.places`, `mac.other`, `mac.other_what`, `mac.path.<name>`, `mac.what.<name>`, `mac.budget_repo.<name>`, `mac.limit.<name>`, `mac.timeout_seconds`. Only `mac.places.natedev` and `mac.other.natedev` name places, so the Mac reads nothing.
 - Tests: `test_mac_read.py` (parse, no access, missing, limits, count, failed reads), two measure tests and one page test of both states.
 
+### i221 — An AWS run tooltip shows the time on each machine · status: done
+
+From the user, 2026-11-30 (List 875), via builds: when AWS takes back a spot machine, the run tooltip says so and shows the time on each machine.
+
+- `remote_use` reads `lost_boxes` (attempt, launch, end, AWS end, kept modules) from the run record (aws-l875) and gives the page one `LostMachine` per lost machine.
+- The run tooltip shows one `Machine N` line per machine with its run time, the wait for a new machine and the total. The tooltip lines do not wrap.
+- The `Targets` line (was `Named targets`) shows the Machine column icons.
+- Tests: `test_remote_use`, `test_cloud_gate.CloudRouteTests`, `test_memory_feed` and `test_memory_hover` check the record, the rows and the tooltip text.
+
+### i226 — The taken bar shows taken memory against the cap line · status: done
+
+From nate (List 891, Images 11-30 15:16 EST): "how does this represent a scenario like i just saw where we have taken 20 GiB of a 13.7 GiB cap - how is that overflow figure calculated - graphically with the callout bars to show that it exceeds the cap line". He approved mockup c19107de9beb at 15:22 EST.
+
+As built:
+
+- A taken bar sits under the Memory bar, above the queue cap brace. Its width is taken memory on the Memory bar scale. Taken is Builds plus the full build reserve.
+- The part inside the cap is a light cap-colored fill with the label "X taken".
+- When taken passes the cap, the part past the cap is a hatched cap-colored callout with the label "Z over cap". Z is the uncovered build reserve, so X − cap = Z.
+- A dashed cap line runs from the bar to the cap brace end. The bar and the cap line hide when the reading has no cap.
+- A label that does not fit its part moves to the right of the part.
+- The Memory head no longer shows "Queue cap N GiB", and the Running head no longer shows "X of Y GiB taken". The cap shows once, on the cap brace.
+- The tooltip key is `taken`; its rows are the same as before.
+- Tests: `test_memory_hover` (the taken bar elements are present and the old head texts are absent; the bar numbers and the over-cap class match the tooltip in the seeded readings), `memory_page_proof.mjs` (the over-cap part starts at the cap line and is in the cap color, the bar passes the cap line only when over the cap, no cap brace or cap line without a cap).
