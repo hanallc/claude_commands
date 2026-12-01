@@ -393,6 +393,7 @@ A test run keeps its run folder in the process as well as in `DEVTOOLS_TEST_RUN_
 When `CONF_DIR` names a fixture, `build_root()` refuses a root that holds the run folder and keeps the repository value of `roots.build`.
 That root is the live build root (List 431). A private fixture root that holds a run folder stays usable.
 The refusal is `LiveBuildRootInTest`. Give the fixture a private build root.
+A claim or removal check of a path outside the root does not use the root, so it gets no refusal. A test socket folder under `roots.system` is such a path (List 431 base red on natedev).
 The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
 The gate keeps the folders and recovery records of earlier runs.
 The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).
