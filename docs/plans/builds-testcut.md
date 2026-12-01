@@ -813,35 +813,25 @@ A test calls a tool's `main` in the test process and gets the result of a child 
 
 ### Phase 26 — List 643: lighter tool imports (lever B) and part 3 of the in-process tool calls  · status: done
 
-#### Work Order
-
-**Goal:** the most-started tools import less at start, and the part 3 test files start each tool for real once per file.
-
-**Spec:**
-1. Lever B: the tools import a module only on the command path that uses it, and type-only names under `TYPE_CHECKING`. What each tool does stays the same.
-2. Part 3: in each file, one test keeps the real start of each tool; the other tests use `call_main`. A file edits no shared test helper or fixture.
-3. Each test and assert stays. No config value changes.
-4. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
-
-**Part 3 files (Python start CPU, AWS-scaled, Nov 29 and Nov 30 `module_cost` tables; 13 files, 313 s):** `hooks/test_codex_hooks.py` 56, `direct/test_review_launcher.py` 31, `hooks/test_hook_dispatch.py` 26, `agents/test_agent_exec.py` 26, `agents/test_detached_runs.py` 23, `style/test_style_sync.py` 22, `production/test_staff.py` 21, `message/test_send.py` 21, `direct/test_review_launcher_trees.py` 18, `direct/test_review_launcher_records.py` 18, `direct/test_end_session.py` 18, `production/test_add_unit.py` 17, `direct/test_review_launcher_delivery.py` 16.
+#### As-built
+Two often-started tools import less at start, and six test files start 126 fewer Python processes in each run.
+- `scripts/buildlog/record.py` imports `execution_identity`, `parse`, `step_context`, the cargo output names and `treekey` only in the functions that use them (about 10 ms less in each of 209 starts).
+- `scripts/copies/copies.py` imports `message.sessions` and `process_table` only in `BusyCopy` (about 19 ms less in each of 122 starts).
+- Python starts removed in each run: `hooks/test_hook_dispatch.py` 51 (`call_main` for the fake hooks), `agents/test_detached_runs.py` 66 (sh stand-ins for the supervisor and single commands), `agents/test_agent_exec.py` 4 (sh codex fake), `direct/test_review_launcher.py` 2 (printf for the stub registry write), `production/test_add_unit.py` 2 (in-process CLI), `message/test_send.py` 1 (sh claude fake).
+- One test in each file keeps the real start of each tool.
 
 **Files:**
-- lever B: `scripts/buildlog/record.py` (about 10 ms less import in each of 209 starts) and `scripts/copies/copies.py` (about 19 ms less in each of 122 starts). A `mac_test.py` change was dropped: its gain was inside the noise.
-- part 3, 126 Python starts removed in each run: `hooks/test_hook_dispatch.py` 51, `agents/test_detached_runs.py` 66, `agents/test_agent_exec.py` 4, `direct/test_review_launcher.py` 2, `production/test_add_unit.py` 2, `message/test_send.py` 1.
-- `docs/plans/builds-testcut.md` — this phase
+- `scripts/buildlog/record.py`, `scripts/copies/copies.py` — lazy imports
+- the six test files above
 
-**Part 3 files with no change:**
-- `hooks/test_codex_hooks.py`: the fake `codex` is a stateful JSON-RPC server, and the hooks it starts read the environment at import.
-- `direct/test_review_launcher_trees.py`, `_records.py`, `_delivery.py`: each start comes from `review.sh` or the shared stub agent.
-- `direct/test_end_session.py` and `production/test_staff.py`: the tests check what real processes do.
-- `style/test_style_sync.py`: the in-process form checked the 15 s hang bound only after the verifier's 300 s sleep. That is a weaker check, so the change was not taken.
+**Gotchas:**
+- `hooks/test_codex_hooks.py`: the fake `codex` is a stateful JSON-RPC server, and the hooks it starts read the environment at import. Its starts stay.
+- `direct/test_review_launcher_trees.py`, `_records.py` and `_delivery.py`: each start comes from `review.sh` or the shared stub agent, so only a shared helper change cuts them.
+- `direct/test_end_session.py` and `production/test_staff.py` check what real processes do.
 
-**Workers:** Claude subagents (nate's go in the testcut pane, Dec 1). Each one wrote in its own worktree; testcut read each diff, applied it and ran the tests.
-
-**Constraints from prior phases:**
-- builds 10:23 EST Dec 1: part 1 (verify and Mac offload, 16 files) goes to verify; part 2 (gate, Mac route, worktrees and lint, 11 files) goes to resources. testcut keeps the helper, lever B and part 3.
-- builds 10:14 EST Dec 1: direct test runs name single test functions only. A whole module run goes through the queue. No AWS route; builds runs the pairs.
-- A gain counts only with its AWS pair.
+**Ruled out:**
+- An in-process lint in `style/test_style_sync.py`: it checked the 15 s hang bound only after the verifier's 300 s sleep, a weaker check.
+- A lazy import change in `mac_test.py` for its own start: the gain was inside the noise.
 
 ### Phase 27 — List 643: lighter imports on the verify.sh helper path (lever B)  · status: todo
 
@@ -850,16 +840,44 @@ A test calls a tool's `main` in the test process and gets the result of a child 
 **Goal:** each verify.sh run spends less CPU on imports in its helper process.
 
 **Spec:**
-1. `admission_client` place-step imports 26 modules (about 53 ms). `admission_protocol` imports `admission_records` at the top. Split them so that place-step imports only what it uses.
-2. The `build_targets` constraint read imports 32 modules (about 30 ms). It imports only what the read uses.
-3. The stored snapshot form stays the same. `snapshot_codec` reads type hints and `__module__`, so a class keeps its module.
-4. Then the other lever B tools: `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py`, `scripts/production/gate.py`.
-5. Shared test helpers that start Python many times: `review_launcher_test_support.py` `STUB_AGENT_EXEC` and the `staff_test_support.py` fakes.
-6. Each test and assert stays. No config value changes. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
+1. Each tool on the helper path imports a module only in the function that uses it, and names that are only for types go under `TYPE_CHECKING`.
+2. The stored snapshot form stays the same. `snapshot_codec` reads type hints and `__module__`, so a class keeps its module.
+3. Each test and assert stays. No config value changes. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
+
+**Module counts (new `sys.modules` entries, probe of the helper calls):**
+- `admission_client place-step`: 42 → 30. `cancel-placement` after it: 2 → 0.
+- `build_targets constraints` and `reserve`, template registry: 156 → 99 (with the 57 of the helper load). `targets=mac,natedev` registry: 107 → 87.
 
 **Files:**
-- `scripts/direct/verify_helper.py`, `scripts/build_queue/admission_client.py`, `scripts/build_queue/admission_protocol.py`, `scripts/build_queue/admission_records.py`, `scripts/build_targets/build_targets.py`
-- the item 4 tools and the item 5 helpers
+- `scripts/build_queue/admission_client.py` — `_query` imports `admission_protocol` and `admission_records` after the wait branch
+- `scripts/build_queue/admission_records.py` — `ZoneInfo` under `TYPE_CHECKING`; `state_root` in `family_owner`
+- `scripts/buildlog/index.py` — `gate_record` names in `module_read_set_id` and `add_gate_run`
+- `scripts/build_targets/build_targets.py` — `mac_linux` and `build_folders` only for an accepted guest step; `hana_placement` only for a Hana control target; `reserve` reads the assignment with `admission_wire`
+- `scripts/aws_target/hana_placement_adapter.py` — `HanaUnprovisioned` and `HanaLifecycleUnavailable` from `hana_box`, so `configured_route` does not load it
+- `scripts/mac_test/mac_test.py` — `user_zone`, `session_send` and `transfer_bytes` in the functions that use them
+- `docs/plans/builds-testcut.md` — this phase
+
+**Not changed:**
+- A small module for the memory config read: place-step uses `admission_records` in `step_request`, `process_start_time` and `_call`, and `step_estimator` imports it at the top. A split saves no module on the path, and a move changes the `__module__` of encoded classes.
+- `step_estimator.py`: the path uses each of its imports.
+- `reserve` with a view, explain or mine reply in its assignment file now fails with "invalid admission envelope". Nothing writes such a reply there.
+
+**Workers:** Claude subagents in worktrees from `worktrees.py make`, under nate's Dec 1 go.
+
+### Phase 28 — List 643: lighter imports of the other tools, and shared test helpers  · status: todo
+
+#### Work Order
+
+**Goal:** the other often-started tools import less, and the shared test helpers start fewer Python processes.
+
+**Spec:**
+1. Lever B on `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py` and `scripts/production/gate.py`.
+2. `scripts/buildlog/mac_idle_alert.py` imports `zoneinfo` in the function that uses it.
+3. Shared test helpers: `review_launcher_test_support.py` `STUB_AGENT_EXEC` (one `lib/py -` start in each launcher run) and the `staff_test_support.py` fakes.
+4. Each test and assert stays. No config value changes. Proof: the AWS pair.
+
+**Files:**
+- the item 1 to 3 files
 - `docs/plans/builds-testcut.md` — this phase
 
 **Workers:** Claude subagents in worktrees from `worktrees.py make`, under nate's Dec 1 go.
