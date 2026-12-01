@@ -3900,12 +3900,14 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
-           version_item: ListRecord | None = None) -> bytes:
+           version_item: ListRecord | None = None,
+           sources: record_store.RecordReadFailures | None = None) -> bytes:
+    """Render the Studio page. A caller that keeps the page passes sources to learn each List file it read."""
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
-    failures = record_store.RecordReadFailures()
+    failures = record_store.RecordReadFailures() if sources is None else sources
     snapshot = ([version_item] if version_item is not None
                 else records(include_closed=True, sources=failures, aliases=folder_aliases))
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
