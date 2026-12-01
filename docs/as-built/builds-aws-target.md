@@ -1370,6 +1370,9 @@ The shared region filter includes all regions with an hours check.
 The AWS page shows the same tables, published by `aws_page.publish`.
 The user renamed it from AWS prices to AWS on 2026-11-15, because it holds spend, prices and quotas.
 The published file stays `aws_prices.html`, so older links still open it.
+A launch alert above the Spend card shows only when AWS does not run the gates (user, 2026-11-30, List 928).
+It shows for a launch refusal, `enabled=off` and an invalid `enabled` value, with a red edge.
+It does not show when launches work or when no launch is recorded.
 A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
 The day is the UTC day. The hourly buildlog run publishes the page, so the spend is current to the last hour.

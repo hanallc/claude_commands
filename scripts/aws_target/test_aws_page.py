@@ -426,7 +426,8 @@ class AwsCombinedTableTests(PageCostFixture):
         self.configure_gate('enabled=off')
         self.run_browser_checks('', """
     const block = document.getElementById("launch-state");
-    check(block.dataset.kind === "off", "Disabled cloud gate state");
+    check(block.dataset.kind === "off" && !block.hidden, "Disabled cloud gate state shows");
+    check(getComputedStyle(block).borderInlineStartWidth === "3px", "The off alert has the red edge");
     check(block.innerText === "Cloud gates are off (cloud_gate.conf enabled=off). Gates run on natedev.",
           "The disabled state explains where gates run");
 """, blocked=True)
@@ -441,6 +442,7 @@ class AwsCombinedTableTests(PageCostFixture):
     const block = document.getElementById("launch-state");
     check(block.innerText === "cloud_gate.conf enabled is not valid. Gates run on natedev.",
           "The invalid switch explains where gates run");
+    check(getComputedStyle(block).borderInlineStartWidth === "3px", "The invalid alert has the red edge");
     check(document.querySelectorAll("#spend-tiles .tile").length === 3, "Spend still renders");
     check(document.querySelector("#price-table tbody tr"), "Quotas still render");
     const hours = document.getElementById("hours");
@@ -480,12 +482,13 @@ class AwsCombinedTableTests(PageCostFixture):
     check(sizes().includes("c7a.4xlarge"), "The row returns when its region is selected");
 """)
 
-    def test_launch_state_sits_above_spend_and_updates_after_a_good_launch(self) -> None:
+    def test_launch_alert_sits_above_spend_and_hides_after_a_good_launch(self) -> None:
         self.run_browser_checks('', """
     const block = document.getElementById("launch-state");
     const message = () => block.querySelector("[role='status']").textContent;
     check(block.nextElementSibling.id === "spend", "Launch state sits above spend");
-    check(block.dataset.kind === "refused", "Refusal style");
+    check(block.dataset.kind === "refused" && !block.hidden, "Refusal shows");
+    check(getComputedStyle(block).borderInlineStartWidth === "3px", "The refusal has the red edge");
     check(!block.innerText.includes("Cloud gates are off"), "The notice is absent when gates are on");
     check(message().includes("AWS refuses launches (Blocked). The account is blocked."),
           "Refusal includes the code and plain reason");
@@ -504,10 +507,11 @@ class AwsCombinedTableTests(PageCostFixture):
     window.fetch = async () => ({ok: true, text: async () =>
       `<script type="application/json" id="aws-prices-data">${next}</scr` + "ipt>" + gateTime});
     await loadAws();
-    check(block.dataset.kind === "working", "Refresh clears refusal style");
-    check(message().includes(`AWS launches work. Last good launch: ${launchTime.format((first_at + 1) * 1000)}.`)
-          && message().includes(`Latest attempt: ${launchTime.format((first_at + 61) * 1000)}.`),
-          "Refresh shows the last good launch and latest attempt");
+    check(block.dataset.kind === "working" && block.hidden && getComputedStyle(block).display === "none",
+          "Working launches hide the alert");
+    data.launch_state = {kind: "no-evidence"};
+    drawLaunchState();
+    check(block.hidden, "An unknown launch state hides the alert");
 """, blocked=True)
 
     def test_default_table_marks_and_shared_filters(self) -> None:
