@@ -13,7 +13,7 @@ from enum import Enum
 from pathlib import Path
 
 from scripts.lib import session_folder
-from scripts.lib.transcripts import config_dirs
+from scripts.lib.transcripts import config_dirs, transcript_paths
 
 
 _LEGACY_TEMP_PARENT = Path("/tmp")
@@ -172,15 +172,15 @@ def conversation_move(session: str, launch: Path) -> ConversationMove:
     for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
         destination = projects / target
         planned = False
-        for transcript in sorted(projects.glob(f"*/{session}.jsonl")):
-            if transcript.parent == destination:
+        for project in sorted({path.parent for path in transcript_paths(projects, f"*/{session}.jsonl")}):
+            if project == destination:
                 continue
             if not planned and not os.path.lexists(destination):
                 steps.append(CreatedFolder(destination))
             planned = True
-            for entry in (transcript, transcript.with_suffix("")):
-                if os.path.lexists(entry):
-                    steps.extend(_entry_steps(entry, destination / entry.name))
+            for name in (f"{session}.jsonl", f"{session}.jsonl.zst", session):
+                if os.path.lexists(entry := project / name):
+                    steps.extend(_entry_steps(entry, destination / name))
     return ConversationMove(tuple(steps))
 
 

@@ -474,6 +474,18 @@ class SessionTempMoveTests(unittest.TestCase):
         self.assertEqual((destination / "moved-session/tool-results/result.txt").read_text(), "result.txt")
         self.assertEqual(sorted(path.name for path in earlier.iterdir()), ["other-session.jsonl"])
 
+    def test_compressed_session_conversation_moves(self) -> None:
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
+        compressed = earlier / "moved-session.jsonl.zst"
+        compressed.parent.mkdir(parents=True)
+        _ = compressed.write_bytes(b"compressed")
+        destination = self.destination(self.projects)
+
+        worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        self.assertEqual((destination / "moved-session.jsonl.zst").read_bytes(), b"compressed")
+        self.assertEqual(list(earlier.iterdir()), [])
+
     def test_failed_move_returns_the_session_conversation_and_removes_the_new_folder(self) -> None:
         earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
         transcript = earlier / "moved-session.jsonl"

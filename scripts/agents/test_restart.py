@@ -1373,6 +1373,8 @@ class RestartTests(RestartTestCase):
 
         for row in self.rows:
             fixture_session(str(row.current_session), staff.ClaudeBackend())
+            # A stopped conversation sits in the project folder of its launch folder, so a restart moves nothing.
+            worktree_links.conversation_move(str(row.current_session), self.root).apply()
         self.running = {str(row.current_session) for row in self.rows}
         self.launches = []
         self.stops = []
@@ -4186,7 +4188,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.running.clear()
         home = self.root / ".claude2"
         requested = herdr.SessionTranscript(home, str(row.current_session))
-        original = home / "projects/fixture" / f"{row.current_session}.jsonl"
+        original = home / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl"
         history = json.dumps({"timestamp": "2020-01-01T00:00:00+00:00", "type": "assistant",
                               "message": {"role": "assistant", "content": "prelaunch-only-history"}}) + "\n"
         for native_identity_changes in (False, True):
