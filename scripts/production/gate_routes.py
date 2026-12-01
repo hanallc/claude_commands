@@ -161,28 +161,3 @@ class CloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
                        assignment: placement.PlacementAssignment, selected: AllModules | TreeSelection,
                        gate_job: StepJob | GateJobNotRecorded) -> GateRun: ...
-
-
-@dataclass(frozen=True)
-class MacGateCancellation:
-    """The descriptor becomes readable when the caller cancels or exits."""
-    caller_fd: int
-
-
-@dataclass(frozen=True)
-class MacGateExcludeFileMissing:
-    """The checkout has no Mac gate exclude file."""
-
-
-@dataclass(frozen=True)
-class MacGateExclusions:
-    """The exclude file lists these test paths."""
-    paths: tuple[str, ...]
-
-
-class MacGateRoute(Protocol):
-    """Read the exclude list and run the modules that the Mac queue assigns."""
-    def read_modules(self, repo: Path) -> MacGateExclusions | MacGateExcludeFileMissing: ...
-
-    def route(self, repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
-              selected: TreeSelection, cancellation: MacGateCancellation) -> GateRun | str: ...

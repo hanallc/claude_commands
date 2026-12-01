@@ -773,6 +773,7 @@ class MemoryHoverTests(unittest.TestCase):
             "mac": ("#machine-apple", None, None),
             "mac-linux": ("#machine-linux", "#machine-apple", None),
             "aws": ("#machine-cloud", "#machine-linux", None),
+            "claude-aws": ("#machine-cloud", "#machine-linux", None),
             "hana-aws": ("#machine-cloud", None, "🌸"),
             "hana-gpu": ("#machine-cloud", None, "⚡"),
         }

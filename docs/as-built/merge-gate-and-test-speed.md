@@ -536,14 +536,6 @@ The completion case retains its strict socket send.
 
 ## How it works
 
-### Mac gate journal cleanup
-
-Each Mac gate attempt stores its process groups in `~/.local/state/mac-gate/<attempt>/run.json` on the Mac.
-When a task has an end receipt, cleanup checks each live recorded group against its saved process start.
-Cleanup stops the confirmed groups and removes the journal, even when the temporary build folder is gone.
-The receipt stays with a retained checkout.
-See [Mac gate cleanup](mac-test-offload.md#mac-gate-cleanup) for the queue callbacks.
-
 ### Targeted tests
 
 During an account move, Claude's shell cleanup sends SIGTERM to the background process group.
@@ -973,7 +965,6 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
   Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
   The gate refuses a parent inside a Git checkout.
-  The native Mac gate uses `/private/tmp` until it has a fixed build folder.
   The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
   The gate keeps the folders and recovery records of earlier runs.
 

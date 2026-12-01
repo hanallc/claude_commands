@@ -109,7 +109,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
             ("scripts/lib/names.py", "config/names.toml"),
             ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
-            ("scripts/mac_test/mac_gate.py", "config/mac_gate_modules.txt"),
             ("scripts/orphans/orphans.py", "config/orphans_expected.json"),
         )
     ),
@@ -321,7 +320,6 @@ DATA_FILES: tuple[FileException, ...] = tuple(
         "config/settings-orders.json",
         "config/bake_textures_example.json",
         "config/rust_roots.txt",
-        "config/mac_gate_modules.txt",
         "config/acknowledgements.txt",
         "config/context_deferral_patterns.txt",
     )
@@ -381,7 +379,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "prefixes.verify-hold",
             "prefixes.verify-tree",
             "removal.path_templates.nates-macbook-pro-2023",
-            "roots.gate.nates-macbook-pro-2023",
         )),
         ("build_steps", "The build steps use hyphenated step names.", ExceptionLifetime.PERMANENT, (
             "about.between-steps",

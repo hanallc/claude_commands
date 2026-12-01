@@ -1189,7 +1189,14 @@ assert not loaded, sorted(loaded)
             _ = referent.write_text("keep outside the gate\n")
         for referent in (scripts, scripts / "helper", shim, runtime):
             os.utime(referent, ns=(1, 1))
-        external_stamps = {path: path.stat() for path in (scripts, scripts / "helper", shim, runtime)}
+
+        # Another process may read an outside target, so its atime proves nothing; its content, inode and mtime do.
+        def outside_state(path: Path) -> tuple[int, int, int, tuple[str, ...] | bytes]:
+            info = path.stat()
+            content = tuple(sorted(os.listdir(path))) if path.is_dir() else path.read_bytes()
+            return info.st_dev, info.st_ino, info.st_mtime_ns, content
+
+        outside = {path: outside_state(path) for path in (scripts, scripts / "helper", shim, runtime)}
 
         directory_link = self.gate_checkout_to_move("fc-scripts") / ".claude/scripts"
         shim_link = self.gate_checkout_to_move("merge-gate-shim") / "case/.claude/scripts/lib/py"
@@ -1228,10 +1235,8 @@ assert not loaded, sorted(loaded)
             self.assertEqual(os.readlink(moved), target_text)
             before, after = link_stamps[link], moved.lstat()
             self.assertEqual((after.st_mode, after.st_mtime_ns), (before.st_mode, before.st_mtime_ns))
-        for referent, before in external_stamps.items():
-            after = referent.stat()
-            self.assertEqual((after.st_atime_ns, after.st_mtime_ns, after.st_ctime_ns),
-                             (before.st_atime_ns, before.st_mtime_ns, before.st_ctime_ns))
+        for referent, before in outside.items():
+            self.assertEqual(outside_state(referent), before, referent)
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
     def test_gate_move_keeps_source_when_the_copy_changes_link_text(self) -> None:
