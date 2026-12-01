@@ -1795,7 +1795,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         handled_answers=lambda sequence: server.handled_image_requests(requested, sequence))
             except (OSError, ValueError) as error:
                 print(f"review-links images: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Images page is not available.</p>"))
+                self.html_response(503, change_page.document("<p>The Mockups page is not available.</p>"))
                 return None
             self.html_response(200, owned_document(content, "images"))
             return None

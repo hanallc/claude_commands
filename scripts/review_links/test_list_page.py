@@ -4405,8 +4405,8 @@ window.fetch=()=>new Promise(resolve=>{
         list_place = studio_page.PAGE_PATH + list_page.item_link(MORTY.id, 210)
         review_place = review_page.PAGE_PATH + "#key=sdlc%2FC1"
         for path, expected in (
-            (relative_image, "Images page"),
-            (images.PAGE_PATH + "#image=sample", "Images page"),
+            (relative_image, "Mockups page"),
+            (images.PAGE_PATH + "#image=sample", "Mockups page"),
             ("/console/" + console.place_query("studio", list_place), "List item 210"),
             (list_place, "List item 210"),
             (list_page.PAGE_PATH + list_page.item_link(MORTY.id, 210), "List item 210"),
@@ -4439,7 +4439,7 @@ window.fetch=()=>new Promise(resolve=>{
         links = panel.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
         rows = ElementTree.fromstring(f"<section>{links}</section>").findall("ul/li")
         self.assertEqual([(row[0].text, row[1].text, row[2].text) for row in rows], [
-            ("Images page", "Latest status", images),
+            ("Mockups page", "Latest status", images),
             ("Review item", "Answer", review),
             ("List item 210", "Evidence", related),
             ("example.test/check", "Note", external),
@@ -4473,7 +4473,7 @@ window.fetch=()=>new Promise(resolve=>{
         parsed = ElementTree.fromstring(f"<section>{section.replace(' data-record-jump ', ' data-record-jump="" ')}</section>")
         anchors = parsed.findall("ul/li/a[@class='item-link-label']")
         self.assertEqual([(anchor.get("href"), anchor.text) for anchor in anchors], [
-            (shared, "Images page"),
+            (shared, "Mockups page"),
             (next_step, "example.test/next"),
             (condition, "example.test/condition"),
         ])

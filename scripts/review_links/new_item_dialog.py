@@ -1011,7 +1011,7 @@ def read_words(value: object, label: str, maximum: int | None = None, *,
     return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
 
 
-MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Images page. "
+MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
                 + "Build nothing before nate answers it.")
 NO_MOCKUP = "No mockup."
 
@@ -1153,7 +1153,7 @@ def render() -> str:
      <label class="new-item-chip"><input type="radio" name="mockup" value="first" checked><span data-button-face>Mockup first</span></label>
      <label class="new-item-chip"><input type="radio" name="mockup" value="none"><span data-button-face>No mockup</span></label>
     </div>
-    <p>You get a picture on the Images page before any build.</p>
+    <p>You get a picture on the Mockups page before any build.</p>
    </fieldset>
    <textarea name="words" rows="4" maxlength="{settings.words_chars}" aria-label="Your words"
     placeholder="Type your words. You can paste an image." required></textarea>
