@@ -292,7 +292,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "edit-title", "edit-description",
+                    "unlink-item", "undo-unlink-item", "link-order", "edit-title", "edit-description",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -3183,6 +3183,9 @@ def question_visibility(keeper: staff.StaffId, item: ListItem,
     return WaitingForAnswer() if waiting else QuestionAttention(frozenset(failed))
 
 
+_LINK_CYCLE = "dependencies must not form a cycle"
+
+
 def _check_links(number: int, changes: ItemChanges, *, require_related: Callable[[int], None],
                  read_dependency: Callable[[int], ListItem]) -> None:
     for related in changes.get("related_to", ()):
@@ -3191,7 +3194,7 @@ def _check_links(number: int, changes: ItemChanges, *, require_related: Callable
 
     def visit(target: int) -> None:
         if target == number:
-            raise ListError("dependencies must not form a cycle")
+            raise ListError(_LINK_CYCLE)
         if target in visited:
             return
         visited.add(target)
@@ -5653,30 +5656,145 @@ def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
     return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
 
 
+def sequence_steps(items: Mapping[int, ListItem], number: int) -> tuple[tuple[int, ...], ...]:
+    """Give the steps of the sequence through one item. A step holds the items that run in parallel.
+
+    An item sits in the latest step it can, so the items just before one item share its step before.
+    """
+    followers: dict[int, list[int]] = {}
+    for item in items.values():
+        for before in after_numbers(item):
+            followers.setdefault(before, []).append(item.number)
+    part, waiting = {number}, [number]
+    while waiting:
+        current = waiting.pop()
+        befores = after_numbers(items[current]) if current in items else ()
+        for neighbour in (*befores, *followers.get(current, ())):
+            if neighbour in items and neighbour not in part:
+                part.add(neighbour)
+                waiting.append(neighbour)
+    if len(part) == 1:
+        return ()
+    heights: dict[int, int] = {}
+
+    def height(current: int, path: frozenset[int]) -> int:
+        if current not in heights:
+            later = [after for after in followers.get(current, ()) if after in part and after not in path]
+            heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
+        return heights[current]
+
+    top = max(height(member, frozenset()) for member in part)
+    return tuple(tuple(sorted(member for member in part if heights[member] == level)) for level in range(top, -1, -1))
+
+
+class LinkOrder(StrEnum):
+    RELATED = "related"
+    AFTER = "after"
+
+
+def _shown_link(words: str) -> tuple[int, list[object]]:
+    data = cast(object, json.loads(words))
+    fields = cast(list[object], data) if isinstance(data, list) else []
+    number = fields[0] if fields else None
+    if type(number) is not int:
+        raise ListError("Use a linked item shown on this page.")
+    return number, fields[1:]
+
+
+def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
+    """Add an After link. A New or Working item waits as Blocked until the item before it is done."""
+    blocked = (*item.blocked_by, ItemDependency(number, AFTER_CONDITION))
+    try:
+        _check_links(item.number, {"blocked_by": blocked}, require_related=lambda _: None,
+                     read_dependency=lambda link: load(keeper, f"L{link}"))
+    except ListError as error:
+        if str(error) != _LINK_CYCLE:
+            raise
+        raise ListError(f"Item {number} already comes after this item. An After link cannot make a circle.") from error
+    waits = item.state in (ItemState.NEW, ItemState.WORKING) and not before_done(load(keeper, f"L{number}"))
+    return replace(item, blocked_by=blocked, state=ItemState.BLOCKED if waits else item.state)
+
+
+def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
+    """Remove an After link. An item that waited on it starts when nothing else holds it."""
+    blocked = tuple(link for link in item.blocked_by if (link.number, link.condition) != (number, AFTER_CONDITION))
+    held = item.state is ItemState.BLOCKED and not before_done(load(keeper, f"L{number}"))
+    befores = tuple(link.number for link in blocked if link.condition == AFTER_CONDITION)
+    starts = held and len(befores) == len(blocked) and all(before_done(load(keeper, f"L{link}")) for link in befores)
+    return replace(item, blocked_by=blocked, state=ItemState.WORKING if starts else item.state)
+
+
+def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem, datetime], ListItem],
+                                                               Callable[[ListItem], ListEvent]]:
+    """Give a link edit and its log entry, which names the links and any state change."""
+    seen: list[ListItem] = []
+
+    def change(item: ListItem, _: datetime) -> ListItem:
+        seen.append(item)
+        return edit(item)
+
+    def event(changed: ListItem) -> ListEvent:
+        fields: LogFields = {"related_to": changed.related_to}
+        if seen and changed.blocked_by != seen[-1].blocked_by:
+            fields["blocked_by"] = changed.blocked_by
+        if seen and changed.state is not seen[-1].state:
+            fields["state"] = changed.state
+        return FieldChange("Updated", fields)
+
+    return change, event
+
+
+def save_link_order(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Make a shown linked item Related or After. An After item waits until the item before it is done."""
+    number, rest = _shown_link(request.words)
+    shown_order = rest[0] if len(rest) == 1 else None
+    if not isinstance(shown_order, str) or shown_order not in tuple(LinkOrder):
+        raise ListError("Use a linked item shown on this page.")
+    order = LinkOrder(shown_order)
+
+    def edit(item: ListItem) -> ListItem:
+        befores = after_numbers(item)
+        if number not in befores and number not in item.related_to:
+            raise ListError("The linked items changed. Open the item again.")
+        if order is LinkOrder.AFTER and number not in befores:
+            related = tuple(link for link in item.related_to if link != number)
+            return replace(_wait_after(keeper, item, number), related_to=related)
+        if order is LinkOrder.RELATED and number in befores:
+            return replace(_drop_after(keeper, item, number), related_to=(*item.related_to, number))
+        return item
+
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
+
+
 def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
-    """Remove a link at the shown revision or restore it from its removal receipt."""
-    def edit(item: ListItem, _: datetime) -> ListItem:
+    """Remove a link at the shown revision or restore it from its removal receipt.
+
+    The words name the item, the shown Related items and, for an After link, "after".
+    """
+    def edit(item: ListItem) -> ListItem:
         removal = request if request.action == "unlink-item" else _page_requests(item).get(request.words)
         if not isinstance(removal, PageRequest) or removal.action != "unlink-item":
             raise ListError("The Unlink request is unavailable.")
-        data = cast(object, json.loads(removal.words))
-        if not isinstance(data, list):
+        number, rest = _shown_link(removal.words)
+        if len(rest) not in (1, 2) or rest[1:] not in ([], [LinkOrder.AFTER.value]):
             raise ListError("Use a linked item shown on this page.")
-        fields = cast(list[object], data)
-        if len(fields) != 2:
-            raise ListError("Use a linked item shown on this page.")
-        number, entries = fields
-        before = _related(entries)
-        if type(number) is not int or number not in before:
+        before = _related(rest[0])
+        unlink = request.action == "unlink-item"
+        if len(rest) == 2:
+            if item.related_to != before or (number in after_numbers(item)) != unlink:
+                raise ListError("The linked items changed. Open the item again.")
+            return _drop_after(keeper, item, number) if unlink else _wait_after(keeper, item, number)
+        if number not in before:
             raise ListError("Use a linked item shown on this page.")
         after = tuple(link for link in before if link != number)
-        expected, related = (before, after) if request.action == "unlink-item" else (after, before)
+        expected, related = (before, after) if unlink else (after, before)
         if item.related_to != expected:
             raise ListError("The linked items changed. Open the item again.")
         return replace(item, related_to=related)
 
-    return _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"related_to": item.related_to}),
-                   PAGE_SOURCE, page_action=request).item
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
@@ -6731,7 +6849,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "edit-title", "edit-description"):
+                          "undo-unlink-item", "link-order", "edit-title", "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")

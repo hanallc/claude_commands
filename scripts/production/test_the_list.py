@@ -24,6 +24,7 @@ from types import ModuleType
 from typing import IO, Literal, Protocol, cast, final, override
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import urlencode
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.console_text.test_support import accepting_console_text
@@ -237,6 +238,54 @@ class TheListTests(unittest.TestCase):
                                                        the_list.FieldChange("Updated", {"state": working})))
         _ = the_list.close(MORTY.id, second.id, "Not needed.", source="morty")
         self.assertEqual(states(), (working, working, blocked))
+
+    def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
+        def after(*numbers: int) -> the_list.ItemChanges:
+            return {"blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers)}
+
+        start = self.add("Start")
+        early = self.add("Early", changes=after(start.number))
+        late = self.add("Late", changes=after(start.number))
+        middle = self.add("Middle", changes=after(early.number))
+        end = self.add("End", changes=after(middle.number, late.number))
+        alone = self.add("Alone")
+        items = {item.number: item for item in the_list.records(MORTY.id)}
+        steps = ((start.number,), (early.number,), tuple(sorted((middle.number, late.number))), (end.number,))
+        self.assertEqual(the_list.sequence_steps(items, late.number), steps)
+        self.assertEqual(the_list.sequence_steps(items, start.number), steps)
+        self.assertEqual(the_list.sequence_steps(items, alone.number), ())
+
+    def test_link_order_makes_an_item_wait_and_start_and_refuses_a_circle(self) -> None:
+        before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
+        item = self.add("Follows", changes={"state": the_list.ItemState.WORKING, "related_to": (before.number,)})
+        blocked, working = the_list.ItemState.BLOCKED, the_list.ItemState.WORKING
+
+        def order(identity: str, number: int, value: str) -> the_list.ListItem:
+            request = the_list.PageRequest(uuid4().hex, "link-order", json.dumps([number, value]))
+            return the_list.save_link_order(MORTY.id, identity, request)
+
+        waits = order(item.id, before.number, "after")
+        self.assertEqual((waits.state, waits.related_to, the_list.after_numbers(waits)), (blocked, (), (before.number,)))
+        self.assertEqual(waits.log[-1].what, the_list.FieldChange("Updated", {
+            "related_to": (), "blocked_by": waits.blocked_by, "state": blocked}))
+        with self.assertRaisesRegex(the_list.ListError, "The linked items changed"):
+            _ = order(before.id, item.number, "after")
+        _ = the_list.update(MORTY.id, before.id, {"related_to": (item.number,)}, source="morty")
+        circle = f"Item {item.number} already comes after this item. An After link cannot make a circle."
+        with self.assertRaisesRegex(the_list.ListError, circle):
+            _ = order(before.id, item.number, "after")
+        starts = order(item.id, before.number, "related")
+        self.assertEqual((starts.state, starts.related_to, starts.blocked_by), (working, (before.number,), ()))
+
+        _ = order(item.id, before.number, "after")
+        unlink = the_list.PageRequest(uuid4().hex, "unlink-item", json.dumps([before.number, [], "after"]))
+        unlinked = the_list.save_related_item_action(MORTY.id, item.id, unlink)
+        self.assertEqual((unlinked.state, unlinked.related_to, unlinked.blocked_by), (working, (), ()))
+        undo = the_list.PageRequest(uuid4().hex, "undo-unlink-item", unlink.request)
+        restored = the_list.save_related_item_action(MORTY.id, item.id, undo)
+        self.assertEqual((restored.state, the_list.after_numbers(restored)), (blocked, (before.number,)))
+        _ = the_list.update(MORTY.id, before.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertIs(the_list.load(MORTY.id, item.id).state, working)
 
     def test_description_defaults_to_the_report_words_until_nate_saves_one(self) -> None:
         report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.\nKeep the rows.")

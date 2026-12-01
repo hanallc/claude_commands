@@ -2783,7 +2783,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     changed_item: the_list.ListItem | None = None
     removed_tags: list[str] = []
     edits_tags = action in (ListTagAction.ADD, ListTagAction.REMOVE)
-    edits_links = action in ("unlink-item", "undo-unlink-item")
+    edits_links = action in ("unlink-item", "undo-unlink-item", "link-order")
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
@@ -2825,6 +2825,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         delivery = change_page.NoMessageDelivery()
     elif action in ("unlink-item", "undo-unlink-item"):
         changed_item = the_list.save_related_item_action(keeper, identity, the_list.PageRequest(request, action, words))
+        delivery = change_page.NoMessageDelivery()
+    elif action == "link-order":
+        changed_item = the_list.save_link_order(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif action == "read":
         observed = observed_change_answers(prefix, fields.get("change_read", [""])[0])
