@@ -6910,8 +6910,11 @@ class QueueRow:
 
 
 def owner_queue(owner: staff.StaffId, items: Iterable[ListItem], members: staff.StaffSnapshot) -> tuple[QueueRow, ...]:
-    """Read the owner's Working, Queued and New items in that order (List 1103)."""
-    mine = {item.id: item for item in items if item.owner == owner}
+    """Read the owner's Working, Queued and New items in that order (List 1103).
+
+    A Question item has no work, so the queue and its counts leave it out (morty, 12-01).
+    """
+    mine = {item.id: item for item in items if item.owner == owner and item_type(item) is not ItemType.QUESTION}
     order = {identity: index for index, identity in enumerate(queue_order.read(owner))}
 
     def top(item: ListItem) -> bool:

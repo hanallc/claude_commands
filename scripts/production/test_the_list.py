@@ -5799,6 +5799,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
              "mark": None, "top": True}]})
         self.assertEqual(self.command("queue", "--owner", OWNER.id), (0, "The queue is empty.\n", ""))
 
+    def test_queue_read_leaves_out_question_items(self) -> None:
+        task = self.add("A task")
+        _ = self.add("Question: why is a unit paused", changes={"item_type": the_list.ItemType.QUESTION})
+        self.assertEqual(self.queue_rows(RUNNER.id), [(the_list.ItemState.NEW, None, task.id, None)])
+
     def test_queue_read_shows_old_wait_states_as_marks_in_working(self) -> None:
         cases: dict[the_list.ItemState, the_list.ItemChanges] = {
             the_list.ItemState.NEEDS_ME: {"state": the_list.ItemState.NEEDS_ME, "needs_me_sentence": "Pick a plan."},

@@ -136,6 +136,7 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py update` refuses a move to Queued and names the queue command.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.
+  The read leaves out Question items. A question has no work.
   Needs me, Blocked and Paused items show under Working, with their state word as the mark.
   Queued items not in the order file come after the ordered ones, by number.
   The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
