@@ -15,7 +15,6 @@ except FileNotFoundError:
 
 import argparse
 import bisect
-import fcntl
 import os
 import re
 import shlex
@@ -42,6 +41,7 @@ from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_tex
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
+from scripts.lib.main_push_lock import merge_lock
 from scripts.production.showrunners import owner_for
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, cell_value, production_field, read_production
 
@@ -192,7 +192,13 @@ class MergeRequest(NamedTuple):
 
     @property
     def parent_production(self) -> Production:
-        return self.production if isinstance(self.staff_parent, StaffParentIsDestination) else self.staff_parent
+        """Resolve the parent at the time of use, so a moved parent document reads at its new path."""
+        if isinstance(self.staff_parent, StaffParentIsDestination):
+            return self.production
+        try:
+            return production_doc.current_production(self.staff_parent)
+        except Refusal as error:
+            raise OSError(str(error)) from error
 
 
 def report_worktree_result(result: worktrees.Ended | worktrees.Kept) -> None:
@@ -205,21 +211,6 @@ def report_worktree_result(result: worktrees.Ended | worktrees.Kept) -> None:
 def report_pushed_worktrees(production: ProductionDocument, *, present: bool) -> None:
     for result in worktrees.end_landed(production.checkout, production.merge_branch, present=present):
         report_worktree_result(result)
-
-
-@contextmanager
-def merge_lock(checkout: Path, name: str) -> Generator[None]:
-    """Hold the lock for checkpoint integration and unit renames."""
-    common = git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common.returncode:
-        raise OSError(f"{checkout}: no git directory for the merge lock: {common.stderr.strip()}")
-    with (Path(common.stdout.strip()) / f"showrunner-merge-{name}.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"merge lock: waiting — another operation holds {name}'s checkpoint lock", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
 
 
 def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:

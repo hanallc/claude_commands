@@ -29,6 +29,7 @@ from scripts.buildlog import record as recorder
 from scripts.buildlog import step_outputs
 from scripts.lib import test_hang_guard
 from scripts.lib import conf
+from scripts.test_times import gate_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint import sweep
 from scripts.test_times.gate_record_test_support import gate_run
@@ -384,6 +385,47 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT module, content_reads FROM gate_module_reads WHERE run_id = 'config-reads' ORDER BY module"),
                          [("test_empty.py", "[]"), ("test_missing.py", None),
                           ("test_read.py", '["scripts/a.py", "scripts/z.py"]')])
+
+    def test_a_row_with_kept_read_sets_indexes_the_same_reads_as_a_row_with_lists(self) -> None:
+        template = gate_run()["modules"][0]
+        listed: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "listed", "host": "natedev",
+                          "modules": [{**template, "module": "test_empty.py", "folder_scans": [], "content_reads": []},
+                                      {**template, "module": "test_missing.py"},
+                                      {**template, "module": "test_read.py", "folder_scans": ["scripts/", "docs", "scripts/"],
+                                       "content_reads": ["scripts/z.py", "scripts/a.py", "scripts/z.py"]}]}
+        kept = gate_record.row_with_kept_read_sets({**listed, "id": "kept"}, self.host_file.parent)
+        again = gate_record.row_with_kept_read_sets({**listed, "id": "again"}, self.host_file.parent)
+        modules = cast(list[dict[str, object]], kept["modules"])
+        self.assertFalse(any("folder_scans" in module or "content_reads" in module for module in modules))
+        self.assertNotIn("folder_scans_set", modules[1])
+        # The same set is one file: [] and the two lists of test_read.py.
+        sets = self.host_file.parent / gate_record.READ_SETS_FOLDER
+        self.assertEqual(sorted(path.name for path in sets.rglob("*.json")),
+                         sorted({str(module[name]) + ".json" for module in modules
+                                 for name in ("folder_scans_set", "content_reads_set") if name in module}))
+        self.assertEqual(len(list(sets.rglob("*.json"))), 3)
+        self.write(self.host_file, listed, kept, again)
+        _ = index.update()
+        reads = "SELECT module, folder_scans, content_reads FROM gate_module_reads WHERE run_id = ? ORDER BY module"
+        self.assertEqual(self.rows(reads, "kept"), self.rows(reads, "listed"))
+        self.assertEqual(self.rows(reads, "again"), self.rows(reads, "listed"))
+        self.assertEqual(self.rows("SELECT count(*) FROM gate_read_sets"), [(3,)])
+
+    def test_a_missing_or_changed_read_set_file_is_no_record(self) -> None:
+        template = gate_run()["modules"][0]
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "kept", "host": "natedev",
+                       "modules": [{**template, "module": "test_gone.py", "content_reads": ["scripts/gone.py"]},
+                                   {**template, "module": "test_changed.py", "content_reads": ["scripts/changed.py"]},
+                                   {**template, "module": "test_named.py", "content_reads_set": "not a digest"}]}
+        kept = gate_record.row_with_kept_read_sets(run, self.host_file.parent)
+        gone, changed, _named = (str(module.get("content_reads_set"))
+                                 for module in cast(list[dict[str, object]], kept["modules"]))
+        gate_record.read_set_path(self.host_file.parent, gone).unlink()
+        _ = gate_record.read_set_path(self.host_file.parent, changed).write_text('["scripts/other.py"]')
+        self.write(self.host_file, kept)
+        _ = index.update()
+        self.assertEqual(self.rows("SELECT module, content_reads FROM gate_module_reads ORDER BY module"),
+                         [("test_changed.py", None), ("test_gone.py", None), ("test_named.py", None)])
 
     def test_update_enables_the_configured_spill_threshold(self) -> None:
         spill_pages = conf.read("buildlog").whole("index_spill_pages")

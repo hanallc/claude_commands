@@ -1010,8 +1010,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(self.gate_run_records(), [])
         self.assertFalse(Path(self.environment["GATE_PASSED_DIR"], "passed-trees.jsonl").exists())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib", "hooks")
@@ -1030,8 +1032,10 @@ class MergeGateSuitesTests(GateSuitesFixture):
                               "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
         self.assertEqual(code, 1, output.getvalue())
         starts = sorted((event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start")
-        # A red module runs once more alone, as in the gate, so a flake is not a red name.
-        self.assertEqual(starts, [("hooks", "test_first.py"), ("hooks", "test_first.py"), ("lib", "test_second.py")])
+        # A red module runs its failed test once more alone, as in the gate, so a flake is not a red name.
+        # The passing fixture test does not run again.
+        self.assertEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+        self.assertIn("--- hooks/test_first.py rerun alone exit=1 ---", output.getvalue())
         self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset({"hooks/test_first.py"}))
 
     @gate_suites("lib")
@@ -1345,8 +1349,15 @@ class ChildImports(unittest.TestCase):
         gate_records = [cast(dict[str, object], json.loads(line))
                         for path in caller_log.rglob("*")
                         if path.is_file() and path != caller_log / "keep"
+                        and gate_record.READ_SETS_FOLDER not in path.relative_to(caller_log).parts
                         for line in path.read_text().splitlines()]
         self.assertEqual([record.get("kind") for record in gate_records], ["gate_folder_start", "gate_run"])
+        # Each read set that the gate run row names is readable from its host folder.
+        host_folder = caller_log / str(gate_records[1]["host"])
+        for module in cast(list[dict[str, object]], gate_records[1]["modules"]):
+            for field, set_field in gate_record.READ_SET_FIELDS:
+                if set_field in module:
+                    self.assertIsNotNone(gate_record.kept_read_set_text(host_folder, field, module[set_field]))
         self.assertEqual((caller_log / "keep").read_text(), "caller log")
         self.assertEqual(list((caller_log / "admission").glob("*.reservation")), [])
         self.assertEqual(list((caller_log / "admission").glob("*.waiting")), [])
