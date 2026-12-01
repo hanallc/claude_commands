@@ -8654,6 +8654,26 @@ frame.addEventListener('load',async()=>{
         self.assertEqual(log.count("13:20 EST"), 1)
         self.assertNotIn("09:00 CST", log)
 
+    def test_question_item_shows_only_item_numbers(self) -> None:
+        item = self.add("Ask about the review")
+        _ = self.add("First related item", number=750)
+        _ = self.add("Second related item", number=916)
+        _ = the_list.link(MORTY.id, item.id, ("question/morty/Q748",), source="morty")
+        _ = the_list.update(MORTY.id, item.id, {"related_to": (916, 750)}, source="morty")
+        saved = the_list.load(MORTY.id, item.id)
+        question = replace(saved, native_question=the_list.NativeQuestionItem(
+            the_list.QuestionItemKind.FROM_NATE, "submission/question/item-numbers"))
+        self.assertEqual(list_page.linked_review_keys(question), ())
+        self.assertEqual(list_page.review_summary(question, {}, NOW), "")
+        self.assertEqual(list_page.review_links(question, {}, NOW), "<div data-list-review-links></div>")
+        log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
+        self.assertNotIn("Linked reviews", log)
+        self.assertNotIn("morty/Q748", log)
+        self.assertIn("Related to</dt><dd>#916, #750</dd>", log)
+        ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
+        self.assertIn("Linked reviews: question/morty/Q748", ordinary)
+        self.assertEqual(list_page.linked_review_keys(saved), ("question/morty/Q748",))
+
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
