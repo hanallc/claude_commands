@@ -143,7 +143,12 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, o
         chain[current] = process.start
         if process.name.startswith(CODEX_PROCESS_PREFIX):
             return NotShowrunner("a Codex worker")
-        if session := _session_id(sessions, current, process.start):
+        try:
+            session = _session_id(sessions, current, process.start)
+        except (OSError, ValueError) as error:
+            # A failed read refuses this caller only; the service keeps serving.
+            return NotShowrunner(f"unproved: the session registry is unreadable ({error})")
+        if session:
             return _role(member(session), "a session with no staff row")
         current = process.parent
     return _detached_role(proc, chain, owner)

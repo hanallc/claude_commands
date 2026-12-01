@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 from scripts.build_queue import admission_service as service
@@ -161,7 +162,7 @@ class ServiceCase:
 
 
 def named_refusals(replies: list[wire.Reply]) -> list[str]:
-    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "need a showrunner" in reply.reason]
+    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "needs a showrunner" in reply.reason]
 
 
 class NamedMachineServiceTests(unittest.TestCase):
@@ -197,7 +198,36 @@ class NamedMachineServiceTests(unittest.TestCase):
                 case.role_for(role)
                 self.assertEqual(named_refusals(case.replies(case.request(caller_supplied=caller_supplied))), [])
 
-    def test_an_internal_call_reads_no_caller(self) -> None:
+    def test_a_removed_config_file_refuses_the_request_and_the_service_keeps_serving(self) -> None:
+        case = self.service()
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        chain = ProcessChain(directory / "proc", directory / "sessions")
+        chain.proc.mkdir()
+        chain.sessions.mkdir()
+        chain.claude(SHOWRUNNER_SESSION)
+        write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
+        config = directory / "config"
+        config.mkdir()
+        retries = config / "session_retries.conf"
+        settings = (Path(__file__).resolve().parents[2] / "config" / retries.name).read_text()
+        _ = retries.write_text(settings)
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
+        removed: list[bool] = []
+
+        def read(_: int) -> named_machines.CallerRole:
+            if not removed:
+                retries.unlink()
+                removed.append(True)
+            return chain.role(TOOL_PID)
+
+        case.fixture.caller_role = read
+        request = case.request(caller_supplied=True)
+        refusal, = named_refusals(case.replies(request))
+        self.assertIn("the caller is unproved: the session registry is unreadable (", refusal)
+        self.assertIn("session_retries.conf", refusal)
+        _ = retries.write_text(settings)
+        self.assertEqual(named_refusals(case.replies(request)), [])
+
         case = self.service()
         case.role_for(named_machines.NotShowrunner("the unit verify"))
         self.assertEqual(named_refusals(case.fixture.server.handle_request(case.request(caller_supplied=True))), [])
