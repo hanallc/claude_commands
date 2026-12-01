@@ -263,7 +263,7 @@ def trial_cost(book: ledger.CostLedger, attempts: set[str], settings_path: Path,
             continue
         confirmed = isinstance(reservation.state, ledger.GateTerminated)
         complete = complete and confirmed
-        total += sum((row.usd for row in intervals if row.source == 'gate:' + reservation.attempt), Decimal(0))
+        total += sum((row.usd for row in intervals if row.source == ledger.gate_charge_source(reservation.attempt)), Decimal(0))
         total += ledger.gate_allowance(reservation).usd
     return total, complete
 

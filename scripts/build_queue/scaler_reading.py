@@ -18,6 +18,8 @@ import sys
 import threading
 from typing import IO, TYPE_CHECKING, Protocol, cast
 
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.build_queue import placement
 from scripts.production.gate_routes import SuiteMode
 
@@ -34,19 +36,22 @@ type Eligibility = placement.AllowedHost | placement.TemporaryExclusion | placem
 
 
 class _Provider(Protocol):
-    def availability(self, *, mode: SuiteMode
+    def availability(self, *, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                      ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
 
 @dataclass(frozen=True)
 class _AvailabilityRequest:
     mode: SuiteMode
+    daily_limit: DailyLimitScope
+    pin: GatePin
 
 
 @dataclass(frozen=True)
 class _SpendingRequest:
     bindings: tuple[GateDispatchBinding, ...]
     now: int
+    daily_limit: DailyLimitScope
 
 
 @dataclass(frozen=True)
@@ -60,8 +65,11 @@ class ScalerReadingFailed(Exception):
 
 
 def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
+                      daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                       spending_reader: GateSpendingReader | None = None) -> Eligibility:
     """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book.
+
+    The granted gates count toward the daily limit; the one more gate has the daily limit scope of its run.
 
     A cost file that changes during the check gives no answer: the service starts a new check after one waiting pass.
     """
@@ -81,7 +89,7 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
             decide = partial(spending_reader.gate_booking_refusal, snapshot)
         booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
         values = conf.read_or_repository("cloud_gate")
-        offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
+        granted = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
         for binding in bindings:
             try:
                 record = gate_dispatch.GateDispatchJournal(binding.journal).read()
@@ -92,8 +100,8 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
                     raise ValueError("The AWS journal names a different binding")
                 if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
                     continue
-            evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
-        reason = decide(account_settings_path(), offered)
+            evidence.gate_reservations.append(replace(granted, attempt=binding.claim.claim_id))
+        reason = decide(account_settings_path(), replace(granted, daily_limit=daily_limit))
     except aws_ledger.SpendingInputsChanged as error:
         return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
@@ -153,20 +161,21 @@ class ScalerChild:
         self.spending_child: _Child = _Child(provider_module)
         self.spending_thread: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aws-spending")
 
-    def read(self, mode: SuiteMode) -> Eligibility:
+    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+             pin: GatePin = NO_PIN) -> Eligibility:
         """Read AWS availability on the calling evidence worker."""
-        return self.availability.ask(_AvailabilityRequest(mode))
+        return self.availability.ask(_AvailabilityRequest(mode, daily_limit, pin))
 
     def spending(self, bindings: tuple[GateDispatchBinding, ...], now: int,
-                 wake: Callable[[], None]) -> Future[Eligibility]:
+                 wake: Callable[[], None], daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[Eligibility]:
         """Start one spending check and return at once; wake runs when the answer is ready."""
-        future = self.spending_thread.submit(self._spending, bindings, now)
+        future = self.spending_thread.submit(self._spending, bindings, now, daily_limit)
         future.add_done_callback(lambda _done: wake())
         return future
 
-    def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int) -> Eligibility:
+    def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int, daily_limit: DailyLimitScope) -> Eligibility:
         try:
-            return self.spending_child.ask(_SpendingRequest(bindings, now))
+            return self.spending_child.ask(_SpendingRequest(bindings, now, daily_limit))
         except Exception as error:
             # Each fault refuses the AWS gate, so the loop thread never gets an exception from the answer.
             return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {str(error) or type(error).__name__}")
@@ -191,9 +200,10 @@ def _answer(provider: _Provider, request: _AvailabilityRequest | _SpendingReques
             spending_reader: GateSpendingReader | None) -> Eligibility | _Failure:
     try:
         if isinstance(request, _SpendingRequest):
-            return aws_gate_spending(request.bindings, request.now, spending_reader=spending_reader)
+            return aws_gate_spending(request.bindings, request.now, daily_limit=request.daily_limit,
+                                     spending_reader=spending_reader)
         try:
-            result = provider.availability(mode=request.mode)
+            result = provider.availability(mode=request.mode, daily_limit=request.daily_limit, pin=request.pin)
         except AttributeError:
             return placement.TemporaryExclusion(UNAVAILABLE_PROVIDER)
     except Exception as error:

@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from scripts.lib.process_supervisor import ManagedProcess
 from scripts.review_links import browser_test_support
 
 DEV_SHM = "/dev/shm/"
@@ -52,12 +52,11 @@ class MarionettePortTests(unittest.TestCase):
             def write_port(_seconds: float) -> None:
                 _ = port_file.write_text("2828")
 
-            with (patch.object(browser_test_support, "group_leader_has_exited", return_value=False),
-                  patch.object(browser_test_support.time, "sleep", side_effect=write_port) as sleep):
-                port = browser_test_support.marionette_port(
-                    root, cast("subprocess.Popen[bytes]", None), time.monotonic() + 30)
+            # Firefox runs: its process has no exit status yet.
+            firefox = Mock(spec=ManagedProcess, poll=Mock(return_value=None))
+            with patch.object(time, "sleep", side_effect=write_port) as sleep:
+                port = browser_test_support.marionette_port(root, firefox, time.monotonic() + 30)
         self.assertEqual((port, sleep.call_count), (2828, 1))
-
 
 
 def dev_shm_files(group: int) -> set[str]:

@@ -110,6 +110,9 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .tile-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
 .tile-usd { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tile-note { color: var(--ink-3); font-size: 0.82rem; }
+.tile-parts { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-bottom: 4px; }
+.tile-part { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; }
+.tile-outside .tile-usd, .tile-outside .tile-part { color: var(--warning); }
 #spend .note { margin-top: 12px; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
@@ -433,7 +436,17 @@ drawLaunchState();
 function drawSpend() {
   const tiles = data.spend.tiles.map(tile => {
     const box = element("div", undefined, "tile");
-    box.append(element("div", tile.label, "tile-label"), element("div", tile.usd, "tile-usd"), element("div", tile.note, "tile-note"));
+    const part = (usd, label, kind) => {
+      const node = element("div", undefined, kind);
+      node.append(element("div", usd, "tile-usd"));
+      if (label) node.append(element("div", label, "tile-part"));
+      return node;
+    };
+    const parts = element("div", undefined, "tile-parts");
+    parts.append(part(tile.usd, tile.inside ?? "", "tile-inside"));
+    if (tile.outside) parts.append(part(tile.outside.usd, tile.outside.label, "tile-outside"));
+    box.append(element("div", tile.label, "tile-label"), parts, element("div", tile.note, "tile-note"));
+    if (tile.title) box.title = tile.title;
     return box;
   });
   document.getElementById("spend-tiles").replaceChildren(...tiles);

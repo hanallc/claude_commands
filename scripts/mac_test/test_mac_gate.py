@@ -33,6 +33,7 @@ from scripts.lib import build_folders, scratch
 from scripts.lib.checkout_test_support import fixture_shim_source, write_stdlib_tool
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.process_start import Started, Unreadable, process_start
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1586,12 +1587,8 @@ print(json.dumps(sys.argv[1:]))
         finally:
             os.close(reader)
 
-    def sleeping_process(self) -> subprocess.Popen[bytes]:
-        process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
-                                   start_new_session=True, cwd=self.root)
-        self.addCleanup(process.wait, TEST_HANG_GUARD_SECS)
-        self.addCleanup(process.kill)
-        return process
+    def sleeping_process(self) -> ManagedProcess[bytes]:
+        return self.enterContext(launch([sys.executable, '-c', 'import time; time.sleep(60)'], cwd=self.root))
 
     def test_missing_empty_and_absent_module_list_entries(self) -> None:
         path = self.repo / mac_gate.MODULE_LIST
