@@ -88,7 +88,8 @@ A Claude launch turns that word into the newest model of the family; see [Claude
 It first writes the changed rows live: it replays them against the latest text under an exclusive writer lock.
 It preserves unrelated edits, file mode, comments, and spacing.
 The live write never waits for the main push lock, so the new value is in effect at once.
-Publication follows the write. A failed publication keeps the rows live and fails with `the rows are live; main does not have them yet`, as `/tune` exits 2 after its live write.
+Publication follows the write. While a merge holds a `showrunner-merge-*.lock`, the save returns `DEFERRED` and does not publish: the merge push adds the rows to main.
+A failed publication keeps the rows live and fails with `the rows are live; main does not have them yet`.
 The notes timer then publishes them through `publish_pending`.
 It returns the live text after publication. The `store` command builds `configuration_shell` from that text without a second read.
 
@@ -116,8 +117,9 @@ Pending rows replay onto the fetched registry, so a registry commit from another
 It never waits for main, so a landing that holds main never delays the caller.
 The quota alert's `edit_registry` uses this mode for its role routing.
 `sync_codex_catalog.sh` uses it on Linux; the Mac runs no notes timer and publishes its catalog rows in place.
-`publish_pending(registry)` commits and pushes the rows that HEAD does not have.
+`publish_pending(registry, *, leave_to_merge=False)` commits and pushes the rows that HEAD does not have.
 It returns `False` at once when another process holds the main push lock.
+With `leave_to_merge`, it also returns `False` while a merge runs; the notes timer passes it.
 Each quota part of the notes timer calls it through `live_settings.publish_waiting()`.
 Exhaustion reports that the file is edited but not shared.
 Local integration uses fast-forward only.

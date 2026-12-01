@@ -278,7 +278,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         reports = investigation.records(OWNER)
         self.assertEqual([(item.id, item.kind, item.question) for item in reports], [
             ("I1", investigation.InvestigationKind.INVESTIGATION, request().words),
-            ("I2", investigation.InvestigationKind.BUG, request().words)])
+            ("I2", investigation.InvestigationKind.BUG, f"{request().words}\n\n{new_item_dialog.MOCKUP_FIRST}")])
         self.assertTrue(all(item.state == investigation.InvestigationState.OPEN for item in reports))
         self.assertTrue(all(item.title == "Check <result>" for item in reports))
         self.assertFalse((self.root / "state" / OWNER / "sent-review").exists())
