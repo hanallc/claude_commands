@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -601,7 +601,8 @@ source_check_seconds=1
                     self.assertEqual(self.lease(tree)["unit"], self.gates.name)
                 removed = self.cli("remove")
                 self.assertEqual(removed.returncode, 0, removed.stderr)
-                self.assertTrue(tree.exists())
+                self.assertEqual(removed.stdout, f"removed {tree}\n")
+                self.assertFalse(tree.exists())
 
         # The user, 11-16: a test or lint run showed as a gate of the base commit's subject.
         for step, merging, purpose in (("integrate", False, "integrate"), ("lint", True, "lint"), ("run", False, "run")):
@@ -3347,16 +3348,30 @@ with patch.object(subprocess, 'run', pause_clone):
             with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as second:
                 result = self.cli('remove', '--repo', str(self.source))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, '')
+                self.assertEqual([line.split(': ', 1)[0] for line in result.stdout.splitlines()],
+                                 [f'kept {first}', f'kept {second}'])
                 self.assertTrue(first.is_dir())
                 self.assertTrue(second.is_dir())
                 self.assertEqual(build_folders.build_folder_state(first), 'held')
                 self.assertEqual(build_folders.build_folder_state(second), 'held')
         result = self.cli('remove', '--repo', str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(first.exists())
-        self.assertTrue(second.exists())
-        self.assertEqual(self.cli('remove', '--repo', str(self.source)).returncode, 0)
+        self.assertEqual(result.stdout, f'removed {first}\nremoved {second}\n')
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+        repeated = self.cli('remove', '--repo', str(self.source))
+        self.assertEqual((repeated.returncode, repeated.stdout), (0, ''))
+
+    def test_remove_writes_one_build_log_row_for_each_released_copy(self) -> None:
+        from scripts.buildlog import record
+
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        with mock.patch.object(record, "sweep_trim") as sweep_trim, redirect_stdout(io.StringIO()) as output:
+            copies.release_unit_copies(tree.parent.name, self.source)
+        sweep_trim.assert_called_once_with(str(tree), mock.ANY, "whole", "copy release", mock.ANY)
+        self.assertEqual(output.getvalue(), f"removed {tree}\n")
+        self.assertFalse(tree.exists())
 
     def test_owner_removal_deletes_a_gate_while_its_workspace_is_live(self) -> None:
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as gate:
@@ -3455,8 +3470,9 @@ with patch.object(subprocess, 'run', pause_clone):
             result = self.cli("remove")
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(str(tree), result.stderr)
-            self.assertEqual(result.stdout, "")
-            self.assertTrue(gate.exists())
+            self.assertEqual(result.stdout, f"removed {gate}\n")
+            self.assertFalse(gate.exists())
+            self.assertFalse(build_folders.lease_path(gate).exists())
             self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)
 
     def test_owner_removal_reports_each_workspace_with_unsaved_work_on_a_separate_line(self) -> None:
@@ -3501,11 +3517,11 @@ with patch.object(subprocess, 'run', pause_clone):
             pass
         narrowed = self.cli("remove", "--repo", str(other))
         self.assertEqual(narrowed.returncode, 0, narrowed.stderr)
-        self.assertTrue(second.exists())
+        self.assertFalse(second.exists())
         self.assertTrue(first.exists())
         result = self.cli("remove")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(first.exists())
+        self.assertFalse(first.exists())
         self.assertFalse(worker.exists())
         self.assertFalse(legacy.exists())
         self.assertNotIn(str(legacy), scratch.holds())
@@ -3574,7 +3590,7 @@ with patch.object(subprocess, 'run', pause_clone):
         shutil.rmtree(other)
         result = self.cli("remove", "--repo", str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(tree.exists())
+        self.assertFalse(tree.exists())
         self.assertTrue(kept.exists())
 
     def test_explicit_repository_scopes_select_only_the_requested_repository(self) -> None:

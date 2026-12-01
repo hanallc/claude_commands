@@ -257,6 +257,49 @@ class BuildCopiesTests(unittest.TestCase):
             self.assertFalse((git_files.at(free.path).git_dir / build_folders.BUSY).exists())
             self.assertEqual(artifact.read_text(), "build output\n")
 
+    def test_release_removes_idle_copies_and_keeps_a_held_copy(self) -> None:
+        with self.take_queue_copy() as held:
+            with self.take_queue_copy() as idle:
+                _ = (idle.cargo_dir / "artifact").write_text("build output\n")
+            entry = git_files.at(idle.path).git_dir
+            self.assertTrue(entry.is_dir())
+            results = build_copies.release_unit_copies(idle.path.parent)
+            kept, released = results
+            self.assertIsInstance(released, build_copies.ReleasedCopy)
+            self.assertIsInstance(kept, build_copies.KeptCopy)
+            self.assertEqual((released.path, kept.path), (idle.path, held.path))
+            for gone in (idle.path, build_folders.lease_path(idle.path), idle.path.with_name(idle.path.name + ".lock"),
+                         entry):
+                self.assertFalse(os.path.lexists(gone), str(gone))
+            self.assertTrue(held.path.is_dir())
+            self.assertTrue(build_folders.lease_path(held.path).exists())
+            self.assertNotIn(str(idle.path), self.git(self.source, "worktree", "list"))
+            with self.take_queue_copy() as reused:
+                self.assertEqual(reused.path, idle.path)
+
+    def test_release_keeps_a_copy_with_a_keep_file(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        _ = build_folders.copy_keep_file(path).write_text("checkout cleanup remains unconfirmed\n")
+        result, = build_copies.release_unit_copies(path.parent)
+        self.assertIsInstance(result, build_copies.KeptCopy)
+        self.assertIn("keep file", cast(build_copies.KeptCopy, result).reason)
+        self.assertTrue(path.is_dir())
+
+    def test_release_finishes_a_saved_removal_after_the_folder_is_gone(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(path)
+        self.assertTrue(record.git_directory.is_dir())
+        result, = build_copies.release_unit_copies(path.parent)
+        self.assertEqual(result, build_copies.ReleasedCopy(path, 0))
+        for gone in (build_folders.lease_path(path), path.with_name(path.name + ".lock"), record.git_directory):
+            self.assertFalse(os.path.lexists(gone), str(gone))
+
     def test_claim_refuses_a_numbered_copy_held_by_take(self) -> None:
         with self.take_queue_copy() as copy:
             with self.assertRaisesRegex(build_copies.BuildFolderInUse, "claim lock"), (

@@ -507,8 +507,8 @@ clones, mktemp folders, scratchpad clones, scratch.py folders, other `/tmp`,
 Real budget and floor takes write one `sweep_trim` build-log row per affected
 target through `record.sweep_trim`. It records the host, absolute `folder`, UTC
 `at`, confirmed `bytes_freed`, `extent` (`whole` or `partial`) and `cause`
-(`budget take` or `floor take`). Mac session and mirror removals also write the causes
-`abandoned session` and `mirror removal`; the natedev readers skip them. `whole` means none of the scanned build units
+(`budget take` or `floor take`). Mac session removals, mirror removals and numbered copy releases also write the causes
+`abandoned session`, `mirror removal` and `copy release`; the natedev readers skip them. `whole` means none of the scanned build units
 or incremental directories remain. Only successful last-link unlinks count as
 freed bytes; artifacts still linked from a clone free nothing. The floor writes
 the row before releasing the target's locks. Orphan cleanup alone writes no

@@ -145,6 +145,12 @@ The check inspects these entries without following symbolic links.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
+It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
+Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
+A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
+A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
+The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
+Each release prints `removed <path>` and writes one `sweep_trim` build log row with the `copy release` cause and the `whole` extent.
 `gates_root()` reads the configured build root without creating it.
 The two-day sweep lists idle numbered copies with expired use stamps for manual review.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.

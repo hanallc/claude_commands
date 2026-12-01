@@ -55,7 +55,7 @@ from scripts.build_queue.admission_records import (
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
     copy_owner_admission, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
 )
-from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, copy_owner
+from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
 from scripts.lib.build_steps import (
     GATE_SCRIPTS,
     TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
@@ -471,6 +471,11 @@ def commit_at(repo: Path, revision: str) -> str:
 
 def caller_owner() -> str:
     """Read the calling session's owner from the local staff record."""
+    return str(caller_owner_row().id)
+
+
+def caller_owner_row() -> StaffRow:
+    """Read the calling session's unit owner row from the local staff record."""
     from scripts.production import staff
 
     try:
@@ -480,7 +485,7 @@ def caller_owner() -> str:
     row = record.owner_of(staff.caller_identity())
     if row is None:
         raise CopyError("calling session has no staff row or unit owner")
-    return str(row.id)
+    return row
 
 
 type GitSettings = dict[str, list[str]]
@@ -2744,6 +2749,41 @@ def mirror_blocks(tree: Path) -> int:
     return int(size[0]) * 1024 if answer.returncode == 0 and size and size[0].isdigit() else 0
 
 
+def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
+    """Return the unit's numbered copy folders in one repository, or in every repository."""
+    if repo is not None:
+        return [build_folders.unit_folder(build_folders.repo_word(repo), unit)]
+    root = build_folders.build_root()
+    try:
+        repositories = sorted(root.iterdir())
+    except FileNotFoundError:
+        return []
+    return [folder for repository in repositories
+            if not build_folders.excluded_build_root_child(repository.name) and repository.is_dir()
+            and (folder := build_folders.unit_folder(repository.name, unit, root=root)).is_dir()]
+
+
+def release_unit_copies(unit: str, repo: Path | None) -> None:
+    """Remove the unit's idle numbered copies under the pool locks. A busy copy stays."""
+    for folder in unit_copy_folders(unit, repo):
+        for result in build_copies.release_unit_copies(folder):
+            if isinstance(result, build_copies.KeptCopy):
+                print(f"kept {result.path}: {result.reason}")
+                continue
+            record_copy_release(result.path, result.bytes_freed)
+            print(f"removed {result.path}")
+
+
+def record_copy_release(copy: Path, freed: int) -> None:
+    """Write one build log row for a released numbered copy, as a mirror removal does."""
+    from scripts.buildlog import record
+
+    try:
+        record.sweep_trim(os.path.abspath(copy), freed, "whole", "copy release", time.time())
+    except OSError as error:
+        print(f"copies: could not record removal of {copy}: {error}", file=sys.stderr)
+
+
 def record_mirror_removal(tree: Path, freed: int) -> None:
     """Write one build log row for a whole mirror removal, as the sweep takes do."""
     from scripts.buildlog import record
@@ -3689,7 +3729,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
-            remove_trees(caller_owner(), scope)
+            owner = caller_owner_row()
+            release_unit_copies(owner.name, None if args.repo is None else Path(args.repo).expanduser().resolve())
+            remove_trees(str(owner.id), scope)
     except RunTerminated:
         print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
         return TERMINATED_EXIT
