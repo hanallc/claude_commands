@@ -1443,6 +1443,34 @@ class ReviewSaveAttempts:
             if isinstance(self._read(hold_id), HeldReviewSave):
                 self._remember(hold_id, ReviewSaveAttemptState.UNDONE)
 
+    def expire(self, oldest: float) -> None:
+        """Remove each receipt last written before `oldest`. A hold record and its references go together."""
+        with self._lock:
+            written = {path: path.stat().st_mtime for path in self.folder.glob('??/*')}
+            if all(changed >= oldest for changed in written.values()):
+                return
+            groups: dict[Path, list[Path]] = {}
+            for path in written:
+                record = path
+                if path.suffix == '.json':
+                    try:
+                        if isinstance(entry := self._read(path.stem), ReviewAttemptHoldReference):
+                            record = self._path(entry.hold_id)
+                    except (OSError, ValueError):
+                        # An unreadable receipt has no hold record.
+                        pass
+                groups.setdefault(record, []).append(path)
+            for record, paths in groups.items():
+                names = {path.stem for path in (record, *paths)}
+                if any(written[path] >= oldest for path in paths) or names & (self._active.keys() | self._unwritten.keys()):
+                    continue
+                try:
+                    # The hold record goes last, so no reference loses its record.
+                    for path in sorted(paths, key=lambda path: path == record):
+                        path.unlink()
+                except OSError as error:
+                    print(f"review-links Review receipt expiry: {record}: {error}", file=sys.stderr)
+
 
 
 def loaded_module_stamps() -> dict[Path, tuple[int, int] | ModuleStampUnavailable]:
@@ -4819,6 +4847,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return
+        self.expire_review_attempts(settings)
         self.kill_actions.resume()
         recover_changes = change_page.recover_pending
         recover_list = list_page.recover_pending
@@ -5277,6 +5306,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.server_name: str = socket.getfqdn(host)
         self.server_port: int = port
 
+    def expire_review_attempts(self, settings: conf.ConfigRead) -> None:
+        try:
+            self.review_attempts.expire(time.time() - settings.number("snapshot_retention_seconds"))
+        except OSError as error:
+            print(f"review-links Review receipt expiry: {error}", file=sys.stderr)
+
     @override
     def service_actions(self) -> None:
         if self.mode is ServerMode.LIST_FIXTURE:
@@ -5304,6 +5339,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if time.monotonic() >= self.next_sweep:
             settings = conf.read("review_links")
             self.next_sweep = time.monotonic() + settings.number("snapshot_sweep_seconds")
+            self.expire_review_attempts(settings)
             try:
                 _ = sweep_snapshots(self.root, time.time())
                 self.page_captures.expire()
