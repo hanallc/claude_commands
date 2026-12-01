@@ -4671,14 +4671,45 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
     return run_routed(select_and_run)
 
 
+# A time limit notice names this many modules in each group; the gate output keeps the full report.
+TIME_LIMIT_NOTICE_NAMES = 10
+
+
+def gate_output_path() -> str:
+    """Name the file that holds this gate's output, or the output itself."""
+    try:
+        path = os.readlink("/proc/self/fd/1")
+    except OSError:
+        return "the gate output"
+    return path if path.startswith("/") and Path(path).is_file() else "the gate output"
+
+
+def time_limit_notice(run: GateRun, output: str) -> str:
+    """Give the owner the limit, a count and the first names of each group, and where the full report is."""
+    header = run.time_limit_report.split("\n", 1)[0].split("; running modules:", 1)[0]
+    groups = (("Stopped at the limit", [job for job in run.jobs if job.killed_for and job.seconds]),
+              ("Did not start", [job for job in run.jobs if job.killed_for and not job.seconds]),
+              ("Failed", [job for job in run.jobs if job.returncode and not job.killed_for]))
+    lines = [header]
+    for label, jobs in groups:
+        if not jobs:
+            continue
+        names = ", ".join(f"{job.suite}/{job.module}" for job in jobs[:TIME_LIMIT_NOTICE_NAMES])
+        more = len(jobs) - TIME_LIMIT_NOTICE_NAMES
+        lines.append(f"{label}: {len(jobs)} modules: {names}" + (f" and {more} more" if more > 0 else ""))
+    lines.append(f"Full report: {output}")
+    return "\n".join(lines)
+
+
 def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     """Use the failed gate owner message path for a stopped run."""
     from scripts.message import send_budget, session_send
 
     try:
+        # The text goes on stdin: an argument has a size limit that a long report passes.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
-                              "--key", f"gate-time-limit:{repo}", "--text", run.time_limit_report),
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              "--key", f"gate-time-limit:{repo}"),
+                              input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
         if sent.returncode:
             raise ValueError(failure_detail(sent))
