@@ -4044,42 +4044,55 @@ class ActionTest(unittest.TestCase):
         self.assertIn("change-review/C76 | Font redraw | no verdict | new item: Font redraw", output)
         self.assertIn(f"change-review/C77 | Font redraw | no verdict | {item.id} (commit text)", output)
 
-    def test_backfill_write_makes_closed_items_and_named_open_items_once(self) -> None:
+    def test_backfill_write_links_matches_keeps_closed_rows_out_and_opens_open_rows_once(self) -> None:
         linked = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         _ = the_list.link(KEEPER_ID, linked.id, ("change-review/C72",), source="test")
+        matched = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         _ = self.path.write_text(LIST + "| C71 | Failed check | not works | 2026-10-13 |\n"
                                  + "| C72 | Linked check | fine | 2026-10-13 |\n")
-        args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo")
-        self.assertEqual(run(*args, "--open", "change-review/C77"),
-                         (0, "change-review/C77 | open | L2\nchange-review/C70 | closed | L3\n"
-                          + "1 closed item\n1 linked before\n1 open item\n2 open, waits\n", ""))
-        opened, closed = the_list.load(KEEPER_ID, "L2"), the_list.load(KEEPER_ID, "L3")
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text(f"key\titem\nchange-review/C77\t{matched.id}\nchange-review/C70\tnew\n")
+        args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
+                "--production", DOC)
+        self.assertEqual(run(*args, "--matches", str(matches)),
+                         (0, "change-review/C76 | new open item | L3\nchange-review/C71 | new open item | L4\n"
+                          + "1 before the List\n2 link\n2 new open item\n", ""))
+        opened = the_list.load(KEEPER_ID, "L3")
         self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED),
-                         ("Fonts redraw", ("change-review/C77",), False))
-        self.assertEqual((closed.title, closed.reviews, closed.state, closed.closing_words, closed.owner),
-                         ("Older", ("change-review/C70",), the_list.ItemState.CLOSED,
-                          "Change review verdict: works", staff.StaffId(DEMO_ID)))
-        self.assertEqual([entry.what for entry in closed.log][-1],
-                         the_list.FieldChange("Closed", {"closing_words": "Change review verdict: works"}))
-        self.assertEqual(run(*args, "--open", "change-review/C77"),
-                         (0, "3 linked before\n2 open, waits\n", ""), "a rerun makes no second item")
-        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 3)
+                         ("Panels keep shields", ("change-review/C76",), False))
+        rows = {row["#"]: row.get("Item") for row in (*change_review.review_snapshot(self.path).pending,
+                                                      *change_review.review_snapshot(self.path).reviewed)}
+        self.assertEqual(rows, {"C76": "L3", "C77": matched.id, "C70": change_review.BEFORE_LIST, "C71": "L4",
+                                "C72": linked.id})
+        self.assertEqual(run(*args), (0, "5 saved before\n", ""), "a rerun changes nothing")
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 4)
+
+    def test_backfill_write_refuses_an_unsure_match_before_any_write(self) -> None:
+        _ = self.path.write_text(LIST)
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text("key\titem\nchange-review/C77\tunsure L28\n")
+        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
+                             "--production", DOC, "--matches", str(matches)),
+                         (1, "", f"{matches}: change-review/C77: write a List item such as L698, or new, not 'unsure L28'\n"))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
 
     def test_backfill_write_refuses_an_unknown_owner_and_options_without_write(self) -> None:
         _ = self.path.write_text(LIST)
-        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path)),
-                         (1, "", "change-review/C70: no owner; give --owner change-review=<name>\n"))
-        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=nobody"),
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path)),
+                         (1, "", "change-review/C76: no owner; give --owner change-review=<name>\n"))
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path),
+                             "--owner", "change-review=nobody"),
                          (1, "", "--owner change-review=nobody: give LIST=NAME with one showrunner or producer NAME\n"))
-        self.assertEqual(run("backfill-items", "--list", str(self.path), "--open", "change-review/C76"),
-                         (1, "", "backfill-items takes --owner and --open only with --write\n"))
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--matches", "matches.tsv"),
+                         (1, "", "backfill-items takes --owner and --matches only with --write\n"))
         self.assertEqual(run("backfill-items", "--write", "--dry-run", "--list", str(self.path)),
                          (1, "", "backfill-items takes one of --write, --dry-run or --trial\n"))
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
 
     def test_backfill_trial_maps_rows_and_writes_slices_without_a_list_write(self) -> None:
         closed = the_list.add_change_item("Shields", owner=staff.StaffId(DEMO_ID), review_key="change-review/C76",
-                                          source="test", closing_words="Change review verdict: works")
+                                          source="test")
+        _ = the_list.close(KEEPER_ID, closed, "Change review verdict: works", source="test")
         named = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         _ = self.path.write_text(LIST.replace("| Change a font |", f"| Change a font, as in List {named.number} |")
                                  + "| C71 | Failed check | not works | 2026-10-13 |\n")
@@ -4091,7 +4104,7 @@ class ActionTest(unittest.TestCase):
             "key\tchange\tverdict\tcommits\titem\tmatch\tplan",
             f"change-review/C76\tPanels keep shields\t\t\t{closed}\treviews key\tlink, item closed",
             f"change-review/C77\tFonts redraw\t\t\t{named.id}\trow text\tlink, item open",
-            "change-review/C70\tOlder\tworks\t\t\t\tnew item, closed",
+            "change-review/C70\tOlder\tworks\t\t\t\tbefore the List",
             "change-review/C71\tFailed check\tnot works\t\t\t\tnew item, open"])
         self.assertEqual([(folder / f"slice-{number}.tsv").read_text() for number in (1, 2)],
                          ["key\tchange\tverdict\tcommits\titem\nchange-review/C70\tOlder\tworks\t\t\n",
