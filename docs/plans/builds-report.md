@@ -2108,3 +2108,13 @@ As built:
 - The Memory head no longer shows "Queue cap N GiB", and the Running head no longer shows "X of Y GiB taken". The cap shows once, on the cap brace.
 - The tooltip key is `taken`; its rows are the same as before.
 - Tests: `test_memory_hover` (the taken bar elements are present and the old head texts are absent; the bar numbers and the over-cap class match the tooltip in the seeded readings), `memory_page_proof.mjs` (the over-cap part starts at the cap line and is in the cap color, the bar passes the cap line only when over the cap, no cap brace or cap line without a cap).
+
+### L1010c — A test run on natedev shows Kill · status: done
+From builds (10:11 EST, a bug in List 1010 route c): "natedev gate rows take the gate-run Kill check (route c)." nate approved Kill for test run rows in route c.
+
+As built:
+
+- A natedev hold row of a test run gets its Kill reference through its copies.py run, as a guest or AWS test run row does. The reference comes from `kill_action.gate_candidate` and `kill_action.gate_target`.
+- A build row keeps its own Kill route first. The test run route applies only when that route gives no reference.
+- The Kill action side needs no change: `kill_action.live_gate_targets()` already resolves each natedev test run.
+- Tests: `test_memory_feed.test_a_natedev_test_run_row_gets_kill_through_its_copies_run` (natedev with a stop route gets the copies.py run reference; no stop route and the Mac give no Kill).
