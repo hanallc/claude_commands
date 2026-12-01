@@ -6,11 +6,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal, TypeVar, cast
 from collections.abc import Callable
-import os
 import json
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
+from scripts.build_queue.placement import CLOUD_GATE_OFF_REASON
 from scripts.build_targets import target_config
 
 
@@ -50,7 +50,7 @@ def aws_switch(*machines: conf.ConfigRead) -> AwsSwitch:
 
 def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:
     """Name why the cloud gate routes make no AWS call."""
-    return switch.reason if isinstance(switch, AwsSwitchUnusable) else 'cloud gates are off (cloud_gate.conf enabled=off)'
+    return switch.reason if isinstance(switch, AwsSwitchUnusable) else CLOUD_GATE_OFF_REASON
 
 
 def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tuple[str, ...]:
@@ -76,8 +76,7 @@ def gate_deployment(path: Path, home: str) -> dict[str, object]:
 
 def account_settings_path() -> Path:
     """Use the installed account settings regardless of the checkout's CONF_DIR."""
-    override = os.environ.get('AWS_TARGET_CONFIG')
-    return Path(override).expanduser() if override else Path.home() / '.claude/config/aws_target.conf'
+    return Path.home() / '.claude/config/aws_target.conf'
 
 
 @dataclass(frozen=True)
@@ -125,6 +124,7 @@ class SpendingSettings:
     box_minimum_seconds: int
     instance_type: str
     spot_max_usd_per_hour: Decimal
+    cost_explorer_daily_limit: int
 
 
 def money(value: str) -> Decimal:
@@ -201,6 +201,7 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
         raise SpendingConfigurationUnavailable(f"accounting_zone: {error}", tuple(limits)) from error
     try:
         unchanged_reads = _live(settings, 'cost_explorer_unchanged_reads', conf.positive_whole)
+        daily_reads = _live(settings, 'paid_calls.cost_explorer.daily_limit', conf.positive_whole)
     except ValueError as error:
         raise SpendingConfigurationUnavailable(str(error), tuple(limits)) from error
     lookback_days = seconds('cost_explorer_lookback_days')
@@ -218,7 +219,7 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
                             live_text("notification_recipient"), seconds("notification_timeout_s"),
                             seconds("notification_retry_s"), live_text("cost_explorer_tag_key"),
                             live_text("cost_explorer_tag_value"), tuple(limits), seconds('box_minimum_seconds'),
-                            live_text('instance_type'), spot_bid)
+                            live_text('instance_type'), spot_bid, daily_reads)
 
 
 def deployment_record(directory: Path | None = None) -> dict[str, object]:

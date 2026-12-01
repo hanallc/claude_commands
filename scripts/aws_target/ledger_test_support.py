@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+import json
 import os
 import re
 from decimal import Decimal
@@ -14,7 +15,8 @@ import unittest
 from unittest import mock
 
 from scripts.lint.memory_test_support import config_environment
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.aws_target import ledger
 
@@ -47,7 +49,7 @@ def numeric_settings(path: Path, values: dict[str, str]) -> None:
         else:
             lines.append(line)
     for key, value in values.items():
-        whole = key == "cost_explorer_unchanged_reads" or key.endswith(("_seconds", "_timeout_s", "_days"))
+        whole = key == "cost_explorer_unchanged_reads" or key.endswith(("_seconds", "_timeout_s", "_days", ".daily_limit"))
         form = "whole" if whole else "range"
         if key in ("connect_timeout_s", "leftover_timeout_s"):
             form = "range"
@@ -59,6 +61,11 @@ def text_setting(path: Path, key: str, value: str) -> None:
     lines = [line for line in path.read_text().splitlines()
              if line.partition("=")[0].strip() != key]
     _ = path.write_text("\n".join([*lines, f"{key}={value}"]) + "\n")
+
+
+def account_fixture_path(home: Path) -> Path:
+    """Return the installed account settings path under a private home."""
+    return home / '.claude/config/aws_target.conf'
 
 
 def install_cost_settings(path: Path) -> None:
@@ -220,6 +227,22 @@ def charge_readings(start: int, end: int, usd: Decimal, query_usd: Decimal) -> t
                  for at in range(start, end, 86400))
 
 
+def write_settled_bill(state: Path, reading: ledger.ChargeRead, settings_path: Path) -> None:
+    """Write enough unchanged bill reads after the period end."""
+    settings = conf.read(settings_path)
+    count = settings.whole('cost_explorer_unchanged_reads')
+    interval = max(1, settings.whole('cost_explorer_interval_seconds'))
+    first = reading.at - (count - 1) * interval
+    if first < reading.period_end:
+        raise AssertionError('The first bill read must follow the period end')
+    record = ledger.charge_record(reading)
+    record['amount_reads'] = [{'at': first + index * interval, 'actual_usd': str(reading.actual_usd)}
+                              for index in range(count)]
+    charges = state / 'charges'
+    charges.mkdir(exist_ok=True)
+    _ = (charges / f'{reading.day}.json').write_text(json.dumps(record))
+
+
 class AwsSettingsFixture(unittest.TestCase):
     root: Path = Path()
     settings: Path = Path()
@@ -228,19 +251,25 @@ class AwsSettingsFixture(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.settings = self.root / "aws_target.conf"
+        # The fixture state lives in a temporary folder, so a sync to disk only costs time.
+        _ = self.enterContext(fsync_skipped())
+        self.settings = account_fixture_path(self.root)
         self.state = self.root / "state"
         self.state.mkdir()
         install_aws_fixture_settings(self.root)
+        install_cost_settings(self.settings)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **self.fixture_environment(), "HOME": str(self.root),
-            "AWS_TARGET_CONFIG": str(self.settings),
             "FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
         })))
         # Remove inherited AWS paths and credentials. The patch restores them when the test ends.
-        for name in [name for name in os.environ if name.startswith("AWS_") and name != "AWS_TARGET_CONFIG"]:
+        for name in [name for name in os.environ if name.startswith("AWS_")]:
             del os.environ[name]
+        # A test in a detached run must not add gate controllers to the live run slice index.
+        _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
+        # A test tick must not start a real price read process.
+        _ = self.enterContext(mock.patch('scripts.aws_target.aws_target.start_price_read'))
 
     def fixture_environment(self) -> dict[str, str]:
         return {"CONF_DIR": str(self.root)}
@@ -286,6 +315,7 @@ class CostFixture(AwsSettingsFixture):
     def commit_settings(self) -> None:
         for arguments in (("init", "-q"), ("config", "user.name", "Cost fixture"),
                           ("config", "user.email", "cost@example.invalid"),
-                          ("add", self.settings.name), ("commit", "-qm", "Record valid settings")):
+                          ("add", str(self.settings.relative_to(self.root))),
+                          ("commit", "-qm", "Record valid settings")):
             _ = subprocess.run(["git", "-C", str(self.root), *arguments], check=True,
                                capture_output=True, timeout=TEST_HANG_GUARD_SECS)

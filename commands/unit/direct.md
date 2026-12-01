@@ -255,8 +255,14 @@ The closed list:
 - **blocked** — a hard stop this command defines: a structural check that blocks
   checkpoint, a refused tool call, a launch failure that survived
   <WorkerLaunchFailure/>'s retry. With no showrunner, alert the user to an auto-mode
-  refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s (read the send rule in `send.py --help`),
-  and to a wait for the user to type a go with `send.py --to user --text-id session.needs_go`.
+  refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+  Read the send rule in `send.py --help`.
+  If you have no showrunner, have the item's producer open the Go ask with
+  `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  Then send `send.py --to user --text-id session.needs_go
+  --value "session=<session>" --value "item=N"`.
+  Use the number in place of `N`.
+  If the item has several Go boxes, add `--value "ask=<ask id>"`.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one
   on its key is skipped: first `send.py retire --to user --from <sender> --key <key>`.
@@ -301,9 +307,8 @@ under that directory. This avoids half-applied durable-state writes.
 - Run `verify.sh final` through its detached verification path.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Saved run output (traces, captures, logs) stays under a few GB: read each run
-  and delete it before the next. A disk-floor sweeper keeps 300 GiB free on `/`
-  by deleting only the shortfall, least recently used build output first, never
-  from a target a build holds; build trial merges in your own worktree as usual.
+  and delete it before the next. No job frees disk space automatically;
+  build trial merges in your own worktree as usual.
   Ask natedev for room before a run that
   must keep more. Put this rule in every worker and helper prompt that saves
   output. User, 2026-10-04: 300 GB of traces cost 235 GiB of caches.

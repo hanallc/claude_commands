@@ -7,11 +7,10 @@
 - **Source plans:** none yet. The user set up this production on 2026-10-20, via the showrunner, in their own words; /producer:to_production did not split it. Each unit records its plan in `.unit.toml`.
 - **Repository:** `/home/natepiano/.claude`
 - **Merge branch:** `sdlc` — every unit merges here; only the showrunner pushes it
-- **Showrunner checkout:** `/home/natepiano/worktrees/claude-build-followups-sdlc` — the sdlc session's worktree, where `/showrunner:promote_showrunner` resumes it; on `sdlc` from launch
 - **Showrunner session:** sdlc
-- **Log:** `docs/plans/sdlc-log.md` — untracked: never added or committed (never `git add -A` or `-a`); one line per event
+- The showrunner log is untracked: never added or committed (never `git add -A` or `-a`). Write one line per event. The staff row names its path.
 - **Updates:** on demand (user, 2026-10-13: no timer unless asked); each update reports every unit in full
-- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py --checkout . --tests-only`. Run it in the showrunner checkout. The nightly run checks types.
+- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ./scripts/production/gate.py --checkout . --tests-only`. Run it in the showrunner checkout. The nightly run checks types.
 - **Push:** git
 - **Promote:** ~/.claude, mac ~/.claude
 - **Capacity:** natedev has 32 cores and 60 GB of memory; four units. The work is mostly documents and Python scripts, so the load is low. Its seats share natedev's build slots with build-followups.

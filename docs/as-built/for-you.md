@@ -72,6 +72,7 @@ The collapsed rail keeps the icon and badge.
 The phone header keeps the button visible.
 
 The button opens a nonmodal panel with machine names, copy buttons, and card links.
+Each entry line names the machine and its requester; an entry with no requester names the machine alone.
 Each card link selects Review with `type=for-you`, `show=open`, and the action key.
 The footer opens Review with the reserved parameters and no action key.
 Both links keep other pages’ saved locations.

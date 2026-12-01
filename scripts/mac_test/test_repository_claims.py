@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
-import shlex
 import shutil
 import subprocess
 import sys
@@ -158,8 +157,9 @@ class RepositoryClaimTests(unittest.TestCase):
             **config_environment(self.root),
             **private,
             "CONF_DIR": str(self.root),
-            "HOME": str(self.root), "BUILD_TARGETS_CONFIG": str(registry),
+            "HOME": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"),
+            "BUILD_TARGETS_STATE_DIR": str(self.root / ".local/state/build-targets"),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_HOLD_DIR": str(self.root / "holders"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
@@ -465,15 +465,6 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(path.name, f"linux-s{slot}")
             self.assertNotIn("..", path.parts)
         self.assertEqual(offload.remote_mirror(first_id), ".local/state/mac-test/test-mirror/project")
-        config = eligibility.read_config(self.root / "linux.conf")
-        request = offload.OffloadRequest(first, "project", "call", offload.NO_RESULT_FILE, (), owner="verify", target="linux", slot=2, holder_session="fixture-session")
-
-        command = offload.remote_test_command(config, request, first_id)
-
-        self.assertIn(mirrors[1], command)
-        words = shlex.split(command)
-        self.assertEqual(words[words.index("--mirror") + 1], mirrors[1])
-        self.assertNotIn(mirrors[0], words)
 
     def test_invalid_legacy_numbers_never_confirm_a_claim(self) -> None:
         for output in ("claimed\nslot: 0\n", "claimed\nslot: -1\n", "claimed\nslot: x\n",

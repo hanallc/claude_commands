@@ -179,9 +179,16 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
                 if stream is None:
                     raise RuntimeError("cargo progress pipe is unavailable")
                 reader = threading.Thread(target=capture_progress, args=(stream.fileno(), sidecar), daemon=True)
-                reader.start()
+                cancellation.start_masked_thread(reader)
                 _ = cleanup.callback(stream.close)
                 _ = cleanup.callback(reader.join)
+                # Popen owns Cargo's exit status. All other children at this point are adopted.
+                while process.returncode is None:
+                    exited = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
+                    assert exited is not None
+                    if exited.si_pid == process.pid:
+                        break
+                    _ = os.waitpid(exited.si_pid, 0)
                 status = process.wait()
             except SystemExit as error:
                 status = error.code if isinstance(error.code, int) else 1

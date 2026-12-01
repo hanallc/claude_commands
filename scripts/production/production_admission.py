@@ -77,7 +77,7 @@ class AdmissionReceipt:
     def permits(self, production: Production, machine: str) -> bool:
         if machine != self.machine:
             return False
-        if isinstance(production.merge_checkout, LegacyProduction):
+        if isinstance(production.enrolled_main, LegacyProduction):
             return self.basis == "rollout inventory" and production.doc == self.current_path(self.document)
         expected = self.document if self.basis == "guard and document" else self.moved_document
         return isinstance(expected, Path) and production.doc == self.current_path(expected)
@@ -156,9 +156,9 @@ def require_guard_ready() -> None:
 
 def require_new_document(document: ProductionDocument) -> None:
     require_guard_ready()
-    if isinstance(document.merge_checkout, LegacyProduction):
+    if isinstance(document.enrolled_main, LegacyProduction):
         raise Refusal(f"{document.doc}: new productions require {MERGE_CHECKOUT_FIELD}")
-    main = session_staff.production_session_directory(document.doc, document.checkout)
+    main = session_staff.production_session_directory(document.doc)
     for path in (document.doc, document.log):
         try:
             require_untracked_ignored(main, path.relative_to(main).as_posix())
@@ -203,11 +203,15 @@ def _new_inventory(identities: frozenset[staff.StaffId]) -> dict[str, dict[str, 
             raise Refusal(f"{identity}: expected an existing showrunner staff ID")
         if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
             raise Refusal(f"{identity}: expected a local live document")
-        production = read_new_production(row.doc.path, row.name)
-        if not isinstance(production.merge_checkout, LegacyProduction):
+        production = read_new_production(row.doc.path, row.name, log=row.showrunner_log)
+        if not isinstance(production.enrolled_main, LegacyProduction):
             raise Refusal(f"{identity}: expected a legacy production")
         entries[identity] = AdmissionReceipt(production.doc, row.doc.machine, "rollout inventory").fields()
     return entries
+
+
+def _rollout_inventory_path() -> Path:
+    return admission_folder() / "rollout-inventory.json"
 
 
 def capture_rollout_inventory(identities: Sequence[str]) -> Path:
@@ -215,7 +219,7 @@ def capture_rollout_inventory(identities: Sequence[str]) -> Path:
     ids = frozenset(staff.native_id(identity) for identity in identities)
     if not ids:
         raise Refusal("name the existing legacy staff IDs")
-    path = admission_folder() / "rollout-inventory.json"
+    path = _rollout_inventory_path()
     try:
         saved = path.read_bytes()
     except FileNotFoundError:
@@ -419,8 +423,13 @@ def _admit(production: Production, machine: str, path: Path) -> AdmissionReceipt
     try:
         saved = path.read_bytes()
     except FileNotFoundError:
+        if isinstance(production.enrolled_main, LegacyProduction) and not _rollout_inventory_path().exists():
+            command = f"production_lifecycle.py capture-admission-inventory --staff-id {production.owner.id}"
+            raise Refusal(f"{production.doc}: this showrunner has no admission receipt. Record the existing legacy "
+                          + f"productions once, at the approval terminal: {command}, "
+                          + "with one --staff-id for each existing legacy production") from None
         before = production.doc.read_bytes()
-        document = read_new_production(production.doc, production.name)
+        document = read_new_production(production.doc, production.name, log=production.owner.showrunner_log)
         require_new_document(document)
         if production.doc.read_bytes() != before or document.for_owner(production.owner) != production:
             raise Refusal(f"{production.doc}: document changed during admission")

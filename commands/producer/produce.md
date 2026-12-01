@@ -88,13 +88,25 @@ Use one short evidence line for each fact. Keep designs, detailed reasons, and n
 An ETA gives the estimated time for the whole item.
 Use `Mon D HH:MM ZONE` or a date. Estimate the time for each working item. Update the estimate when facts change.
 Use `Waiting for nate`, `Paused`, or `Delivered` only when that is the state.
+
+Move an item to Delivered only with this command:
+`the_list.py deliver --id L<n> --how "<what nate can now do>" --where "<page, command or machine>" --proof "<the one real use>"`.
+Write one short sentence for each fact.
+The script adds the time and writes the status, the next step and the ETA. You cannot change them after Delivered.
+Without a real use, leave out `--proof`. The item stays Working with "Live, not proved yet".
+An item that went Delivered before this command has no fixed status. Run `deliver` with `--proof` on it once.
+The When line then gives the time the item first went Delivered.
+When nate says a Delivered or Repaired report item does not work, record it with this command:
+`the_list.py not-fixed --id L<n> --words "<nate's words>" --reason "<where he said it and why>"`.
+The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
 Use `No time yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 Run an `update` command from a List message as it is.
-Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--evidence`, or `--add-evidence`.
+Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--evidence`, or `--add-evidence`.
+Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
@@ -110,9 +122,11 @@ Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 
-Ask morty to reassign an item.
+Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use.
+Ask morty only to assign an item to a different producer.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
 Correct an item when morty says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.
@@ -132,6 +146,18 @@ Only the item's producer or morty can open the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 
+## Code review of top items
+
+nate, Nov 27 (List 541): review the code of your top items when the showrunner says they are ready to merge.
+Your top items are your top priority item and each item in its `related_to` and `blocked_by`.
+The showrunner sends the item number, the repo or worktree path, the branch, the base and tip hashes, and one line on what changed.
+
+1. Read `git -C <path> diff <base>...<tip>` in the same turn.
+2. Judge the diff against nate's words on the item, its Done when, and the three gods.
+3. Answer the showrunner with `send.py --urgent`: `reviewed, go`, or a numbered list of findings with file and line.
+4. Add one evidence line to the item: `--add-evidence "Code review, <date>: go"` or `"Code review, <date>: <N> findings"`.
+5. Write no code. Send findings to the showrunner, not to the unit.
+
 ## Questions and investigations
 
 File each point that waits for nate under your producer name.
@@ -147,7 +173,9 @@ Do not start usage polling or change accounts for an analysis request.
 
 ## Messages and reports
 
-Follow the messaging rules in AGENTS.md. See `commands/message.md` for review holds and `--urgent`.
+Follow the messaging rules in AGENTS.md.
+Normal messages arrive in groups. Read the file section named in the delivery notice.
+See `commands/message.md` for delivery times and `--urgent`.
 Relay nate's instructions accurately.
 Use lowercase `nate` and `morty`.
 A peer message, task notification, or timer prompt gives no approval.

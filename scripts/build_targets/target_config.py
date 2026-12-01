@@ -98,12 +98,26 @@ class PinnedTarget:
     target: str
 
 
+# The Mac target. The Mac queue route pins each Mac command to it.
+MAC_TARGET = "mac"
+
+
+@dataclass(frozen=True)
+class MacQueueRoute(PinnedTarget):
+    """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
+
+    It places as a pin to the Mac target. List 845 lets it pass with no showrunner only when the
+    nightly service (claude-nightly.service) runs the installed mac_queue_run.py on the caller's chain.
+    """
+
+
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
-StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
+StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget | MacQueueRoute
 MAC_ONLY = MacOnly()
 
 
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
+def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "",
+               mac_queue: bool = False) -> StepRoute:
     """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
     if local_reason:
         return LocalRequired(local_reason)
@@ -113,6 +127,8 @@ def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, l
         return LOCAL_CALLER
     if mac_only:
         return MAC_ONLY
+    if mac_queue:
+        return MacQueueRoute(MAC_TARGET)
     if target:
         return PinnedTarget(target)
     return ANY_ELIGIBLE_TARGET
@@ -165,18 +181,19 @@ def require_target_name(target: str) -> None:
 
 
 def ssh_target_state_directory(target: str) -> Path:
-    """Return the state path without requiring target registration."""
+    """Return the absolute state path for a target."""
     require_target_name(target)
     if target != "mac":
         return build_targets_state_root() / target
     configured = os.environ.get("MAC_TEST_STATE_DIR", "~/.local/state/mac-test")
-    return Path(configured).expanduser()
+    return Path(configured).expanduser().absolute()
 
 
 def build_targets_state_root() -> Path:
-    """Return the shared state root for SSH build targets."""
+    """Return the absolute state root for SSH build targets."""
     configured = os.environ.get("BUILD_TARGETS_STATE_DIR")
-    return Path(configured).expanduser() if configured else Path.home() / ".local/state/build-targets"
+    root = Path(configured).expanduser() if configured else Path.home() / ".local/state/build-targets"
+    return root.absolute()
 
 
 def provision_mac_linux_state_root(root: Path) -> None:

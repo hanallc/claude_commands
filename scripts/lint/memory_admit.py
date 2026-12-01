@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import BinaryIO, Literal, NotRequired, Protocol, TypedDict, cast
 from itertools import chain
 
-from scripts.build_queue import admission_records as records, placement, progress_profile as progress, snapshot_codec as codec, step_estimator
+from scripts.build_queue import admission_records as records, placement, progress_profile as progress, remote_use, snapshot_codec as codec, step_estimator
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, ServiceJobState, ScopeActivityReader, ScopeProcesses,
     SESSION_KEYS, environment_values)
@@ -106,6 +106,7 @@ from scripts.build_queue.admission_records import (
     NeedSourceNotRecorded,
     NeedsMemory,
     NextStartAt,
+    RetryAfterMemoryStop,
     NoFloor,
     NoHeadroom,
     NoOrderHold,
@@ -1224,7 +1225,8 @@ def member_programs(members: Iterable[int], proc: Path, *, skip_unreadable: bool
         try:
             programs[pid] = _read_proc_text(proc / str(pid) / "comm").strip()
         except OSError as error:
-            if not skip_unreadable and error.errno != errno.ENOENT:
+            # A process that ends during the read gives ESRCH in place of ENOENT.
+            if not skip_unreadable and error.errno not in (errno.ENOENT, errno.ESRCH):
                 raise
     return programs
 
@@ -1264,16 +1266,39 @@ def compiler_jobs(source: ScopeSource, proc: Path) -> tuple[tuple[CompilerJob, .
     return jobs, source if complete else records.NoSource()
 
 
+def sccache_service() -> Path:
+    return builds_slice_cgroup() / "sccache.service"
+
+
+def service_members(directory: Path) -> frozenset[int]:
+    """Read the process ids of a service cgroup."""
+    members = directory / "cgroup.procs"
+    check_memory_reading(members)
+    return frozenset(int(member) for member in members.read_text().split() if member.isdecimal())
+
+
+def scope_compiler_use(scope: Path, proc: Path = PROC) -> AnonymousRunUse | RunUseUnavailable:
+    """Read the compilers that sccache runs for one step scope: the same jobs that the step row counts."""
+    directory = sccache_service()
+    try:
+        pids = service_members(directory)
+    except FileNotFoundError:
+        return AnonymousRunUse(0)
+    except (OSError, ValueError) as error:
+        return RunUseUnavailable(f"{directory}: {error}")
+    jobs, _ = compiler_jobs(ScopeSource(directory, pids), proc)
+    return sum_swap_backed_use((AnonymousRunUse(0), *(job.use for job in jobs if job.scope == scope)))
+
+
 def sccache_memory(proc: Path = PROC) -> list[StepMemory]:
     """Charge the compiler service outside the step scopes. Each step counts its compiler jobs."""
-    directory = builds_slice_cgroup() / "sccache.service"
+    directory = sccache_service()
     try:
         reading = slice_working_set(directory)
         try:
-            members = (directory / "cgroup.procs").read_text().split()
+            pids = service_members(directory)
         except OSError:
             return [CompilerServiceMemory(reading.bytes, swap_bytes=reading.swap_bytes, pid=PidNotRecorded())]
-        pids = frozenset(int(member) for member in members if member.isdecimal())
         programs = member_programs(pids, proc, skip_unreadable=True)
         servers = [pid for pid, program in programs.items() if program == "sccache"]
         jobs, source = compiler_jobs(ScopeSource(directory, pids), proc)
@@ -1289,12 +1314,32 @@ class LiveMemoryReading(RuntimeError):
     """A test tried to read the host's memory state."""
 
 
+def _resolved_path(path: Path) -> str:
+    """Give the os.path.realpath answer; on Linux, one kernel lookup for an existing path.
+
+    os.path.realpath reads each parent of the path, so a deep scope tree costs time squared.
+    """
+    if sys.platform == "linux":
+        try:
+            descriptor = os.open(path, os.O_PATH)
+        except OSError:
+            return os.path.realpath(path)
+        try:
+            return os.readlink(f"/proc/self/fd/{descriptor}")
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+    return os.path.realpath(path)
+
+
 def check_memory_reading(path: Path) -> None:
     record_path = os.environ.get("BUILDLOG_LIVE_MEMORY_TRIPWIRE", "")
     if not record_path:
         return
-    live_path = os.path.realpath(path)
-    cgroup = Path(live_path).is_relative_to("/sys/fs/cgroup")
+    live_path = _resolved_path(path)
+    # realpath gives a clean absolute path, so a text compare gives the result of Path.is_relative_to.
+    cgroup = live_path == "/sys/fs/cgroup" or live_path.startswith("/sys/fs/cgroup/")
     if live_path not in ("/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat") and not cgroup:
         return
     try:
@@ -1855,6 +1900,13 @@ def queue_wait_reason(decision: AdmissionDecision, need: int, available: int,
     return ReadyForAdmission()
 
 
+def memory_stop_retry_cause(cause: HeadCause, row: Waiter) -> HeadCause:
+    """Mark a memory wait of a retry after a memory stop, so the page names why it waits."""
+    if row.get("memory_kill_retry", False) and isinstance(cause, (MemoryPressure, NeedsMemory)):
+        return replace(cause, attempt=RetryAfterMemoryStop())
+    return cause
+
+
 @dataclass(frozen=True)
 class QueuedHead:
     waiter: Waiter
@@ -1912,8 +1964,10 @@ def ended_step_slot(row: Reservation, ended_at: float,
         step_project(waiter.get("repository_name", ""), row["repo"]) or absent,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
         caller_name=identity["session_name"] or absent)
+    finalization = row.get("finalization")
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
-                            ended_at + policy.timing.slot_gap_seconds, facts)
+                            ended_at + policy.timing.slot_gap_seconds, facts,
+                            ended_peak=finalization["peak"] if finalization is not None else 0)
 
 
 def between_steps(slot: RunSlot) -> BetweenStepsSlot:
@@ -2040,7 +2094,8 @@ def run_memories(inputs: QueueInputs) -> tuple[RunMemory, ...]:
     return tuple(groups.values())
 
 
-PROGRESS_STEPS = ("build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "test-affected", "cargo")
+PROGRESS_STEPS = frozenset({"build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "cargo"}
+                           | records.TEST_JOB_FAMILY)
 
 
 def reservation_profile_key(row: Reservation, host: str) -> str:
@@ -2230,7 +2285,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         need = row["need"]
         extra = max(0, need - held)
         reused = claim is not None
-        within = reused and need <= held
+        # A retry after a memory stop takes no slot loan: it waits for room and calm pressure (List 888).
+        within = reused and need <= held and not row.get("memory_kill_retry", False)
         remote_start_pending = owner in inputs.pending_remote_starts
         state = QueuedWaiter(row) if remote_start_pending else waiter_state(row)
         fresh = not estimate_expired(row, now, policy)
@@ -2317,6 +2373,11 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                 runs.add(run_owner)
             if not reused:
                 new_started = True
+        elif remote_start_pending and local and not folder_busy and isinstance(order_hold, NoOrderHold):
+            # A row that starts on another machine keeps its place and its own need on natedev.
+            # Rows behind it start in the room that is left (List 705).
+            memory_head_seen = True
+            remaining -= extra
         elif local or folder_busy:
             if folder_busy and isinstance(first_folder_wait, NoWaiter):
                 first_folder_wait = records.stored_waiter(row)
@@ -2449,7 +2510,8 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
             elif expired:
                 cause = EstimateExpired(row.get("estimated_at", now))
             else:
-                cause = cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities()))
+                cause = memory_stop_retry_cause(
+                    cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities())), row)
             if isinstance(cause, StartSpacingWait):
                 spacing_waits[owner] = cause.at
             reason = HeadAdmissionStatus(decision, row["need"], available, cause=cause) if first else cause
@@ -2606,7 +2668,8 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                            package=row["package"] if "package" in row else PackageNotRecorded(),
                            job=row.get("job", GATE_JOB_NOT_RECORDED),
                            route=records.waiter_route(row), ci_runner=row.get("ci_runner", ""),
-                           ci_job_start=records.waiter_job_start(row), what=row.get("what", ""))
+                           ci_job_start=records.waiter_job_start(row), what=row.get("what", ""),
+                           gate_targets=row.get("gate_targets"))
         waiting.append(step)
         if isinstance(candidate, QueuedHead) and records.waiter_owner(row) == records.waiter_owner(candidate.waiter):
             width = row.get("test_threads")
@@ -2807,7 +2870,7 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         targets.extend((progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                        Path(str(sidecar) + ".cloud.json"), sidecar))
+                        remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar))
     require_shared_state_write(Path(__file__), "lint/memory_admit.py", *targets)
     recovering = "finalization" in row
     if not recovering:
@@ -2888,7 +2951,7 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         for sample in (progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                       Path(str(sidecar) + ".cloud.json"), sidecar):
+                       remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar):
             try:
                 sample.unlink(missing_ok=True)
             except PermissionError:
@@ -2952,7 +3015,8 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
                                    ci_runner=row.get("queue_waiter", {}).get("ci_runner", ""),
                                    route=(records.waiter_route(row["queue_waiter"]) if "queue_waiter" in row
                                           else ANY_ELIGIBLE_TARGET),
-                                   what=row.get("queue_waiter", {}).get("what", "")))
+                                   what=row.get("queue_waiter", {}).get("what", ""),
+                                   gate_targets=row.get("queue_waiter", {}).get("gate_targets")))
         rows.append(row)
     running.extend(RunningStep("", "sccache.service", "compile", "builds.slice", 0, value,
                    pid=value.pid if isinstance(value, CompilerServiceMemory) else PidNotRecorded())

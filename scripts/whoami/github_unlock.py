@@ -1,0 +1,297 @@
+"""Observe GitHub unlock status and store it on this machine."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from pathlib import Path
+from typing import cast
+
+from scripts.agents import remote
+from scripts.lib import atomic_file, conf, file_lock
+
+
+HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+COMMAND_TIMEOUT_SECONDS = 2
+SSH_TIMEOUT_SECONDS = 6
+CLOCK_SKEW = timedelta(seconds=60)
+CACHE_LIFETIME_OPTIONS = ("max-cache-ttl-ssh", "max-cache-ttl")
+REMOTE_OBSERVE = (
+    'PATH="$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:/opt/homebrew/bin:/usr/local/bin" '
+    '"$HOME/.claude/scripts/lib/py" -m scripts.whoami.github_unlock observe'
+)
+
+
+@dataclass(frozen=True)
+class Warm:
+    ends_at: datetime
+
+
+@dataclass(frozen=True)
+class Locked:
+    """The unlock is absent, the cache is cold, or the unlock has ended."""
+
+
+@dataclass(frozen=True)
+class Unknown:
+    """The observation does not confirm the current unlock state."""
+
+
+@dataclass(frozen=True)
+class MachineUnlock:
+    machine: str
+    state: Warm | Locked | Unknown
+
+
+class UnavailableUnlockTime(Enum):
+    MISSING = "missing"
+    UNREADABLE = "unreadable"
+
+
+class UnavailableLifetime(Enum):
+    UNKNOWN = "unknown"
+
+
+class SshCache(Enum):
+    WARM = "warm"
+    COLD = "cold"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class UnlockObservation:
+    unlocked_at: datetime | UnavailableUnlockTime
+    lifetime_seconds: int | UnavailableLifetime
+    ssh_key_cached: SshCache
+    checked_at: datetime
+
+    def json_line(self) -> str:
+        return json.dumps({
+            "unlocked_at": self.unlocked_at.isoformat() if isinstance(self.unlocked_at, datetime) else self.unlocked_at.value,
+            "lifetime_seconds": self.lifetime_seconds if isinstance(self.lifetime_seconds, int) else self.lifetime_seconds.value,
+            "ssh_key_cached": self.ssh_key_cached.value,
+            "checked_at": self.checked_at.isoformat(),
+        }) + "\n"
+
+
+class ObservationUnavailable(Enum):
+    VALUE = "observation unavailable"
+
+
+class PublishResult(Enum):
+    COMPLETE = "complete"
+    BUSY = "busy"
+
+
+@dataclass(frozen=True)
+class PeerReadFailed:
+    machine: str
+
+
+class CommandUnavailable(Enum):
+    VALUE = "command unavailable"
+
+
+def _run(*args: str, timeout: int = COMMAND_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str] | CommandUnavailable:
+    try:
+        return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, env={**os.environ, "LC_ALL": "C"},
+                              text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return CommandUnavailable.VALUE
+
+
+def _lifetime_seconds() -> int | UnavailableLifetime:
+    result = _run("gpgconf", "--list-options", "gpg-agent")
+    if isinstance(result, CommandUnavailable) or result.returncode != 0:
+        return UnavailableLifetime.UNKNOWN
+    values: dict[str, int] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(":")
+        if len(fields) >= 10 and fields[0] in CACHE_LIFETIME_OPTIONS:
+            try:
+                seconds = int(fields[9])
+            except ValueError:
+                continue
+            if seconds >= 0:
+                values[fields[0]] = seconds
+    return min(values.values()) if len(values) == len(CACHE_LIFETIME_OPTIONS) else UnavailableLifetime.UNKNOWN
+
+
+def _ssh_cache() -> SshCache:
+    result = _run("gpg-connect-agent", "--no-autostart", "keyinfo --ssh-list", "/bye")
+    if isinstance(result, CommandUnavailable):
+        return SshCache.UNKNOWN
+    if (not result.stdout.strip()
+            and result.stderr.strip() == "gpg-connect-agent: no gpg-agent running in this session"):
+        return SshCache.COLD
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or any(line == "ERR" or line.startswith("ERR ") for line in lines):
+        return SshCache.UNKNOWN
+    if not any(line == "OK" or line.startswith("OK ") for line in lines):
+        return SshCache.UNKNOWN
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 7 and fields[1] == "KEYINFO" and fields[6] == "1":
+            return SshCache.WARM
+    return SshCache.COLD
+
+
+def _unlock_time() -> datetime | UnavailableUnlockTime:
+    path = Path.home() / ".local/state/github-warmup/unlocked-at"
+    try:
+        epoch = int(path.read_text(encoding="utf-8").strip())
+        return datetime.fromtimestamp(epoch, timezone.utc)
+    except FileNotFoundError:
+        return UnavailableUnlockTime.MISSING
+    except (OSError, ValueError, OverflowError):
+        return UnavailableUnlockTime.UNREADABLE
+
+
+def observe() -> UnlockObservation:
+    """Read the unlock time, cache lifetime, and cache state on this machine."""
+    return UnlockObservation(_unlock_time(), _lifetime_seconds(), _ssh_cache(), datetime.now(timezone.utc))
+
+
+def _timestamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("Expected a timestamp.")
+    at = datetime.fromisoformat(value)
+    if at.utcoffset() is None:
+        raise ValueError("Expected a time zone offset.")
+    return at.astimezone(timezone.utc)
+
+
+def _decode(text: str) -> UnlockObservation:
+    document = cast(object, json.loads(text))
+    if not isinstance(document, dict):
+        raise ValueError("Expected an unlock observation.")
+    fields = cast(dict[str, object], document)
+    unlock = fields.get("unlocked_at")
+    unlocked_at = (UnavailableUnlockTime(unlock)
+                   if unlock in (UnavailableUnlockTime.MISSING.value, UnavailableUnlockTime.UNREADABLE.value)
+                   else _timestamp(unlock))
+    seconds = fields.get("lifetime_seconds")
+    if seconds == UnavailableLifetime.UNKNOWN.value:
+        lifetime = UnavailableLifetime.UNKNOWN
+    elif isinstance(seconds, int) and not isinstance(seconds, bool) and seconds >= 0:
+        lifetime = seconds
+    else:
+        raise ValueError("Expected a cache lifetime.")
+    return UnlockObservation(unlocked_at, lifetime, SshCache(fields.get("ssh_key_cached")),
+                             _timestamp(fields.get("checked_at")))
+
+
+def _state_dir() -> Path:
+    return Path.home() / ".local/state/github-unlock"
+
+
+def _remote_read_interval() -> timedelta:
+    return timedelta(minutes=conf.read("accounts").whole("github_unlock_remote_read_minutes"))
+
+
+def _read_peer(machine: str) -> UnlockObservation | ObservationUnavailable:
+    result = _run("ssh", "-o", "BatchMode=yes", machine, REMOTE_OBSERVE, timeout=SSH_TIMEOUT_SECONDS)
+    if isinstance(result, CommandUnavailable) or result.returncode != 0:
+        return ObservationUnavailable.VALUE
+    try:
+        return _decode(result.stdout)
+    except (ValueError, OverflowError, RecursionError):
+        return ObservationUnavailable.VALUE
+
+
+def _peer_read_due(path: Path, now: datetime, interval: timedelta) -> bool:
+    try:
+        last_attempt = _timestamp(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError, OverflowError):
+        return True
+    return not timedelta(0) <= now - last_attempt < interval
+
+
+def _machine_names() -> tuple[str, str]:
+    local_alias = remote.machine_alias(remote.local_machine())
+    try:
+        local = local_alias.alias if isinstance(local_alias, remote.MachineAlias) else remote.this_machine()
+        peer = remote.other_machine()
+    except StopIteration:
+        raise ValueError("Expected two configured workstations.") from None
+    if (HOST_NAME.fullmatch(local) is None or HOST_NAME.fullmatch(peer) is None
+            or local.casefold() == peer.casefold()):
+        raise ValueError("Invalid workstation names.")
+    return local, peer
+
+
+def publish() -> PublishResult | PeerReadFailed:
+    """Save the local observation and read the peer when its interval ends."""
+    folder = _state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(folder / "publish.lock", wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return PublishResult.BUSY
+        machine, peer = _machine_names()
+        local = observe()
+        atomic_file.write_text_atomic(folder / f"{machine}.json", local.json_line())
+        attempt = folder / f"{peer}.attempt"
+        now = datetime.now(timezone.utc)
+        if not _peer_read_due(attempt, now, _remote_read_interval()):
+            return PublishResult.COMPLETE
+        atomic_file.write_text_atomic(attempt, now.isoformat() + "\n")
+        observation = _read_peer(peer)
+        if observation is ObservationUnavailable.VALUE:
+            return PeerReadFailed(peer)
+        atomic_file.write_text_atomic(folder / f"{peer}.json", observation.json_line())
+        return PublishResult.COMPLETE
+
+
+def _read(path: Path, now: datetime, max_age: timedelta) -> Warm | Locked | Unknown:
+    try:
+        observation = _decode(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return Unknown()
+    if not -CLOCK_SKEW <= now - observation.checked_at <= max_age:
+        return Unknown()
+    unlocked_at = observation.unlocked_at
+    if unlocked_at is UnavailableUnlockTime.UNREADABLE:
+        return Unknown()
+    if unlocked_at is UnavailableUnlockTime.MISSING or observation.ssh_key_cached is SshCache.COLD:
+        return Locked()
+    lifetime = observation.lifetime_seconds
+    if unlocked_at > observation.checked_at or not isinstance(lifetime, int):
+        return Unknown()
+    try:
+        ends_at = unlocked_at + timedelta(seconds=lifetime)
+    except OverflowError:
+        return Unknown()
+    if ends_at <= now:
+        return Locked()
+    return Warm(ends_at) if observation.ssh_key_cached is SshCache.WARM else Unknown()
+
+
+def read_all(now: datetime) -> tuple[MachineUnlock, ...]:
+    """Read saved observations with a maximum age of three peer intervals."""
+    try:
+        machines = _machine_names()
+    except (OSError, ValueError):
+        return ()
+    try:
+        folder = _state_dir()
+        max_age = 3 * _remote_read_interval()
+    except (OSError, ValueError):
+        return tuple(MachineUnlock(machine, Unknown()) for machine in machines)
+    return tuple(MachineUnlock(machine, _read(folder / f"{machine}.json", now, max_age)) for machine in machines)
+
+
+def main() -> int:
+    if sys.argv[1:] != ["observe"]:
+        print("Usage: python3 -m scripts.whoami.github_unlock observe", file=sys.stderr)
+        return 2
+    print(observe().json_line(), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

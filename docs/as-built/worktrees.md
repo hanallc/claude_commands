@@ -4,10 +4,14 @@
 The checkout's `target` link points to that output folder.
 The worktree record stores the unit, short name, and output path.
 See [Build folders](build-folders.md) for the paths, name rules, and move commands.
+A make of a removed checkout with a saved record uses the recorded branch.
+If that local branch exists, the checkout starts at its current tip and keeps its work.
+A make from a fixed commit refuses a branch that moved after the saved make.
 
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
 The move journal stores this requirement for recovery.
-If a managed move stops before relocation, resume it with `worktrees.py move`.
+If a managed move stops, resume it with the same `worktrees.py move` command.
+The retry completes cleanup at the old checkout and output names before it marks the move finished.
 Migration also supports detached checkouts.
 `worktrees.py record-branch <path>` updates an existing record from the checkout's current branch.
 The command prints the old and new branch names.

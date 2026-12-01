@@ -23,6 +23,7 @@ from unittest import mock
 from scripts.disks import cleanup_old_folders
 from scripts.lib import build_folders, git_files, git_rescue, inotify, process_start, removal_guard, session_move
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.socket_test_support import descriptor_socket_path
 from scripts.lint import tmp_sweep
 from scripts.production import staff
 
@@ -666,10 +667,10 @@ assert not loaded, sorted(loaded)
     def test_move_count_line_counts_only_the_moving_folders(self) -> None:
         cleanup = cleanup_old_folders
         gib = 1 << 30
-        rows = (cleanup.Row(Path("/dev/shm/t-a"), 3 * gib // 2, cleanup.WouldMove(Path("/build/a"), "a")),
-                cleanup.Row(Path("/dev/shm/t-b"), gib // 2, cleanup.WouldMove(Path("/build/b"), "b")),
-                cleanup.Row(Path("/dev/shm/t-c"), None, cleanup.WouldMove(Path("/build/c"), "c")),
-                cleanup.Row(Path("/dev/shm/t-d"), 7 * gib, cleanup.WouldRemove("d")))
+        rows = (cleanup.Row(Path("/example/legacy/t-a"), 3 * gib // 2, cleanup.WouldMove(Path("/build/a"), "a")),
+                cleanup.Row(Path("/example/legacy/t-b"), gib // 2, cleanup.WouldMove(Path("/build/b"), "b")),
+                cleanup.Row(Path("/example/legacy/t-c"), None, cleanup.WouldMove(Path("/build/c"), "c")),
+                cleanup.Row(Path("/example/legacy/t-d"), 7 * gib, cleanup.WouldRemove("d")))
         local = cleanup.HostList(cleanup.Machine.NATEDEV, rows)
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cleanup.finish_gate_move(
@@ -1318,7 +1319,7 @@ assert not loaded, sorted(loaded)
         listener = self.enterContext(socket.socket(socket.AF_UNIX))
         parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            listener.bind(f"/proc/self/fd/{parent}/{endpoint.name}")
+            listener.bind(descriptor_socket_path(parent, endpoint.name))
         finally:
             os.close(parent)
         recovery = self.gate_checkout_to_move("t-with-recovery")
@@ -2522,6 +2523,32 @@ assert not loaded, sorted(loaded)
         self.assertEqual(self.git(source, "rev-parse", ref), base)
         self.assertEqual(self.git(path, "rev-parse", "HEAD"), commit)
         self.assertEqual((path / "work").read_text(), "keep this commit\n")
+
+    def assert_clone_kept_for(self, path: Path, ref: str) -> None:
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"\t{cleanup_old_folders.SOURCE_LACKS_DATA}: {ref}, dirty: no", output)
+        self.assertNotIn("would remove", output)
+        self.assertTrue(path.is_dir())
+
+    def test_clone_with_notes_its_source_lacks_stays(self) -> None:
+        _, path = self.clone_fixture()
+        _ = self.git(path, "notes", "add", "-m", "clone note", "HEAD")
+        self.assert_clone_kept_for(path, "refs/notes/commits")
+
+    def test_clone_with_a_tag_object_its_source_lacks_stays(self) -> None:
+        source, path = self.clone_fixture()
+        _ = self.git(source, "tag", "-a", "v1", "-m", "source tag")
+        _ = self.git(path, "fetch", "-q", "origin", "refs/tags/v1:refs/tags/v1")
+        _ = self.git(path, "tag", "-a", "v2", "-m", "clone tag")
+        _ = self.git(path, "tag", "v3")
+        self.assert_clone_kept_for(path, "refs/tags/v2")
+
+    def test_clone_with_a_commit_its_source_lacks_stays(self) -> None:
+        _, path = self.clone_fixture()
+        commit = self.git(path, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "clone only")
+        _ = self.git(path, "update-ref", "refs/keep/work", commit)
+        self.assert_clone_kept_for(path, "refs/keep/work")
 
     def test_git_config_includes_keep_the_clone_without_running_git(self) -> None:
         _, path = self.clone_fixture()

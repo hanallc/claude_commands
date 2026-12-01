@@ -72,15 +72,20 @@ NATEDEV_HOLDS = (held("report", "first-session", end=targets.ReleaseEstimated(LA
 
 
 class AvailabilityRowTests(unittest.TestCase):
+    mac: SshTarget = MAC
+
     @override
     def setUp(self) -> None:
         # A kept claim shows only its time on the day it started.
         _ = self.enterContext(mock.patch.object(targets, "utc_now", return_value=LATER))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "UTC"})))
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory())) / "mac_test.conf"
+        _ = settings.write_text("# range: 5e-324..\nclaim_idle_minutes=15\n", encoding="utf-8")
+        self.mac = replace(MAC, settings=settings)
 
     def test_a_kept_claim_from_an_earlier_day_shows_its_date(self) -> None:
         kept = targets.KeptClaim("doc workspace", "cargo-liner", SINCE - timedelta(days=1))
-        rows = target_availability.availability_rows((snapshot(MAC, targets.Free((kept,))),), {}, UTC)
+        rows = target_availability.availability_rows((snapshot(self.mac, targets.Free((kept,))),), {}, UTC)
         self.assertEqual([row["since"] for row in rows], ["since Nov 12, 2026, 13:50 UTC"])
         self.assertEqual(targets.kept_claim_text(kept, "", UTC),
                          "kept for cleanup: cargo-liner doc workspace since Nov 12, 2026, 13:50 UTC")
@@ -113,26 +118,32 @@ class AvailabilityRowTests(unittest.TestCase):
         job = targets.RunningJob("nextest hana", SINCE, targets.NotSeenIdle())
         known = targets.KeptClaim("doc workspace", "cargo-liner", SINCE, targets.HolderSession("mac-session"))
         unknown = targets.KeptClaim("nextest", "hana", LATER, targets.HolderSession("ended-session"))
-        snapshots = (snapshot(MAC, targets.Running((job,), (known,))), snapshot(NATEDEV, targets.Free()),
-                     snapshot(SshTarget("spare", "macos", Path("/fixture/spare.conf")), targets.Free((unknown,))))
+        snapshots = (snapshot(self.mac, targets.Running((job,), (known,))), snapshot(NATEDEV, targets.Free()),
+                     snapshot(SshTarget("spare", "linux", Path("/fixture/spare.conf")), targets.Free((unknown,))))
         rows = target_availability.availability_rows(snapshots, LABELS, UTC)
         self.assertEqual(rows, [
-            {"target": "mac", "state": "Kept", "reason": "Kept for cleanup: cargo-liner doc workspace",
+            {"target": "mac", "state": "Kept",
+             "reason": ('Leftover files of the Mac run "doc workspace" hold one cargo-liner place on the Mac. '
+                        + "The next cargo-liner run there removes them, or they go after 15 minutes with no run on the Mac."),
              "holder": "research-director", "unit": "research", "showrunner": "hana", "since": "since 13:50 UTC",
              "until": ""},
-            # No session name is known, so the repository in the reason names the owner.
-            {"target": "spare", "state": "Kept", "reason": "Kept for cleanup: hana nextest", "holder": "", "unit": "",
+            # The claim watcher releases no claim of a Linux target, so its row names no time.
+            {"target": "spare", "state": "Kept",
+             "reason": 'Leftover files of the Mac run "nextest" hold one hana place on the Mac. The next hana run there removes them.',
+             "holder": "", "unit": "",
              "showrunner": "", "since": "since 15:10 UTC", "until": ""},
         ])
         self.assertEqual(target_availability.holder_sessions(snapshots), ["mac-session", "ended-session"])
 
     def test_a_blocked_mac_shows_its_kept_claims_after_the_block_row(self) -> None:
         kept = targets.KeptClaim("doc workspace", "cargo-liner", LATER, targets.HolderSession("first-session"))
-        snapshots = (snapshot(MAC, replace(MAC_BLOCK, kept_claims=(kept,))),)
+        snapshots = (snapshot(self.mac, replace(MAC_BLOCK, kept_claims=(kept,))),)
         rows = target_availability.availability_rows(snapshots, LABELS, UTC)
         self.assertEqual([(row["state"], row["reason"], row["holder"], row["since"]) for row in rows], [
             ("Blocked", "Mac CI restore", "research", "since 13:50 UTC"),
-            ("Kept", "Kept for cleanup: cargo-liner doc workspace", "report-director", "since 15:10 UTC")])
+            ("Kept", 'Leftover files of the Mac run "doc workspace" hold one cargo-liner place on the Mac. '
+             + "The next cargo-liner run there removes them, or they go after 15 minutes with no run on the Mac.",
+             "report-director", "since 15:10 UTC")])
         self.assertEqual(target_availability.holder_sessions(snapshots), ["mac-session", "first-session"])
 
     def test_unreachable_and_unreadable_targets_show_as_unavailable(self) -> None:
@@ -280,6 +291,40 @@ class MacRouteTests(unittest.TestCase):
                 self.assertEqual(routes.holds("/fixture/first"), "")
                 self.assertEqual(routes.holds("/fixture/second"), "busy with live check")
             self.assertEqual(path.read_bytes(), original)
+
+    def test_retired_mac_claim_leaves_no_kept_row(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            paths = claim_state.StatePaths(Path(directory))
+            saved = claim_state.CleanupOnlyMacRepository("hana-key", "hana", "hana.json", "hana",
+                                                         fence_generation="a" * 32)
+            record: claim_state.RemoteJobClaim = {
+                "claim_id": "kept", "episode": "e", "attempt": "a", "submitting_session": "s",
+                "pid": 4243, "proc_start": "old-start", "what": "dead check", "worktree": "/fixture",
+                "since": SINCE.isoformat(), "remote_host": "fixture-mac",
+                "mac_repository": saved.record(), "repo_name": saved.mirror_name, "repo_key": saved.key,
+                "mac_watch_origin": {"machine_id": "11111111-2222-3333-4444-555555555555",
+                                     "mirror_root": ".local/state/mac-test/mirror"}}
+            path = paths.claims / saved.claim_file
+            path.parent.mkdir()
+            _ = path.write_text(json.dumps(record) + "\n")
+            pending = claim_state.claim_pending_start(paths, path, record)
+            pending.parent.mkdir(parents=True)
+            pending.touch()
+            with (mock.patch.object(mac_test, "state_paths", return_value=paths),
+                  mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()),
+                  mock.patch.object(eligibility, "read_failed_probe", return_value=eligibility.NoFailedProbe()),
+                  mock.patch.object(eligibility, "read_backoff", return_value=eligibility.NO_BACKOFF)):
+                before = targets.ssh_target_snapshot(MAC)
+                self.assertEqual(before.states, (targets.Free((targets.KeptClaim("dead check", "hana", SINCE),)),))
+                identity = claim_state.claim_identity(record)
+                owner = claim_state.ClaimProcessOwner(4243, "old-start")
+                self.assertTrue(claim_state.save_lost_mac_fence(paths, identity, owner))
+                self.assertEqual(targets.ssh_target_snapshot(MAC), before)
+                self.assertTrue(claim_state.retire_lost_mac_claim(paths, identity, owner))
+                after = targets.ssh_target_snapshot(MAC)
+            self.assertEqual(after.states, (targets.Free(),))
+            self.assertEqual(after.claims, ())
+            self.assertEqual(len(claim_state.read_lost_mac_fences(paths)), 1)
 
     def test_target_status_omits_kept_work_without_removing_the_claim(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

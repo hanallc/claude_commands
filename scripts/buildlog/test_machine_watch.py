@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 import json
 import os
 import subprocess
@@ -11,12 +12,14 @@ import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, final, override
 from unittest import mock
 
 from scripts.aws_target import hana_box, hana_placement
 from scripts.build_targets import target_config, targets
-from scripts.build_targets.target_config import Target
+from scripts.build_queue import placement, queue_snapshot
+from scripts.build_targets.target_config import RegisteredTarget, Target
 from scripts.buildlog import cli, mac_idle, mac_idle_alert, machine_facts, machine_watch, sample
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
 from scripts.buildlog.test_index import use_test_log
@@ -29,6 +32,7 @@ from scripts.message import send_budget
 use_test_log()
 
 START = 100_000.0
+QUOTA_WAIT = placement.TemporaryExclusion("quota")
 HOUR = 3600.0
 
 
@@ -81,9 +85,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_HOLD_DIR": str(self.root / "holds"),
         }))
-        _ = write_config_fixture(config / "build_targets.conf", "enabled.mac-linux=on\n")
-        _ = write_config_fixture(config / "mac_test.conf", "offload=on\n")
-        for stem in ("mac_linux", "hana_aws", "cloud_gate", "lint"):
+        for stem in ("build_targets", "mac_test", "mac_linux", "hana_aws", "cloud_gate", "lint", "user_zone"):
             _ = write_config_fixture(config / f"{stem}.conf")
         (self.root / "mac-state").mkdir()
         self.paths = machine_watch.watch_paths()
@@ -112,8 +114,14 @@ class MachineWatchTests(NotificationGuardedTestCase):
             return subprocess.CompletedProcess(command, 1, "", "")
         return subprocess.CompletedProcess(command, 0, "SENT\n", "")
 
-    def target(self, name: str) -> Target:
+    def target(self, name: str) -> RegisteredTarget:
         return next(target for target in machine_watch.machines() if target.name == name)
+
+    def step_target(self, name: str) -> Target:
+        """A local or SSH target, which step records name."""
+        found = self.target(name)
+        assert not isinstance(found, target_config.ScalerTarget)
+        return found
 
     def notice(self, name: str) -> float:
         key = "excluded_notice_seconds.mac" if name == "mac" else "excluded_notice_seconds"
@@ -316,6 +324,66 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertIs(mac_test.machine_off_on_purpose("hana-aws", mac_test.AskingSession("research")),
                       mac_test.MACHINE_IN_USE)
 
+    def publish_view(self, waiting: tuple[float, ...], running: tuple[str, ...] = (), *,
+                     eligibility: placement.HostEligibility = QUOTA_WAIT, fresh_until: float = math.inf) -> None:
+        """Register claude-aws and publish a queue view: one claude-aws candidate for each wait start, and the target
+        of each running step. The config fixture leaves the scaler out of the targets."""
+        _ = write_config_fixture(self.root / "config/build_targets.conf",
+                                 "targets=claude-aws,hana-aws,mac,mac-linux,natedev\n")
+        candidate = SimpleNamespace(destination=SimpleNamespace(target="claude-aws"), eligibility=eligibility)
+        view = SimpleNamespace(
+            waiting=tuple(SimpleNamespace(since=since, placement_candidates=(candidate,)) for since in waiting),
+            running=tuple(SimpleNamespace(assignment_target=target) for target in running))
+        published = SimpleNamespace(fresh_until=fresh_until, reading=SimpleNamespace(view=view))
+        _ = self.enterContext(mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published))
+
+    def test_a_run_that_waits_for_aws_with_no_start_messages_bob_and_builds_once(self) -> None:
+        """List 948: AWS started nothing while a run waited, and no notice went."""
+        notice = self.notice("claude-aws")
+        self.publish_view((START, START + 60))
+        for now in (START, START + notice - 1):
+            self.watch("claude-aws", now)
+        self.assertEqual(self.commands, [])
+        self.watch("claude-aws", START + notice)
+        self.watch("claude-aws", START + notice + 60)
+        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
+        self.assertIn("2 steps wait for it, and nobody turned it off.", self.texts[-1])
+
+    def test_a_good_aws_start_moves_the_outage_start_and_a_refusal_does_not(self) -> None:
+        notice = self.notice("claude-aws")
+        self.publish_view((START,))
+        self.write_launches({"time": START + 600, "result": "launched", "attempt": "a"},
+                            {"time": START + 1200, "result": "refused", "attempt": "b",
+                             "error_code": "InsufficientInstanceCapacity"})
+        self.watch("claude-aws", START + notice)
+        self.assertEqual(self.commands, [])
+        self.watch("claude-aws", START + 600 + notice)
+        self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START + 600)}")
+
+    def test_aws_off_on_purpose_sends_nothing_and_the_natedev_hold_does_not_count(self) -> None:
+        notice = self.notice("claude-aws")
+        self.publish_view((START,))
+        self.assertIs(mac_test.machine_off_on_purpose("claude-aws"), mac_test.MACHINE_IN_USE)
+        with mock.patch.object(mac_test, "local_hold", return_value=mac_test.OffOnPurpose("hold")):
+            self.assertIs(mac_test.machine_off_on_purpose("claude-aws"), mac_test.MACHINE_IN_USE)
+        _ = write_config_fixture(self.root / "config/cloud_gate.conf", "enabled=off\n")
+        self.assertEqual(mac_test.machine_off_on_purpose("claude-aws"), mac_test.OffOnPurpose("enabled=off"))
+        for now in (START, START + notice, START + 2 * notice):
+            self.watch("claude-aws", now)
+        self.assertEqual(self.commands, [])
+        self.assertFalse((self.paths.state / "claude-aws.json").exists())
+
+    def test_a_running_aws_gate_a_fixed_exclusion_or_a_stale_view_sends_nothing(self) -> None:
+        notice = self.notice("claude-aws")
+        for name, publish in (("running", lambda: self.publish_view((START,), ("claude-aws",))),
+                              ("fixed", lambda: self.publish_view((START,), eligibility=placement.FixedExclusion("x"))),
+                              ("stale", lambda: self.publish_view((START,), fresh_until=START))):
+            with self.subTest(case=name):
+                publish()
+                self.watch("claude-aws", START + notice)
+                self.assertEqual(self.commands, [])
+
     def write_launches(self, *rows: dict[str, object]) -> None:
         log = target_config.ssh_target_state_directory("aws") / "cloud-gate-launches.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -407,7 +475,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
             with self.subTest(state=state, selected=selected):
                 self.step("waiting", state, ("natedev", "mac", "mac-linux", "hana-aws"), selected=selected)
                 self.assertEqual({name for name in ("natedev", "mac", "mac-linux", "hana-aws")
-                                  if machine_watch.waiting_steps(self.target(name))}, counted)
+                                  if machine_watch.waiting_steps(self.step_target(name))}, counted)
 
     def test_a_natedev_hold_in_force_is_off_on_purpose(self) -> None:
         holds = self.root / "holds"
@@ -532,6 +600,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(saved, ["hana-gpu", "mac-linux"])
 
     def test_minute_sample_runs_the_watch_on_natedev(self) -> None:
+        _ = write_config_fixture(self.root / "config/build_admission.conf")
         with mock.patch.object(sample, "sample", return_value=sample.SampleTaken(1000, "natedev")), \
              mock.patch.object(machine_watch, "watch_once") as watch, \
              mock.patch.object(machine_facts, "sample_once") as facts:

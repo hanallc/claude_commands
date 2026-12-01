@@ -69,7 +69,15 @@ Defaults: `<state_dir()>/usage.db`, machine `natedev`, `~/.claude/projects`, `~/
 4. `collect_local`: Claude transcripts, Codex rollouts and run-history files on this machine, then the role log and `reattribute`.
 5. `collect_mac` (or, under `--no-mac`, every Mac source stored as `skipped`).
 6. `outcomes.collect`: baseline readings, live readings, account role changes and checkpoints, natedev only.
-7. After a pass that returns 0, still under the pass lock, `watch_waste(args)` runs `waste_watch.py --db <args.db> --production-docs <args.production_docs>` as its own process (`sys.executable`, stdin from `/dev/null`, 5-minute timeout), so `collect` never imports `waste_watch` and the import cycle through `usage_report` stays broken. `args.db` is the store the pass wrote, the default store when no `--db` was given, so the watch sends only when the collector used the default store. `USAGE_WASTE_WATCH_SCRIPT` names another script, for tests. The watch's stdout passes through; its stderr passes through on exit 0. A nonzero exit, a timeout or an `OSError` replaces it with one `waste_watch: <reason>` stderr line (`exit <code>: <the watch's stderr on one line>`), and the pass still exits 0. The Mac never runs it.
+7. After a successful pass, `watch_waste(args)` starts `waste_watch.py --db <args.db>` under the pass lock.
+   It passes `--production-docs` when the caller supplies a folder.
+   The separate process prevents an import cycle through `usage_report`.
+   It reads stdin from `/dev/null` and has a five-minute timeout.
+   The watch sends only when the collector uses the default store.
+   Tests can select another script with `USAGE_WASTE_WATCH_SCRIPT`.
+   The collector prints the watch's stdout. It prints the watch's stderr on exit 0.
+   A watch failure gives one `waste_watch: <reason>` line on stderr. The pass still exits 0.
+   Only natedev runs the watch.
 
 **Reading a file.** `read_file(machine, path, family, previous) -> Iterator[Turn | Compaction | Opening | Edit | Folder | FileCursor]` is the one reader, used on natedev and on the Mac. `cursors(machine, path, offset)` holds each file's offset. A file whose size equals its cursor is skipped; a changed file is read from its start and yields only measurements at or past the cursor, then its new cursor; a file smaller than its cursor is read from zero; a line with no trailing newline waits for the next pass. Session files are read before `subagents/` files. Codex rollouts are parsed by `scripts/usage/rollouts.py` (`decode_rollout`, `token_usage`, `is_compaction`, `is_edit`, `KnownThreadOpening`).
 
@@ -250,7 +258,7 @@ Weights are a dated table per model, applied when the store is read and never st
 
 A new metric, dimension or outcome is one registry entry. The report reads `turns` once into a query-local grain (`turn_grain`, `turn_groups`) with every dimension, `activity`, the five token classes, `weighted`, `output_weighted`, `cache_read_weighted`, `before_first_edit` and `edited`; a one-row-per-turn relation exists only for a `TurnAggregate` side. Each side is grouped by the requested dimensions it carries and the two are joined on the dimensions both carry, so an outcome count is one row per group before the join. A metric with no turn side refuses a dimension it does not carry.
 
-**Unit.** The usage store records the agent's folder. `register_report_functions(db, unit_worktrees(production_docs))` registers the unit lookup. `outcomes.production_owners(production_docs, record)` selects showrunner rows whose document has `production_docs` as its parent folder. `document_units(owner)` reads unit children and their worktrees from the staff snapshot. `longest_first` orders nested worktrees before their parent worktrees. The lookup first resolves the agent's folder through staff membership on the local machine. Otherwise, it uses the first containing worktree from those recorded unit rows. An absent or unmatched folder produces `unknown`.
+**Unit.** The usage store records the agent's folder. `register_report_functions(db, unit_worktrees(production_docs))` registers the unit lookup. By default, `outcomes.production_owners` selects all showrunners with staff documents. An explicit `--production-docs` selects only documents in that folder. `document_units(owner)` reads unit children and their worktrees from the staff snapshot. `longest_first` orders nested worktrees before their parent worktrees. The lookup first resolves the agent's folder through staff membership on the local machine. Otherwise, it uses the first containing worktree from those recorded unit rows. An absent or unmatched folder produces `unknown`.
 
 **Output**, in order: `<metric> — <description>`; the bounds, the zone and, under `--exact`, `exact evidence only`; the table (dimension columns, numerator, denominator, value; a zero denominator gives `—`, a group with no weighted turn reads `unweighted`); `Coverage` (weighted usage and turns per attribution with shares; `Unweighted:` with each model lacking a weight entry and its turn count; review turns with lens `unrecorded`; `Turns with unclassified activity: <n>.`; outcome rows with unit `unknown`); `Sources` (one row per `turn_sources` and `role_log_sources` row, each source not `ready` first under `Not read in full:`, times in the zone or `never`). With no turn in range the report prints its headers, `No turns in range.` and `Sources`. `report_data`, `render_report` and `sources(db, zone)` are the pieces other readers call.
 
@@ -395,8 +403,18 @@ Each group includes the folder, latest role, weighted usage, waiting usage, and 
 The context query orders requests by `(at, turn_key)` and compares `input + cache_read` with each request's model limit.
 The script prints nothing when no alert applies.
 
-- **Units**: each folder's unit comes from the `## Units` tables of every registered showrunner's production doc and of `--production-docs`, longest worktree first, else the folder's last component, else `unknown`.
-- **Wait alert**: a unit whose Codex worker threads (`impl`, `test`, `fix`, `review`, `worker` or unassigned) spend over 10% of their weighted usage on waiting requests, on at least 1,000,000 of their weighted tokens in the window. Claude sessions and other Codex roles never count toward it: a Claude session reads a background task's output once after its completion notice, which the classifier labels wait but is the required step, not a poll. On 2026-10-16 00:30–01:20 EDT those reads alone put two units at 9–11% while no worker polled. Their waiting stays visible in `wait_share`.
+- **Units.** The watch first resolves each folder through local staff membership.
+  It then checks staff unit worktrees from registered showrunners and the report's production scope, longest path first.
+  `--production-docs DIR` selects staff document paths for the report scope.
+  The watch uses `unknown` for a missing or unmatched folder.
+- **Wait alert**. A unit needs at least 1,000,000 weighted tokens from Codex workers in the window.
+  The watch reads `alert.max_wait_share` from `config/waste_watch.conf` once per pass.
+  If the limit is unusable, the watch reports the fault on stderr, skips wait alerts, sends context alerts, and exits with status 1.
+  The alert requires a waiting share above that limit, which ships at 10%.
+  Codex worker roles are `impl`, `test`, `fix`, `review`, `worker`, and unassigned.
+  Waiting by Claude sessions and other Codex roles stays visible in `wait_share`.
+  The classifier counts a Claude session's read of a completed background task as waiting.
+  On 2026-10-16 from 00:30 to 01:20 EDT, these reads gave two units a waiting share of 9–11% without worker polls.
 - **Context flag**: a Codex worker thread alerts after five consecutive requests exceed their models’ compaction limits.
   Worker roles are `impl`, `test`, `fix`, `review`, `worker`, and unassigned.
   Each request uses `turns.model`.
@@ -419,7 +437,7 @@ The script prints nothing when no alert applies.
 - **Delivery**: the registered showrunner (`showrunners.registered_showrunners()`) whose doc lists the unit, running ones first, through `send.py --to uds:<socket> --from usage-waste-watch --text` (`WASTE_WATCH_SEND` replaces the script path in tests). Exit 0 or 1 (queued) is delivered. No showrunner listing the unit, a stopped one or a failed lookup prints the alert to stdout with the reason; a failed send prints it too.
 - **Throttle**: at most one alert per unit per 6 hours, in `<state_dir()>/waste_watch.json` (unit → UTC time), written atomically after a delivery or a printed no-showrunner alert; a failed send is not recorded.
 - **Dry run**: `--dry-run`, and any store other than the default `collect.store_path()`, print each alert with its destination, send nothing, write no state and ignore the throttle. Tests and scratch stores therefore never send.
-- When the window's total waiting is at most 100,000 weighted tokens and no thread is flagged, no unit can alert and no showrunner is looked up.
+- The watch skips showrunner discovery when no thread has a context flag and total worker waiting is at most the configured share of 1,000,000 tokens.
 
 ### Timer
 
@@ -509,7 +527,7 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
 - **The watch's thresholds.** The measured median is 2.1M weighted tokens per folder per two hours.
   A request uses about 19K weighted tokens, so 1M represents about 50 requests.
   Below that minimum, a few waiting requests can dominate the share.
-  The 10% threshold requires at least 100K weighted tokens of waiting usage.
+  The shipped 10% threshold requires more than 100K weighted tokens of waiting usage.
   This exceeds the cost of the showrunner alert.
   Five consecutive requests above the model compaction limit trigger a context alert.
   The `gpt-6.1-sol` cache window of 500,000 tokens gives a compaction limit of 450,000 tokens.
@@ -557,12 +575,12 @@ Dry runs and real runs also print `kept plain` counts by staff kind.
 The dry run estimates compression savings from bounded samples instead of compressing every candidate.
 `sample_files` and `sample_bytes` in `config/transcript_retention.conf` limit each root to 20 samples of at most 1 MiB each.
 Deletion sizes remain exact, and a real run measures compression savings exactly.
-The shared `modules/common/transcript-retention.nix` in the nixos repo schedules the command daily at 04:30 local time on both machines.
+No job runs the command on a schedule. nixos 03c7c81 removed `modules/common/transcript-retention.nix` on 2026-11-21. Run the command by hand.
 
 `scripts/lib/transcripts.py` owns the seekable binary reader for both forms.
 Decompression uses zstd and temporary disk storage rather than holding the transcript in memory.
 Usage collection, context economy, and screenshot reports use it.
-Reply review, nightly review, and Codex pacing use it.
+Reply review and Codex pacing use it.
 Inventory and build-launch collection also use it.
 The folder audit uses it for transcript discovery, creation commands, and session start times.
 The screenshot report sends the same reader source to the Mac.
@@ -573,7 +591,6 @@ Active hooks, `production/worker_admission.py`, and worker lifecycle readers ret
 Recent worker transcripts stay plain through the age rule.
 `message/sessions.py` and `message/rca.py` locate active sessions and do not parse historical transcripts.
 `shot_report/transcripts.py` retains `rg` only for plain-file candidate selection; its archive selection and parsing use the shared reader.
-`nightly_review` sends selected paths to the reply review subprocess, which uses the shared reader.
 The remaining `rg` subprocesses in `production/waiting.py` and `style/candidate_generators.py` inspect checkout files rather than transcripts.
 
 Claude Code 2.1.319's `nt` cleanup keeps subagent folders while the parent transcript remains in the project's file set.

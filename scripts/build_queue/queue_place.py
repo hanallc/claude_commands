@@ -488,7 +488,8 @@ def request_place(request: QueueRequest | RefreshedLaunch, output: admission_cli
 def local_context(local: wire.AdmitRequest) -> wire.LocalAdmissionContext:
     """The local part of a placement request: what a local grant admits."""
     return wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call, local.test_width,
-                                      local.fresh_test, local.token_back_at, trace_sampling=local.trace_sampling)
+                                      local.fresh_test, local.token_back_at, trace_sampling=local.trace_sampling,
+                                      memory_kill_retry=local.memory_kill_retry)
 
 
 PlacementEnd = wire.LocalPlacementGranted | wire.Assignment | wire.DispatchStatus | admission_client.LeftQueue
@@ -524,7 +525,7 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
                 if isinstance(answer, wire.DispatchStatus):
                     break
                 if isinstance(answer.wait, wire.Wait):
-                    output(answer.wait)
+                    output(answer.wait, since=answer.since)
                     cause = answer.wait.reason
                     if isinstance(cause, admission_records.HeadAdmissionStatus):
                         cause = cause.cause
@@ -639,7 +640,8 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
     if purpose == ProgramPurpose.BATCH and isinstance(estimate, ConfiguredFirstPeak):
         first = config.program_first_peaks.get(name)
         if first is None:
-            raise QueuePlaceRefused(f"no first peak for {name} in build_admission.conf [memory]; {conf.path('build_admission')}: program_first_peak_gib.{name} is missing or invalid")
+            raise QueuePlaceRefused(
+                f"{conf.path('build_admission')}: program_first_peak_gib.{name} is missing or invalid")
         estimate = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
     cleanup_program_starts(config)
     cleanup_queue_place_folders()

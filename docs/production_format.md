@@ -52,14 +52,11 @@ Launch, resume, account move, rename, and compaction select the command from thi
   Launchers use the run's existing transport pin.
   Pane assignments reuse an idle or resumable worker in role-number order.
   Dispatch reads the transcript before submission and completes on the matching `DONE <dispatch id>` reply.
-  Retire, wrap, and promote stop workers and retain their rows and conversations for restore.
-  Only worker end or permanent unit removal deletes worker rows.
+  Wrap and promote stop workers and keep their rows and conversations for restore.
 - **Reviewer** — a unit's read-only worker, role `review`.
   Its native conversation retains context across phases and plans.
   Its standing instructions are in `config/review/code.md`.
-- **Merge branch** — the branch every unit's checkpoints merge into. cargo-berth
-  calls it the trunk. In prose, call it by its branch name, because a unit may be
-  named `trunk`.
+- **Merge branch** — the Git branch that receives unit checkpoints.
 - **Parent, child and root showrunner** — a production's showrunner may report
   to another production's (`/showrunner:attach`). The one at the top of a tree is
   the root: it shows every item that needs the user from the productions below
@@ -89,17 +86,13 @@ The showrunner staff row gives its path. The row's `name` is the production name
 ## Production Context
 
 - **Source plans:** <path(s)> — split on <date> by /producer:to_production
-- **Repository:** <main checkout path>
-- **Merge branch:** `<branch>` — every unit merges here
 - **Kind:** style — optional; absent means a product production. A style production
   reads `~/.claude/docs/style_production.md`
 - **Branch point:** `<branch>` — style productions only: the parent's merge branch
   to sync from and hand back to
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
-- **Showrunner checkout:** <path, on the merge branch>
-- **Merge checkout:** <absolute main checkout path> — add for an enrolled production
-- **Log:** <repo-relative path> — git-excluded; one line per event
+- **Merge checkout:** <absolute integration worktree path> — enrolled productions only
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
   in addition to the changed packages' tests. The nightly run checks types.
   Exclude type checks from Merge tests.
@@ -180,19 +173,29 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
   source; omit the section if none>
 ```
 
-An enrolled production uses `Repository` for the showrunner session directory.
-`Merge checkout` names the same main checkout as an absolute path.
-`Showrunner checkout` names the integration worktree on `Merge branch`.
+The Git top level of the staff document identifies the showrunner folder.
+Git in that folder supplies the repository's main checkout.
+For an enrolled production, the document is in the main checkout on `main`.
+`Merge checkout` names a separate integration worktree in the same repository.
+Git in the integration worktree supplies the branch that receives checkpoints.
+The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
-Resolve its relative `Log` path from the main checkout.
+The staff row records the log path in `showrunner_log`.
+Resolve this relative path from the checkout that contains the staff document.
+For a new showrunner, specify `--log` to use a custom path.
+The default is `<showrunner>-log.md` beside the document.
+No reader reads a `Log` field in the document.
+Write one log line per event.
 Keep both files and the production notes untracked and ignored.
-A document without `Merge checkout` uses the legacy layout.
+For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
 
-A production doc has no list of units. A unit is its staff row.
-The row gives its name, parent and worktree; git there gives the repository and branch.
-The units appear in staff.json row order. Untracked `.unit.toml` at the worktree root gives
-the plan, app port and short duty names. Responsibilities do not limit changed paths.
+Read production membership from unit staff rows in `staff.json` order.
+Each row gives the unit's name, parent, and worktree.
+Git in that worktree gives the repository and branch.
+The staff row keeps the branch when the unit removes its worktree.
+The untracked `.unit.toml` gives the plan, app port, and short duty names.
+Responsibilities do not limit changed paths.
 
 The staff name names the unit everywhere: in the log, the status table, the waits and
 every tool's arguments. A unit's session name can change, so find the unit at that moment:
@@ -213,17 +216,27 @@ A showrunner rename with a document move preserves staged document bytes separat
 Recovery restores the staged destination entry before removing the source index entry.
 It completes the pending move without staging the working edits.
 
-Run `/agents retire NAME` to remove the unit worktree and branch.
-Uncommitted work or an unmerged checkpoint prevents removal.
-Retire records a removed worktree in staff and parks `.unit.toml` under the fixed staff id.
-It releases holds, reservations, and Mac claims.
-It stops worker agents and retains their rows, native conversations, and stopped panes for restore.
-`/agents resume NAME --retired` restores the worktree and resumes the director and its retained workers.
-The showrunner asks the user yes or no before it runs `--retired`.
+Use `/agents retire NAME` to retire an active unit.
+Uncommitted work or an unmerged checkpoint can prevent retirement.
+Retire releases holds, reservations, and Mac claims.
+It removes the unit and worker rows before cleanup.
+The cleanup stops the sessions and closes their panes.
+It removes the checkout and branch after the Git checks pass.
+Conversation files stay on disk for search.
+An origin mismatch keeps the branch and is reported.
+If cleanup fails, use the retry command in the report.
 
-A retired unit keeps its staff row. The status script, the waits and the stall watch
-skip it. A unit's plan run ending retires nothing, because the unit's next plan keeps the same
-reviewer.
+For an old record, use `/agents retire STAFF_ID`.
+The command checks the recorded branch on the unit machine, in the production checkout, and on the fetch origin.
+It keeps the rows if a checkout remains or a branch tip is unmerged or unreadable.
+Removing a retired unit record also removes its worker rows.
+Under the staff operation lock, it rechecks checkout absence, then the origin tip, then writes the staff record.
+The two checks share a deadline of half the staff operation lock limit.
+The command keeps Git refs, production checkout files, and busy copies.
+It removes idle registered copies after it writes the copy cleanup receipt.
+When the authority cannot confirm the result, run the retry command in the report.
+
+A unit keeps its reviewer when its plan run ends.
 
 ---
 
@@ -287,14 +300,29 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    1. Run `git fetch origin`, then `git merge --no-ff origin/main` on the tip.
       Push the join commit. Do not fetch again before step 3.
-   2. Run the affected tests of the join through the queue, with no `--module`:
-      `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo ~/.claude --commit <join> -- ./scripts/lib/py scripts/production/gate.py --affected`.
-      The selector finds each module that imports, embeds, copies or reads a
-      changed file. Do not choose the modules by hand. Single cases do not
-      replace this run.
+   2. Set `JOIN_COMMIT` to the join commit hash.
+      Start the affected tests as one detached run. Omit `--module`.
+
+      ```sh
+      ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+        --session-dir "${SESSION_DIR}" --kind python-tests --label "Checkpoint affected gate" -- \
+        ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+        --repo ~/.claude --commit "${JOIN_COMMIT}" -- \
+        ./scripts/lib/py scripts/production/gate.py --affected
+      ```
+
+      The selector finds each module that imports, embeds, copies or reads a changed file.
+      Do not choose the modules by hand. Single cases do not replace this run.
+      Resume at step 3 when the result message arrives.
+      See [Targeted tests](as-built/merge-gate-and-test-speed.md#targeted-tests).
    3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/fixture_conf_keys.py --repo ~/.claude --base origin/main --tip <join>`.
       It names each literal test fixture of a config file that lacks a key
       the row adds. Add the key to each named fixture.
+      It refuses matching literal file and key reads of a removed key in the same source on main and tip, with other reads advisory.
+      A Python loader needs one positional string literal and no keyword arguments to qualify for refusal.
+      A shell source with a `conf_value` function definition stays advisory.
+      It counts tip sources that it cannot scan.
+      A line inside a shell here-document can cause a false advisory report.
 
    Send the notice only when both runs are green. Name the join hash and both
    results in it.
@@ -339,6 +367,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    of one state as one pair, so they show side by side.
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
+
+   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
 
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends

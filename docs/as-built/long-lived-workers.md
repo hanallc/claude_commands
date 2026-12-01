@@ -773,8 +773,14 @@ A phase-bound design uses the unit run and records no separate design phase.
 The one-shot managed review closes its phase and run in `assign.py` after worker cleanup.
 `worker.dispatch` owns successful pass completion; `assign.py` records pass failure only.
 Detached worker results use `detached_runs.deliver` and `send.deliver_worker_text`.
+`detached_runs.py start` reads the caller's worker role from staff.
+It refuses `review` and `astra-reviewer` before it creates a folder, takes a lock, or saves a run record.
+The command prints one line to stderr and exits 2.
+Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
 The run record saves the caller's staff ID. The supervisor starts in a separate process session.
+After the supervisor starts, the command prints the start line first and then cleans up old runs.
+An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
 After the command ends, the supervisor starts `detached_runs.py deliver <record>` in a new Python process.
 This process imports the current delivery code and saves the delivery outcome in the run record.
