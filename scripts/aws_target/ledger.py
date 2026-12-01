@@ -2136,14 +2136,22 @@ def spending_periods(intervals: Sequence[ChargedInterval], zone: ZoneInfo) -> tu
     return daily, monthly
 
 
+NO_ESTIMATE_DAYS: frozenset[str] = frozenset()
+"""No bill day shows as an estimate."""
+
+
 def gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
-                    reserve: bool = False) -> tuple[DailySpend, ...]:
-    """Use account bills for completed days and bill rates for unbilled days."""
-    return _gate_spend_days(state, settings, readings, now, reserve=reserve)
+                    reserve: bool = False, estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
+    """Use account bills for completed days and bill rates for unbilled days.
+
+    A day in estimate_days shows the estimate; its bill still gives the rates of other days.
+    """
+    return _gate_spend_days(state, settings, readings, now, reserve=reserve, estimate_days=estimate_days)
 
 
 def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
-                     reserve: bool, memory: _GatePricing | None = None) -> tuple[DailySpend, ...]:
+                     reserve: bool, memory: _GatePricing | None = None,
+                     estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
     local = datetime.fromtimestamp(now, settings.accounting_zone)
@@ -2215,7 +2223,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         for charge in explorer:
             include(charge)
         query_usd = period_cost(explorer, start, end)
-        bill = bills.get(key)
+        bill = bills.get(key) if key not in estimate_days else None
         day_index = start // 86400
         reservations = gate_days.get(day_index, ())
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
@@ -2616,13 +2624,11 @@ class CostLedger:
         return tuple(history.latest for history in _utc_account_bill_reads(readings, now)
                      if is_billed_day(history.latest) and _bill_is_complete(history, settings, now))
 
-    def shown_bills(self, readings: Sequence[ChargeRead], settings: SpendingSettings,
-                    now: int) -> tuple[ChargeRead, ...]:
-        """Keep each read except an account bill that the reads have not settled yet."""
-        settled = {history.latest.day for history in _utc_account_bill_reads(
+    def unsettled_bill_days(self, settings: SpendingSettings, now: int) -> frozenset[str]:
+        """The account bill days that the reads have not settled yet; they show as an estimate."""
+        return frozenset(history.latest.day for history in _utc_account_bill_reads(
             self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP), now)
-            if _bill_is_complete(history, settings, now)}
-        return tuple(read for read in readings if not read.account_bill or read.day in settled)
+            if not _bill_is_complete(history, settings, now))
 
     def read_complete_day_amounts(self, settings: SpendingSettings, now: int) -> tuple[CompleteDayAmount, ...]:
         """Read amounts that qualify to replace a full UTC day."""
@@ -2695,7 +2701,11 @@ class CostLedger:
             # A closed box with no bill rate costs its saved Spot price; an open box keeps the cap as its reserve.
             if not gate_is_open(reservation) and any(not indexes[(size, region)].days for region in regions):
                 if saved_prices is None:
-                    saved_prices = lowest_spot_prices(read_spot_prices(self.directory))
+                    try:
+                        saved_prices = lowest_spot_prices(read_spot_prices(self.directory))
+                    except (OSError, ValueError):
+                        # A snapshot with no readable prices gives no saved price, so the box keeps the cap.
+                        saved_prices = {}
                 fallbacks = {region: BoxRate(saved_prices[(size, region)], SAVED_SPOT_PRICE)
                              if (size, region) in saved_prices else fallbacks[region] for region in regions}
             rates = tuple((day, max((indexes[(size, region)].for_day(day, fallbacks[region]) for region in regions),
@@ -2724,7 +2734,7 @@ class CostLedger:
         readings = self.read_bills()
         journal = GateSpendingReader(self.directory).read_launch_history()
         self.price_gates(state, readings, now, launch_index=journal.index)
-        days = gate_spend_days(state, settings, self.shown_bills(readings, settings, now), now)
+        days = gate_spend_days(state, settings, readings, now, estimate_days=self.unsettled_bill_days(settings, now))
         launches = journal.records
         logged_attempts = journal.launches
         return tuple(replace(day, runs=sum(row.get('result') == 'launched'
