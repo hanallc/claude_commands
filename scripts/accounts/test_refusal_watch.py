@@ -4921,15 +4921,19 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.cli()
         WatchTime.at = reset
         with patch.object(restart_support, "send_message", side_effect=[
-            RuntimeError("socket unavailable\nextra detail"), restart_support.MessageQueued(kind="queued", reason="socket still closed"),
+            RuntimeError("socket unavailable\nextra detail"),
+            restart_support.MessageRejected(kind="rejected", reason="session refused"),
+            restart_support.MessageUnconfirmed(kind="unconfirmed", reason="socket still closed"),
             restart_support.MessageSent(kind="sent")]) as delivery:
             _, output, _ = self.cli()
             self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: socket unavailable"])
             _, output, _ = self.cli()
+            self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: session refused"])
+            _, output, _ = self.cli()
             self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: socket still closed"])
             _ = self.cli()
             _ = self.cli()
-        self.assertEqual(delivery.call_count, 3)
+        self.assertEqual(delivery.call_count, 4)
         self.assertEqual(self.moves.calls, [])
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited", "wait ended"])
 
