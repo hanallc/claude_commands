@@ -6126,6 +6126,24 @@ class ProgressProfileServiceTests(unittest.TestCase):
             self.assertEqual(helper_sample.command, ("rustc-outlier", "--private-fixture"))
             self.assertEqual(helper_sample.rss_anon, 11 * GIB // 4)
 
+    def test_each_gate_test_step_shows_its_module_counter(self) -> None:
+        # A named-module run showed no progress (List 960).
+        counter = progress.ProgressCounter("suites:1", 111, 272)
+        for step in ("gate", *sorted(records.TEST_JOB_FAMILY)):
+            with self.subTest(step=step), AdmissionFixture() as fixture, fixture.loop_turn():
+                owner = fixture.proc.spawn(used=GIB)
+                sidecar = fixture.scope(owner, current=GIB, anonymous=GIB)
+                request = replace(fixture.request(owner=owner, step=step, need=4 * GIB), sidecar=str(sidecar))
+                grant = only_admitted(fixture.server.handle_request(request))
+                progress.publish_counter(sidecar, counter)
+                _ = fixture.run_pass()
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply)
+                measured = reply.reading.view.running[0].measured
+                assert isinstance(measured, records.ProgressAdjustedMemory), measured
+                self.assertEqual(measured.counter, counter)
+                fixture.release(grant)
+
     def test_a_version_four_snapshot_is_rejected_until_a_new_pass_publishes_current_evidence(self) -> None:
         with AdmissionFixture() as fixture, fixture.loop_turn():
             _ = fixture.run_pass()
