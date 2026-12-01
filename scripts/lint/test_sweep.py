@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 import pty
@@ -8314,6 +8315,18 @@ class MacCullTests(SweepCase):
                     queued.kill()
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
+
+    def test_post_run_trim_stops_at_the_natedev_wait_limit(self) -> None:
+        tree, older = self.output("sample", time.time() - 3 * DAY)
+        clock = mock.Mock(wraps=time)
+        monotonic = mock.Mock(side_effect=itertools.chain([0.0], itertools.repeat(1e9)))
+        clock.monotonic = monotonic
+        output = io.StringIO()
+        with (mock.patch.object(sweep, "time", clock), mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
+              redirect_stdout(output)):
+            self.assertEqual(self.trim(tree, 0), 1)
+        self.assertEqual(output.getvalue(), f"trim time limit reached (kept {tree.parent})\n")
+        self.assertTrue(older.is_file())
 
     def test_post_run_trim_reports_a_missing_mirror_mark(self) -> None:
         tree, payload = self.output("sample", time.time() - DAY)
