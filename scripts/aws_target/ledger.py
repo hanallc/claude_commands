@@ -901,7 +901,7 @@ class LimitEvent:
 
 
 # The limit period of the Hana daily budget; the limit notice names it (List 1025).
-HANA_DAILY_PERIOD = "Hana daily"
+HANA_DAILY_PERIOD = "daily Hana"
 
 
 @dataclass(frozen=True)
