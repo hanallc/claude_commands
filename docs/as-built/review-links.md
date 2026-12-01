@@ -1595,6 +1595,8 @@ It subtracts at most 0.9, so it never shows the next whole reading early, and th
 With no rate or no current reading, the cell shows the whole reading, such as `60.0%`. The **left** sort uses the shown value.
 **Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts, as a whole number.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
+The cell is dim, at 40% opacity, when the account's weekly **left** is `accounts_fable_dim_left_percent` or less (List 1055).
+The key is in `config/review_links.conf` and starts at 1. The dim cell's title names the limit.
 The role swatch column is between **role** and **next**.
 At desktop widths, the Accounts card can extend to the right of the main column.
 The **role** and **credits** cells can wrap to keep **enabled** visible.

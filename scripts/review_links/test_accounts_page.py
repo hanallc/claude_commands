@@ -997,6 +997,21 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
         self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
 
+    def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.FABLE_DIM_LEFT_KEY}=3\n")
+        reading = replace(sort_reading(), rows=(
+            replace(status_row("claude1"), weekly_left_percent=3, fable_left_percent=40),
+            replace(status_row("claude2"), weekly_left_percent=4, fable_left_percent=40),
+            replace(status_row("claude3"), weekly_left_percent=0),
+        ))
+        page = accounts_page.board(reading)
+        cells = {label: re.findall(r"<td[^>]*>(.*?)</td>", page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0])[4]
+                 for label in ("claude1", "claude2", "claude3")}
+        title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
+        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}">40%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
+        self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
+
     def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
         reading = replace(sort_reading(), rows=(
             replace(status_row("claude1"), fable_left_percent=1),
