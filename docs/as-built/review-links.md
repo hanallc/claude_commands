@@ -2153,10 +2153,12 @@ A row opens to show one column (List 1084, 1087 and 1088):
 3. the Linked items, the Links and the other sections;
 4. the words box and the buttons;
 5. the folded log.
+The Log row spans the open item and uses the same chevron as the rows.
 The latest status card is the only accent card. The description has no box border.
 The open row and its body are one block, with one accent bar on the left side.
 The open item shows the newest question card and each question that waits for nate; the log holds the others (List 1087).
 A question that is newer than the latest status comes first, and the status card does not show.
+On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
 **Tell <producer>** is the filled button and **Ask question** is second; the other buttons are quiet.
 The parking note stands next to **Unpark** and **Park**.
@@ -2357,6 +2359,8 @@ Each row ends with an **Unlink** button that shows the Kill icon of the Builds p
 After Unlink, a fading Undo line takes the place of the row.
 The last row of the table links another item (List 1089).
 Type a number or words, choose a match, choose Related or After, and select **Link**.
+The **Link** button has a border, and its right edge lines up with the Unlink buttons.
+The ETA column fits `No time yet` on one line.
 The matches come from the page rows, without the item and its links.
 `the_list.save_link_item` saves the link. It refuses the item itself, an item already linked and a missing item.
 The **Order** choice makes a link **Related** or **After** (List 941).
@@ -2816,6 +2820,8 @@ The backfill gives each new change item its likely type; a change row that a uni
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
 Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
 Delivered green and Closed dim gray.
+A state pill is soft filled and has no outline (List 1088).
+A bug or enhancement report shows `Since <time>` under its state: the time the item entered that state (List 406).
 
 An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.

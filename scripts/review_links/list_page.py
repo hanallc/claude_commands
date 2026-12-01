@@ -1363,7 +1363,7 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
 
 def report_state_time(item: the_list.ListItem, today: datetime) -> str:
     if isinstance(item.report, the_list.ListReport) and isinstance(moment := item.state_entered, datetime):
-        return time_html(moment, today)
+        return 'Since ' + time_html(moment, today)
     return ""
 
 
@@ -2001,7 +2001,7 @@ def list_answer_ids(item: the_list.ListItem, change_keys: frozenset[str]) -> fro
 def log_toggle_html(log_id: str, count: int) -> str:
     """Item 1084: the log is folded under the buttons; one click opens it."""
     return (f'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false" aria-controls="{log_id}-panel">'
-            + f'<span class="list-log-caret" aria-hidden="true"></span>Log <b>{count}</b></button>')
+            + f'<span class="list-chevron" aria-hidden="true">›</span>Log <b>{count}</b></button>')
 
 
 def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames) -> str:
@@ -4603,16 +4603,16 @@ font-weight:700}
 .item-links li:first-child{padding-top:0;border-top:0}
 .list-panel.list-panel-column{display:block}
 .list-lead-cards:empty{display:none}
-.list-lead-cards>section{margin:12px 0 14px;padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);
+.list-panel .list-lead-cards>section{margin:12px 0 14px;padding:12px 14px;border:1px solid var(--line);border-left:3px solid var(--accent);
  border-radius:10px;background:var(--card)}
-.list-lead-cards>section h3:first-child{margin-top:0}
+.list-panel .list-lead-cards>section h3:first-child{margin-top:0}
 .list-lead-cards .list-field-latest_status p{font-size:15px;line-height:1.5;color:var(--ink)}
-.list-lead-cards>.page-question[data-studio-question-card]{padding-block:12px;border-bottom:1px solid var(--line)}
+.list-panel .list-lead-cards>.page-question[data-studio-question-card]{padding-block:12px;border-bottom:1px solid var(--line)}
 .list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
  border-radius:999px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
 .list-log-toggle b{color:var(--ink-2);font-weight:600}
-.list-log-caret::before{content:'▶';font-size:11px;color:var(--ink-2)}
-.list-log-toggle[aria-expanded="true"] .list-log-caret::before{content:'▼'}
+.list-log-toggle .list-chevron{color:var(--ink-3)}
+.list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
 .list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 .list-log-fold>.list-log-panel{contain:none}.list-log-fold>.list-log-panel>h3{display:none}
 .list-log-fold .list-log-scroll{max-height:560px}
@@ -4911,17 +4911,17 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-tag-cell .list-tag-field input:focus{border-style:solid;border-color:var(--accent);outline:0}
 .list-tag-cell [data-tag-choices]{min-width:10rem}
 .list-tag-cell :is([data-tag-pending],[data-tag-error]){margin:0;font-size:12px}
-.list-lead-cards>section{border:1px solid var(--line);border-radius:10px;background:var(--card)}
-.list-lead-cards>.list-field-latest_status{padding:13px 16px 15px;border-color:color-mix(in srgb,var(--accent) 38%,var(--line));
+.list-panel .list-lead-cards>section{border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.list-panel .list-lead-cards>.list-field-latest_status{padding:13px 16px 15px;border-color:color-mix(in srgb,var(--accent) 38%,var(--line));
  background:color-mix(in srgb,var(--accent) 9%,var(--card))}
-.list-lead-cards>.list-field-latest_status h3{margin:0 0 5px;font-size:13px;line-height:19px;color:var(--working,#5aa8ff)}
+.list-panel .list-lead-cards>.list-field-latest_status h3{margin:0 0 5px;font-size:13px;line-height:19px;color:var(--working,#5aa8ff)}
 .list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
 .list-panel-column :is(p,li){text-wrap:pretty}
 .list-panel-column .description-box{padding:0;border:0;border-radius:0}
 .list-tag-cell .list-tag-chip [data-tag-label]::before{content:none}
 .item-links .link-table>li.link-head,.list-changes .link-table>li.link-head{font-size:12px;font-weight:400;letter-spacing:0;
  text-transform:none;color:var(--ink-3);padding:2px 0 7px}
-.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 88px 54px 94px 50px;column-gap:10px;
+.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 88px 78px 94px 50px;column-gap:10px;
  font-size:14px;line-height:20px}
 .item-links[data-linked-items] .link-table>li:not(.link-head,.link-undo,.link-add){min-height:44px;padding:0}
 .link-table .link-item{display:flex;gap:10px;min-width:0}
@@ -4929,12 +4929,13 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .link-table .link-item>span{min-width:0}
 .link-table>li[data-linked-closed] .link-item>span{color:var(--ink-2)}
 .link-table .link-state .link-main{padding-left:8px;font-size:11px;line-height:14px;color:var(--done)}
-.link-table .link-eta{font-size:13px;line-height:17px;color:var(--ink-2)}
+.link-table .link-eta{font-size:13px;line-height:17px;color:var(--ink-2);white-space:nowrap}
 .link-table .link-order{width:100%;min-height:28px;border-radius:7px;font-size:13px}
 .link-table>li.link-add{display:grid;padding:10px 0 0;border-top:1px solid var(--line);margin:0}
 .link-table>li.link-add .link-add-field{grid-column:1/4}
 .link-table>li.link-add :is(input,select,[data-link-add-submit]){height:32px;min-height:32px;border-radius:8px;font-size:14px}
-.link-table>li.link-add [data-link-add-submit]{padding:0;font-weight:500}
+.link-table>li.link-add [data-link-add-submit]{display:inline-flex;align-items:center;justify-content:center;justify-self:end;
+ margin:0;padding:0 10px;border:1px solid #55534d;background:var(--hover);color:var(--ink);line-height:1;font-weight:500}
 .list-composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:visible}
 [data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
@@ -4951,7 +4952,13 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
  border-color:var(--line);background:transparent;color:var(--ink-2)}
 .list-composer-bar .list-tell [value="question"]{border:1px solid #55534d;background:var(--hover);color:var(--ink)}
 .list-composer-bar .list-tell [value="tell"]{font-weight:600}
-.list-panel-column>div>.list-log-toggle{display:flex;width:calc(100% + 40px);height:44px;margin:20px -20px 0;padding:0 20px;
+.list-panel-column [data-feedback-form]{margin-top:18px;padding-top:0;border-top:0}
+.list-panel .list-lead-cards>section>:last-child{margin-bottom:0}
+.list-state{display:inline-flex;align-items:center;height:22px;padding:0 9px;border:0;line-height:1;white-space:nowrap}
+.link-table .list-state{height:20px;padding:0 8px;font-size:11.5px}
+.list-state.room{color:light-dark(#11795a,#34bd91);background:light-dark(#e3f6ef,rgb(52 189 145/.16))}
+.list-state:is(.state-closed,.muted){background:light-dark(#f0f0f0,rgb(255 255 255/.07))}
+.list-panel-column>div>.list-log-toggle{display:flex;box-sizing:border-box;width:calc(100% + 40px);max-width:none;height:44px;margin:20px -20px 0;padding:0 20px;
  border:0;border-top:1px solid var(--line);border-radius:0;font-size:13px;font-weight:600;color:var(--ink-2)}
 .list-panel-column>div>.list-log-toggle b{font-weight:400;color:var(--ink-3)}
 .list-panel-column>div>.list-log-fold{margin:0 0 16px}

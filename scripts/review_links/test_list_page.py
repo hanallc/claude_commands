@@ -778,7 +778,7 @@ if(example.filterOn){
         places = [panel.index(marker) for marker in order]
         self.assertEqual(places, sorted(places))
         self.assertRegex(panel, r'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
-                         + r' aria-controls="log-[^"]+-panel"><span class="list-log-caret" aria-hidden="true"></span>Log <b>\d+</b></button>')
+                         + r' aria-controls="log-[^"]+-panel"><span class="list-chevron" aria-hidden="true">›</span>Log <b>\d+</b></button>')
         self.assertRegex(panel, r'<div class="list-log-fold" id="log-[^"]+-panel" hidden>')
         composer = panel.split('<div class="list-composer">', 1)[1]
         self.assertLess(composer.index('<div class="list-composer-bar"><div class="list-actions">'),
@@ -917,7 +917,7 @@ if(example.filterOn){
         root = self.root / "reviews"
         markup = list_page.render(root, include_counts=False)
         self.assertEqual(re.findall(rb'<tr data-detail[^>]*><td[^>]*>(.*?)</td>', markup), [b"", b""])
-        self.assertNotIn(b'<div class="list-panel">', markup)
+        self.assertNotIn(b'<div class="list-panel', markup)
         script = r"""(async()=>{
  const errors=[],check=(ok,message)=>{if(!ok) errors.push(message);};
  const row=number=>document.querySelector('[data-number="'+number+'"]');
@@ -4614,7 +4614,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn(f"<strong>See {url}</strong>", row)
         self.assertIn(f"<p>Read <strong>this</strong> {url}.</p>", row)
         self.assertNotIn("<a ", row)
-        detail = body.split('<div class="list-panel">', 1)[1].split('<script', 1)[0]
+        detail = body.split('<div class="list-panel list-panel-column">', 1)[1].split('<script', 1)[0]
         self.assertIn(f'href="{url}" target="_blank" rel="noopener"', detail)
 
     def test_linked_items_lists_a_closed_relation_once_and_keeps_blockers_and_urls(self) -> None:
@@ -5192,7 +5192,7 @@ document.body.append(result);
         def detail(item: the_list.ListItem) -> str:
             return str(list_page.saved_action_state(MORTY.id, item.id, include_detail=True).get("detail_html", ""))
 
-        self.assertIn('<div class="list-panel"><div><section class="list-needs-me" data-needs-me>'
+        self.assertIn('<div class="list-panel list-panel-column"><div><section class="list-needs-me" data-needs-me>'
                       + '<p><strong>You:</strong> Name the tags &lt;you&gt; want</p></section>', detail(needs_me))
         self.assertNotIn('data-needs-me', detail(blocked))
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")

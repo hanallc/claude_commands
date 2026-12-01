@@ -13621,7 +13621,7 @@ addEventListener('DOMContentLoaded', async () => {
                 page = self.request(studio_page.PAGE_PATH)
                 self.assertEqual(page.status, 200)
                 render_log.assert_not_called()
-                self.assertNotIn(b'<div class="list-panel">', page.body)
+                self.assertNotIn(b'<div class="list-panel', page.body)
                 self.assertIn(leaf.title.encode(), page.body)
                 self.assertNotIn(b"The middle log is complete.", page.body)
                 self.assertNotIn(b"The leaf log is complete.", page.body)
