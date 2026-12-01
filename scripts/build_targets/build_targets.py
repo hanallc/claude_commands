@@ -33,7 +33,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
-from scripts.lib import conf
+from scripts.lib import conf, machines
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
     MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
@@ -1524,10 +1524,15 @@ def wait_sleep(seconds: float) -> None:
 
 
 def local_target() -> LocalTarget:
+    """Return the target of the home machine, the one that runs the build queue."""
+    try:
+        home = machines.home_machine()
+    except machines.MachineConfigError as error:
+        raise ConfigError(str(error)) from error
     for target in read_targets():
-        if target.name == "natedev" and isinstance(target, LocalTarget):
+        if target.name == home and isinstance(target, LocalTarget):
             return target
-    raise ConfigError("targets: natedev local target is required")
+    raise ConfigError(f"targets: {home} local target is required")
 
 
 # wait-local's status when its leave hook found another target free: the call

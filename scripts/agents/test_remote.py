@@ -98,23 +98,6 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
         assert isinstance(stdin, str)
         return SshInvocation(arguments=cast(list[str], argument_values), stdin=stdin)
 
-    def test_other_machine_maps_linux_and_darwin(self) -> None:
-        with patch("scripts.agents.remote.sys.platform", "linux"):
-            self.assertEqual(remote.this_machine(), "natedev")
-            self.assertEqual(remote.other_machine(), "mac")
-        with patch("scripts.agents.remote.sys.platform", "darwin"):
-            self.assertEqual(remote.this_machine(), "mac")
-            self.assertEqual(remote.other_machine(), "natedev")
-        for name, alias in (("mac", "mac"), ("MAC", "mac"), ("nates-macbook-pro-2023", "mac"),
-                            ("NATES-MACBOOK-PRO-2023", "mac"), ("NATEDEV", "natedev")):
-            with self.subTest(name=name):
-                self.assertEqual(remote.machine_alias(name), remote.MachineAlias(alias))
-        refused = remote.machine_alias("other-host")
-        self.assertIsInstance(refused, remote.MachineNameRefused)
-        assert isinstance(refused, remote.MachineNameRefused)
-        for name in ("other-host", "natedev", "mac", "Nates-MacBook-Pro-2023"):
-            self.assertIn(name, refused.reason)
-
     def test_remote_status_line_controls_return_code(self) -> None:
         os.environ["SHUTDOWN_TEST_REMOTE_STATUS"] = "3"
 
