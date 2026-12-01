@@ -4671,9 +4671,22 @@ def remove_mac_trim_group(output: MacBuildOutput, observed: MacOutputObservation
 
 
 def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
-                     *, lint_settings: conf.ConfigRead, stop: Callable[[], bool],
-                     remove_group: MacGroupRemoval = remove_mac_trim_group) -> MacTrimOutcome:
-    """Remove one Cargo group at a time until the outputs meet their budget."""
+                     *, cause: Literal["budget take", "floor take"], lint_settings: conf.ConfigRead,
+                     stop: Callable[[], bool], remove_group: MacGroupRemoval = remove_mac_trim_group) -> MacTrimOutcome:
+    """Remove one Cargo group at a time until the outputs meet their budget; each output that freed space gets a row."""
+    freed_by_output: dict[MacBuildOutput, int] = {}
+    try:
+        return _trim_mac_outputs(outputs, budget, recent_minutes, freed_by_output, lint_settings=lint_settings,
+                                 stop=stop, remove_group=remove_group)
+    finally:
+        for output, bytes_freed in freed_by_output.items():
+            if bytes_freed:
+                _ = record_sweep_removal(str(output.path), cause, bytes_freed, "partial", time.time())
+
+
+def _trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
+                      freed_by_output: dict[MacBuildOutput, int], *, lint_settings: conf.ConfigRead,
+                      stop: Callable[[], bool], remove_group: MacGroupRemoval) -> MacTrimOutcome:
     left = 0
     recent = time.time() - recent_minutes * 60
     groups: list[tuple[MacBuildOutput, Group]] = []
@@ -4708,6 +4721,7 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
         if isinstance(result, MacOutputRemoval):
             continue
         freed += result.bytes
+        freed_by_output[output] = freed_by_output.get(output, 0) + result.bytes
         removed += result.removed
         failures += result.failures
         if result.failures:
@@ -4761,8 +4775,8 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
                 if isinstance(locks, MacOutputRemoval):
                     print(display_field(f"output locks are busy (kept {target})"))
                     return 1
-                result = trim_mac_outputs(outputs, budget, recent_minutes, lint_settings=lint_settings,
-                                          stop=lambda: False)
+                result = trim_mac_outputs(outputs, budget, recent_minutes, cause="budget take",
+                                          lint_settings=lint_settings, stop=lambda: False)
         return int(bool(result.deletion.failures) or result.remaining_bytes > budget)
     except conf.Unusable as error:
         print(display_field(f"cannot read Mac trim settings: {error} (kept {target})"))
@@ -5077,7 +5091,7 @@ def cull_mac_repository(
         keys = (f"mac_budget_gib.{name}" for name in (repository, *sorted(names)))
         key = next((key for key in keys if key in values), "mac_budget_gib")
         budget = int(configuration.number(key) * GIB)
-        return trim_mac_outputs(observations, budget, recent_minutes, lint_settings=lint_settings,
+        return trim_mac_outputs(observations, budget, recent_minutes, cause="floor take", lint_settings=lint_settings,
                                 stop=floor_reached, remove_group=remove_group).deletion
 
     build = Path.home().resolve() / "build"
@@ -5139,6 +5153,9 @@ def cull_mac_repository(
                 if isinstance(result, MacOutputRemoval):
                     busy.add(str(output.path))
                     break
+                if result.bytes:
+                    _ = record_sweep_removal(str(output.path), "floor take", result.bytes,
+                                             "partial" if result.failures else "whole", time.time())
                 return MacWholeFolderRemoved(result) if not result.failures and result.removed else result
     if recent:
         return trim_recent(recent)
@@ -5869,7 +5886,7 @@ def parse_sweep_removals(rows: Iterable[dict[str, object]]) -> list[SweepRemoval
     return events
 
 
-def record_sweep_removal(target: str, cause: Literal["budget take", "floor take"],
+def record_sweep_removal(target: str, cause: Literal["budget take", "floor take", "abandoned session"],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record
