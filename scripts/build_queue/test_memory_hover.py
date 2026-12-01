@@ -474,8 +474,17 @@ class MemoryHoverTests(unittest.TestCase):
             return " or ".join(f'<span class="machine" data-machine="{name}">{name}</span>' for name in names)
 
         self.assertIn(f"<dt>Runs on</dt><dd>{machines('mac-linux')}</dd>", rendered[3])
-        self.assertIn(f"<dt>Named targets</dt><dd>{machines('natedev', 'mac-linux', 'hana-aws')}</dd>", rendered[3])
-        self.assertIn(f"<dt>Named targets</dt><dd>{machines('Mac', 'natedev', 'mac-linux', 'hana-aws')}</dd>", rendered[4])
+        # The user, 11-30 (List 875): Targets show the Machine column icons, with no "or" words.
+        def target_icons(html: str) -> list[str]:
+            found = re.search(r'<dt class="target-icons">Targets</dt><dd class="target-icons">(.*?)</dd>', html)
+            assert found is not None
+            self.assertNotIn(" or ", found.group(1))
+            return re.findall(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]*role="img" aria-label="([^"]+)">',
+                              found.group(1))
+
+        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-aws"])
+        self.assertEqual(target_icons(rendered[4]), ["Mac", "natedev", "mac-linux", "hana-aws"])
+        self.assertNotIn("Named targets", rendered[3] + rendered[4])
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='name']"), "hana CI")
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='owner']"), "")
         self.assertEqual(step_text(root, ".//tr[@data-tip='row:fixture-run-1']/th[@class='step']"), "")
@@ -1402,6 +1411,33 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected + "Uses  1.0 GiB")
 
+    def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
+        # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
+        run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
+               "reserved": 0, "counted": 1, "queued": True, "keep_text": "", "started_at": 100, "machine": "claude-aws"}
+        lost = {"started_at": 100, "ended_at": 220, "ended_text": "13:02 EST", "aws_ended": True}
+        failed = {"started_at": 220, "ended_at": 0, "ended_text": "", "aws_ended": False}
+        current = {"started_at": 280, "ended_at": 0, "ended_text": "", "aws_ended": False}
+        expression = """[tooltipRows('row:fixture-run-0', data).filter(row => /^Machine|^Waiting for|^Total$/.test(row.label)
+          || row.kind === 'long').map(row => [row.label, row.value, row.kind]),
+          [durationMinutes(2), durationMinutes(1), durationMinutes(5)]]"""
+        def expected(lost_known: bool, forms: list[str]) -> list[list[str]]:
+            two, one, five = forms[0], forms[1], forms[2]
+            first = [f"{two}, ended by AWS at 13:02 EST" if lost_known else "time unknown, failed"]
+            waiting = [["Waiting for machines", one, "field"]] if lost_known else []
+            return [["Machine 1", *first, "machine-run"], ["Machine 2", f"{two}, running", "machine-run"], *waiting,
+                    ["Total", five, "sum" if lost_known else "field"],
+                    ["", "The run continued with the tests that had not passed", "long"]]
+
+        for runs, lost_known in (([lost, current], True), ([failed, current], False)):
+            with self.subTest(runs=runs):
+                rows, forms = cast(tuple[list[list[str]], list[str]], self.page_expression(
+                    expression, {"read_at": 400, "walk": [{**run, "machine_runs": runs}]}))
+                self.assertEqual(rows, expected(lost_known, forms))
+        hover = cast(list[str], self.page_expression("tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [run]}))
+        self.assertNotIn("Machine 1", hover[1])
+        self.assertNotIn("The run continued", hover[1])
+
     def test_cloud_hover_uses_the_table_stage_and_shows_location_and_progress(self) -> None:
         for stage, counter, expected in (
             ("testing", progress.ProgressCounter("modules", 852, 852), "Testing  852 of 852 modules"),
@@ -1591,6 +1627,14 @@ document.querySelector('#result').textContent = JSON.stringify(
         self.assertEqual(float(match.group(4)), 0.35)
         # A local bar keeps its solid color.
         self.assertRegex(local, r"^rgb\(")
+
+    def test_taken_shows_on_a_bar_under_the_memory_bar_and_not_in_the_heads(self) -> None:
+        """The user, 11-30 (List 891): taken past the cap runs over the cap line with an over-cap callout."""
+        document = memory_feed.page_document(0)
+        for removed in ('id="cap-value"', 'id="walk-sum"', 'class="walk-sum"'):
+            self.assertNotIn(removed, document)
+        for shown in ('id="taken"', 'id="taken-in"', 'id="taken-over"', 'id="tv-taken"', 'id="tv-over"', 'id="cap-line"'):
+            self.assertIn(shown, document)
 
     def test_kept_place_row_has_a_number_and_leaves_the_wait_bars_in_order(self) -> None:
         unit_open = '<span class="staff-name" data-color-text="role.unit-director">'
@@ -1863,7 +1907,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                          [("machine machine-icon run", "mac-linux", "mac-linux")])
         self.assertEqual("".join(running.itertext()).strip(), "")
         self.assertIn("Runs on  mac-linux", tip.splitlines())
-        self.assertIn("Named targets  natedev or mac-linux", tip.splitlines())
+        self.assertIn("Targets  natedev or mac-linux", tip.splitlines())
         self.assertIn("Testing  2 of 5 modules", tip.splitlines())
         self.assertIn("Done  40.0%", tip.splitlines())
         self.assertNotIn("Guest attempt", tip)
@@ -1890,7 +1934,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                            "waiters": [] if admitted else [{**cargo, "since": 100, "need": 3}]}
                 markup, tip, title, taken = cast(tuple[str, list[str], str, str], self.page_expression(
                     "(renderWalk(data), [$('walk').innerHTML, tipText('tools', data), "
-                    + "$('walk-title').textContent, $('walk-sum').textContent])", current, walk=True))
+                    + "$('walk-title').textContent, $('tv-taken').textContent])", current, walk=True))
                 root = ElementTree.fromstring(f"<root>{markup}</root>")
                 running = root.findall(".//tr[@data-tip='row:fixture-run-1']")
                 waiting = root.findall(".//tr[@data-tip='wait:fixture-wait-0']")
@@ -1898,7 +1942,8 @@ document.querySelector('#result').textContent = JSON.stringify(
                 self.assertFalse(root.findall(".//*[@data-tip='tools']"))
                 self.assertFalse(root.findall(".//*[@data-tip='row:fixture-run-0']"))
                 self.assertEqual(title, f"Running, in start order ({int(admitted)})")
-                self.assertEqual(taken, f"{5 if admitted else 2}.0 of 48.0 GiB taken")
+                # The user, 11-30 (List 891): the taken amount shows under the Memory bar, not in the Running head.
+                self.assertEqual(taken, f"{5 if admitted else 2}.0")
                 self.assertIn("+ hana CI service hana-linux-1  0.7 GiB", tip[1])
                 self.assertIn("+ hana CI service hana-linux-2  <0.1 GiB", tip[1])
 
@@ -2066,7 +2111,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         return [
             ("cap uses shown parts", "amounts('cap')", {"ram": one_gib_build, "cap": 3.06},
              ["3.1 GiB", "1.0 GiB", "1.0 GiB", "1.1 GiB"]),
-            ("Taken stays within the cap", "amounts('walksum')",
+            ("Taken stays within the cap", "amounts('taken')",
              {"cap": 8.989, "ram": {**one_gib_build, "room_bytes": 0.02 * GIB,
                                     "build_covered_bytes": 7.949 * GIB, "build_target_bytes": 7.962 * GIB,
                                     "build_missing_bytes": 0.013 * GIB}},
@@ -2105,13 +2150,13 @@ document.querySelector('#result').textContent = JSON.stringify(
              [["0.8 GiB", "0.4 GiB", "0.0 GiB", "0.0 GiB", "0.4 GiB"],
               ["0.4 GiB", "0.2 GiB", "0.1 GiB", "0.1 GiB"]]),
             ("Taken stays within the cap with small coverage and room",
-             "[amounts('cap'), amounts('walksum')]",
+             "[amounts('cap'), amounts('taken')]",
              {"cap": 1.198, "ram": {**one_gib_build, "build_tools_bytes": 1.049 * GIB,
                                    "rust_analyzer_bytes": 1.049 * GIB, "room_bytes": 0.079 * GIB,
                                    "build_covered_bytes": 0.07 * GIB, "build_target_bytes": 0.119 * GIB,
                                    "build_missing_bytes": 0.049 * GIB}},
              [["1.2 GiB", "1.1 GiB", "<0.1 GiB", "<0.1 GiB"], ["1.2 GiB", "1.1 GiB", "0.1 GiB"]]),
-            ("small parts give the cap a range", "[amounts('cap'), capRange(), amounts('walksum')]",
+            ("small parts give the cap a range", "[amounts('cap'), capRange(), amounts('taken')]",
              {"cap": 1.198, "ram": {**one_gib_build, "build_tools_bytes": 1.049 * GIB,
                                    "rust_analyzer_bytes": 1.049 * GIB, "room_bytes": 0.050 * GIB,
                                    "build_covered_bytes": 0.099 * GIB, "build_target_bytes": 0.119 * GIB,
@@ -2178,7 +2223,7 @@ document.querySelector('#result').textContent = JSON.stringify(
               + "kept aside 6.0 GiB; room 18.0 GiB",
               "waiting for jobserver tokens (memory under 12.0 GiB)", "12.0 GiB"]),
             ("Taken, Over cap and the reserve target share both sums",
-             "[amounts('walksum'), amounts('reserved'), amounts('shortfall')]",
+             "[amounts('taken'), amounts('reserved'), amounts('shortfall')]",
              {"cap": 1.126, "ram": {**one_gib_build, "build_tools_bytes": GIB, "rust_analyzer_bytes": GIB,
                                    "build_covered_bytes": 0.126 * GIB, "build_missing_bytes": 0.126 * GIB,
                                    "build_target_bytes": 0.252 * GIB, "shortfall_bytes": 0.126 * GIB,
@@ -2200,7 +2245,7 @@ document.querySelector('#result').textContent = JSON.stringify(
              [["1.1 GiB", "1.0 GiB", "<0.1 GiB", "<0.1 GiB"],
               ["2.1 GiB", "1.0 GiB", "<0.1 GiB", "1.0 GiB"]]),
             ("Taken and the cap share Builds and Build reserved",
-             "[amounts('cap'), amounts('walksum')]",
+             "[amounts('cap'), amounts('taken')]",
              {"cap": 1.259, "ram": {**one_gib_build, "build_covered_bytes": 0.14 * GIB,
                                    "build_target_bytes": 0.14 * GIB, "room_bytes": 0.099 * GIB}},
              [["1.3 GiB", "1.0 GiB", "0.2 GiB", "<0.1 GiB"], ["1.2 GiB", "1.0 GiB", "0.2 GiB"]]),
@@ -2328,7 +2373,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                "compressed_swap_bytes": 0, "kernel_structures_bytes": 0, "kernel_counters_bytes": 0,
                "kernel_bytes": 0, "cache_bytes": 0, "unattributed_bytes": -GIB,
                "kernel_no_counter_bytes": 0, "available_bytes": 8.04 * GIB, "total_bytes": 18.06 * GIB}
-        keys = ["tools", "g-builds", "cap", "walksum", "g-free", "g-else", "budget"]
+        keys = ["tools", "g-builds", "cap", "taken", "g-free", "g-else", "budget"]
         tips = cast(list[list[dict[str, object]]], self.page_expression(
             "[" + ",".join(f"tooltipRows('{key}',data)" for key in keys) + "]",
             {"ram": ram, "cap": 3.06, "taken": 2.04}))
@@ -2474,7 +2519,9 @@ document.querySelector('#result').textContent = JSON.stringify(
             $('room-why').textContent = statusLine(shown);
             const marks = RESERVES.map(([, , id]) => $(id).classes.has('short-reserve'));
             const warning = $('mac-idle-alert');
-            const sum = $('walk-sum');
+            const taken = $('taken');
+            const summary = $('tv-taken').textContent + ' taken'
+              + ($('taken-over').hidden ? '' : ' · ' + $('tv-over').textContent + ' over cap');
             const row = reading.walk[0];
             const capture = buildStepEvidence('row:run', reading, row, [], tooltipRows('row:run', reading), data.limits);
             const surfaces = Object.fromEntries([
@@ -2482,7 +2529,7 @@ document.querySelector('#result').textContent = JSON.stringify(
               ...[...elements].filter(([, node]) => node.textContent).map(([key, node]) => ['message:' + key, node.textContent]),
             ]);
             return [tips, marks, !warning.hidden, warning['data-tip'] === 'shortfall', warning.textContent,
-              sum.classes.has('over-cap'), sum.textContent, statusLine(shown), capture.evidence.memory, surfaces];
+              taken.classes.has('over-cap'), summary, statusLine(shown), capture.evidence.memory, surfaces];
           }
           const shown = data.readings.map(render);
           formatRamAmount = bytes => recorded(bytes) ? (bytes / GIB).toFixed(9) + ' GiB' : 'unavailable';
@@ -2496,7 +2543,8 @@ document.querySelector('#result').textContent = JSON.stringify(
                 return -1 if text.startswith("-") else 1
             return round(float(text.split()[0]) * 10)
 
-        amount_pattern = re.compile(r"-?<?\d+\.\d+(?= GiB| of -?<?\d+\.\d+ GiB)")
+        # The taken bar shows bare amounts (List 891), so an amount that ends the text also counts.
+        amount_pattern = re.compile(r"-?<?\d+\.\d+(?= GiB| of -?<?\d+\.\d+ GiB|\Z)")
 
         def shown_value(text: str) -> float:
             if text in ("<0.1", "-<0.1"):
@@ -2523,7 +2571,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                 self.assertEqual(evidence["queue_cap_gib"], readings[sample]["cap"])
                 for key, title in totals.items():
                     assert_sum(tips[key][title], *(value for label, value in tips[key].items() if label != title))
-                taken, cap = tips["walksum"], tips["cap"]
+                taken, cap = tips["taken"], tips["cap"]
                 reserve = taken.get("+ Full reserve", taken.get("+ Build reserved", ""))
                 raw_overage = (raw["build_missing_bytes"] - raw["room_bytes"]) / GIB
                 expected_overage = raw_overage > 0
@@ -2531,10 +2579,11 @@ document.querySelector('#result').textContent = JSON.stringify(
                 self.assertEqual("Over cap" in taken, expected_overage)
                 cap_amount = cap["Queue cap"]
                 assert_sum(taken["Taken"], taken["Builds"], reserve)
-                expected_summary = f"{taken['Taken'].split()[0]} of {cap_amount} taken"
+                # The user, 11-30 (List 891): the taken bar shows taken, and the over-cap callout shows the part over the cap.
+                expected_summary = f"{taken['Taken'].split()[0]} taken"
                 if expected_overage:
                     assert_sum(taken["Taken"], cap_amount, taken["Over cap"])
-                    expected_summary += f" · {taken['Over cap']} over cap"
+                    expected_summary += f" · {taken['Over cap'].split()[0]} over cap"
                 self.assertEqual(summary, expected_summary)
                 if sample == 0:
                     self.assertEqual(tips["reserved"]["= Target"], "8.1 GiB")
@@ -2591,7 +2640,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                     self.assertEqual(tips["shortfall"]["Safety net"], "<0.1 GiB")
                     self.assertEqual(tips["shortfall"]["+ Swap coming back"], "<0.1 GiB")
                 if sample == 4:
-                    self.assertIn("<0.1 GiB over cap", summary)
+                    self.assertIn("<0.1 over cap", summary)
                 if sample == 5:
                     self.assertEqual(tips["reserved"]["= Target"], "8.5 GiB")
                     self.assertEqual(tips["swap"]["= Target"], "6.7 GiB")
@@ -2626,7 +2675,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         ram = {**RAM_FIXTURE, "build_covered_bytes": 6 * GIB, "build_missing_bytes": GIB,
                "build_target_bytes": 7 * GIB, "room_bytes": 0}
         data = {"ram": ram, "cap": 13, "taken": 13}
-        rows = cast(list[dict[str, object]], self.page_expression("tooltipRows('walksum', data)", data))
+        rows = cast(list[dict[str, object]], self.page_expression("tooltipRows('taken', data)", data))
         self.assertEqual([(row["label"], row["value"]) for row in rows], [
             ("Taken", "14.0 GiB"), ("", "Memory used or held by builds"),
             ("Builds", "7.0 GiB"), ("+ Full reserve", "7.0 GiB"),

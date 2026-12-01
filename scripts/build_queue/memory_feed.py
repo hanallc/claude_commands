@@ -960,7 +960,16 @@ class CpuUse(TypedDict):
     seconds: float
 
 
+class MachineRun(TypedDict):
+    """One AWS machine of a run: when it started and ended (0 for the current machine or an unknown end)."""
+    started_at: float
+    ended_at: float
+    ended_text: str
+    aws_ended: bool
+
+
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+    machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
     cpu: NotRequired[CpuUse]
     read_at: NotRequired[float]
@@ -1901,6 +1910,15 @@ def cloud_stage(row: wire.CloudRow) -> str:
     if isinstance(row.progress, cloud_progress.CloudProgress):
         return row.progress.stage or ("testing" if row.progress.state == "running" else row.progress.state)
     return "testing" if isinstance(row.counter, progress.ProgressCounter) else ""
+
+
+def machine_runs(spot: remote_use.SpotRetry, zone: tzinfo) -> list[MachineRun]:
+    """List each AWS machine of a run, oldest first: the machines AWS ended, then the current one."""
+    lost: list[MachineRun] = [{"started_at": machine.started_at, "ended_at": machine.ended_at,
+                               "ended_text": targets.clock(datetime.fromtimestamp(machine.ended_at, UTC), zone)
+                               if machine.ended_at > 0 else "", "aws_ended": machine.aws_ended}
+                              for machine in spot.lost]
+    return [*lost, {"started_at": spot.started_at, "ended_at": 0, "ended_text": "", "aws_ended": False}]
 
 
 def cloud_row_progress(counter: progress.ProgressCounter | progress.NoCounter) -> RowProgress | NoProgress:
@@ -4018,6 +4036,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["run_folder"] = folder
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
                 remote_row["aws_region"] = step.remote_use.region
+            if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.spot, remote_use.SpotRetry):
+                remote_row["machine_runs"] = machine_runs(step.remote_use.spot, zone)
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
