@@ -554,7 +554,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Acceptance gate:** fixture tests prove each match rule and each refusal. A reused run starts no box and shows the reuse on the Builds page. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
 
-### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: todo
+### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: done
 
 #### Work Order
 
