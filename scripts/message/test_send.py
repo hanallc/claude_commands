@@ -3218,6 +3218,16 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual([row["outcome"] for row in self.log()], outcomes)
         self.assertEqual(self.send("--text", "Morty recovered").outcome, "sent")
 
+    def test_repeat_guard_held_copy_keeps_its_key_claim(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        self.session("recipient", "Recipient")
+        plain = ["--to", "session:recipient", "--from", "shutdown", "--text", "Continue where you stopped."]
+        keyed = [*plain, "--key", "quota-continue-recipient-entry", "--repeat-minutes", "10080"]
+        outcomes = [send.send(local_options(plain)).outcome for _ in range(2)]
+        outcomes += [send.send(local_options(keyed)).outcome for _ in range(2)]
+        self.assertEqual(outcomes, ["sent", "sent", "held", "skipped"])
+        self.assertEqual(len(self.relayed), 2)
+
     def test_named_processes_are_distinct_and_a_busy_guard_admits_delivery(self) -> None:
         for name in ("Ada", "Abe", "Bea"):
             self.assertEqual(self.send("--text", f"process {name} stopped").outcome, "sent")
