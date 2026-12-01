@@ -1808,7 +1808,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                              ("next_step", item.next_step), ("done_when", item.done_when))
         if (field != "latest_status" or not duplicate_status) and (field != "next_step" or progress.show_next_step)
         and (not question or value and value is not the_list.EtaStatus.NOT_ASKED))
-    report = review_page.list_report_details(item.report) if isinstance(item.report, the_list.ListReport) else ''
+    report = (review_page.list_report_details(
+        item.report, words=the_list.item_description(item).strip() != item.report.words.strip())
+        if isinstance(item.report, the_list.ListReport) else '')
     links = item_links_html(entry, log, progress.next_step)
     exchanges = filed_exchange_sections(item, today, names, unread_answers, change_keys=change_keys)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
@@ -2358,8 +2360,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
 def detail_revision(item: the_list.ListItem, body: str, secret: str) -> str:
     version = re.sub(r'<div data-list-review-links>.*?</div>', '', body, count=1, flags=re.DOTALL)
     # Keep the unread fingerprint in the detail revision.
-    version = re.sub(r'(name="request" value="|data-unlink-request=")[a-f0-9]{32}', r'\1', version)
-    version = re.sub(r'(name="token" value="|data-unlink-token=")[a-f0-9]{64}', r'\1', version)
+    version = re.sub(r'(name="request" value="|data-unlink-request="|data-request=")[a-f0-9]{32}', r'\1', version)
+    version = re.sub(r'(name="token" value="|data-unlink-token="|data-token=")[a-f0-9]{64}', r'\1', version)
     return hmac.new(secret.encode(), f'list-detail:{item.updated}\0{item.title}\0{version}'.encode(),
                     hashlib.sha256).hexdigest()
 
