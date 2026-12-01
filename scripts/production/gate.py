@@ -4671,10 +4671,6 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
     return run_routed(select_and_run)
 
 
-# A time limit notice names this many modules in each group; the gate output keeps the full report.
-TIME_LIMIT_NOTICE_NAMES = 10
-
-
 def gate_output_path() -> str:
     """Name the file that holds this gate's output, or the output itself."""
     try:
@@ -4690,12 +4686,14 @@ def time_limit_notice(run: GateRun, output: str) -> str:
     groups = (("Stopped at the limit", [job for job in run.jobs if job.killed_for and job.seconds]),
               ("Did not start", [job for job in run.jobs if job.killed_for and not job.seconds]),
               ("Failed", [job for job in run.jobs if job.returncode and not job.killed_for]))
+    # The notice names this many modules in each group; the gate output keeps the full report.
+    shown = conf.read("gate").whole("time_limit_notice.names")
     lines = [header]
     for label, jobs in groups:
         if not jobs:
             continue
-        names = ", ".join(f"{job.suite}/{job.module}" for job in jobs[:TIME_LIMIT_NOTICE_NAMES])
-        more = len(jobs) - TIME_LIMIT_NOTICE_NAMES
+        names = ", ".join(f"{job.suite}/{job.module}" for job in jobs[:shown])
+        more = len(jobs) - shown
         lines.append(f"{label}: {len(jobs)} modules: {names}" + (f" and {more} more" if more > 0 else ""))
     lines.append(f"Full report: {output}")
     return "\n".join(lines)
