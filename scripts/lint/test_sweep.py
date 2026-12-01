@@ -8080,7 +8080,7 @@ class MacCullTests(SweepCase):
         self.date_output(tree.parent, now - 3 * DAY)
         os.utime(older, (now - 4 * DAY, now - 4 * DAY))
         self.date_output(tree / ".fingerprint" / f"sample-{APP}", now - 4 * DAY)
-        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
             self.assertEqual(self.trim(tree, 84 * 1024), 0)
         self.assertFalse(older.exists())
         self.assertTrue(remaining.is_file())
@@ -8142,7 +8142,7 @@ class MacCullTests(SweepCase):
             os.utime(payload, (used, used))
         outside = write(tree.parent / "notes")
         budget = sum(path.stat().st_blocks * 512 for path in (newer, outside, grouped, fingerprint)) + 8 * 1024
-        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
             self.assertFalse(incremental.exists())
@@ -8176,7 +8176,7 @@ class MacCullTests(SweepCase):
         folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
         kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
         budget = sum(path.stat().st_blocks * 512 for path in kept) + 8 * 1024
-        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
             self.assertEqual(self.trim(tree, budget), 0)
         self.assertFalse(folder.exists())
         self.assertTrue(grouped.is_file())
@@ -8186,7 +8186,7 @@ class MacCullTests(SweepCase):
         tree, _ = self.output("sample", now - DAY)
         folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
         size = sum(path.lstat().st_blocks * 512 for path in tree.parent.rglob("*"))
-        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
             self.assertEqual(self.trim(tree, size + GIB), 0)
             self.assertEqual(self.trim_rows(), [])
             kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
@@ -8210,7 +8210,7 @@ class MacCullTests(SweepCase):
             removed.append(entry.path)
             return remove(entry, held)
 
-        with (mock.patch.object(sweep, "mac_output_in_use", return_value=False),
+        with (mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
               mock.patch.object(sweep, "remove_checked_entry", side_effect=stop_after_one),
               redirect_stdout(io.StringIO())):
             _ = self.trim(tree, 0)
@@ -8227,7 +8227,7 @@ class MacCullTests(SweepCase):
         resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/dev/fd")) + 40, hard))
         try:
             output = io.StringIO()
-            with mock.patch.object(sweep, "mac_output_in_use", return_value=False), redirect_stdout(output):
+            with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False), redirect_stdout(output):
                 status = self.trim(tree, 0)
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
@@ -8241,7 +8241,7 @@ class MacCullTests(SweepCase):
         checkout = write(tree.parent / sweep.MAC_TARGET_TMP_DIR / "templates" / "edges" / ".git" / "HEAD")
         manifest = write(checkout.parents[1] / "Cargo.toml")
         output = io.StringIO()
-        with mock.patch.object(sweep, "mac_output_in_use", return_value=False), redirect_stdout(output):
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False), redirect_stdout(output):
             status = self.trim(tree, 0)
         self.assertEqual(status, 1, output.getvalue())
         self.assertNotIn("source checkout", output.getvalue())
@@ -8297,7 +8297,7 @@ class MacCullTests(SweepCase):
                + "run_in_mac_cwd(sys.argv[1], sys.argv[2:])")
         with (subprocess.Popen([sys.executable, "-c", run, str(checkout), sys.executable, "-c", program],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ) as queued,
-              mock.patch.object(sweep, "mac_output_in_use", return_value=False)):
+              mock.patch.object(sweep, "mac_outputs_in_use", return_value=False)):
             stdout = cast(BinaryIO, queued.stdout)
             try:
                 self.assertTrue(select.select([stdout], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -8342,7 +8342,7 @@ class MacCullTests(SweepCase):
         marker = tree.parent / "unrelated"
         _ = marker.write_text("keep")
         with (build_folders.mac_mirror_hold(tree.parents[1], build_folders.MacMirrorHold.SHARED) as descriptor,
-              mock.patch.object(sweep, "mac_output_in_use", return_value=False),
+              mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
               mock.patch.dict(os.environ, {sweep.BUDGET_ENV: str(84 * 1024 / GIB),
                                            floor_claims.MIRROR_LEASE_FDS: ""})):
             arguments = (str(tree.parent), conf.read("lint"), False, 60)
