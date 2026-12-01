@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 import fcntl
@@ -39,6 +39,7 @@ from scripts.herdr import turn_end, worker_panes
 from scripts.lib import atomic_file, boot_identity, process_group, process_start, process_stop, scratch
 from scripts.lib.build_steps import CommandUnreadable, live_process_arguments
 from scripts.lib.fork_test_support import forked_main
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import write_config_fixture
@@ -495,21 +496,20 @@ class KillActionTests(unittest.TestCase):
                 self.assertEqual(result["stop"], kill_action.StopState.UNCONFIRMED)
 
     @contextmanager
-    def launch_outside_process(self, source: str) -> Generator[tuple[subprocess.Popen[bytes], IO[bytes]]]:
+    def launch_outside_process(self, source: str) -> Generator[tuple[ManagedProcess[bytes], IO[bytes]]]:
         reader, writer = socket.socketpair()
         with reader, writer:
             reader.settimeout(TEST_HANG_GUARD_SECS)
             environment = {name: value for name, value in os.environ.items() if name != "UNIT_DETACHED_RECORD"}
             command = [sys.executable, "-c", source, str(writer.fileno())]
-            process = subprocess.Popen(command, env=environment, pass_fds=(writer.fileno(),), start_new_session=True)
-            try:
-                writer.close()
-                with reader.makefile("rb") as stream:
-                    yield process, stream
-            finally:
-                with suppress(ProcessLookupError):
-                    process_group.send_process_group(process.pid, signal.SIGKILL)
-                _ = process.wait(TEST_HANG_GUARD_SECS)
+            with launch(command, env=environment, pass_fds=(writer.fileno(),)) as process:
+                try:
+                    writer.close()
+                    with reader.makefile("rb") as stream:
+                        yield process, stream
+                finally:
+                    process.send_group_signal(signal.SIGKILL)
+                    _ = process.wait(TEST_HANG_GUARD_SECS)
 
     def stop_outside_process(self, pid: int, *, words: str = "") -> tuple[kill_action.KillResult, list[str]]:
         started = process_start.process_start(pid)

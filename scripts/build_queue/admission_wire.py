@@ -250,6 +250,8 @@ class AdmitRequest(CallerCode):
     # The session that owns the run; a natedev hold of this session does not hold the step.
     session: OwningSession | NoOwningSession | SessionNotSent = field(default=SessionNotSent(), kw_only=True)
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    # A memory stop killed the first attempt of this step: the retry takes no slot loan (List 888).
+    memory_kill_retry: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -524,6 +526,8 @@ class Refused:
 
 PLACEMENT_REQUEST_MISSING_REASON = "placement request is missing"
 REPLACED_REASON = "a newer run of this unit took its place"
+# A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
+NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
 
 
 @dataclass(frozen=True)
@@ -548,6 +552,7 @@ class LocalAdmissionContext:
     fresh_test: bool
     token_back_at: float = 0.0
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    memory_kill_retry: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -876,6 +881,9 @@ def _write_wire_record(value: object) -> object:
     if (record.get("kind") in ("AdmitRequest", "LocalAdmissionContext")
             and record.get("trace_sampling") == {"kind": "ScopeTraceSampling"}):
         del record["trace_sampling"]
+    # An older reader has no retry mark; a first attempt leaves it out (List 888).
+    if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
+        del record["memory_kill_retry"]
     if record.get("kind") == "ConsumePermission" and record.get("guest_proof_required") is False:
         del record["guest_proof_required"]
     if record.get("kind") == "CloudPlace" and record.get("group") == codec.snapshot_value(NO_CLOUD_GROUP):

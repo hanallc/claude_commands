@@ -168,6 +168,9 @@ class RefusalWatchTests(unittest.TestCase):
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
             "NOTIFIER_SESSIONS_DIR": str(self.home / "sessions"), "USER_ZONE": "America/New_York",
         }, clear=True)))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "agent_notes.conf",
+            "watchdog.dispatch_seconds=5\nwatchdog.recovery_seconds=240\n"
+            + "watchdog.pass_dispatch_seconds=30\nwatchdog.result_seconds=300\n")
         write_machine_config(Path(os.environ["CONF_DIR"]))
         for name in ("send", "postmaster", "codex_daemon", "shutdown"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config" / f"{name}.conf",
@@ -1600,19 +1603,23 @@ class RefusalWatchTests(unittest.TestCase):
             "selected_at": (NOW - timedelta(minutes=5)).isoformat()}}})
 
     @contextmanager
-    def mac_usage_job(self, natedev: Callable[..., str], *, refusal_part: str = "[parts.refusals]\ninterval_seconds = 120\ntimeout_seconds = 60\n") -> Generator[None]:
+    def mac_usage_job(self, natedev: Callable[..., str], *, refusal_schedule_present: bool = True) -> Generator[None]:
         """Run the Mac usage job with faked usage reads and a faked natedev."""
-        job_config = self.home / "agent_notes.toml"
-        _ = job_config.write_text("[mac_usage]\ninterval_seconds = 120\ncodex_interval_seconds = 1800\n" + refusal_part)
+        job_config = Path(os.environ["CONF_DIR"]) / "agent_notes.conf"
+        _ = write_config_fixture(job_config, "mac_usage.interval_seconds=120\nmac_usage.codex_interval_seconds=1800\n"
+                                 + "parts.refusals.interval_seconds=120\nparts.refusals.timeout_seconds=60\n")
+        if not refusal_schedule_present:
+            lines = job_config.read_text().splitlines(keepends=True)
+            _ = job_config.write_text("".join(line for line in lines if not line.startswith("parts.refusals.")))
         selection = agent_accounts.ClaudeAccountsInUse(
             agent_accounts.UnreadableIdentity(self.home / ".claude", "fixture"), False, (), frozenset())
-        with (patch.dict(os.environ, {"AGENT_NOTES_JOB_CONFIG": str(job_config)}),
-              patch.object(role_map, "is_role_map_host", return_value=False),
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=natedev),
               patch.object(role_map, "write_role_map", side_effect=AssertionError("the Mac wrote the role map")),
               patch.object(accounts, "set_group_account", side_effect=AssertionError("the Mac selected a group account")),
               patch.object(agent_notes, "datetime", WatchTime),
               patch.object(agent_notes, "_publish_mac_token", return_value=[]),
+              patch("scripts.whoami.github_unlock.publish"),
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
               patch.object(agent_notes, "refresh_usage", return_value=agent_notes.RefreshedUsage([], NOW, ())),
@@ -1682,14 +1689,15 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "group completion: fixture failure\n" * 2)
 
         errors = io.StringIO()
-        with (self.mac_usage_job(lambda *_arguments, **_options: self.plan(), refusal_part=""),
+        with (self.mac_usage_job(lambda *_arguments, **_options: self.plan(), refusal_schedule_present=False),
+              patch.object(conf, "_git", return_value=subprocess.CompletedProcess(["git"], 1, "", "")),
               patch.object(refusal_watch, "complete_local_groups") as complete,
               redirect_stderr(errors)):
             for seconds in (240, 270):
                 WatchTime.at = NOW + timedelta(seconds=seconds)
                 agent_notes.usage_only(poll_seconds=30)
         complete.assert_not_called()
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
         self.assertTrue(errors.getvalue().startswith("group completion: Invalid [parts.refusals] schedule."))
 
     def test_completion_keeps_a_by_hand_move_with_an_undated_selection(self) -> None:
@@ -1987,6 +1995,29 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(next_moves.read_next_moves(), (entry,))
         self.assertEqual(self.moves.calls, [])
         self.assertEqual(self.notifications, [])
+
+    def test_a_delivered_continuation_survives_an_interrupted_pass(self) -> None:
+        _ = self.groups()
+        _ = self.owner("refused-unit", host="unit")
+        _ = self.transcript("refused-unit", "You've hit your session limit")
+        reset = NOW + timedelta(minutes=19)
+        self.reading(SOURCE_LOGIN, 80, five=0, five_reset=reset)
+        _ = self.cli()
+        waited, = moves.read_moves()
+        self.assertEqual(waited["kind"], "waited")
+        self.next_entries(self.hold_rule())
+        WatchTime.at = reset
+
+        with patch.object(restart_support, "send_message", return_value=restart_support.MessageSent(kind="sent")) as delivery:
+            with (patch.object(refusal_watch, "_reading_values_fingerprint", side_effect=RuntimeError("fixture interruption")),
+                  self.assertRaisesRegex(RuntimeError, "fixture interruption")):
+                _ = self.cli()
+            saved = refusal_watch._load_state()["sessions"]["refused-unit"]  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual((saved["state"], saved["move_id"]), ("continued", waited["move_id"]))
+            code, _, error = self.cli()
+            self.assertEqual((code, error), (0, ""))
+        delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
+            key="quota-continue-refused-unit-refusal-one")
 
     def test_pending_head_waits_for_a_known_refusal_reset_and_continues_without_choosing_an_account(self) -> None:
         for window in ("five_hour", "weekly"):

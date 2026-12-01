@@ -354,6 +354,12 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 })();</script>"""
 
 
+# Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+                    "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
+                    "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
+
+
 def icon_svg(name: str) -> str:
     """Read a vendored Lucide icon without a path outside the icon folder."""
     if not re.fullmatch(r"[a-z][a-z-]*", name):
@@ -416,7 +422,7 @@ def with_version_notice(content: bytes, endpoint: str) -> bytes:
               + '<header><h2 id="version-notice-title">New version loaded</h2>'
               + '<button type="submit" form="version-clear" name="clear" value="all">Clear all</button></header>'
               + f'<form id="version-clear" action="{html.escape(endpoint, quote=True)}" method="post">'
-              + action_failure("version-clear-failure") + '<ul></ul></form></section>')
+              + action_failure("version-clear-failure") + '<ul></ul><div data-version-cards></div></form></section>')
     return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
             .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
             .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
@@ -438,7 +444,19 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/1
 .version-notice a{flex:none;color:var(--accent);font-weight:600;text-underline-offset:3px}
 .version-notice a[aria-expanded=true]{color:var(--ink)}
 .version-notice [role=alert]{color:var(--error)}
-.frame-area > iframe[data-version-card]{z-index:8;background:transparent}
+.version-notice form{display:flex;flex-direction:column}
+.version-notice :is(ul,[data-version-cards]){display:contents}
+.version-notice iframe[data-version-card]{display:block;width:100%;height:160px;border:0;border-top:1px solid var(--line);
+background:transparent}
+/* A hidden item keeps its document live for its save and Undo, out of view. */
+.version-notice iframe[data-version-card][hidden]{display:block!important;position:fixed;inset:0 auto auto 0;
+visibility:hidden;pointer-events:none}
+.version-notice[hidden]:has(iframe[data-version-card]){display:block!important;position:absolute;width:0;height:0;
+margin:0;padding:0;border:0;overflow:hidden;visibility:hidden}
+/* An open item shows whole: the notice has no height limit, and the page moves down below it. */
+.version-notice:has(iframe[data-version-card]:not([hidden])){max-height:none;overflow:visible}
+.workspace:has(>.version-notice iframe[data-version-card]:not([hidden])){overflow-y:auto;scrollbar-color:var(--ink-3) var(--bg)}
+.workspace:has(>.version-notice iframe[data-version-card]:not([hidden]))>.frame-area{flex:none;height:100%}
 @media(max-width:480px){.version-notice{width:calc(100% - 24px);padding-inline:10px}
 .version-notice li,.version-notice header{gap:8px}.version-notice button{min-height:40px}}
 </style>'''
@@ -446,10 +464,11 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/1
 _VERSION_SCRIPT = r'''(() => {
  const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
- const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
- const listDrafts=new Map(),hiddenCards=new Map();
+ const cards=form.querySelector('[data-version-cards]'),workspace=document.querySelector('.workspace');
+ const shell=document.querySelector('#console-shell');
+ const listDrafts=new Map(),hiddenCards=new Map(),heldKeys=new Set(),pendingClears=[];
  let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
- let refreshPending=false;
+ let refreshPending=false,revealKey='';
  const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
  const itemURL=key=>new URL('/console/studio.html?'+new URLSearchParams({item:key,reveal:'1'}),location.href);
  const cardBusy=()=>card?.contentDocument?.versionListBusy?.();
@@ -460,6 +479,7 @@ _VERSION_SCRIPT = r'''(() => {
   itemLink(selected)?.setAttribute('aria-expanded','true');
  }
  function closeCard(){
+  workspace.scrollTop=0;
   if(card?.contentDocument?.versionListHasWork?.()){
    card.hidden=true;
    hiddenCards.set(requested,card);
@@ -467,8 +487,33 @@ _VERSION_SCRIPT = r'''(() => {
   card=null;
   requested='';
   selectItem('');
-  itemLink(opener)?.focus({preventScroll:true});
+  const link=itemLink(opener);
+  if(link && !link.closest('li').hidden) link.focus({preventScroll:true});
   opener='';
+ }
+ // A held action hides its row until Undo, a failure or the row clear.
+ // An item shows under its row by the flex order, because a move of a frame loads its page again.
+ function syncRows(){
+  const keys=[...rows.children].map(row=>row.querySelector('a').dataset.versionItem);
+  keys.forEach((key,index)=>{
+   const row=rows.children[index];
+   row.hidden=heldKeys.has(key);
+   row.style.order=String(2*index+1);
+  });
+  for(const frame of cards.children){
+   const index=keys.indexOf(frame.dataset.versionRow);
+   if(index>=0) frame.style.order=String(2*index+2);
+  }
+  const anchor=keys.indexOf(card?.dataset.versionRow);
+  if(card && !card.hidden && (anchor<0 || rows.children[anchor].hidden)) closeCard();
+  notice.hidden=![...rows.children].some(row=>!row.hidden) && failure.hidden;
+ }
+ // Bring the open item into view down to its buttons, but keep its row in view.
+ function revealCard(frame){
+  const area=workspace.getBoundingClientRect(),box=frame.getBoundingClientRect();
+  const row=itemLink(frame.dataset.versionRow)?.closest('li') ?? frame;
+  const down=Math.min(box.bottom+16-area.bottom,row.getBoundingClientRect().top-area.top-8);
+  if(down>0) workspace.scrollBy({top:down,behavior:'instant'});
  }
  function render(data){
   current=data;
@@ -480,7 +525,7 @@ _VERSION_SCRIPT = r'''(() => {
    visible=signature;
    renderRows(data.changes);
   }
-  notice.hidden=!data.changes.length && failure.hidden;
+  syncRows();
   if(focused && position>=0){
    const target=rows.children[Math.min(position,rows.children.length-1)]?.querySelector('button');
    (target || document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
@@ -525,14 +570,12 @@ _VERSION_SCRIPT = r'''(() => {
    if(refreshPending) void refresh();
   }
  }
- form.addEventListener('submit',async event=>{
-  event.preventDefault();
-  if(clearing || !current) return;
+ async function clearChange(clear,heldKey=''){
   clearing=true;
   edit++;
   showActionFailure(failure);
   try{
-   const {revision,token}=current,clear=event.submitter.value;
+   const {revision,token}=current;
    const response=await fetch(form.action,{method:'POST',body:new URLSearchParams({revision,token,clear})});
    const data=await response.json();
    if(!response.ok) throw new Error(data.reason || 'The change could not clear. Try again.');
@@ -541,10 +584,24 @@ _VERSION_SCRIPT = r'''(() => {
    reportFailure(error instanceof SyntaxError ? 'The change could not clear. Try again.' : error.message);
   }finally{
    clearing=false;
-   if(refreshPending && !reading) void refresh();
+   if(heldKey){heldKeys.delete(heldKey);syncRows();}
+   const next=pendingClears.shift();
+   if(next) void clearChange(...next);
+   else if(refreshPending && !reading) void refresh();
   }
+ }
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!clearing && current) void clearChange(event.submitter.value);
  });
- function openCard(key){
+ function clearHeldRow(key){
+  const change=current?.changes.find(change=>change.key===key);
+  if(!change){heldKeys.delete(key);syncRows();return;}
+  if(clearing) pendingClears.push([String(change.number),key]);
+  else void clearChange(String(change.number),key);
+ }
+ // A linked item opens in the same place, under the row of the item it replaces.
+ function openCard(key,anchor=key){
   if(cardBusy() || key===requested) return false;
   const hidden=hiddenCards.get(key);
   if(hidden){
@@ -552,13 +609,33 @@ _VERSION_SCRIPT = r'''(() => {
    hiddenCards.delete(key);
    card=hidden;requested=key;
    card.hidden=false;
-   card.dispatchEvent(new Event('version-card-shown'));
+   syncRows();
+   if(card===hidden) revealCard(card);
+   hidden.dispatchEvent(new Event('version-card-shown'));
    return true;
   }
   if(!card){
    const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
    frame.listDrafts=listDrafts;
    frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
+   frame.addEventListener('version-card-held',event=>{
+    const key=frame.dataset.versionKey;
+    if(event.detail){
+     heldKeys.add(key);
+     if(card===frame) closeCard();
+    }else{
+     heldKeys.delete(key);
+     if(hiddenCards.get(key)===frame && openCard(key)) opener=key;
+    }
+    syncRows();
+   });
+   frame.addEventListener('version-card-saved',()=>{
+    const key=frame.dataset.versionKey;
+    heldKeys.add(key);
+    syncRows();
+    if(card===frame) closeCard();
+    clearHeldRow(key);
+   });
    frame.addEventListener('version-card-idle',()=>{
     if(!frame.hidden) return;
     for(const [key,hidden] of hiddenCards){
@@ -572,7 +649,13 @@ _VERSION_SCRIPT = r'''(() => {
     if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
    });
    frame.addEventListener('version-card-target',event=>{
-    if(card===frame) openCard(event.detail);
+    if(card===frame) openCard(event.detail,frame.dataset.versionRow);
+   });
+   frame.addEventListener('version-card-height',event=>{
+    frame.style.height=event.detail+'px';
+    if(card!==frame || revealKey!==frame.dataset.versionKey) return;
+    revealKey='';
+    revealCard(frame);
    });
    frame.addEventListener('load',()=>{
     if(card!==frame || frame.contentDocument?.versionListBusy) return;
@@ -580,12 +663,15 @@ _VERSION_SCRIPT = r'''(() => {
     reportFailure('The List item could not open. Try again.');
    });
   }
-  requested=key;
+  requested=revealKey=key;
+  card.dataset.versionKey=key;
+  card.dataset.versionRow=anchor;
   selectItem('');
   const url=itemURL(key);
   url.searchParams.set('version-card','1');
   card.src=url;
-  if(!card.isConnected) frames.append(card);
+  if(!card.isConnected) cards.append(card);
+  syncRows();
   return true;
  }
  rows.addEventListener('click',event=>{
@@ -1652,7 +1738,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,...init}={},
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
@@ -1686,7 +1772,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  // undoText names the action in the toast in place of the send words.
+  const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
@@ -1702,7 +1789,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
 }
 async function readHeldResult(hold,request,undo,resumable,
                               {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
- let signal=resumable ? undoRequestSignal() : undefined;
+ let signal=resumable ? undoRequestSignal() : undefined,nextRead;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
   const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
@@ -1710,7 +1797,11 @@ async function readHeldResult(hold,request,undo,resumable,
   // Read at once if Undo was uncertain or the hold had no Undo time.
   // A timer can end up to a clock step early, so the wait repeats until the clock passes the release time.
   if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
-  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+(undoExpired ? 0 : remainingReleaseMs));
+  const releaseMs=undoExpired ? 0 : remainingReleaseMs;
+  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+releaseMs);
+  // A pending answer shows that the server still sends. The next read gets a new time limit until the replay limit.
+  const replayEnds=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000+releaseMs);
+  nextRead=()=>AbortSignal.any([AbortSignal.timeout(requestTimeoutSeconds*1000),replayEnds]);
  }
  try{
   for(let failures=0;;){
@@ -1722,8 +1813,9 @@ async function readHeldResult(hold,request,undo,resumable,
      if(onPending && onPending(await response.json())){
       onPending=undefined;
       signal=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
+      nextRead=undefined;
       if(typeof undo==='function') await undo(response,true);
-     }
+     }else if(nextRead) signal=nextRead();
      continue;
     }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();

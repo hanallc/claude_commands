@@ -93,7 +93,6 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
-- **Log:** <repo-relative path> — git-excluded; one line per event
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
   in addition to the changed packages' tests. The nightly run checks types.
   Exclude type checks from Merge tests.
@@ -182,7 +181,12 @@ Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
-Resolve its relative `Log` path from the main checkout.
+The staff row records the log path in `showrunner_log`.
+Resolve this relative path from the checkout that contains the staff document.
+For a new showrunner, specify `--log` to use a custom path.
+The default is `<showrunner>-log.md` beside the document.
+No reader reads a `Log` field in the document.
+Write one log line per event.
 Keep both files and the production notes untracked and ignored.
 For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
 
@@ -363,6 +367,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    of one state as one pair, so they show side by side.
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
+
+   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
 
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends

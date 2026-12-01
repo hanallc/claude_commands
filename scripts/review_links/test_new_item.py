@@ -39,7 +39,7 @@ from scripts.review_links.browser_test_support import firefox_probe_results
 
 REPLY_TYPES = (new_item.ItemType.BUG, new_item.ItemType.QUESTION, new_item.ItemType.INVESTIGATION,
                new_item.ItemType.ENHANCEMENT, new_item.ItemType.PROPOSAL,
-               new_item.ItemType.EFFICIENCY, new_item.ItemType.FEEDBACK)
+               new_item.ItemType.EFFICIENCY)
 
 def member(identity: str, kind: staff.Kind, name: str, parent: staff.StaffRow | None = None) -> staff.StaffRow:
     reports: staff.ReportsTo | staff.StaffRoot = staff.ReportsTo(parent.id) if parent is not None else staff.StaffRoot()
@@ -165,18 +165,17 @@ class NewItemTests(ServerFixture):
         self.assertEqual(code, new_item.Outcome.USAGE)
         self.assertEqual(output.splitlines(), [
             "/new_item <type> <assignee> <description> [extra, such as a time]",
-            "Types: bug, question, investigation, proposal, efficiency, feedback, enhancement, scheduled",
+            "Types: bug, question, investigation, proposal, efficiency, enhancement, scheduled",
             "Assignee: a producer, a showrunner or a unit",
             "/new_item scheduled natedev Set the time zone back to Eastern time. Start Fri Nov 27 13:00.",
             "Resend a reply command: new_item.py resend-reply <item-id>",
         ])
         self.assertEqual((self.server.reads, self.server.posts), (0, []))
 
-    def test_seven_review_types_file_as_server_kinds(self) -> None:
+    def test_six_review_types_file_as_server_kinds(self) -> None:
         self.assertEqual([*new_item.ItemType, new_item_dialog.SCHEDULED_KIND],
-                         ["bug", "question", "investigation", "proposal", "efficiency", "feedback", "enhancement", "scheduled"])
+                         ["bug", "question", "investigation", "proposal", "efficiency", "enhancement", "scheduled"])
         investigation = new_item_dialog.SubmissionKind.INVESTIGATION
-        self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.FEEDBACK], investigation)
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.EFFICIENCY], investigation)
         for kind in new_item_dialog.SubmissionKind:
             self.assertEqual(new_item.FILED_KINDS[new_item.ItemType(kind.value)], kind)
@@ -200,7 +199,7 @@ class NewItemTests(ServerFixture):
             row.to_json() for row in staff.active(members, "producer")
         ]}))
         _ = write_config_fixture(folder / "console.conf", f"page.list.owner={MORTY.id}\n")
-        _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n")
+        _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = (folder / "review_links.conf").write_text(
             "review_attachments_root=review-attachments\npage_typing_quiet_seconds=2\n")
         self.map_row(NATEDEV, DWIGHT)
@@ -329,7 +328,7 @@ class NewItemTests(ServerFixture):
 
     def test_scheduled_refuses_past_times_and_repeats_outside_the_menu(self) -> None:
         self.map_row(NATEDEV, BOB)
-        _ = (self.config.parent / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n")
+        _ = (self.config.parent / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
         cases = (
             ("Start Fri Nov 20 13:00.", "The start must be in the future."),
@@ -401,8 +400,8 @@ class NewItemTests(ServerFixture):
 
     def test_an_item_for_this_session_says_so(self) -> None:
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": DWIGHT.id}):
-            receipt = self.run_main("feedback", "dwight", "The status of item 65 is old.")
-        self.assertEqual(receipt, (0, "Feedback → dwight, this session. List item 3.\n", ""))
+            receipt = self.run_main("investigation", "dwight", "The status of item 65 is old.")
+        self.assertEqual(receipt, (0, "Investigation → dwight, this session. List item 3.\n", ""))
 
     def test_a_unit_receipt_uses_the_reply_recipients_session(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -567,6 +566,15 @@ class NewItemTests(ServerFixture):
         request = new_item_dialog.read_request({**body, "request_id": request_id})
         self.assertEqual((request.kind, request.recipient_id, request.page_recipient),
                          (new_item_dialog.SubmissionKind.PROPOSAL, BOB.id, new_item_dialog.PageRecipient.PRODUCER))
+
+    def test_bug_and_enhancement_bodies_carry_the_mockup_choice(self) -> None:
+        self.map_row(MODELS, BOB)
+        cases = (("bug", "Fix the chart.", True), ("enhancement", "Add a chart. No mockup.", False))
+        for kind, words, mockup_first in cases:
+            with self.subTest(kind=kind):
+                code, _, _ = self.run_main(kind, "models", words)
+                self.assertEqual(code, 0)
+                self.assertIs(self.server.posts[-1]["mockup_first"], mockup_first)
 
     def test_pending_command_keeps_its_legacy_recipient_and_assignee(self) -> None:
         request_id = "r6-" + "a" * 32
@@ -949,7 +957,7 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertIsInstance(item.report, the_list.ListReport)
                     assert isinstance(item.report, the_list.ListReport)
                     self.assertEqual((item.report.kind, item.report.evidence_key, item.report.words),
-                                     (report_kind, key, words))
+                                     (report_kind, key, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
                     self.assertIs(item.state, the_list.ItemState.NEW)
                     snapshot = cache.get()
                     self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
@@ -1013,7 +1021,7 @@ class NewItemServerTests(unittest.TestCase):
                             failed = server.new_item_http(server.new_item_body(request), finished=True)
                     self.assertEqual(failed.status, 503, failed.body)
                     send.assert_not_called()
-                    native = next(record for record in investigation.records(keeper.id) if record.question == request.words)
+                    native = next(record for record in investigation.records(keeper.id) if record.question == f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}")
                     key = review_items.investigation_record_key(native)
                     snapshot = review_page.build_snapshot(case.root)
                     self.assertIn(key, {entry["key"] for entry in snapshot.entries})
@@ -1029,7 +1037,8 @@ class NewItemServerTests(unittest.TestCase):
                     assert isinstance(destination, investigation.ListDestination)
                     recovered = the_list.load(keeper.id, f"L{destination.number}")
                     assert isinstance(recovered.report, the_list.ListReport)
-                    self.assertEqual((recovered.report.evidence_key, recovered.report.words), (key, request.words))
+                    self.assertEqual((recovered.report.evidence_key, recovered.report.words),
+                                     (key, f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
                     self.assertEqual(json.loads(retry.body)["list_number"], count + 1)
                     self.assertEqual(recovered.number, count + 1)
                     self.assertEqual(recovered.owner, owner.id)
@@ -1235,7 +1244,7 @@ function storedRecipient(id) {
         for item, report in ((first, first.report), (second, second.report)):
             key = report.evidence_key
             self.assertEqual((item.owner, item.producer, item.unit, item.title), (bob.id, bob.id, "", words))
-            self.assertEqual((report.kind, report.words), (the_list.ReportKind.BUG, words))
+            self.assertEqual((report.kind, report.words), (the_list.ReportKind.BUG, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
             self.assertEqual(item.reviews, ())
             self.assertNotIn(key, queued_keys)
             self.assertIn(b"Open List item", snapshot.body(key))

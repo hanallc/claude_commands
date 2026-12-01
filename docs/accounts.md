@@ -47,10 +47,10 @@ It reads Mac dates at the configured interval and retains the last successful da
 
 ## Trusted worktrees
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py trust` to trust
-folders listed in `[trust].folders` in `config/accounts.toml` (currently `~/worktrees`)
-in the shared Claude home and every numbered Claude home. New account seeds use
-the same list. The command preserves other settings and permissions.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py trust` to trust the configured folders in all Claude homes.
+`trust.folders` in `config/accounts.conf` defaults to `~/worktrees`.
+Separate paths with a colon. Leave the value empty for no folders.
+New account seeds use the same list. The command preserves other settings and permissions.
 It reports each home independently and leaves trusted files unchanged.
 It uses the account home lock and a blocking kernel lock for config publication.
 The publication lock has no time limit or retry settings.
@@ -278,7 +278,7 @@ A held claim keeps that account's time.
 The Mac schedule retains each configured interval and the poll allowance.
 Claude accounts use `mac_usage.interval_seconds`.
 Codex homes use `mac_usage.codex_interval_seconds`, which is longer: each Codex read starts an app-server that moves about 1 MB.
-Both keys are required in `config/agent_notes.toml`.
+`config/agent_notes.conf` must contain both keys.
 A saved Codex reading on the Mac can be older than the 10-minute limit that status uses. Status then reads it live.
 Rate-limit backoff still applies.
 The usage schedule lock prevents concurrent passes.
@@ -310,11 +310,11 @@ A readable credential entry without a token requires a session or manual login.
 Natedev's `agent-notes` job runs `scripts/maintenance/agent_notes_job.py`.
 Notes, quota warnings, the Codex pacer, refusal moves, crash recovery, phase-note
 pruning, login renewal reminders and the vault commit each run in a separate process.
-Each process has a time limit. `config/agent_notes.toml` owns their intervals and
-limits and is read on each run. A slow or failed part does not stop the other
-parts. Quota warnings and the pacer read after the notes part exits;
-the vault commit runs after the writers exit. A rerun skips completed parts
-until their next interval and retries failed parts.
+The job reads each interval and time limit from `config/agent_notes.conf` on every run.
+The other parts continue when one part runs slowly or fails.
+Quota warnings and the pacer read after the notes part exits.
+The vault commit runs after the writers exit.
+A rerun skips completed parts until their next interval and retries failed parts.
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
@@ -404,7 +404,6 @@ When the first argument is `update`, the launcher uses the shared `~/.codex` ins
 Configured groups select accounts for Claude unit, showrunner, and producer launches.
 Until the producers group has a selection, Claude producers use the showrunners account.
 Codex producers use the workers account.
-Nightly reviews use the units account.
 Set a group with `agents move units|showrunners|producers claudeN`.
 An unconfigured group refuses with that command.
 Explicit launch overrides must name the configured account.
@@ -537,7 +536,7 @@ A Claude account has 10 steps:
 5. Browser: the same on the Mac.
 6. Log in: run the printed command in a terminal on the Mac, then press Enter. The Mac keychain is not open over ssh.
 7. Settings: the three `~/.claude/settings.json` lines; one y/N, then a commit on main, a push and a Mac pull.
-8. Config: the nightly review deny rule and the footer color in `config/statusline.conf`; committed and pushed the same way.
+8. Config: the footer color in `config/statusline.conf`; committed and pushed the same way.
 9. Rebuild: the alias lines in both nixos shell modules (one y/N for the nixos commit and push), then a rebuild prompt for each machine.
 10. Check: the command, the footer name and the Accounts row on both machines.
 
@@ -777,7 +776,7 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-Each refusal-watch pass starts a quiet probe session for each local noted Claude account with an expired or missing login token. The Mac usage refresher calls the same renewal function after it saves usage. The probe has a 120 s limit. A successful probe reads usage again. Refusal-watch then checks due moves. Renewal tries each account at most once per hour and never starts a probe in a dry run. Both callers store attempts in `~/.local/state/accounts/login_renewals.json`. Refusal-watch probes run before the move log lock. If a probe fails, the blocked line says: "claude4's login expired, and a probe session on it failed (<detail>). Log in on claude4 by hand." Showrunners receive that line through the usual relay. An expired or missing login token makes status ask you to start a session on that account. natedev renews in its notes job's refusal-watch pass; the Mac renews in its usage refresher. After a failed probe, status shows the probe time and asks for a manual login.
+Each refusal-watch pass starts a quiet probe session for each local noted Claude account with an expired or missing login token. The Mac usage refresher calls the same renewal function after it saves usage. The probe has a 120 s limit. A successful probe reads usage again. Refusal-watch then checks due moves. Renewal tries each account at most once per hour and never starts a probe in a dry run. Both callers store attempts in `~/.local/state/accounts/login_renewals.json`. Refusal-watch probes run before the move log lock. If a probe fails, the blocked line says: "claude4's login expired, and a probe session on it failed (<detail>). Log in on claude4 by hand." Showrunners receive that line through the usual relay. An expired or missing login token makes status ask you to start a session on that account. natedev renews in its notes job's refusal-watch pass; the Mac renews in its usage refresher. After a failed probe, status shows the probe time and the login command, such as "run claude3 in a terminal, then /login as claude3". The Accounts page shows it as a step for you, not as a fault.
 
 Account launches and renewal probes find Claude on PATH, then in `~/.local/bin`, and start its full path, including terminal relaunches; Codex account launches use the same search.
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 from scripts.herdr import herdr_types
 
-from scripts.lib import names
+from scripts.lib import names, ssh_text
 from scripts.lib.test_names import clear_runtime_names, fixture_names, new_command_errors
 from scripts.agents.test_support import write_machine_config
 
@@ -45,6 +45,7 @@ from scripts.astra import design_roles
 from scripts.astra.design_role_test_support import designer_fixture
 from scripts.astra.design_role_test_support import write_empty_binding_record
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import unit_labels
@@ -90,6 +91,12 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(mock.patch("scripts.message.failed_lookup.send_notice"))
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = unittest.enterModuleContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", root / "astra-runs"))
+
+
+def write_roster_configuration(directory: Path) -> None:
+    write_text_atomic(directory / "direct.conf", "# Worker settings.\n")
+    write_machine_config(directory)
+    write_session_retries_fixture(directory)
 
 
 class RosterTests(unittest.TestCase):
@@ -153,10 +160,10 @@ class RosterTests(unittest.TestCase):
         fake_ssh = binaries / "ssh"
         _ = fake_ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import json, os, sys\n"
+            + "import base64, gzip, json, os, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             + "with open(os.environ['SSH_RECORD'] + '.stdin', 'w') as log: log.write(sys.stdin.read())\n"
-            + "print(os.environ['SSH_SNAPSHOT'])\n"
+            + "print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "raise SystemExit(int(os.environ.get('SSH_STATUS', '0')))\n",
             encoding="utf-8",
         )
@@ -170,8 +177,7 @@ class RosterTests(unittest.TestCase):
 
         transport_config = self.root / "config"
         _ = config_environment(transport_config)
-        write_text_atomic(transport_config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(transport_config)
+        write_roster_configuration(transport_config)
         _ = write_config_fixture(transport_config / "showrunners.conf",
                                  "threshold_percent=2\nstall_minutes=5\nfaults_to=runner\nalways=\n")
         self.environment = {
@@ -397,7 +403,6 @@ class RosterTests(unittest.TestCase):
         _ = self.production_doc.write_text("\n".join((
             "- **User zone:** America/New_York",
             "- **Merge branch:** main",
-            "- **Log:** log.md",
         )), encoding="utf-8")
         _ = recorded_unit("alpha", "unit-one", director_cwd, self.production_doc, plan="docs/plan.md")
         self._write_showrunner_timer()
@@ -2809,8 +2814,8 @@ class RosterTests(unittest.TestCase):
         commands = self.ssh_calls()
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0][:2], ["-o", "BatchMode=yes"])
-        self.assertIn("--here --snapshot", commands[0][-1])
-        authority = roster.PeerAuthority.decode(Path(str(self.ssh_log) + ".stdin").read_text())
+        self.assertIn("--here --snapshot --gzip", commands[0][-1])
+        authority = roster.PeerAuthority.decode(ssh_text.unpack(Path(str(self.ssh_log) + ".stdin").read_text()))
         self.assertEqual(authority.membership, staff.initial_snapshot())
         self.assertEqual(authority.accounts, role_map.read_role_map())
         self.assertEqual(authority.documents, session_staff.RowResolver(authority.membership).production_document_facts())
@@ -3006,8 +3011,7 @@ class PaneRosterTests(StaffTestCase):
         world.add(fixture.unit, "w1:p0")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config)}),
               mock.patch.object(worker_panes, "_client", return_value=world),
               mock.patch.object(worker_panes, "observe_parents", return_value={
@@ -3031,8 +3035,7 @@ class PaneRosterTests(StaffTestCase):
         _ = self.session_record(fixture.unit.current_session, "director")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}), \
              mock.patch.object(herdr, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")), \
              mock.patch.object(codex_daemon, "read_daemons", return_value=[]):
@@ -3059,8 +3062,7 @@ class PaneRosterTests(StaffTestCase):
         _ = self.session_record(rows[3].current_session, "unproved-registry-copy")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         before = self.staff_file.read_bytes()
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config), "ROSTER_RUN_ROOT": str(self.root / "runs")}),
               mock.patch.object(worker_panes, "_client", return_value=world),
@@ -3178,7 +3180,7 @@ class CodexHolderLabelsTests(unittest.TestCase):
             "--session native agent list": {"code": 0, "stdout": '{"ok": true, "result": {"agents": []}}'},
         }))
         doc = self.root / "production.md"
-        write_text_atomic(doc, "# builds\n- **Merge branch:** main\n- **Log:** log.md\n")
+        write_text_atomic(doc, "# builds\n- **Merge branch:** main\n")
         _ = recorded_showrunner("builds", doc)
         timer = notifier / "showrunner-builds"
         timer.mkdir()

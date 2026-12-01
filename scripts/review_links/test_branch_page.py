@@ -183,7 +183,8 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
         _ = fixture.command("worktree", "add", str(integration), "TEST-production")
         _ = document.write_text("# Production\n", encoding="utf-8")
         rows.append(staff.StaffRow(production_id, "showrunner", "production", staff.STAFF_ROOT, current_session=production_id,
-                                   doc=staff.LiveDoc("natedev", document)))
+                                   doc=staff.LiveDoc("natedev", document),
+                                   showrunner_log=staff.ShowrunnerLog(Path("production.log"))))
         # A producer's launch folder is not a checkout; the listing reads no branch from it.
         producer_id = staff.StaffId(str(uuid5(NAMESPACE_URL, str(root / "producer-folder"))))
         (root / "producer-folder").mkdir()
@@ -294,8 +295,7 @@ class BranchPageTests(unittest.TestCase):
                     live_doc = fixture.repository / "docs/plans/production-live.md"
                     live_doc.parent.mkdir(parents=True)
                     _ = live_doc.write_text(
-                        f"- **Merge checkout:** `{fixture.root / 'integration'}`\n"
-                        + "- **Log:** `production.log`\n", encoding="utf-8")
+                        f"- **Merge checkout:** `{fixture.root / 'integration'}`\n", encoding="utf-8")
                     rows = [replace(row, doc=staff.LiveDoc("natedev", live_doc)) if row.id == fixture.publisher else row
                             for row in staff.snapshot().rows]
                     _ = fixture.staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}),
@@ -469,6 +469,13 @@ class BranchPageTests(unittest.TestCase):
                         else:
                             del manifest["publisher"]
                         _ = manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                        if defect in ("unknown section", "extra row field"):
+                            # One bad row shows as unavailable; the page keeps the other rows (L595).
+                            position = 1 if defect == "unknown section" else len(manifest_rows)
+                            shown = branch_page.page_at(root, path)
+                            self.assertEqual([row.position for row in shown.unavailable], [position])
+                            self.assertEqual(len(shown.rows), len(manifest_rows) - 1)
+                            continue
                         with self.assertRaises(ValueError):
                             _ = branch_page.page_at(root, path)
                 with patch.dict(os.environ, {"CODEX_THREAD_ID": str(uuid5(NAMESPACE_URL, "unrecorded publisher"))}):

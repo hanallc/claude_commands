@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.process_supervisor import launch as launch_process
+
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 import contextlib
@@ -47,6 +49,7 @@ from scripts.direct import progress_history, recorder_state
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, transcripts, unit_runs
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr import herdr, herdr_types, pane_launch, pass_notices, turn_end, worker_panes
 from scripts.herdr.worker_panes import worker_run
@@ -171,6 +174,7 @@ class DetachedRunsTests(unittest.TestCase):
         for name in ("detached_runs", "send", "postmaster", "codex_daemon", "direct", "shutdown"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{name}.conf",
                                          config / f"{name}.conf")
+        write_session_retries_fixture(config)
         self.stack.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
         self.sent = []
         _ = self.stack.enter_context(patch.object(treekey, "tree_key", return_value="key-1"))
@@ -791,6 +795,24 @@ class DetachedRunsTests(unittest.TestCase):
     def test_start_reports_the_run_when_prune_finds_old_recorder_state(self) -> None:
         self.assert_start_reports_the_run_when_prune_fails(
             recorder_state.OldRecorderState(self.session / recorder_state.STATE_FILENAME))
+
+    def test_start_reports_the_run_when_old_run_results_fail(self) -> None:
+        # List 433: the results of old runs are cleanup too; an error there is one warning line.
+        error = PermissionError("fixture cannot read an old run record")
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": THREAD_ONE}),
+              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=4321)),
+              patch.object(detached_runs.OrphanReapResult, "complete", side_effect=error) as complete,
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = detached_runs.main(["start", "--", "fixture-command"])
+
+        self.assertEqual(code, 0)
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        record, = runs.glob("*.json")
+        complete.assert_called_once()
+        self.assertIn(f"run {record.stem} started detached for {WORKER} (pid 4321,", output.getvalue())
+        self.assertEqual(errors.getvalue().splitlines(),
+                         [f"detached_runs: could not finish old run results in {runs}: {error}"])
 
     def assert_start_reports_the_run_when_prune_fails(self, error: Exception) -> None:
         def fail_prune(runs: Path) -> list[str]:
@@ -3030,11 +3052,10 @@ sys.exit(status)
                         environment = {**os.environ, "BUILDLOG_SCOPE": "1" if scoped else "0",
                                        "XDG_RUNTIME_DIR": str(runtime), "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
                         with (Path(self.root / "supervisor.log").open("ab") as output,
-                              subprocess.Popen([sys.executable, "-c", supervisor_source, "detached_runs.py",
+                              launch_process([sys.executable, "-c", supervisor_source, "detached_runs.py",
                                                 "supervise", str(path), str(address), str(watcher)],
                                                env=environment,
-                                               stdout=output, stderr=subprocess.STDOUT,
-                                               start_new_session=True) as supervisor,
+                                               stdout=output, stderr=subprocess.STDOUT) as supervisor,
                               contextlib.ExitStack() as connections):
                             self.update_record(path, pid=supervisor.pid)
 

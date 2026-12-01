@@ -25,7 +25,7 @@ from scripts.production.list_exchange import (
     QuestionRecord, QuestionSlot, ReplyOrigin, TaggedReply, UnboundExchange, ReplyWithoutEvent,
 )
 from scripts.review_links import (
-    image_store, images, new_item_dialog, question_path, question_record,
+    image_store, new_item_dialog, question_path, question_record,
     review_events, review_items, review_submissions,
 )
 from scripts.review_links.review_events import ReviewLog
@@ -1421,10 +1421,10 @@ def _reload_review(root: Path, item: review_items.ReviewItem, members: staff.Sta
                                   filing=filing)
 
 
-def _review_source_key(item: review_items.ReviewItem) -> str:
+def _review_source_key(item: review_items.ReviewItem, sources: list[Path] | None = None) -> str:
     source = item.source
     if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        return _native_question_origin(source.record).source_key
+        return _native_question_origin(source.record, sources).source_key
     origin = review_items.submission_origin(item)
     if isinstance(origin, new_item_dialog.ReviewSubmission):
         kind = "proposal" if isinstance(source, review_items.ProposalSource) else item.type.value.lower()
@@ -1519,7 +1519,11 @@ class NativeQuestionRecord(StrEnum):
     ABSENT = "no native Review record for this question"
 
 
-def _native_question_origin(record: update_registration.QuestionRecord) -> the_list.NativeQuestionItem:
+def _native_question_origin(record: update_registration.QuestionRecord,
+                            sources: list[Path] | None = None) -> the_list.NativeQuestionItem:
+    if isinstance(sources, review_items.ReviewSourceStamps) and 'review_submission' in record.item:
+        review_items.track_reply_proof(sources, new_item_dialog.read_submission(record.item['review_submission']),
+                                       record.item.get('review_id', ''))
     submission = review_submissions.native_origin(record)
     if isinstance(submission, new_item_dialog.ReviewSubmission):
         return the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE,
@@ -1695,6 +1699,8 @@ def _picture_links(record: image_store.ImageRecord, keepers: dict[int, list[staf
 
 def _picture_exchanges(root: Path, keepers: dict[int, list[staff.StaffId]], zone: ZoneInfo,
                        records: Iterable[image_store.ImageRecord]) -> Iterator[Exchange]:
+    from scripts.review_links import images
+
     directory = images.images_root(root)
     for record in records:
         answers = [stored for stored in record.get("questions", []) if stored["answer"] is not None]
@@ -1735,6 +1741,8 @@ def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnaps
 
 
 def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
+    from scripts.review_links import images
+
     try:
         current = image_store.read_record(images.images_root(root) / identity)
     except FileNotFoundError:
@@ -1755,6 +1763,8 @@ def read_exchanges(root: Path, *, members: staff.StaffSnapshot) -> ExchangeInven
 
 def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                     reviews: Iterable[review_items.ReviewItem]) -> ExchangeInventory:
+    from scripts.review_links import images
+
     entries, links = _migration_list_records()
     list_items: set[investigation.ListDestination] = set()
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
@@ -2243,14 +2253,19 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
                           sources: list[Path] | None = None,
                           members: staff.StaffSnapshot | None = None) -> list[review_items.ReviewItem]:
     """Verify moved reports and exchange receipts before hiding Review cards."""
-    keys = {item.key: _review_source_key(item) for item in items if item.type in _REVIEW_SOURCE_KINDS}
+    keys = {item.key: _review_source_key(item, sources) for item in items if item.type in _REVIEW_SOURCE_KINDS}
     if not keys:
         return items
     members = staff.snapshot() if members is None else members
     by_key = set(keys.values())
     index: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
     reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
-    entries = the_list.display_list_records(include_closed=True, sources=sources)
+    failures = sources if isinstance(sources, review_items.ReviewSourceStamps) else None
+    wanted = {*by_key, *(item.key for item in items),
+              *(source.record.submission_scope for item in items
+                if isinstance(source := item.source, review_items.InvestigationSource) and source.record.submission_scope)}
+    entries = the_list.handoff_list_records(wanted, sources=sources, on_read_error=(
+        (lambda path, error: failures.skipped(path, '', error)) if failures is not None else None))
     for entry in sorted(entries, key=lambda row: the_list.order(row.item)):
         for key in {exchange.source_key for exchange in entry.item.filed_exchanges} & by_key:
             index[key].append(entry)

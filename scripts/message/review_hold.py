@@ -30,7 +30,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
-    from scripts.production.staff import StaffId, StaffRow, StaffSnapshot
+    from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot
 
 
 URGENT_PREFIX = "URGENT:"
@@ -176,6 +176,23 @@ class SavedBatchPauseTransfer:
     urgent_id: str = ""
 
 
+class BatchWait(Enum):
+    """When kept messages to one recipient go out."""
+    GROUP = "group"  # A producer: every normal message waits for its group.
+    WHILE_TYPING = "while_typing"  # A showrunner: messages wait only while nate types in its tab.
+
+
+class NoBatchWait(Enum):
+    DIRECT = "the recipient takes each message at once"
+
+
+BATCH_WAITS: dict[Kind, BatchWait] = {"producer": BatchWait.GROUP, "showrunner": BatchWait.WHILE_TYPING}
+
+
+def batch_wait(kind: Kind) -> BatchWait | NoBatchWait:
+    return BATCH_WAITS.get(kind, NoBatchWait.DIRECT)
+
+
 @dataclass(frozen=True)
 class RecipientBatchState:
     typed_at: float | NoTypedPrompt = NoTypedPrompt.UNRECORDED
@@ -186,6 +203,7 @@ class RecipientBatchState:
     paused: tuple[SavedBatchPauseTransfer, ...] = ()
     legacy_sources: tuple[str, ...] = ()
     release_legacy: bool = False
+    wait: BatchWait = BatchWait.GROUP
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -292,7 +310,9 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     return RecipientBatchState(typed_at, saved, releasing,
                               value.get("ready") is True or value.get("release_pending") is True, timer, paused,
                               tuple(cast(list[str], value.get("legacy_sources", []))),
-                              value.get("release_legacy") is True)
+                              value.get("release_legacy") is True,
+                              BatchWait.WHILE_TYPING if value.get("wait") == BatchWait.WHILE_TYPING.value
+                              else BatchWait.GROUP)
 
 
 def _read_messages(messages: list[dict[str, str | float | bool]]) -> tuple[ReviewMessage, ...]:
@@ -316,7 +336,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
               if isinstance(timer, ScheduledProducerTimer) else None,
               "paused": [asdict(transfer) for transfer in state.paused],
               "legacy_sources": state.legacy_sources,
-              "release_legacy": state.release_legacy}
+              "release_legacy": state.release_legacy,
+              "wait": state.wait.value}
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
 
 
@@ -704,6 +725,10 @@ def _release_time(state: RecipientBatchState) -> ProducerReleaseTime | NoReserve
     if not state.messages:
         return NoReservedMessageBatch.EMPTY
     first = min(item.sent for item in state.messages)
+    if state.wait is BatchWait.WHILE_TYPING:
+        # Only nate's input moves the time: with no input on record the group is due at once.
+        return ProducerReleaseTime(first if isinstance(state.typed_at, NoTypedPrompt)
+                                   else state.typed_at + producer_batch_minutes() * 60)
     latest = first if isinstance(state.typed_at, NoTypedPrompt) else max(first, state.typed_at)
     return ProducerReleaseTime(latest + producer_batch_minutes() * 60)
 
@@ -881,6 +906,16 @@ def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
         return any(item.key == message_key for item in _read_state(path).saved)
 
 
+def typing_recent(key: BatchRecipientKey, at: float) -> bool:
+    """Tell whether nate typed in the recipient's tab within producer_batch_minutes."""
+    path = key.state_path
+    if not path.exists():
+        return False
+    with _locked(path):
+        typed = _read_state(path).typed_at
+    return not isinstance(typed, NoTypedPrompt) and typed + producer_batch_minutes() * 60 > at
+
+
 def has_producer_batch(key: BatchRecipientKey) -> bool:
     path = key.state_path
     if not path.exists():
@@ -895,7 +930,8 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
 
 
 def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
-                          urgent: bool, replace_reserved_key: bool = False) -> AlreadyKeptForReview | ProducerReleaseTime:
+                          urgent: bool, replace_reserved_key: bool = False,
+                          wait: BatchWait = BatchWait.GROUP) -> AlreadyKeptForReview | ProducerReleaseTime:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
@@ -907,7 +943,7 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
             if any(item.key == message.key for item in saved):
                 return AlreadyKeptForReview()
         pending = tuple(item for item in state.messages if not message.key or item.key != message.key)
-        updated = replace(state, messages=(*pending, message), ready=state.ready or urgent)
+        updated = replace(state, messages=(*pending, message), ready=state.ready or urgent, wait=wait)
         release = _release_time(updated)
         assert isinstance(release, ProducerReleaseTime)
         if urgent:

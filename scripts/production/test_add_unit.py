@@ -37,7 +37,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.worktree import worktree_records, worktrees
 
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SCRIPT, SHARED, RemoteControlDeadlineClock, fixture_claude_pane_launch
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SHARED, RemoteControlDeadlineClock, fixture_claude_pane_launch
 
 
 LAUNCHED_AT = datetime(2026, 10, 6, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
@@ -70,8 +70,7 @@ class NativeClaudeUnitTests(StaffTestCase):
     def pending_opening_fixture(self) -> tuple[add_unit.UnitLaunch, add_unit.LabeledSessionFound, Path, str, str]:
         native = fixture_runtime_id("pending-opening-rerun")
         document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         production = read_production("demo")
         request = add_unit.UnitLaunch(production=production, branch="demo-alpha", worktree=self.root,
             plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
@@ -204,8 +203,7 @@ class NativeClaudeUnitTests(StaffTestCase):
 
     def test_resume_uses_the_renamed_native_owner_for_arguments_and_tab(self) -> None:
         document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         owner = fixture_member("unit", name="saved-name", parent=runner.id)
         current = staff.native_id(fixture_runtime_id("renamed-unit-current"))
@@ -250,8 +248,7 @@ class NativeClaudeUnitTests(StaffTestCase):
 
     def test_fresh_unit_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         production = read_production(runner.name)
         folder = self.root / "fresh"
@@ -449,6 +446,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_adopted_unit_home_can_acquire_a_phase_reservation(self) -> None:
         main = Path(self.env["HOME"]) / "rust/origin"
+        main.parent.mkdir(parents=True, exist_ok=True)
         _ = self.checkout.rename(main)
         self.checkout.symlink_to(main, target_is_directory=True)
         with patch.dict(os.environ, self.env):
@@ -1003,28 +1001,6 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("on standby. You are permanent: wrap never retires you. Work only in your worktree",
                       self.opening_prompt())
 
-    def test_the_nightly_review_unit_runs_from_rust_under_the_review_settings(self) -> None:
-        folder = Path(self.env["HOME"]) / "rust"
-        config = Path(self.env["HOME"]) / ".claude2/.claude.json"
-        _ = config.write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "owner@example.com"},
-            "projects": {**self.trusted_projects(), str(folder): {"hasTrustDialogAccepted": True}}}))
-        result = self.successful("nightly-review", "--permanent", "--responsibility", "nightly-review")
-        self.assertIn("nightly-review started: herdr session attach agents, workspace build-followups, tab nightly-review", result.stdout)
-        self.assertEqual(self.opened()[7], str(folder))
-        self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(config.parent))
-        arguments = self.agent_arguments()
-        self.assertEqual(arguments[arguments.index("--remote-control"):], [
-            "--remote-control", "nightly-review", "-n", "nightly-review",
-            "--add-dir", "/etc/nixos", "--add-dir", self.env["HOME"] + "/.claude",
-            "--settings", str(SCRIPT.parents[1] / "nightly_review/settings.json")])
-        prompt = self.opening_prompt()
-        self.assertIn("You run read-only from ~/rust", prompt)
-        self.assertIn("Each night the nightly timer sends you", prompt)
-        self.assertEqual(sum(row[2:4] == ["agent", "prompt"] for row in self.herdr_calls()), 1)
-        self.assertNotIn("claude", arguments)
-        self.assertNotIn(prompt, arguments)
-
     def test_standby_rejects_other_modes_before_any_change(self) -> None:
         original = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
@@ -1231,9 +1207,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertEqual(self.git("rev-parse", "HEAD"), head)
                 self.assertFalse(self.config.exists())
 
-    def test_refuses_missing_production_field(self) -> None:
-        original = self.doc.read_text()
-        _ = self.doc.write_text(original.replace("- **Log:** `docs/plans/build-followups-log.md` — git-excluded\n", ""))
+    def test_refuses_missing_staff_log(self) -> None:
+        path = Path(self.env["STAFF_FILE"])
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        rows = cast(list[dict[str, object]], saved["rows"])
+        owner = next(row for row in rows if row["name"] == "build-followups")
+        _ = owner.pop("showrunner_log")
+        _ = path.write_text(json.dumps(saved))
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertFalse((self.unit_tree("alpha")).exists())

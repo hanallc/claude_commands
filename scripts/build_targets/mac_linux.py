@@ -58,7 +58,8 @@ from scripts.mac_test.claim_state import (
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import (
-    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, SuiteMode, TreeSelection,
+    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord,
+    RecordSelection, SuiteMode, TreeSelection,
 )
 from scripts.test_times import gate_record
 from scripts.test_times.gate_record import TYPE_CHECK_JOB
@@ -151,6 +152,10 @@ class GuestUnavailable(RuntimeError):
     """The guest cannot return a completed gate."""
 
 
+class GuestProbeBackoff(GuestUnavailable):
+    """Backoff stopped the probe before SSH."""
+
+
 class GuestArmNotSent(GuestUnavailable):
     """The guest received no arm command."""
 
@@ -186,6 +191,12 @@ class GuestCheckoutIdentity:
 @dataclass(frozen=True)
 class GuestCheckoutUnrecorded:
     """The call has no saved guest checkout identity."""
+
+
+@dataclass(frozen=True)
+class GuestSshIdentity:
+    ssh_hops: tuple[str, str]
+    account: str
 
 
 @dataclass(frozen=True)
@@ -244,21 +255,26 @@ esac
         return ('ssh', '-o', fixed_timeout, *options, mac, inner)
 
 
-def read_settings(registry: conf.ConfigRead) -> GuestSettings:
-    settings = conf.read(eligibility.mac_linux_target(registry).settings)
+def read_ssh_identity(settings: conf.ConfigRead) -> GuestSshIdentity:
     hops = settings.value('ssh.hops', str.split, recover_invalid=False)
-    connect_attempt_limit = settings.whole('ssh.connect_attempts')
     user = settings.text('guest.user', recover_invalid=False)
-    jobs = settings.value('test.jobs', int, recover_invalid=False)
-    limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
-    proof_wait = target_config.unreachable_wait_seconds(registry)
     if len(hops) != 2 or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', host) for host in hops):
         raise GuestUnavailable('ssh.hops must name two SSH aliases')
     if not re.fullmatch(r'[a-z_][a-z0-9_-]*', user):
         raise GuestUnavailable('guest.user must name a Linux user')
+    return GuestSshIdentity((hops[0], hops[1]), user)
+
+
+def read_settings(registry: conf.ConfigRead) -> GuestSettings:
+    settings = conf.read(eligibility.mac_linux_target(registry).settings)
+    identity = read_ssh_identity(settings)
+    jobs = settings.value('test.jobs', int, recover_invalid=False)
+    limit = settings.value('run.time_limit_seconds', int, recover_invalid=False)
+    proof_wait = target_config.unreachable_wait_seconds(registry)
+    connect_attempt_limit = settings.whole('ssh.connect_attempts')
     if jobs < 1 or limit < 1:
         raise GuestUnavailable('test.jobs and run.time_limit_seconds must be positive')
-    return GuestSettings((hops[0], hops[1]), user, jobs, limit, proof_wait, connect_attempt_limit)
+    return GuestSettings(identity.ssh_hops, identity.account, jobs, limit, proof_wait, connect_attempt_limit)
 
 
 def mac_linux_reservation(repo: Path, work: SuiteMode | StepJob,
@@ -650,12 +666,19 @@ def inner_connect_failure[Output: (bytes, str)](
 def retry_guest_connect[Output: (bytes, str)](
     run: Callable[[float], subprocess.CompletedProcess[Output]], deadline: float, *,
     attempt_limit: int, bundle_stream: bool = False, on_refusal: Callable[[], None] | None = None,
+    placement_probe: bool = False,
 ) -> subprocess.CompletedProcess[Output]:
     """Retry only when the inner SSH client could not connect."""
     diagnostic = ''
     attempts = 0
     while (remaining := deadline - monotonic()) > 0:
-        reply = run(remaining)
+        try:
+            reply = run(remaining)
+        except OSError as error:
+            # Placement records the earlier refusal as a completed probe.
+            if not placement_probe or not attempts:
+                raise
+            raise GuestConnectionFailed(f'{diagnostic}. Cannot launch SSH attempt {attempts + 1}: {error}') from error
         attempts += 1
         diagnostic = inner_connect_failure(reply, bundle_stream=bundle_stream)
         if not diagnostic:
@@ -666,7 +689,7 @@ def retry_guest_connect[Output: (bytes, str)](
             break
         sleep(CONNECT_RETRY_SECONDS)
     if not attempts:
-        raise GuestConnectAttemptsFailed('the guest connect deadline expired before SSH')
+        raise GuestConnectDeadlineBeforeLaunch('the guest connect deadline expired before SSH')
     suffix = 'attempt' if attempts == 1 else 'attempts'
     raise GuestConnectionFailed(f'{diagnostic} after {attempts} connect {suffix}')
 
@@ -707,7 +730,7 @@ def guest_probe() -> Generator[None]:
 
     started_ns = time_ns()
     if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
-        raise GuestUnavailable('guest unreachable during retry backoff')
+        raise GuestProbeBackoff('guest unreachable during retry backoff')
     try:
         yield
     except GuestConnectionFailed as error:
@@ -719,7 +742,7 @@ def guest_probe() -> Generator[None]:
 
 
 def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf,
-                    runner: GuestSshRunner | None = None) -> GuestMain | EmptyGuestMain:
+                    runner: GuestSshRunner | None = None, placement_probe: bool = False) -> GuestMain | EmptyGuestMain:
     shell = guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
     printf 'bwrap is absent from the guest PATH.\\n' >&2
@@ -733,7 +756,7 @@ fi'''
     with guest_probe():
         reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining),
                                                                    runner=runner),
-                                    deadline, attempt_limit=settings.connect_attempt_limit)
+                                    deadline, attempt_limit=settings.connect_attempt_limit, placement_probe=placement_probe)
         if reply.returncode:
             failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
             raise failure(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
@@ -791,6 +814,10 @@ class GuestPermissionUnknown(GuestTookNoRun):
 
 class GuestConnectAttemptsFailed(GuestTookNoRun):
     """The command did not connect before its deadline."""
+
+
+class GuestConnectDeadlineBeforeLaunch(GuestConnectAttemptsFailed):
+    """The connect deadline elapsed before SSH started."""
 
 
 class GuestConnectionFailed(GuestConnectAttemptsFailed):
@@ -2787,7 +2814,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
 
 
 def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest, run: MacLinuxGateRun,
-                      samples: GuestGateSamples) -> None:
+                      samples: GuestGateSamples, record: RecordSelection) -> None:
     """Write the guest verdict and module times to the controller's Buildlog."""
     try:
         at = samples.start.at
@@ -2795,7 +2822,7 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
                                          samples.end.at, request['mode'])
         # The guest uses a fixed time limit. Keep its rows out of the shared time limit history.
         _ = row.pop('vcpus')
-        row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection='full',
+        row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection=record.name,
                    reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
                    max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
                    mac_load_end=samples.end.mac_load)
@@ -2817,14 +2844,15 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
         row['suites'] = suites
         gate_record.keep_failure_logs(ledger.text(row, 'id'), TARGET, at,
                                       cast(list[gate_record.ModuleRun], row['modules']), executions)
-        store.append_line(store.host_file(TARGET, at), row)
+        path = store.host_file(TARGET, at)
+        store.append_line(path, gate_record.row_with_kept_read_sets(row, path.parent))
     except Exception as error:
         gate_record.report_not_written(error)
 
 
 def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float | None,
-          selected: AllModules | TreeSelection, gate_job: StepJob | GateJobNotRecorded,
-          assignment: PlacementAssignment, type_dirs: Sequence[str] = ()
+          selected: AllModules | TreeSelection, record: RecordSelection | NoGateRecord,
+          gate_job: StepJob | GateJobNotRecorded, assignment: PlacementAssignment, type_dirs: Sequence[str] = ()
           ) -> MacLinuxGateRun | GuestNotStarted | GuestGateBlocked | str:
     """Run a gate on the assigned guest.
 
@@ -2999,8 +3027,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
         completion = placement.AttemptCompleted((status or 1) if checkout_changed else status)
         if checkout_changed:
             return GuestGateBlocked('the checkout changed during the guest run')
-        if isinstance(selected, AllModules) and isinstance(dispatch.samples, GuestGateSamples):
-            record_guest_gate(repo, source, request, run, dispatch.samples)
+        if isinstance(record, RecordSelection) and isinstance(dispatch.samples, GuestGateSamples):
+            record_guest_gate(repo, source, request, run, dispatch.samples, record)
         return run
     except mac_run.MacRunRefused as error:
         return refused(str(error))

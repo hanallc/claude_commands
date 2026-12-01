@@ -1211,7 +1211,8 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
 
     @cached_property
     def showrunner(self) -> staff.StaffRow:
-        runner = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), self.doc))
+        runner = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), self.doc),
+                                showrunner_log=staff.ShowrunnerLog(self.log_relative))
         runner = staff.update_current_session(runner.current_session,
                                               staff.native_id("3be190e3-c8c5-4807-859c-8a7832dd80a9"))
         return staff.set_home(runner.id, staff.SessionHome(self.account))
@@ -1230,7 +1231,7 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.doc.parent.mkdir()
         self.document = (
             "# Fixture production\n"
-            f"- **Log:** `{self.log_relative}`\n- **Merge branch:** `fixture-runner`\n"
+            f"- **Merge branch:** `fixture-runner`\n"
             f"\nThe initial checkout was `{self.old_checkout}`.\n"
         )
         _ = self.doc.write_text(self.document)
@@ -1311,6 +1312,52 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
               mock.patch.object(unit_move, "processes_inside", return_value=[])):
             yield
 
+    def test_showrunner_move_names_ended_background_tasks_to_the_restarted_session(self) -> None:
+        # List 921: a move ended four background tasks of the hana session without a word.
+        jobs = (worktree_links.BackgroundJob("bgate", "zsh -c gate.py"),)
+        openings: list[str] = []
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  target_account: str | accounts.AccountSelection = "",
+                  opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = restart.NO_RESTART_MESSAGE) -> str:
+            del target_account
+            self.assertEqual(row.id, self.showrunner.id)
+            if isinstance(opening, herdr.OpeningPrompt):
+                openings.append(opening.text)
+            self.live = True
+            return "w1:p1"
+
+        def background(session: str) -> tuple[worktree_links.BackgroundJob, ...]:
+            return jobs if session == str(self.showrunner.current_session) else ()
+
+        with (self.native_session(), mock.patch.object(restart, "start_row", side_effect=start),
+              mock.patch.object(worktree_links, "session_background_jobs", side_effect=background)):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("info: runner: the move ends background task bgate: zsh -c gate.py", result.stdout)
+        self.assertEqual(len(openings), 1)
+        self.assertIn("ended its background tasks bgate", openings[0])
+
+    def test_showrunner_move_checks_workers_against_the_moved_document(self) -> None:
+        # List 921: worker checks after the move read the old document path.
+        worker = fixture_worker("idle-worker", self.showrunner.id)
+        failures: list[str] = []
+
+        def observe(rows: Iterable[staff.StaffRow], record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            for row in rows:
+                try:
+                    _ = shutdown_record.row_folder(row, record)
+                except ValueError as error:
+                    failures.append(str(error))
+            return [row for row in rows if self.live and row.id == self.showrunner.id]
+
+        with self.native_session(), mock.patch.object(restart, "live_members", side_effect=observe):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(failures, [])
+        self.assertFalse(self.doc.exists())
+        self.assertEqual(staff.by_id(worker.id), worker)
+
     def test_showrunner_move_stops_the_session_and_timers_before_git(self) -> None:
         relocate = unit_move.relocate_linked_checkout
 
@@ -1345,15 +1392,15 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual(staff.by_id(self.showrunner.id), replace(self.showrunner,
             doc=staff.LiveDoc(remote.local_machine(), doc)))
         self.assertEqual(session_staff.showrunner_folder(doc), self.new_checkout)
-        production = production_doc.read_new_production(doc, self.showrunner.name)
+        production = production_doc.read_production(self.showrunner.id)
         self.assertEqual(production.log, self.new_checkout / self.log_relative)
         self.assertEqual(production.log.read_text(), "Keep the production log.\n")
         self.assertEqual(doc.read_bytes(), document_before)
         self.assertEqual({path: path.read_bytes() for path in configs}, configs_before)
         self.assertEqual(self.state_snapshot(), state_before)
 
-    def test_showrunner_move_preserves_an_absolute_log_path_in_the_document(self) -> None:
-        document = self.document.replace(f"`{self.log_relative}`", f"`{self.old_checkout / self.log_relative}`")
+    def test_showrunner_move_preserves_prose_about_the_log(self) -> None:
+        document = self.document + f"Read `{self.old_checkout / self.log_relative}` for the earlier events.\n"
         _ = self.doc.write_text(document)
         before = self.doc.read_bytes()
         with self.native_session():
@@ -1738,35 +1785,42 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(pushes, [])
 
     def test_immediate_staff_rename_recovers_each_git_stage(self) -> None:
-        from scripts.agents import shutdown
-
         cases = ((self.old_name, self.new_name, False), ("alpha", "beta-alpha", False),
                  ("alpha", "beta-alpha", True), ("alpha-beta", "beta", False),
                  ("alpha-beta", "beta", True), ("liner-alpha", "alpha", False))
-        for old_name, new_name, custom_branch in cases:
-            stages = ["staff", "move", "branch", "publication", "cleanup"]
-            if old_name == "alpha" and new_name == "beta-alpha" and not custom_branch:
-                stages.append("new rename")
+        with saved_fixture(self.root) as restore:
+            for old_name, new_name, custom_branch in cases:
+                with ExitStack() as case:
+                    _ = case.callback(restore)
+                    self.assert_immediate_rename_stages(old_name, new_name, custom_branch)
+
+    def assert_immediate_rename_stages(self, old_name: str, new_name: str, custom_branch: bool) -> None:
+        from scripts.agents import shutdown
+
+        owner = self.owner
+        source = self.source
+        destination = self.destination
+        target_branch = "cargo-liner-destination"
+        if old_name != self.old_name:
+            source = self.source.with_name(f"cargo-liner-{old_name}")
+            destination = source.with_name(f"cargo-liner-{new_name}")
+            _ = self.git("worktree", "move", str(self.source), str(source))
+            owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), source),
+                                      expected=owner.worktree)
+            owner = staff.rename(owner.id, old_name)
+            _ = self.git("branch", "-m", "feature" if custom_branch else f"demo-{old_name}", cwd=source)
+            target_branch = "feature" if custom_branch else f"demo-{new_name}"
+        _ = unit_move.prepare_rename(owner, destination, target_branch, new_name)
+        shutdown.rename_prepare_notice(owner, new_name)
+        renamed = staff.rename(owner.id, new_name)
+        stages = ["staff", "move", "branch", "publication", "cleanup"]
+        if old_name == "alpha" and new_name == "beta-alpha" and not custom_branch:
+            stages.append("new rename")
+        with saved_fixture(self.root) as restore:
             for stage in stages:
                 with (self.subTest(old=old_name, new=new_name, custom=custom_branch, stage=stage),
-                      saved_fixture(self.root) as restore, ExitStack() as recovery):
+                      ExitStack() as recovery):
                     _ = recovery.callback(restore)
-                    owner = self.owner
-                    source = self.source
-                    destination = self.destination
-                    target_branch = "cargo-liner-destination"
-                    if old_name != self.old_name:
-                        source = self.source.with_name(f"cargo-liner-{old_name}")
-                        destination = source.with_name(f"cargo-liner-{new_name}")
-                        _ = self.git("worktree", "move", str(self.source), str(source))
-                        owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), source),
-                                                  expected=owner.worktree)
-                        owner = staff.rename(owner.id, old_name)
-                        _ = self.git("branch", "-m", "feature" if custom_branch else f"demo-{old_name}", cwd=source)
-                        target_branch = "feature" if custom_branch else f"demo-{new_name}"
-                    _ = unit_move.prepare_rename(owner, destination, target_branch, new_name)
-                    shutdown.rename_prepare_notice(owner, new_name)
-                    renamed = staff.rename(owner.id, new_name)
                     if stage != "staff":
                         _ = self.git("worktree", "lock", "--reason", f"staff:{owner.id}", str(source))
                         _ = self.git("worktree", "move", "--force", "--force", str(source), str(destination))

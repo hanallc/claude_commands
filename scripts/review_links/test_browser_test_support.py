@@ -4,11 +4,13 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from scripts.lib.process_supervisor import ManagedProcess
 from scripts.review_links import browser_test_support
 
 DEV_SHM = "/dev/shm/"
@@ -37,6 +39,24 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
         self.assertEqual([(environment.get("XDG_CACHE_HOME"), environment["TEST_BROWSER_VALUE"]) for environment in environments],
                          [(process_cache, "kept")] * 2)
 
+
+class MarionettePortTests(unittest.TestCase):
+    def test_the_port_wait_reads_the_port_that_firefox_writes_after_it_creates_the_empty_file(self) -> None:
+        # Firefox creates the port file empty and then writes the port. An empty read is not the port.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port_file = root / "firefox" / "MarionetteActivePort"
+            port_file.parent.mkdir()
+            _ = port_file.write_text("")
+
+            def write_port(_seconds: float) -> None:
+                _ = port_file.write_text("2828")
+
+            # Firefox runs: its process has no exit status yet.
+            firefox = Mock(spec=ManagedProcess, poll=Mock(return_value=None))
+            with patch.object(time, "sleep", side_effect=write_port) as sleep:
+                port = browser_test_support.marionette_port(root, firefox, time.monotonic() + 30)
+        self.assertEqual((port, sleep.call_count), (2828, 1))
 
 
 def dev_shm_files(group: int) -> set[str]:

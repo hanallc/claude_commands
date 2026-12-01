@@ -74,7 +74,8 @@ class MeasurementTests(MeasurementFixture):
 
     def test_utc_reconciliation_prices_both_overlapping_new_york_days(self) -> None:
         self.text_setting("accounting_zone", "America/New_York")
-        self.costs({"fallback_usd_per_hour": "0", "price_max_age_seconds": "86400"})
+        # One read settles the bill here; the test is about the two New York days, not the settle rule.
+        self.costs({"fallback_usd_per_hour": "0", "price_max_age_seconds": "86400", "cost_explorer_unchanged_reads": "1"})
         start, end = MIDNIGHT, MIDNIGHT + 86400
         now = end + 6 * 3600
         book = self.book()

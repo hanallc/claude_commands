@@ -920,8 +920,8 @@ The list holds every region of `spot_candidate_regions`, so a region that become
 The user, 2026-11-15: "i want all regions availble so if one becomes cheaper then it will immediatelyh start being used".
 `us-east-2` remains the home region for shared artifacts.
 The list can include other regions that the account policy permits.
-The gate ranks deployed types and public zones by the expected USD per run before launch.
-Equal costs retain the configured region, type, and zone order.
+The gate ranks deployed types and public zones by the Spot USD per hour before launch.
+Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
 A direct gate uses natedev or `mac-linux`.
 The prepared copy wrapper can pass an AWS assignment to the gate.
@@ -945,9 +945,14 @@ The worker keeps AWS CLI call times in memory, including times for failed calls.
 The `started_at` field holds the wall-clock start time.
 The `ended_at` field adds the monotonic duration to that start time.
 Each existing launch reply or `finished` row can save those times in `aws_cli_calls`.
+Each of those rows also saves `attempt_started_at`, the wall-clock time at which the worker started the attempt (List 781).
+The time from `attempt_started_at` to the first call is the local work before the first AWS call.
 The worker discards times with no later row to save them.
 Examples include an upload failure before launch and a price read that ends after the final row.
 Only the offline reader returns those times.
+The worker writes the launch inputs (source, request, guest program and module times) to S3 at the same time.
+The box reads them only after `run-instances`, so their order does not matter.
+A failed write fails the start after all writes end.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
@@ -1127,6 +1132,9 @@ The minimum charge applies once per lifetime.
 The older builder and paired trials use the same daily rate rule.
 Reservations without a region use the highest configured regional rate.
 A region without a usable bill rate uses the configured rate ceiling.
+A closed gate in such a region uses the lowest zone price for its type and region in `spot-prices.json`.
+That rate has the source `saved Spot price`. A closed gate with no saved price keeps the ceiling.
+An open gate keeps the ceiling, so the reserve stays the same.
 Completed gates also use bill rates for non-compute costs.
 Public IPv4 and gp3 root storage use regional rates over the gate's actual box hours.
 The root charge uses `root_gib` and the number of hours in the bill's month.
@@ -1161,6 +1169,8 @@ Within the lookback, the last `cost_explorer_unchanged_reads` reads after the UT
 Reads less than `cost_explorer_interval_seconds` apart count once.
 A different amount starts a new count. The AWS service logs the day and both amounts when the day becomes unsettled.
 Outside the lookback, the latest valid amount qualifies.
+The spend days and the AWS page show a bill day as the bill only after this rule settles it.
+Until then the day shows the ledger estimate, labeled “estimate”. An early read never shows as the bill.
 The adjustment preserves query fees and any open gate allowances or reservations already in the total.
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
@@ -1203,6 +1213,26 @@ A missing or damaged bill gives no record.
 Missing cost rows contribute zero.
 The configured allowance supplies the cost when no needed bill rows exist or the S3 share has no launch count.
 The spending limits do not change.
+
+### A run outside the daily limit
+
+nate can put a gate run outside `daily_limit_usd` (List 930).
+The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be empty.
+`scripts/aws_target/daily_limit.py` holds the flag, the saved key and the scope types.
+The marked run can start when the day is at its limit.
+The monthly limit still counts the run.
+
+1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
+2. Admission keeps one scaler reading and one spending answer for each scope type.
+3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
+4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
+5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
+
+The Builds page reads the words from the run owner's command line.
+A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
+On a day with marked runs, the AWS page spend day shows two amounts side by side, at the same size.
+The first is the cost inside the daily limit, and the second, in the warning color, is the cost outside it.
+Its note gives the count of runs inside and outside and the day total, and its tooltip gives the words.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
@@ -1272,6 +1302,8 @@ It renders the registered `aws.snapshot_failed` text and sends it through `push_
 The message key comes from the streak's start time.
 The notice names each region and read that AWS refused. The saved failure keeps the AWS error code.
 `AccessDenied`, `AccessDeniedException`, `UnauthorizedOperation`, and `not authorized` permit a notice.
+The notice directs the user to the AWS read fix under **For you** on the console.
+The notice says that after two hours without the reads, test runs on AWS can pick a region that costs more.
 The first permission refusal files the **Allow AWS price reads** action with `deploy.py up --approve-resources` on natedev.
 The card reason says, "After 2 hours without the read, test runs on AWS can pick a region that costs more."
 The card shows **Completion: Automatic** and also has a **Done** button.
@@ -1368,6 +1400,9 @@ The shared region filter includes all regions with an hours check.
 The AWS page shows the same tables, published by `aws_page.publish`.
 The user renamed it from AWS prices to AWS on 2026-11-15, because it holds spend, prices and quotas.
 The published file stays `aws_prices.html`, so older links still open it.
+A launch alert above the Spend card shows only when AWS does not run the gates (user, 2026-11-30, List 928).
+It shows for a launch refusal, `enabled=off` and an invalid `enabled` value, with a red edge.
+It does not show when launches work or when no launch is recorded.
 A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
 The day is the UTC day. The hourly buildlog run publishes the page, so the spend is current to the last hour.
@@ -1375,15 +1410,28 @@ After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
 The Prices and quotas card follows the Spend card.
 The user approved the combined table on 2026-11-18.
-1. The sticky filter area shows Geography, Regions, Show, Types, and Runs in that order.
+1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
    Show starts with Spot price, Cost per gate, and Quota on.
    Each Show chip toggles its columns.
    Types selects Standard or GPU, with Standard on the first view.
+   Rows has one chip, `only with offers`, on by default (user, 2026-11-30).
+   It hides a region with no Spot price for any type of the selected types.
+   A region with one or more Spot prices always shows. `offers=all` in the URL keeps the chip off.
 2. The first two columns show the region and its quota in vCPUs.
+   The region cell shows the code and the AWS console name, for example `eu-north-1 Europe (Stockholm)` (user, 2026-11-30).
    The quota is Standard quota or G and VT quota for the selected types.
    The quota has a blue-gray tint and stays visible when all Show chips are off.
    The next three columns show the requested vCPUs, request state, and request age.
-   A region without a request shows a dash in those columns.
+   A region without an open request shows a dash in those columns.
+   A request that AWS closed does not show (user, 2026-11-30).
+   The line under the title counts the open G and VT requests, for example `G and VT quota (32 vCPUs): 9 open`.
+   It counts every region, also a row that a chip hides. With no open request the line does not show.
+   The user tracks a request amount on the page (user, 2026-11-30, List L927). Nothing goes to AWS.
+   One pencil in the wanted header opens every wanted cell for edits; Save keeps all of them at once.
+   A field takes whole numbers of 1 or more; an empty field removes the amount.
+   The console saves the amounts in `quota-request-amounts.json` in the AWS state folder, then publishes the page.
+   The file holds `{"version": 1, "amounts": {"standard": {region: vCPUs}, "gpu": {...}}}`.
+   A saved amount wins in the cell. An open AWS request with another amount shows beside it, as `256 (AWS 300)`.
 3. Each type header includes its vCPU count.
    When multiple values show, each type groups the Spot (USD/h), Gate (USD), or Fit (boxes) columns.
    Fit divides the region quota by the type's vCPU count and rounds down.
@@ -1528,10 +1576,14 @@ A variant that passes the median check can still need more time than the request
 The worker skips that variant and checks the next one.
 If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
-Within each group, variants with a current price come first, ranked by the expected USD per run.
-The user, 2026-11-14: "base our spot Requests on lowest price per run".
-If any variant has a current price, equal costs and unpriced variants follow the `instance_types` order, then input order.
+Within each group, variants with a current price come first, ranked by the lowest Spot USD per hour.
+A full or refused region goes to its capacity group, so the next cheapest region with room comes first.
+The user, 2026-11-30: "we need to be choosing the cheapest boxes in the world to run on".
+This rule replaces the 2026-11-14 rule to rank by the lowest price per run.
+The user, 2026-11-30: "let's use per hour until this becomes an optimization problem in the future".
+If any variant has a current price, equal prices and unpriced variants follow the `instance_types` order, then input order.
 If every variant lacks a current price, the worker preserves input order within each capacity group.
+The AWS page shows the expected USD per run for each variant; the rank does not use it.
 That cost includes the hourly Spot price times the expected box hours and the remote region transfer charge.
 It also includes regional extra seconds times `gate_wait_usd_per_minute`, divided by 60.
 `region_extra_gate_seconds={}` holds a JSON map from region names to measured extra seconds.

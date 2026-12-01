@@ -1,7 +1,8 @@
 """Check remote copy removal, admission and recovery through their entry points."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from scripts.lib.process_supervisor import launch as launch_process
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
@@ -37,7 +38,7 @@ from scripts.lib import build_folders, conf, file_lock, scratch
 from scripts.lib import process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.fork_test_support import ForkChildren
-from scripts.lib.process_group import open_descendant_pidfd, send_process_group
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -69,7 +70,9 @@ def interrupt_descriptor_removal(moment: str, payload: str) -> Generator[None]:
 
 @final
 class RemoteEntryTests(unittest.TestCase):
-    source_seed: ClassVar[ImmutableGitSeed]
+    case_root: ClassVar[Path]
+    case_seed: ClassVar[Path]
+    case_environment: ClassVar[Mapping[str, str]]
     interruption_root: ClassVar[Path]
     interruption_seeds: ClassVar[dict[tuple[str, str], Path]]
 
@@ -77,11 +80,17 @@ class RemoteEntryTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
+        cls.case_root = root / "case"
+        cls.case_seed = root / "case-seed"
         cls.interruption_root = root / "interruptions"
         cls.interruption_seeds = {}
-        with local_remote_transport(root):
-            cls.source_seed = ImmutableGitSeed.create(root, "main", "Copy Tests", "copy@example.invalid",
-                                                     {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
+        cls.case_root.mkdir(mode=0o700)
+        # The transport sets paths once. Each test restores files and resets its environment.
+        cls.enterClassContext(local_remote_transport(cls.case_root))
+        _ = ImmutableGitSeed.create(cls.case_root, "main", "Copy Tests", "copy@example.invalid",
+                                    {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
+        cls.case_environment = private_copy_config(cls.case_root).environment
+        _ = cls.case_root.rename(cls.case_seed)
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -91,11 +100,12 @@ class RemoteEntryTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.enterContext(local_remote_transport(self.root))
-        private = private_copy_config(self.root)
+        self.root = self.case_root
+        self.root.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, self.root)
+        _ = subprocess.run(["cp", "-a", "--", f"{self.case_seed}/.", str(self.root)], check=True)
         self.enterContext(mock.patch.dict(os.environ, {
-            **private.environment,
+            **self.case_environment,
             "BUILD_TARGETS_STATE_DIR": str(self.root / "build-targets"),
         }))
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
@@ -103,7 +113,7 @@ class RemoteEntryTests(unittest.TestCase):
         self.enterContext(own_cgroup_process_scan())
         _ = self.enterContext(mock.patch("scripts.mac_test.offload", offload))
         self.source = self.root / "checkout"
-        self.source_seed.copy_to(self.source, self.root / "origin.git")
+        _ = copies.git(self.source, "update-index", "--refresh")
         self.mirror = self.root / "mirrors/repository"
 
     def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> copies.RemoteMirror:
@@ -745,8 +755,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         command = [sys.executable, str(Path(copies.__file__)), "mirror-use", "--path", mirror.path,
                    "--owner", mirror.owner, "--repository", mirror.repository.name,
                    "--session", mirror.session, "--", sys.executable, "-c", program, str(lint)]
-        owner: subprocess.Popen[str] = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                 start_new_session=True)
+        owner = self.enterContext(launch_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         with ExitStack() as descriptors:
             try:
                 if owner.stdout is None:
@@ -781,7 +790,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
                         signal.pidfd_send_signal(child_end, signal.SIGKILL)
             finally:
                 if owner.poll() is None:
-                    send_process_group(owner.pid, signal.SIGKILL)
+                    owner.send_group_signal(signal.SIGKILL)
                 try:
                     _ = owner.communicate(timeout=TEST_HANG_GUARD_SECS)
                 except subprocess.TimeoutExpired:
@@ -893,7 +902,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         _ = staff.set_run(owner.id, staff.OpenRun(run))
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"UNIT_RUN_DIR", "UNIT_SESSION_DIR", "PLAN_DELEGATE_BOARD_DIR",
-                                      "PLAN_DELEGATE_SESSION_DIR", 
+                                      "PLAN_DELEGATE_SESSION_DIR",
                                       "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"}}
         environment.update(UNIT_RUN_DIR=str(run),
                            CLAUDE_CODE_SESSION_ID="worker-shell-session")

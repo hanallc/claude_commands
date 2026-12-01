@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import gzip
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 import shlex
@@ -11,13 +11,15 @@ import shutil
 import signal
 import subprocess
 import unittest
-from typing import NamedTuple, cast, final
+from typing import NamedTuple, cast, final, override
 from unittest.mock import patch
 
 from scripts.buildlog import record as build_record
 from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, staff
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
 from scripts.lib import atomic_file
+from scripts.lib.checkout_test_support import write_stdlib_tool
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment,
@@ -32,6 +34,9 @@ def is_checkpoint_merge(arguments: tuple[str, ...]) -> bool:
     return arguments[:1] == ("merge",) and "--no-ff" in arguments
 
 
+VALIDATION_STUB = STUB.split("\n", 1)[1]
+
+
 RED_MODULE = "production/test_row_drop.py"
 
 
@@ -44,6 +49,32 @@ class RowDropRun(NamedTuple):
 
 @final
 class MergeCheckpointBatchTests(MergeCheckpointFixture):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
+        super().setUp()
+
+    def batch_cases[T](self, cases: Iterable[T]) -> Generator[T]:
+        """Use the fresh fixture for the first case and restore it for each later case.
+
+        A failed restore fails its own subtest and skips only that case, so the later cases still run.
+        """
+        for index, case in enumerate(cases):
+            if index and not self.restored_fixture(index):
+                continue
+            yield case
+
+    def restored_fixture(self, index: int) -> bool:
+        restored = False
+        # subTest records a restore error and resumes after the block, so restored stays False.
+        with self.subTest(restore=index):
+            _ = subprocess.run(["rm", "-rf", "--", str(self.root)], check=True, timeout=TEST_HANG_GUARD_SECS)
+            _ = subprocess.run(["cp", "-a", "--", str(self.fixture_snapshot), str(self.root)],
+                               check=True, timeout=TEST_HANG_GUARD_SECS)
+            self.bind_fixture(self.root)
+            restored = True
+        return restored
+
     def batch_line(self, unit: str, phase: str, checkpoint: str, *flags: str) -> str:
         code_flags = [] if "--shrink" in flags or "--as-built" in flags else ["--delivers", DELIVERS]
         return shlex.join([unit, phase, checkpoint, "--started", STARTED,
@@ -61,12 +92,8 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
     def land_batch(self, lines: list[str]) -> subprocess.CompletedProcess[str]:
         batch = self.root / "batch.txt"
         _ = batch.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        self.executable(self.origin / "hooks/post-receive", '''#!/usr/bin/env python3
-from pathlib import Path
-import sys
-with Path(''' + repr(str(self.state / "pushed-refs")) + ''').open("a") as output:
-    output.write(sys.stdin.read())
-''')
+        pushed = shlex.quote(str(self.state / "pushed-refs"))
+        self.executable(self.origin / "hooks/post-receive", f"#!/bin/sh\nexec cat >> {pushed}\n")
         return self.invoke(["--production", "example", "--batch", str(batch)])
 
     def assert_landed(self, start: str, checkpoints: list[str]) -> list[str]:
@@ -85,14 +112,13 @@ with Path(''' + repr(str(self.state / "pushed-refs")) + ''').open("a") as output
         return merges
 
     def test_two_code_items_share_tests_push_and_promotion(self) -> None:
-        for outcome in ("shared list", "push failure", "one unit push failure", "unmatched push failure",
-                        "earlier step push failure",
-                        "separate lists", "second list fails", "second directory sync fails",
-                        "unrelated branch renamed", "unpublished main integration"):
+        outcomes = (
+            "shared list", "push failure", "one unit push failure", "unmatched push failure",
+            "earlier step push failure", "separate lists", "second list fails",
+            "second directory sync fails", "unrelated branch renamed", "unpublished main integration",
+        )
+        for outcome in self.batch_cases(outcomes):
             with self.subTest(outcome=outcome):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 self.push = "git"
                 self.promotions = str(self.promote)
                 review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
@@ -106,7 +132,7 @@ with Path(''' + repr(str(self.state / "pushed-refs")) + ''').open("a") as output
                     beta_review = review.with_name("change-review - other.md")
                     beta_log = other_checkout / "production.log"
                     _ = other_doc.write_text(f"- **Repository:** `{other_checkout}`\n"
-                                           + "- **Merge branch:** main\n- **Log:** production.log\n"
+                                           + "- **Merge branch:** main\n"
                                            + f"- **Change review:** `{beta_review}`\n")
                     owner = recorded_showrunner("other", other_doc)
                     beta = unit_membership("example", "beta")
@@ -161,7 +187,7 @@ print({f"  ┌─ {self.checkout / failed_file}:2:5"!r}, file=sys.stderr, flush=
 print("!!! VALIDATION FAILED at step: taplo !!!", flush=True)
 print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
 """
-                    self.executable(self.bin / "validate_and_push.sh", STUB + failure_command + "raise SystemExit(1)\n")
+                    write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + failure_command + "raise SystemExit(1)\n")
                 sync_folder = atomic_file.sync_folder
 
                 def sync(folder: Path) -> None:
@@ -269,12 +295,61 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
         self.assertEqual(self.git("rev-parse", "HEAD^1"), pushed)
         self.assertEqual(self.git("rev-parse", "HEAD^2"), third)
 
+    def merged_rows_with_failed_promotion(self) -> list[str]:
+        """Two rows that are merged and pushed, with the main promotion refused once."""
+        self.promotions = str(self.promote) + " — live checkout"
+        self.production_doc()
+        marker = self.root / "reject-main"
+        _ = marker.touch()
+        self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\nwhile read old new ref; do\n"
+                        + f'  if [ "$ref" = "refs/heads/main" ] && [ -e "{marker}" ]; then exit 1; fi\n'
+                        + "done\nexit 0\n")
+        first = self.checkpoint(content="alpha batch change\n")
+        second = self.beta_checkpoint("src/beta.txt", "beta batch change\n")
+        lines = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
+        failed = self.land_batch(lines)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("promote: failed", failed.stdout)
+        marker.unlink()
+        return lines
+
+    def assert_shared_publication_once(self, result: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count(f"into: {self.promote} (main)"), 1, result.stdout)
+        for unit in ("alpha", "beta"):
+            self.assertEqual(result.stdout.count(f"send {unit}: phase 2 merged and pushed as "), 1, result.stdout)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+
+    def test_resume_runs_the_shared_publication_steps_once_for_all_rows(self) -> None:
+        lines = self.merged_rows_with_failed_promotion()
+        self.assert_shared_publication_once(self.land_batch(lines))
+
+    def test_rerun_after_a_resume_stop_runs_the_shared_steps_for_the_rows_before_it(self) -> None:
+        lines = self.merged_rows_with_failed_promotion()
+        work_branch = merge_checkpoint.checkpoint_work_branch
+        calls: list[str] = []
+
+        def stop_second_row(request: merge_checkpoint.MergeRequest, *, already_merged: bool) -> str:
+            calls.append(request.unit.name)
+            if len(calls) == 2:
+                raise checkpoint_gate.Stop("merge", "failed", "fixture stop", "send this checkpoint again")
+            return work_branch(request, already_merged=already_merged)
+
+        with patch.object(merge_checkpoint, "checkpoint_work_branch", stop_second_row):
+            stopped = self.land_batch(lines)
+        self.assertEqual(calls, ["alpha", "beta"])
+        self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+        self.assertNotIn(f"into: {self.promote} (main)", stopped.stdout)
+        self.assertNotIn("merged and pushed", stopped.stdout)
+        self.assertIn("fixture stop; send this checkpoint again", stopped.stdout)
+        self.assertNotIn("send alpha", stopped.stdout)
+        self.assert_shared_publication_once(self.land_batch(lines))
+
     def test_main_conflict_returns_every_row_before_and_after_tests(self) -> None:
-        for main_moves_after_tests in (False, True):
+        for main_moves_after_tests in self.batch_cases((False, True)):
             with self.subTest(main_moves_after_tests=main_moves_after_tests):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 self.promotions = str(self.promote)
                 self.production_doc()
                 start = self.git("rev-parse", "HEAD")
@@ -377,11 +452,8 @@ subprocess.run(["git", "-C", {str(self.root / "main-fix-writer")!r}, "push", "or
             ("no reset remains", "resumed after push"),
             ("origin and result writes fail", "resumed after gate"),
         )
-        for fault, route in cases:
+        for fault, route in self.batch_cases(cases):
             with self.subTest(fault=fault, route=route):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint()
                 beta = self.beta_checkpoint("src/beta.txt", "beta conflict\n")
@@ -528,11 +600,8 @@ Path({str(saved_index)!r}).write_bytes(Path(".git/index").read_bytes())
             ("empty merge head", "hook rejected the merge �"),
             ("unreadable merge head", "hook rejected the merge �"),
         )
-        for case, detail in cases:
+        for case, detail in self.batch_cases(cases):
             with self.subTest(case=case):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint()
                 operator_merge = case.startswith("operator merge")
@@ -691,11 +760,8 @@ raise SystemExit(1)
             self.assertIn("fixture merge stopped after autostash", notice)
 
     def test_failed_gate_can_reset_to_a_newly_published_start_tip(self) -> None:
-        for publish_start in (True, False):
+        for publish_start in self.batch_cases((True, False)):
             with self.subTest(publish_start=publish_start):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 _ = self.git("commit", "--allow-empty", "-m", "Local maintenance")
                 start = self.git("rev-parse", "HEAD")
                 _ = self.git("fetch", str(self.checkout), "refs/heads/production", cwd=self.other)
@@ -851,12 +917,10 @@ raise SystemExit(1)
     def test_a_stopped_batch_resumes_after_fetching_a_later_checkpoint(self) -> None:
         phase_refs = ("refs/remotes/origin/beta-phase", "origin/beta-phase")
         unit_revisions = ("remotes/origin/beta-branch", "refs/remotes/origin/beta-branch~1")
-        for case in ("unit branch hash", "unit branch ref", "phase branch only", "unit branch missing",
-                     *phase_refs, *unit_revisions):
+        cases = ("unit branch hash", "unit branch ref", "phase branch only", "unit branch missing",
+                 *phase_refs, *unit_revisions)
+        for case in self.batch_cases(cases):
             with self.subTest(case=case):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 published = self.git("rev-parse", "HEAD")
                 first = self.checkpoint(content="alpha batch change\n")
                 _ = self.git("update-ref", "refs/heads/alpha-checkpoint", first, cwd=self.origin)
@@ -1195,6 +1259,26 @@ raise SystemExit(1)
         self.assert_rolled_back(start)
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
+    def test_a_stop_signal_in_the_module_probes_resets_the_checkout_to_the_pushed_tip(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        gate = self.row_drop_gate([])
+
+        def stop(command: list[str], folder: Path, *, merge_head: str = "",
+                 raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+            if "--module" in command:
+                handler = signal.getsignal(signal.SIGTERM)
+                if not callable(handler):
+                    self.fail("the batch run has no stop handler")
+                # The bugU stop sent SIGTERM while the module probes ran.
+                handler(signal.SIGTERM, None)
+            return gate(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
+
+        with self.mock_row_drop_gate(stop):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("batch: stopped — the batch run was stopped", result.stdout)
+        self.assert_rolled_back(start)
+
     def test_a_stop_signal_in_a_resumed_batch_resets_the_checkout_to_the_pushed_tip(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()
@@ -1207,7 +1291,7 @@ raise SystemExit(1)
             _ = self.land_batch(rows)
         self.assertEqual([self.git("rev-parse", "HEAD^1^2"), self.git("rev-parse", "HEAD^2")], [alpha, beta])
 
-        def stop(*_: object, **__: object) -> tuple[str, ...]:
+        def stop(*_: object, **_kwargs: object) -> tuple[str, ...]:
             # The stop of a detached run sends SIGTERM while the resumed rows wait for their gate.
             handler = signal.getsignal(signal.SIGTERM)
             if not callable(handler):
@@ -1436,7 +1520,7 @@ raise SystemExit(1)
         start = self.git("rev-parse", "HEAD")
         alpha = self.checkpoint("src/formatter-trigger.txt", "format this\n")
         beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
-        self.executable(self.bin / "validate_and_push.sh", STUB + r'''
+        write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + r'''
 import subprocess
 trigger = Path("src/formatter-trigger.txt")
 if not trigger.is_file():
@@ -1474,7 +1558,7 @@ raise SystemExit(1)
         start = self.git("rev-parse", "HEAD")
         alpha = self.checkpoint("src/formatter-trigger.txt", "format this\n")
         beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
-        self.executable(self.bin / "validate_and_push.sh", STUB + r'''
+        write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + r'''
 import os
 import subprocess
 trigger = Path("src/formatter-trigger.txt")
@@ -1499,17 +1583,14 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
 
     def test_formatter_rollback_requires_the_merge_branch(self) -> None:
-        for switch in ("-c operator", "--detach"):
+        for switch in self.batch_cases(("-c operator", "--detach")):
             with self.subTest(switch=switch):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 self.push = "validate_and_push"
                 self.production_doc()
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint("src/formatter-trigger.txt", "format this\n")
                 beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
-                self.executable(self.bin / "validate_and_push.sh", STUB + r'''
+                write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + r'''
 import subprocess
 Path("src/formatter-trigger.txt").write_text("formatted\n")
 subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TEST_HANG_GUARD_SECS)
@@ -1527,12 +1608,9 @@ raise SystemExit(1)
                 self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
 
     def test_batch_stop_keeps_the_gate_failure_and_notifies_pending_rows(self) -> None:
-        for case in ("invalid result log", "unrelated later row", "completed later row",
-                     "reset fails", "later merge parent"):
+        cases = ("invalid result log", "unrelated later row", "completed later row", "reset fails", "later merge parent")
+        for case in self.batch_cases(cases):
             with self.subTest(case=case):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 self.promotions = str(self.promote)
                 self.production_doc()
                 self.env["GATE_STATE_DIR"] = str(self.root / "merge-gate")
@@ -1639,11 +1717,8 @@ raise SystemExit(1)
                     _ = self.assert_landed(start, [beta])
 
     def test_resumed_batch_red_retest_uses_the_tested_tip_for_rollback(self) -> None:
-        for change in ("dirty file", "operator commit", "clean checkout"):
+        for change in self.batch_cases(("dirty file", "operator commit", "clean checkout")):
             with self.subTest(change=change):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint()
                 beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
@@ -1758,11 +1833,8 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
 
     def test_fetch_failure_returns_each_current_row_without_writing_results(self) -> None:
-        for saved_results in ("landed row", "invalid log"):
+        for saved_results in self.batch_cases(("landed row", "invalid log")):
             with self.subTest(saved_results=saved_results):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 alpha = self.checkpoint()
                 beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
                 self.env["GATE_STATE_DIR"] = str(self.root / "merge-gate")
