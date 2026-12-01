@@ -18,7 +18,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
@@ -324,21 +324,69 @@ def publish(checkout: Path, *, wait: bool) -> list[str] | None:
 
 
 def publish_waiting() -> list[str]:
-    """Publish waiting /tune changes and registry rows when main is free; never wait for main."""
+    """Publish waiting /tune changes and registry rows when no merge runs and main is free; never wait."""
     lines: list[str] = []
     try:
         with locked_journal(journal_path()) as pending:
             first = next((change for change in pending.changes if change.publish_on_main), None)
         if first is not None:
-            lines += publish(main_publish.checkout_of(conf.path(first.stem).resolve()), wait=False) or []
+            checkout = main_publish.checkout_of(conf.path(first.stem).resolve())
+            if main_push_lock.merge_running(checkout):
+                lines.append("settings wait for the running merge, which adds them to main")
+            else:
+                lines += publish(checkout, wait=False) or []
     except (OSError, main_publish.Refusal, conf.Unusable) as error:
         lines.append(f"settings not on main yet: {' '.join(str(error).split())}")
     try:
-        if models_registry.publish_pending(models_registry.registry_path()):
+        if models_registry.publish_pending(models_registry.registry_path(), leave_to_merge=True):
             lines.append("registry rows published")
     except OSError as error:
         lines.append(f"registry rows not on main yet: {' '.join(str(error).split())}")
     return lines
+
+
+class MergePublication(NamedTuple):
+    """What a merge push did with the waiting rows."""
+
+    lines: list[str]
+    failed: bool
+
+
+def _shares_git(path: Path, common: Path) -> bool:
+    """True when `path` is in the repository whose Git common directory is `common`."""
+    try:
+        return main_push_lock.common_directory(path) == common
+    except OSError:
+        return False
+
+
+def publish_in_merge(repository: Path) -> MergePublication:
+    """Publish the waiting rows of `repository` inside a merge's main push lock hold; never raise.
+
+    Rows of another repository wait for the notes timer. A failure leaves the rows waiting for it.
+    """
+    lines: list[str] = []
+    failed = False
+    try:
+        common = main_push_lock.common_directory(repository)
+    except OSError as error:
+        return MergePublication([f"settings not on main yet: {' '.join(str(error).split())}"], True)
+    try:
+        with locked_journal(journal_path()) as pending:
+            first = next((change for change in pending.changes if change.publish_on_main), None)
+        if first is not None and _shares_git(conf.path(first.stem).resolve().parent, common):
+            lines += publish(main_publish.checkout_of(conf.path(first.stem).resolve()), wait=True) or []
+    except (OSError, main_publish.Refusal, conf.Unusable) as error:
+        lines.append(f"settings not on main yet: {' '.join(str(error).split())}; the notes timer tries again")
+        failed = True
+    try:
+        registry = models_registry.registry_path()
+        if _shares_git(registry.resolve().parent, common) and models_registry.publish_pending(registry):
+            lines.append("registry rows published")
+    except OSError as error:
+        lines.append(f"registry rows not on main yet: {' '.join(str(error).split())}; the notes timer tries again")
+        failed = True
+    return MergePublication(lines, failed)
 
 
 def pull_mac(checkout: Path, label: str) -> str:
@@ -406,9 +454,7 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     for change in changes:
         value_label = change.value if change.action == SaveAction.SET else "inherit"
         _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
-    if os.environ.get("MODELS_CONFIG_PUBLISH") not in ("0", "later"):
-        for line in publish(main_publish.checkout_of(conf.path("cli")), wait=True) or []:
-            print(line)
+    print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 
