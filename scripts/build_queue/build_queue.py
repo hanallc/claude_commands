@@ -23,8 +23,8 @@ from scripts.message import unit_labels
 from scripts.production import staff
 
 USAGE = "\n".join((
-    "Usage: /build:move <position|session|folder> --words \"<nate's words>\"",
-    "       /build:move <position|session|folder> --grant <grant id>",
+    "Usage: /build:move <position|session|folder> [--place <n>] --words \"<nate's words>\"",
+    "       /build:move <position|session|folder> [--place <n>] --grant <grant id>",
     "       /build:move grant <staff id> --units <unit,...> [--start <time>] [--end <time>] [--count <n>]"
     + " --words \"<nate's words>\"",
     "       /build:move revoke <grant id> --words \"<nate's words>\"",
@@ -114,7 +114,7 @@ class UsageRefused:
     text: str
 
 
-OPTIONS = ("--words", "--grant", "--units", "--start", "--end", "--count")
+OPTIONS = ("--words", "--grant", "--place", "--units", "--start", "--end", "--count")
 
 
 def parse_command(arguments: list[str]) -> MoveCommand | UsageRefused:
@@ -150,13 +150,13 @@ def step_unit(row: admission_records.Waiter) -> str:
 
 
 def move(selector: str, approval: person_actions.WordsApproval | person_actions.GrantApproval,
-         actor: str, words: str) -> int:
+         actor: str, words: str, to_place: int) -> int:
     directory = store.root() / "admission"
     selected = select_step(directory, selector)
     if isinstance(selected, admission_records.HeldPlace):
         # A kept place moves as a waiting run does (List 835).
         return record(directory, person_actions.MoveRun(admission_records.kept_id(selected), selected.position,
-                      approval), selected.unit, actor, words)
+                      approval, to_place), selected.unit, actor, words)
     if isinstance(selected, admission_records.NoWaiter):
         print(f"build queue: no waiting run matches {selector}")
         return 3
@@ -164,8 +164,8 @@ def move(selector: str, approval: person_actions.WordsApproval | person_actions.
     if not step_key:
         print(f"build queue: waiting run {selector} has no queue key")
         return 3
-    return record(directory, person_actions.MoveRun(step_key, selected.place, approval), step_unit(selected.row),
-                  actor, words)
+    return record(directory, person_actions.MoveRun(step_key, selected.place, approval, to_place),
+                  step_unit(selected.row), actor, words)
 
 
 def parse_time(text: str) -> float:
@@ -200,7 +200,7 @@ def run(command: MoveCommand) -> int | UsageRefused:
     words, options = command.words, command.options
     actor = admission_records.queue_command_actor()
     if words[:1] == ["grant"] or words[:1] == ["revoke"]:
-        if len(words) != 2 or "--grant" in options:
+        if len(words) != 2 or "--grant" in options or "--place" in options:
             return UsageRefused(USAGE)
         why = person_actions.asked_words(command.why, actor)
         if isinstance(why, admission_protocol.Refused):
@@ -210,16 +210,20 @@ def run(command: MoveCommand) -> int | UsageRefused:
         if options:
             return UsageRefused(USAGE)
         return record(store.root() / "admission", person_actions.RevokeGrant(words[1]), "", actor, why)
-    if len(words) != 1 or len(words[0].split()) != 1 or options.keys() - {"--grant"}:
+    if len(words) != 1 or len(words[0].split()) != 1 or options.keys() - {"--grant", "--place"}:
         return UsageRefused(USAGE)
+    place = options.get("--place", "1")
+    if not place.isdigit() or int(place) < 1:
+        return UsageRefused(f"build move: --place {place} is not a place;"
+                            + " give the place number that the Builds page shows")
     if "--grant" in options:
         if not isinstance(command.why, admission_protocol.WordsNotGiven):
             return UsageRefused("build move: a move with --grant uses the grant's words; omit --words")
-        return move(words[0], person_actions.GrantApproval(options["--grant"]), actor, "")
+        return move(words[0], person_actions.GrantApproval(options["--grant"]), actor, "", int(place))
     why = person_actions.asked_words(command.why, actor)
     if isinstance(why, admission_protocol.Refused):
         return UsageRefused(f"build queue: {why.reason}")
-    return move(words[0], person_actions.WordsApproval(), actor, why)
+    return move(words[0], person_actions.WordsApproval(), actor, why, int(place))
 
 
 def main() -> int:

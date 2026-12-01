@@ -852,7 +852,7 @@ function staffField(label, names, labelRole) {
 }
 // An approved move names who moved the run, from which place, and nate's words (List 408).
 function approvedMoveFields(move) {
-  return [field('Moved', `to place 1 from place ${move.from_place} at ${move.at}`),
+  return [field('Moved', `to place ${move.to_place} from place ${move.from_place} at ${move.at}`),
     field(move.grant ? 'Moved by' : 'Asked by', move.by), field(move.grant ? 'Grant' : 'Approval', move.words)];
 }
 function staffTitle(name, value, suffix = '') {
@@ -3919,7 +3919,7 @@ function renderWalk(d) {
       const deadline = w.kept_until.split(" ", 1)[0];
       cells(String(w.position), {step:w.step, verify:w.verify}, `until ${deadline}`, null, target, null, tip, rowClass);
       const labels = {unit, name: "", nameSuffix: ": kept place",
-        failureNote: w.approved_move ? `moved to place 1 from place ${w.approved_move.from_place}`
+        failureNote: w.approved_move ? `moved to place ${w.approved_move.to_place} from place ${w.approved_move.from_place}`
           : w.failed_step ? `last run failed in ${w.failed_step}` : ""};
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
@@ -3933,7 +3933,7 @@ function renderWalk(d) {
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : []);
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.name);
-    const reason = (w.approved_move ? `moved to place 1 from place ${w.approved_move.from_place}` : "") || w.order_note
+    const reason = (w.approved_move ? `moved to place ${w.approved_move.to_place} from place ${w.approved_move.from_place}` : "") || w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +

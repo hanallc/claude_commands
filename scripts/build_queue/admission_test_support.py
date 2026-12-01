@@ -768,7 +768,7 @@ class AdmissionFixture(ExitStack):
 
     def approve_move(self, pid: int, *, words: str = "nate: move it first", actor: str = "user",
                      agent: str = "", approval: person_actions.WordsApproval | person_actions.GrantApproval
-                     = WORDS_APPROVAL, unit: str = "") -> person_actions.MoveProgress:
+                     = WORDS_APPROVAL, unit: str = "", to_place: int = 1) -> person_actions.MoveProgress:
         """Record an approved move of the waiting run of this pid, then run one pass (List 408)."""
         with self.loop_turn():
             key = next(waiting.row.get("move_id", "") for waiting in self.server.waiters.values()
@@ -776,7 +776,7 @@ class AdmissionFixture(ExitStack):
             order = self.server._full_queue_ids()  # pyright: ignore[reportPrivateUsage]
             place = order.index(key) + 1 if key in order else 0
             person_actions.save_action(self.state_dir, person_actions.PersonAction(
-                f"move-{pid}-{uuid.uuid4().hex[:8]}", person_actions.MoveRun(key, place, approval),
+                f"move-{pid}-{uuid.uuid4().hex[:8]}", person_actions.MoveRun(key, place, approval, to_place),
                 unit, actor, agent, self.clock.now(), words))
             _ = self.run_pass()
             return self.server.moves

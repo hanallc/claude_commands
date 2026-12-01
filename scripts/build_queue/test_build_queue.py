@@ -50,7 +50,7 @@ class QueueTests(unittest.TestCase):
         return key
 
     def save_for(self, request: wire.AdmitRequest, name: str) -> person_actions.PersonAction:
-        action = person_actions.PersonAction(name, person_actions.MoveRun(self.key(request), 3, WORDS),
+        action = person_actions.PersonAction(name, person_actions.MoveRun(self.key(request), 3, WORDS, 1),
             request.identity.unit, "actor", "", self.fixture.clock.now(), "urgent")
         person_actions.save_action(self.fixture.state_dir, action)
         return action
@@ -94,7 +94,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((status, errors), (0, ""))
         action, = self.actions()
         self.assertEqual(output, f"build queue: recorded {action.id}\n")
-        self.assertEqual(action, person_actions.PersonAction(action.id, person_actions.MoveRun(selected, 2, WORDS),
+        self.assertEqual(action, person_actions.PersonAction(action.id, person_actions.MoveRun(selected, 2, WORDS, 1),
             "berth", "actor-id", "", 123.0, "urgent, move berth"))
         self.assertEqual(admission_service.read_state(self.fixture.state_dir).moves, person_actions.MoveProgress())
         self.fixture.restart()
@@ -104,7 +104,7 @@ class QueueTests(unittest.TestCase):
         _ = self.fixture.server.run_pass()
         self.assertEqual(self.fixture.queue_pids(), [200, 100])
         self.assertEqual(self.applied(), {selected: person_actions.AppliedMove(action.id, "berth", "actor-id", "",
-            "urgent, move berth", WORDS, 2, 123.0)})
+            "urgent, move berth", WORDS, 2, 123.0, 1)})
         self.assertEqual(person_actions.action_status(self.fixture.state_dir), ())
 
     def test_move_records_the_askers_staff_id_and_needs_words_except_in_a_plain_shell(self) -> None:
@@ -134,9 +134,10 @@ class QueueTests(unittest.TestCase):
             _ = self.save_for(request, name)
         self.assertEqual(self.applied(), {})
         _ = self.fixture.server.run_pass()
+        # A new move of the same run replaces its earlier move.
         self.assertEqual({key: move.id for key, move in self.applied().items()},
-                         {self.key(other): "first", self.key(tail): "second"})
-        self.assertEqual(self.refusals(), [("repeat", "the run already has a move")])
+                         {self.key(other): "repeat", self.key(tail): "second"})
+        self.assertEqual(self.refusals(), [])
         self.assertEqual(self.fixture.queue_pids()[-1], 100)
         state = admission_service.read_state(self.fixture.state_dir)
         journal = self.fixture.state_dir / person_actions.JOURNAL_NAME
@@ -191,7 +192,7 @@ class QueueTests(unittest.TestCase):
         with (mock.patch.object(records, "queue_command_actor", return_value="showrunner"),
               mock.patch.object(build_queue, "move", return_value=0) as run):
             self.assertEqual(self.move_output("-x", "--words", "urgent"), (0, "", ""))
-        run.assert_called_once_with("-x", WORDS, "showrunner", "urgent")
+        run.assert_called_once_with("-x", WORDS, "showrunner", "urgent", 1)
 
     def test_unmatched_selector_refuses_without_a_record(self) -> None:
         with mock.patch.object(unit_labels, "unit_labels_for", return_value={}):
@@ -221,11 +222,11 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(outputs, [f"build queue: recorded {each.id}\n" for each in self.actions()])
         *kept_moves, last = self.actions()
         self.assertEqual([(each.action, each.unit) for each in kept_moves],
-                         [(person_actions.MoveRun("kept-id", 2, WORDS), "queue")] * 4)
-        self.assertEqual((last.action, last.unit), (person_actions.MoveRun(self.key(worker), 3, WORDS), "worker"))
+                         [(person_actions.MoveRun("kept-id", 2, WORDS, 1), "queue")] * 4)
+        self.assertEqual((last.action, last.unit), (person_actions.MoveRun(self.key(worker), 3, WORDS, 1), "worker"))
         _ = self.fixture.server.run_pass()
         self.assertEqual(set(self.applied()), {"kept-id", self.key(worker)})
-        self.assertEqual([reason for _, reason in self.refusals()], ["the run already has a move"] * 3)
+        self.assertEqual(self.refusals(), [])
 
     def test_move_requires_exactly_one_selector(self) -> None:
         for selectors in (("berth", "other"), ("two words",), ("--run", "1"), ("1", "--words", "a", "--grant", "g")):
@@ -244,7 +245,27 @@ class QueueTests(unittest.TestCase):
                 with self.subTest(selector=selector):
                     self.assertEqual(self.move_output(selector)[0], 0)
         self.assertEqual([(action.action, action.unit) for action in self.actions()],
-                         [(person_actions.MoveRun(self.key(tail), 2, WORDS), "tail")] * 5)
+                         [(person_actions.MoveRun(self.key(tail), 2, WORDS, 1), "tail")] * 5)
+
+    def test_move_records_the_named_place_and_refuses_a_bad_place_or_a_place_on_a_grant(self) -> None:
+        _ = self.waiter(100, "head")
+        _ = self.waiter(200, "middle")
+        tail = self.waiter(300, "tail")
+        with mock.patch.object(unit_labels, "unit_labels_for", return_value={}):
+            bad_place = "build move: --place {} is not a place; give the place number that the Builds page shows\n"
+            for arguments, output in ((("3", "--place", "0"), bad_place.format(0)),
+                                      (("3", "--place", "x"), bad_place.format("x")),
+                                      (("grant", "producer", "--units", "tail", "--count", "1", "--place", "2",
+                                        "--words", "nate: grant"), build_queue.USAGE + "\n")):
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(self.move_output(*arguments), (3, output, ""))
+            self.assertEqual(self.actions(), [])
+            self.assertEqual(self.move_output("3", "--place", "2")[0], 0)
+        action, = self.actions()
+        self.assertEqual((action.action, action.unit), (person_actions.MoveRun(self.key(tail), 3, WORDS, 2), "tail"))
+        _ = self.fixture.server.run_pass()
+        self.assertEqual(self.fixture.queue_pids(), [100, 300, 200])
+        self.assertEqual(self.applied()[self.key(tail)].to_place, 2)
 
     def test_move_uses_the_session_label_when_the_waiter_has_no_unit(self) -> None:
         waiter = self.waiter(100, "")
@@ -254,7 +275,7 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(self.move_output("1")[0], 0)
         read.assert_called_once_with([session])
         action, = self.actions()
-        self.assertEqual((action.action, action.unit), (person_actions.MoveRun(self.key(waiter), 1, WORDS), "roster-unit"))
+        self.assertEqual((action.action, action.unit), (person_actions.MoveRun(self.key(waiter), 1, WORDS, 1), "roster-unit"))
 
     def test_waiter_with_no_session_or_unit_moves_to_the_head(self) -> None:
         _ = self.waiter(100, "head")
@@ -325,7 +346,7 @@ class QueueTests(unittest.TestCase):
         with mock.patch.object(unit_labels, "unit_labels_for", return_value={}):
             self.assertEqual(self.move_output(worker.identity.folder)[0], 0)
         action, = self.actions()
-        self.assertEqual((action.action, action.unit), (person_actions.MoveRun(self.key(worker), 2, WORDS), "worker"))
+        self.assertEqual((action.action, action.unit), (person_actions.MoveRun(self.key(worker), 2, WORDS, 1), "worker"))
 
 
 class ServiceQueryTests(unittest.TestCase):

@@ -202,7 +202,7 @@ class AdmissionReloadOrderTests(unittest.TestCase):
                             key = next(waiting.row.get("move_id", "") for waiting in fixture.server.waiters.values()
                                        if waiting.row["pid"] == younger.owner.pid)
                             person_actions.save_action(fixture.state_dir, person_actions.PersonAction(
-                                "reload-move", person_actions.MoveRun(key, 2, person_actions.WordsApproval()),
+                                "reload-move", person_actions.MoveRun(key, 2, person_actions.WordsApproval(), 1),
                                 younger.unit, "natemerge", "", fixture.clock.now(), "reload order fixture"))
                             _ = fixture.run_pass()
                         before = list(self.repository_queue(reason, waiters))

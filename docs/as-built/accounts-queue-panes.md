@@ -4,7 +4,7 @@
 
 The `unit-board@nate-local` plugin has no pane and registers no command.
 Use `/build:page` for running steps, waiting steps, memory use, and Mac idle alerts.
-Use `/build:move <position|session|folder>` to move one waiting run to place 1 with nate's approval.
+Use `/build:move <position|session|folder> [--place <n>]` to move one waiting run to a named place with nate's approval.
 Use Hana console, Accounts to see the accounts board.
 `/showrunner:units` prints the Units table through `scripts/production/unit_phases.py`.
 

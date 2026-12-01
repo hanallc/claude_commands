@@ -1406,6 +1406,7 @@ class MoveNotice(TypedDict):
 class ApprovedMoveNote(TypedDict):
     """The approved move of the exact waiting run or kept place (List 408)."""
     from_place: int
+    to_place: int
     at: str
     by: str
     words: str
@@ -3809,7 +3810,8 @@ def approved_move_note(move: person_actions.AppliedMove, zone: tzinfo, members: 
     member = members.by_member_reference(move.agent or move.actor) if move.agent or move.actor else None
     by = (member.name if member is not None
           else "nate in a plain shell" if move.actor == admission_records.PLAIN_SHELL_ACTOR else move.actor)
-    return {"from_place": move.from_place, "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z"),
+    return {"from_place": move.from_place, "to_place": move.to_place,
+            "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z"),
             "by": by, "words": move.words, "grant": isinstance(move.approval, person_actions.GrantApproval)}
 
 

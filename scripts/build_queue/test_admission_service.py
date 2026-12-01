@@ -5838,7 +5838,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                     # An approved move puts the CI step at place 1; the hold still keeps it waiting (List 408).
                     key = fixture.server.waiters[request.episode].row.get("move_id", "")
                     person_actions.save_action(fixture.state_dir, person_actions.PersonAction("move-ci-runner",
-                        person_actions.MoveRun(key, 1, person_actions.WordsApproval()), request.runner, "user", "",
+                        person_actions.MoveRun(key, 1, person_actions.WordsApproval(), 1), request.runner, "user", "",
                         fixture.clock.now(), "fixture"))
                     _ = fixture.run_pass()
                     self.assertEqual(list(fixture.server.moves.moves), [key])

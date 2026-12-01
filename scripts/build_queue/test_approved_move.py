@@ -54,20 +54,36 @@ class ApprovedMoveServiceTests(unittest.TestCase):
             self.assertEqual([move.unit for move in progress.moves.values()], ["chosen"])
             self.assertEqual(fixture.queue_pids(), [moved.owner.pid, sibling.owner.pid, other.owner.pid])
 
-    def test_a_second_move_of_one_run_and_a_move_without_words_are_refused(self) -> None:
+    def test_a_move_puts_one_run_at_the_named_place_up_down_or_last_past_the_end(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            first, second, third, fourth, fifth = (self.waiting(fixture, "chosen", age).owner.pid
+                                                   for age in (50, 40, 30, 20, 10))
+            _ = fixture.approve_move(fifth, unit="chosen", to_place=3)
+            self.assertEqual(fixture.queue_pids(), [first, second, fifth, third, fourth])
+            _ = fixture.approve_move(first, unit="chosen", to_place=4)
+            self.assertEqual(fixture.queue_pids(), [second, fifth, third, first, fourth])
+            _ = fixture.approve_move(second, unit="chosen", to_place=99)
+            self.assertEqual(fixture.queue_pids(), [fifth, third, first, fourth, second])
+            self.assertEqual([(move.from_place, move.to_place) for move in fixture.server.moves.moves.values()],
+                             [(5, 3), (1, 4), (1, 5)])
+
+    def test_a_second_move_of_one_run_replaces_its_first_and_a_move_without_words_is_refused(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
             first = self.waiting(fixture, "chosen", 20)
             second = self.waiting(fixture, "chosen", 10)
-            for pid, words in ((second.owner.pid, "nate: move it first"), (second.owner.pid, "nate: again"),
-                               (first.owner.pid, "")):
-                _ = fixture.approve_move(pid, words=words)
-            progress = fixture.server.moves
-            self.assertEqual([refusal.reason for refusal in progress.refusals],
-                             ["the run already has a move", "the move has no words of nate"])
-            self.assertEqual(len(progress.moves), 1)
+            _ = fixture.approve_move(second.owner.pid, words="nate: move it first")
             self.assertEqual(fixture.queue_pids(), [second.owner.pid, first.owner.pid])
+            _ = fixture.approve_move(second.owner.pid, words="nate: back to place 2", to_place=2)
+            _ = fixture.approve_move(first.owner.pid, words="")
+            progress = fixture.server.moves
+            self.assertEqual([refusal.reason for refusal in progress.refusals], ["the move has no words of nate"])
+            self.assertEqual([(move.words, move.to_place) for move in progress.moves.values()],
+                             [("nate: back to place 2", 2)])
+            self.assertEqual(fixture.queue_pids(), [first.owner.pid, second.owner.pid])
 
     def test_a_grant_in_force_approves_its_agents_move_until_its_end(self) -> None:
         with AdmissionFixture() as fixture:

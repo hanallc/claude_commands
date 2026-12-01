@@ -666,7 +666,7 @@ The status line under the free amount names one cause, in this order:
 4. The GPU test slot. When free does not cover the step's need, the line also names the need and free.
 5. One running build that leaves too little free.
 Use `/build:page` for the queue view and admission evidence.
-Use `/build:move <position|session|folder>` to move one waiting run to place 1 with nate's approval.
+Use `/build:move <position|session|folder> [--place <n>]` to move one waiting run to a named place with nate's approval.
 `queue_evidence.py` formats the recorded memory amounts for the Builds page and memory reports.
 Admission and release calculations remain in `memory_admit.py`.
 The codec supplies an inactive legacy `QueueInputs.override` field for pinned clients.
@@ -692,7 +692,7 @@ The socket refuses the old `priority_set`, `priority_run_set` and `priority_clea
 
 A record is one of three actions in `person_actions.py`:
 
-1. `MoveRun`: the run's queue key, its place when recorded, and the approval.
+1. `MoveRun`: the run's queue key, its place when recorded, the approval, and `to_place` (`--place`, default 1).
 2. `GrantMoves`: a staff id, its units, a start, an end or a count, and nate's words.
 3. `RevokeGrant`: the grant id and nate's words.
 
@@ -703,18 +703,20 @@ A plain shell actor stores `typed by nate in a plain shell`.
 Each pass reads new records in file order before it orders the waiters.
 It saves the byte offset, the applied moves, the refusals, and the grants in `state.json` (`moves`).
 A restart resumes at that offset, so no record applies twice.
-An applied move pins the run to the head with the same pin as a drag to place 1.
+An applied move pins the run at `to_place` with the same drop and pin as a drag to that place.
+`to_place` counts the rows of the Builds page line. Place 1 is the head; a place past the end puts the run last.
+A new move of the same run replaces its earlier move (List 408 scope, 12-01).
 The move ends when its run leaves the queue: it starts, is cancelled, or exits.
 Other runs of the same unit keep their places.
 The service refuses a record with a reason and keeps the refusal:
 
-- the run left the queue, or the run already has a move;
+- the run left the queue;
 - the move has no words of nate;
 - the grant is unknown, revoked, ended, not started, out of moves, or names another agent or unit.
 
 A grant with a count debits one move in the same state write that applies the move.
 The Builds page shows the saved time of each pending record and the reason for each refusal.
-An applied move shows on its row with the actor and nate's words, and leaves when the move ends.
+An applied move shows on its row as `moved to place <to> from place <from>`, with the actor and nate's words, and leaves when the move ends.
 The old `person_actions.jsonl` bump journal moves to `person_actions.archived.jsonl` at start; no pass reads it.
 A state file from an older service drops its `priority` and `bumps` fields when it is read.
 The Builds page tables have no Moved column, and the feed rows carry no move (nate, 11-30, List 919).
@@ -3262,7 +3264,7 @@ The service refuses a move only when the moved row left the queue: `That step le
 A drop beside a row that left goes after the nearest remaining row above that row.
 The service finds that place in the line of the page's revision, from the last 32 lines it saved in memory.
 For an older revision, the moved row keeps its place.
-An approved move uses the same head pin as a page move to place 1.
+An approved move uses the same drop and pin as a page move to its place.
 The replay ledger records the reply and the anchor from before the move.
 Undo restores the step to that anchor in the full order.
 The anchor is the head or the row that directly preceded the step.

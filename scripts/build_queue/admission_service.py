@@ -8982,8 +8982,6 @@ done
             if not isinstance(saved.revoked_at, person_actions.NotRevoked):
                 return "the grant was revoked", progress
             return "", replace(progress, grants={**progress.grants, action.grant: replace(saved, revoked_at=entry.written_at)})
-        if action.step_key in progress.moves:
-            return "the run already has a move", progress
         found = self._move_place(action.step_key)
         if isinstance(found, str):
             return found, progress
@@ -9000,12 +8998,18 @@ done
             grants, words = {**grants, grant: replace(saved, used=saved.used + 1)}, saved.words
         elif not words.strip():
             return "the move has no words of nate", progress
-        # The same head pin as a page move (List 944), for the exact run only.
-        _, self.queue_pins = move_queue_pin(tuple(self._full_queue_ids()), self.queue_pins, action.step_key,
-                                            QueueHeadAnchor(), len(self.lost_move_ids))
+        # The same pin as a page drag to that place (List 944), for the exact run only.
+        full_order = tuple(self._full_queue_ids())
+        others = [member.row_id for member in self.move_line.order()
+                  if member.row_id != action.step_key and member.row_id in full_order]
+        to_place = min(max(action.to_place, 1), len(others) + 1)
+        destination = wire.QueueDrop(others[to_place - 2], "after") if to_place > 1 else QueueHeadAnchor()
+        _, self.queue_pins = move_queue_pin(full_order, self.queue_pins, action.step_key, destination,
+                                            len(self.lost_move_ids))
         self.pass_stale = True
+        # A new move of the same run replaces its earlier move.
         move = person_actions.AppliedMove(entry.id, unit, entry.actor, entry.agent, words, action.approval,
-                                          action.from_place or place_number, entry.written_at)
+                                          action.from_place or place_number, entry.written_at, to_place)
         return "", replace(progress, moves={**progress.moves, action.step_key: move}, grants=grants)
 
     def _apply_moves(self) -> None:

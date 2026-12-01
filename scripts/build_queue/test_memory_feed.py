@@ -4611,13 +4611,13 @@ const refresh = createPageRefresh(tick);
             return_value={request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report")}))
         _ = fixture.server.handle_request(request)
         person_actions.save_action(fixture.state_dir, person_actions.PersonAction("gone",
-            person_actions.MoveRun("departed-step", 3, person_actions.WordsApproval()), "queue",
+            person_actions.MoveRun("departed-step", 3, person_actions.WordsApproval(), 1), "queue",
             admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
         _ = fixture.server.run_pass()
         step_key = fixture.server.waiters[request.episode].row.get("move_id", "")
         assert step_key
         person_actions.save_action(fixture.state_dir, person_actions.PersonAction("waiting",
-            person_actions.MoveRun(step_key, 1, person_actions.WordsApproval()), "report",
+            person_actions.MoveRun(step_key, 1, person_actions.WordsApproval(), 1), "report",
             admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
         return fixture
 
@@ -4634,7 +4634,7 @@ const refresh = createPageRefresh(tick);
             applied = memory_feed.reading()
         self.assertEqual(applied["move_notices"], waiting[:1])
         first = applied["waiters"][0]
-        self.assertEqual(first.get("approved_move"), {"from_place": 1, "at": "08:30 PST", "by": "nate in a plain shell",
+        self.assertEqual(first.get("approved_move"), {"from_place": 1, "to_place": 1, "at": "08:30 PST", "by": "nate in a plain shell",
                                                       "words": "urgent", "grant": False})
 
     def test_an_approved_move_orders_the_rows_after_restart_and_the_rows_carry_no_last_move(self) -> None:
@@ -4658,7 +4658,7 @@ const refresh = createPageRefresh(tick);
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         nate = fixture_member("showrunner", name="nate")
         person_actions.save_action(fixture.state_dir, person_actions.PersonAction("move-201",
-            person_actions.MoveRun(key, 2, person_actions.WordsApproval()), "report", str(nate.id), str(nate.id),
+            person_actions.MoveRun(key, 2, person_actions.WordsApproval(), 1), "report", str(nate.id), str(nate.id),
             fixture.clock.now(), "urgent"))
         _ = fixture.server.run_pass()
         fixture.restart()
@@ -4668,7 +4668,7 @@ const refresh = createPageRefresh(tick);
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
             waiting = memory_feed.reading()["waiters"]
             self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
-            self.assertEqual(waiting[0].get("approved_move"), {"from_place": 2, "at": "12:22 PST", "by": "nate",
+            self.assertEqual(waiting[0].get("approved_move"), {"from_place": 2, "to_place": 1, "at": "12:22 PST", "by": "nate",
                                                                "words": "urgent", "grant": False})
         fixture.free(60 * admission_records.GIB)
         write_pressure_reading(fixture.root / "pressure")

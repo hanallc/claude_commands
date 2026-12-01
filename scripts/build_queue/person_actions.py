@@ -44,10 +44,12 @@ class GrantApproval:
 
 @dataclass(frozen=True)
 class MoveRun:
-    """Put one exact waiting run, or one kept place, at the front of the line one time."""
+    """Put one exact waiting run, or one kept place, at the place the asker names, as a page drag does."""
     step_key: str
     from_place: int
     approval: WordsApproval | GrantApproval
+    # The place number on the Builds page; 1 is the head.
+    to_place: int
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,7 @@ class AppliedMove:
     approval: WordsApproval | GrantApproval
     from_place: int
     at: float
+    to_place: int
 
 
 @dataclass(frozen=True)
