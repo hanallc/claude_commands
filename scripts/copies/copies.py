@@ -63,7 +63,6 @@ from scripts.lib.build_steps import (
 )
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
-from scripts.message import process_table, sessions
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 if TYPE_CHECKING:
@@ -312,6 +311,8 @@ class BusyCopy(CopyError):
     """A checkout still has an active busy lock."""
 
     def __init__(self, tree: Path, known_holder: KnownHolder | None = None) -> None:
+        from scripts.message import sessions
+
         self.tree: Path = tree
         self.holder: KnownHolder | UnreadableHolder = known_holder if known_holder is not None else holder(tree)
         super().__init__(self.description({item["pid"]: item["name"]
@@ -321,6 +322,8 @@ class BusyCopy(CopyError):
         if isinstance(self.holder, KnownHolder):
             name = names.get(self.holder.pid, "")
             if not name:
+                from scripts.message import process_table
+
                 try:
                     table = process_table.snapshot()
                     process = table.get(self.holder.pid)

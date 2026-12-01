@@ -811,7 +811,7 @@ A test calls a tool's `main` in the test process and gets the result of a child 
 - The tool's `__main__` block must be `raise SystemExit(main())`, `sys.exit(main())` or `main()`.
 - verify.sh, mac_test.sh and the gate start their own Python tools, so `call_main` cannot reach those starts.
 
-### Phase 26 — List 643: lighter tool imports (lever B) and part 3 of the in-process tool calls  · status: todo
+### Phase 26 — List 643: lighter tool imports (lever B) and part 3 of the in-process tool calls  · status: done
 
 #### Work Order
 
