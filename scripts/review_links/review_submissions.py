@@ -454,6 +454,34 @@ def _validate_image(upload: _ImageUpload) -> None:
             raise SubmissionError(f"The pasted image is a {name}, not a {expected}.")
 
 
+PASTED_IMAGE_NAME = re.compile(r"[0-9a-f]{20}\.(?:png|jpeg|gif|webp)")
+
+
+def save_pasted_image(media_type: str, base64_data: str) -> Path:
+    """Check one image pasted into a words box and save it under the start of its digest. Return the saved file."""
+    upload, = _decode_images((PastedImage(media_type, base64_data),), new_item_dialog.read_new_item_limits())
+    _validate_image(upload)
+    folder = pasted_image_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{upload.digest[:20]}.{upload.extension}"
+    if not target.is_file():
+        atomic_file.write_bytes_atomic(target, upload.data, mode=0o600)
+    return target
+
+
+def pasted_image_folder() -> Path:
+    """Name the folder of images pasted into console words boxes."""
+    return _attachment_root() / "pasted"
+
+
+def pasted_image_file(name: str) -> Path | None:
+    """Return a saved pasted image by its file name, or None for a name that is not one."""
+    if PASTED_IMAGE_NAME.fullmatch(name) is None:
+        return None
+    path = pasted_image_folder() / name
+    return path if path.is_file() else None
+
+
 def _attachment_root(snapshot_root: Path | None = None) -> Path:
     snapshot_root = (review_link.review_root() if snapshot_root is None else snapshot_root).resolve()
     configured = conf.read_or_repository("review_links").text("review_attachments_root")
@@ -2325,7 +2353,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id or filing.refusal is not None:
             return ListDraftReplay()
         evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
-        words = read_words(request.words, "Your words", limits.words_chars, kind=request.kind)
+        words = new_item_dialog.request_words(request, limits.words_chars)
         screenshot = filing.screenshot
         committed = _committed_list_preview(folder)
         requested = send.preview
@@ -2541,7 +2569,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
     address = (SubmissionAddress(kind, request.recipient_id, request_id) if legacy_draft or browser_draft
                else _request_address(kind, request.recipient_id, request_id))
     words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else read_words(request.words, "Your words", limits.words_chars, kind=request.kind))
+             else new_item_dialog.request_words(request, limits.words_chars))
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:

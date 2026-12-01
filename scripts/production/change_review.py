@@ -14,6 +14,8 @@ Unknown owner names remain unresolved.
 
 Run backfill-production [--list PATH] [--write] to resolve empty cells from recorded merge history.
 Run backfill-items [--list PATH] [--repo PATH] [--dry-run] to report proposed List links.
+Run backfill-items --write [--owner LIST=NAME] [--matches TSV] to link each row to its List item, mark a closed row with no item "before the List", and give an open row a new item.
+Run backfill-items --trial DIR --slices N to map each row to a List item or a new item without a write.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -23,6 +25,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import csv
 import fcntl
 import json
 import os
@@ -31,8 +34,9 @@ import shlex
 import stat
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -53,6 +57,7 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 
 from scripts.production import investigation, issues, record_store  # noqa: E402
 from scripts.production.proposals_folder import owner_docs, scope_docs  # noqa: E402
+
 from scripts.production import change_routing, delivery_state, session_staff, showrunner_tree, showrunners, staff, unit_config, unit_lookup
 from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
@@ -80,6 +85,7 @@ PRODUCER = change_routing.PRODUCER
 IMAGE = "Image"
 KIND = "Kind"
 ITEM = "Item"
+BEFORE_LIST = "before the List"
 ADD_REQUEST = "Add request"
 REVIEW_KINDS = ("See in action", "Read only")
 NOT_YET = "not yet"
@@ -739,6 +745,7 @@ class JoinedLists:
     text: str
     names: change_routing.ListRowRemap
     renumbered: frozenset[str]
+    dropped: frozenset[str]
     held: int
 
 
@@ -780,6 +787,14 @@ def _joined_row_history(lines: list[str]) -> Iterable[tuple[str, str, bool]]:
     for entry in issues.header_fields(lines[1:end], frozenset({JOINED_ROWS})).get(JOINED_ROWS, []):
         if match := re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*/C[1-9]\d*) (C[1-9]\d*)( list-keys-moved)?", entry):
             yield match[1], match[2], bool(match[3])
+
+
+def joined_key(key: str, *, folder: Path | None = None) -> str | None:
+    """Read the current key that join records give a key whose row is gone."""
+    lists = (lists_directory() if folder is None else folder).glob(PREFIX + "*.md")
+    targets = {f"{_owner(path)}/{number}" for path in lists
+               for old, number, _ in _joined_row_history(read(path).splitlines()) if old == key}
+    return targets.pop() if len(targets) == 1 else None
 
 
 def _record_joined_rows(source: Path, lines: list[str], incoming: list[str], names: change_routing.ListRowRemap) -> None:
@@ -832,7 +847,8 @@ def _remap_prerequisite(row: dict[str, str], names: change_routing.ListRowRemap,
     row[URGENCY] = ",".join(parts)
 
 
-def _joined_lists(source: Path, destination: Path, old: str, new: str | None, report: list[str]) -> JoinedLists:
+def _joined_lists(source: Path, destination: Path, old: str, new: str | None, report: list[str],
+                  reported: Callable[[Collection[str]], frozenset[str]]) -> JoinedLists:
     lines = old.splitlines(keepends=True)
     incoming = new.splitlines(keepends=True) if new is not None else []
     base = _join_rows(source, lines)
@@ -851,27 +867,45 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
     additions: dict[str, list[dict[str, str]]] = {SECTION: [], REVIEWED: []}
     dropped: list[tuple[dict[str, str], dict[str, str]]] = []
     source_name, destination_name = _owner(source), _owner(destination)
-    number = next_number(old)
-    numbered = ((section, row) for section, rows in added.items() for row in rows)
-    for section, row in sorted(numbered, key=lambda entry: _number(entry[1]["#"])):
+    # A destination key keeps its change: destination rows keep their numbers, and a
+    # source row takes a new number unless it is above every number the destination used.
+    first_free = next_number(new or "")
+    number = max(next_number(old), first_free)
+    merged_numbers: dict[str, str] = {}
+    numbered = sorted(((section, row) for section, rows in added.items() for row in rows),
+                      key=lambda entry: _number(entry[1]["#"]))
+    # A List report keeps its own reply and check only while its row stays its own.
+    pairs = [(f"{source_name}/{duplicate['#']}", f"{destination_name}/{row['#']}") for _, row in numbered
+             if (duplicate := by_change.get(_plain(row["Change"]))) is not None and not _plain(row.get("Verdict", ""))]
+    reported_keys = reported({key for pair in pairs for key in pair}) if pairs else frozenset[str]()
+    for section, row in numbered:
         previous = row["#"]
         duplicate = by_change.get(_plain(row["Change"]))
         verdict = _plain(row.get("Verdict", ""))
-        if duplicate is not None and not verdict:
-            incoming_ids[previous] = duplicate["#"]
+        if (duplicate is not None and not verdict
+                and not reported_keys & {f"{source_name}/{duplicate['#']}", f"{destination_name}/{previous}"}):
+            incoming_ids[previous] = merged_numbers.setdefault(duplicate["#"], previous)
             dropped.append((duplicate, row))
         else:
-            row["#"] = incoming_ids[previous] = f"C{number}"
-            renumbered.add(row["#"])
+            incoming_ids[previous] = previous
             additions[section].append(row)
-            number += 1
             if duplicate is not None:
                 saved = json.dumps(_plain(duplicate.get("Verdict", "")), ensure_ascii=False)
                 incoming_verdict = json.dumps(verdict, ensure_ascii=False)
                 report.append(f"held {source_name}/{duplicate['#']} ({saved}) and "
-                              + f"{destination_name}/{previous} ({incoming_verdict}) -> {destination_name}/{row['#']}")
+                              + f"{destination_name}/{previous} ({incoming_verdict})")
                 held += 1
-    old_ids = {row["#"]: row["#"] for rows in base.values() for row in rows}
+    old_ids: dict[str, str] = {}
+    for rows in base.values():
+        for row in rows:
+            previous = row["#"]
+            if previous in merged_numbers:
+                row["#"] = merged_numbers[previous]
+            elif _number(previous) < first_free:
+                row["#"] = f"C{number}"
+                renumbered.add(row["#"])
+                number += 1
+            old_ids[previous] = row["#"]
     names = change_routing.ListRowRemap(destination, {source: old_ids, destination: incoming_ids}, producers)
     for rows in base.values():
         for row in rows:
@@ -883,7 +917,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
                 continue
             if not kept.get(column):
                 kept[column] = value
-                report.append(f"carry {column.lower()} {destination_name}/{row['#']} -> {source_name}/{kept['#']}")
+                report.append(f"carry {column.lower()} {destination_name}/{row['#']} -> {destination_name}/{kept['#']}")
             elif column == ADD_REQUEST:
                 kept[column] = ", ".join(dict.fromkeys((*kept[column].split(", "), *value.split(", "))))
             elif column == "Review log":
@@ -905,7 +939,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
         lines[first:end] = [_join_cells(row.get(column, "") for column in columns) + "\n" for row in joined]
     _join_frontmatter(destination, lines, incoming)
     _record_joined_rows(source, lines, incoming, names)
-    return JoinedLists("".join(lines), names, frozenset(renumbered), held)
+    return JoinedLists("".join(lines), names, frozenset(renumbered), frozenset(row["#"] for _, row in dropped), held)
 
 
 def _joined_queue_files(names: change_routing.ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
@@ -1076,7 +1110,7 @@ def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: b
     except FileNotFoundError:
         new = None
     report: list[str] = []
-    joined = _joined_lists(source, destination, old.decode(), new, report)
+    joined = _joined_lists(source, destination, old.decode(), new, report, _list_items_api().reported_change_keys)
     updates = change_routing.remap_review_link_files(root, joined.names, report)
     updates.update(_joined_row_files(joined.names, report))
     retained = joined.names.rows[source]
@@ -1184,12 +1218,13 @@ def join_lists(old: str, new: str, *, dry_run: bool = False) -> list[str]:
     retained = joined.names.rows[source]
     incoming = joined.names.rows[destination]
     renumbered = joined.renumbered
-    lines = [f"keep {old}/{row} -> {new}/{moved}" for row, moved in retained.items()]
-    lines.extend(f"{'renumber' if moved in renumbered else 'drop'} {new}/{row} -> {new}/{moved}"
-                 for row, moved in incoming.items())
+    joined_rows = {incoming[row] for row in joined.dropped}
+    lines = [f"{'renumber' if moved in renumbered else 'join' if moved in joined_rows else 'keep'} {old}/{row} -> {new}/{moved}"
+             for row, moved in retained.items()]
+    lines.extend(f"drop {new}/{row} -> {new}/{incoming[row]}" for row in sorted(joined.dropped, key=_number))
     lines.extend(report)
     lines.extend(f"{'remove' if value is None else 'write'} {path}" for path, value in updates.items())
-    lines.append(f"Rows kept: {len(retained)}. Dropped: {len(incoming) - len(renumbered)}. "
+    lines.append(f"Rows kept: {len(retained)}. Dropped: {len(joined.dropped)}. "
                  + f"Renumbered: {len(renumbered)}. Held: {joined.held}.")
     return lines
 
@@ -1319,7 +1354,11 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         selected: list[int] = []
         for index, change in enumerate(changes):
             if isinstance(change, PublicationChange):
-                if change in covered or (not merge_changes and _covered(existing, change, repo)):
+                if (change in covered or (not merge_changes and _covered(existing, change, repo))
+                        or _brought_by_another_row(existing, change, repo, merged)):
+                    continue
+                if (approved := image_store.approved_at(change.item.image)) is not None:
+                    print(f"covered: image {change.item.image} approved {approved.astimezone(user_zone()):%Y-%m-%d}")
                     continue
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
@@ -1494,6 +1533,26 @@ def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) 
         if ancestor.returncode == 0:
             return True
     return False
+
+
+def _brought_by_another_row(rows: list[dict[str, str]], change: PublicationChange, repo: Path, merged: str) -> bool:
+    """A row of another merge covers a checkpoint that its merge brought to main, whatever its words.
+
+    A merge brought the checkpoint when its first parent lacked it and the merge has it.
+    """
+    hashes = {found[0] for row in rows if (found := _HASH.search(row.get("Merged", ""))) is not None
+              and not (merged and (found[0].startswith(merged) or merged.startswith(found[0])))}
+    if not hashes:
+        return False
+    listed = subprocess.run(["git", "-C", str(repo), "rev-list", "--parents", "--ancestry-path",
+                             f"{change.checkpoint}..origin/main", "--"], capture_output=True, text=True, check=False)
+    if listed.returncode:
+        return False
+    lines = [line.split() for line in listed.stdout.splitlines()]
+    descendants = {line[0] for line in lines} | {change.checkpoint}
+    lengths = {len(short) for short in hashes}
+    brought = {line[0][:length] for line in lines if len(line) > 2 and line[1] not in descendants for length in lengths}
+    return not hashes.isdisjoint(brought)
 
 
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
@@ -2183,10 +2242,19 @@ def _named_list_items(text: str) -> Iterable[str]:
 class _ListItemsAPI(Protocol):
     def change_item_links(self) -> dict[str, tuple[str, ...]]: ...
 
-    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
+    def closed_item_ids(self) -> frozenset[str]: ...
+
+    def reported_change_keys(self, keys: Collection[str]) -> frozenset[str]: ...
+
+    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                        kind: str = ...) -> str: ...
+
+    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> str: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
+
+    def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                original_keys: Mapping[str, str],
@@ -2246,7 +2314,9 @@ class _ChangeItems:
 
     def propose(self, path: Path, row: dict[str, str], repos: tuple[Path, ...]) -> _ItemChoice:
         key = f"{_owner(path)}/{row['#']}"
-        if selected := row.get(ITEM):
+        if (selected := row.get(ITEM)) == BEFORE_LIST:
+            return _ItemChoice("", BEFORE_LIST)
+        if selected:
             if selected not in self.items:
                 raise ChangeReviewError(f"{key}: List item {selected} does not exist")
             return _ItemChoice(selected, "saved Item")
@@ -2255,6 +2325,9 @@ class _ChangeItems:
         named = {identity for commit in self.matching_commits(row, repos) for identity in _named_list_items(_commit_words(commit))}
         if len(named) == 1 and (identity := next(iter(named))) in self.items:
             return _ItemChoice(identity, "commit text")
+        named = {identity for identity in _named_list_items(_row_words(row)) if identity in self.items}
+        if len(named) == 1:
+            return _ItemChoice(next(iter(named)), "row text")
         return _ItemChoice("", "")
 
     def matching_commits(self, row: dict[str, str], repos: tuple[Path, ...]) -> Iterator[Commit]:
@@ -2278,6 +2351,10 @@ class _ChangeItems:
                 main = Commit(sha, message.partition("\n")[0], message, (), int(stamp), ancestry)
                 self.messages[key] = main, *children
         return self.messages[key]
+
+def _row_words(row: dict[str, str]) -> str:
+    return "\n".join(value for column, value in row.items() if column not in ("#", "Change", ITEM, *HASH_COLUMNS))
+
 
 def _change_item_title(row: dict[str, str]) -> str:
     return " ".join(row["Change"].split())
@@ -2351,6 +2428,199 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
     return report
 
 
+TRIAL_FILE = "trial.tsv"
+TRIAL_COLUMNS = ("key", "change", "verdict", "commits", "item", "match", "plan")
+SLICE_COLUMNS = ("key", "change", "verdict", "commits", "item")
+
+
+def trial_items(paths: Sequence[Path], repo: Path, folder: Path, slices: int) -> list[str]:
+    """Map each row to an existing List item or to a new item, and write no List item.
+
+    trial.tsv holds every row. Each slice-N.tsv holds a share of the rows that no automatic match links,
+    with an empty item cell for a List item number or "new".
+    """
+    if slices < 1:
+        raise ChangeReviewError("backfill-items --slices takes a number of 1 or more")
+    record = staff.snapshot()
+    snapshots = {path: review_snapshot(path) for path in paths}
+    links = _ChangeItems({path: snapshot.text for path, snapshot in snapshots.items()})
+    repos = _item_repositories(repo, snapshots, record)
+    closed_items = _list_items_api().closed_item_ids()
+    rows: list[dict[str, str]] = []
+    counts: dict[str, Counter[str]] = {}
+    for path, snapshot in snapshots.items():
+        tab = counts.setdefault(_owner(path), Counter())
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            choice = links.propose(path, row, repos)
+            if choice.identity:
+                plan = "link, item closed" if choice.identity in closed_items else "link, item open"
+            else:
+                plan = BEFORE_LIST if _before_list(row, choice) else "new item, open"
+            tab[choice.source or "left"] += 1
+            rows.append({"key": f"{_owner(path)}/{row['#']}", "change": _change_item_title(row),
+                         "verdict": " ".join(row.get("Verdict", "").split()), "commits": " ".join(_row_commits(row)),
+                         "item": choice.identity, "match": choice.source, "plan": plan})
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_tsv(folder / TRIAL_FILE, TRIAL_COLUMNS, rows)
+    left = [row for row in rows if not row["item"]]
+    size = -(-len(left) // slices)
+    for number in range(slices):
+        _write_tsv(folder / f"slice-{number + 1}.tsv", SLICE_COLUMNS, left[number * size:(number + 1) * size])
+    report: list[str] = []
+    for name, tab in counts.items():
+        sources = ", ".join(f"{count} {source}" for source, count in sorted(tab.items()) if source != "left")
+        report.append(f"{name}: {sum(tab.values()) - tab['left']} matched{f' ({sources})' if sources else ''}, {tab['left']} left")
+    return report + [f"{len(rows) - len(left)} matched, {len(left)} left in {slices} slices of {size} rows or fewer"]
+
+
+def _write_tsv(path: Path, columns: Sequence[str], rows: Sequence[Mapping[str, str]]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, columns, delimiter="\t", extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+_FINAL_WORDS = re.compile(r"(superseded|obsolete|closed|agent check|retired|removed|this is obsolete|it works|duplicate)")
+BACKFILL_SOURCE = "change review backfill"
+
+
+def closed_verdict(verdict: str) -> bool:
+    """Check if a verdict ends the change, by the rule morty approved for List 753."""
+    plain = " ".join(verdict.split()).casefold()
+    if not plain or plain.startswith(("not works", "returned")):
+        return False
+    return (verdict == WITHDRAWN or plain.startswith(("withdrawn", "works", "fine")) or lands(verdict)
+            or _FINAL_WORDS.match(plain) is not None)
+
+
+def _backfill_owner(path: Path, row: dict[str, str], router: change_routing.StaffRouting,
+                    owners: Mapping[str, staff.StaffId]) -> staff.StaffId:
+    if (named := owners.get(_owner(path))) is not None:
+        return named
+    routed = router.owner(row, path)
+    if isinstance(routed, change_routing.StaffRoutedChange):
+        return routed.unit_id
+    if isinstance(routed, change_routing.ShowrunnerOwnChange) and isinstance(routed.showrunner_id, str):
+        return routed.showrunner_id
+    raise ChangeReviewError(f"{_owner(path)}/{row['#']}: no owner; give --owner {_owner(path)}=<name>")
+
+
+def backfill_owners(values: Sequence[str], record: staff.StaffSnapshot) -> dict[str, staff.StaffId]:
+    """Read --owner LIST=NAME values. NAME is a showrunner or producer."""
+    owners: dict[str, staff.StaffId] = {}
+    for value in values:
+        tab, separator, name = value.partition("=")
+        found = [row.id for row in record.rows if row.name == name and row.kind in ("showrunner", "producer")]
+        if not separator or not tab or len(found) != 1:
+            raise ChangeReviewError(f"--owner {value}: give LIST=NAME with one showrunner or producer NAME")
+        owners[tab] = found[0]
+    return owners
+
+
+def _before_list(row: dict[str, str], choice: _ItemChoice) -> bool:
+    """A row with no List item and a closed verdict stays out of the List (nate, List 753)."""
+    return choice.source == BEFORE_LIST or not choice.identity and closed_verdict(row.get("Verdict", ""))
+
+
+def read_matches(path: Path) -> dict[str, str]:
+    """Read the hand matches: each key names a List item such as L698, or "new" for no item."""
+    matches: dict[str, str] = {}
+    with path.open(encoding="utf-8", newline="") as file:
+        for line in csv.DictReader(file, delimiter="\t"):
+            key, item = (line.get("key") or "").strip(), (line.get("item") or "").strip()
+            if not key or not item:
+                continue
+            if item != "new" and not _LIST_ITEM.fullmatch(item):
+                raise ChangeReviewError(f"{path}: {key}: write a List item such as L698, or new, not {item!r}")
+            matches[key] = item
+    return matches
+
+
+_LIST_ITEM = re.compile(r"L[1-9][0-9]*")
+
+
+def save_item_cells(path: Path, cells: Mapping[str, str], production: Path) -> None:
+    """Write the Item cell of many rows in both tables in one list write."""
+    def write(lines: list[str]) -> None:
+        for section in (SECTION, REVIEWED):
+            _add_column(path, lines, section, ITEM)
+            columns, first, end = _table(path, lines, section)
+            for index in range(first, end):
+                values = dict(zip(columns, _cells(lines[index])))
+                if (value := cells.get(values.get("#", ""))) is not None:
+                    lines[index] = _row(path, columns, {**values, ITEM: _cell(value)}) + "\n"
+
+    _ = _edit(path, production, today(), write, lambda _: f"save the Item of {len(cells)} rows")
+
+
+@dataclass(frozen=True)
+class _NewChangeItem:
+    """A change row that gets a new open List item."""
+
+    title: str
+    key: str
+    owner: staff.StaffId
+    kind: str
+
+
+def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Mapping[str, staff.StaffId],
+                matches: Mapping[str, str]) -> list[str]:
+    """Link each change row to its List item, by the rules nate gave for List 753.
+
+    1. A row that a match names gets that item in its Item cell.
+    2. A row with no item and a closed verdict stays out of the List: its Item cell says "before the List".
+    3. A row with no item and no closed verdict gets a new open item, with the most likely type of its change.
+    A rerun changes nothing, because each row then names its item or "before the List".
+    Every row is planned, and every owner found, before the first write.
+    """
+    record = staff.snapshot()
+    snapshots = {path: review_snapshot(path) for path in paths}
+    links = _ChangeItems({path: snapshot.text for path, snapshot in snapshots.items()})
+    repos = _item_repositories(repo, snapshots, record)
+    router = change_routing.StaffRouting(record, {}, sources=[])
+    counts: Counter[str] = Counter()
+    plans: list[tuple[Path, list[tuple[str, str | _NewChangeItem]]]] = []
+    for path, snapshot in snapshots.items():
+        plan: list[tuple[str, str | _NewChangeItem]] = []
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            key = f"{_owner(path)}/{row['#']}"
+            choice = links.propose(path, row, repos)
+            if choice.source in ("saved Item", BEFORE_LIST):
+                counts["saved before"] += 1
+                continue
+            identity = choice.identity or (matched if (matched := matches.get(key, "new")) != "new" else "")
+            if identity and identity not in links.items:
+                raise ChangeReviewError(f"{key}: List item {identity} does not exist")
+            if identity:
+                counts["link"] += 1
+                plan.append((row["#"], identity))
+            elif closed_verdict(row.get("Verdict", "")):
+                counts[BEFORE_LIST] += 1
+                plan.append((row["#"], BEFORE_LIST))
+            else:
+                counts["new open item"] += 1
+                title = _change_item_title(row)
+                subjects = [commit.subject for commit in links.matching_commits(row, repos)]
+                kind = _list_items_api().likely_type(title, subjects)
+                counts[f"new open {kind}"] += 1
+                plan.append((row["#"], _NewChangeItem(title, key, _backfill_owner(path, row, router, owners), kind)))
+        plans.append((path, plan))
+    report: list[str] = []
+    for path, plan in plans:
+        cells: dict[str, str] = {}
+        for number, target in plan:
+            if isinstance(target, _NewChangeItem):
+                cells[number] = _list_items_api().add_change_item(target.title, owner=target.owner,
+                                                                  review_key=target.key, source=BACKFILL_SOURCE,
+                                                                  kind=target.kind)
+                report.append(f"{target.key} | new open item | {cells[number]} | {target.kind}")
+            else:
+                cells[number] = target
+        if cells:
+            save_item_cells(path, cells, production)
+    return report + [f"{count} {name}" for name, count in sorted(counts.items())]
+
+
 def split_row_key(key: str) -> tuple[str, str] | None:
     """Read the owner and row from a change review key."""
     owner, separator, row = key.rpartition("/")
@@ -2364,7 +2634,13 @@ _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks"
 
 @contextmanager
 def _list_lock(path: Path) -> Generator[None]:
-    folder = path.parent.resolve()
+    with _list_directory_lock(path.parent):
+        yield
+
+
+@contextmanager
+def _list_directory_lock(folder: Path) -> Generator[None]:
+    folder = folder.resolve()
     held = _held_review_locks.get()
     if folder in held:
         yield
@@ -2407,10 +2683,25 @@ def checked_review_write(path: Path, root: Path, check: Callable[[], Result]) ->
 
 
 @contextmanager
+def _list_image_lock(folder: Path) -> Generator[None]:
+    """Lock the Review directory and then the shared images."""
+    with _list_directory_lock(folder), _image_reference_lock():
+        yield
+
+
+@contextmanager
+def linked_answer_read_lock(root: Path) -> Generator[None]:
+    """Keep change answers stable while the List saves a read."""
+    folder = change_routing.lists_directory_if_configured()
+    with (review_delivery_lock(root),
+          _list_image_lock(folder) if folder is not None and folder.is_dir() else nullcontext()):
+        yield
+
+
+@contextmanager
 def item_link_write(path: Path) -> Generator[None]:
     """Keep the List destination stable until the Review row saves its Item."""
-    # Acquire the Review directory before the image lock, and the image lock before the List destination lock.
-    with _list_lock(path), _image_reference_lock(), record_store.list_destination_lock():
+    with _list_image_lock(path.parent), record_store.list_destination_lock():
         yield
 
 
@@ -2579,10 +2870,96 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
     return RecordedMerge(text) if text else MergeNotRecorded()
 
 
+LIST_VERDICT_MARK = 'list-verdict:'
+
+
+def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
+    """Read the verdict of a linked change, including an open fault."""
+    for event in reversed(review_events.decode(row.get('Review log', ''))):
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            if attempt:
+                return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
+            if row.get('Verdict'):
+                break
+            return event.words
+    return '' if attempt else row.get('Verdict', '')
+
+
+def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
+    """Check if a linked row has a failed verdict in the Reviewed table."""
+    verdict = row.get('Verdict', '')
+    return bool(row.get(ITEM) and verdict and verdict != WITHDRAWN and not lands(verdict))
+
+
+def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime) -> None:
+    events = list(review_events.decode(_plain(cells.get('Review log', ''))))
+    marker = LIST_VERDICT_MARK + 'standalone-' + uuid4().hex
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            break
+        if event.words == verdict and event.who == 'nate' and not event.feedback_request_id:
+            events[index] = replace(event, feedback_request_id=marker)
+            cells['Review log'] = _cell(review_events.encode(tuple(events)))
+            return
+    try:
+        saved = datetime.fromisoformat(_plain(cells.get('Date', '')))
+    except ValueError:
+        saved = stamp
+    if saved.tzinfo is None:
+        saved = saved.replace(tzinfo=stamp.tzinfo)
+    events.append(review_events.ReviewLog(saved, 'nate', verdict, marker))
+    cells['Review log'] = _cell(review_events.encode(tuple(events)))
+
+
+def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
+                          day: date, attempt: str | None) -> VerdictRecorded:
+    """Keep the source fields when a linked change moves between tables."""
+    for section in (SECTION, REVIEWED):
+        if not any(line.strip() == section for line in lines):
+            continue
+        columns, first, end = _table(path, lines, section)
+        index = next((index for index in range(first, end) if lines[index].startswith(f'| {row} |')), None)
+        if index is not None:
+            cells = dict(zip(columns, _cells(lines.pop(index))))
+            break
+    else:
+        raise ChangeReviewError(f'{row} is no longer on the review list')
+    stamp = datetime.now(user_zone())
+    if attempt is None:
+        _retain_reviewed_fault(cells, verdict, stamp)
+    else:
+        append_row_review_log(cells, review_events.ReviewLog(stamp, 'nate', verdict, LIST_VERDICT_MARK + attempt))
+    target = REVIEWED if lands(verdict) else SECTION
+    if target == REVIEWED:
+        if not any(line.strip() == REVIEWED for line in lines):
+            _insert(lines, len(lines), list(("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True)))
+        cells.update(Verdict=_cell(verdict), Date=day.isoformat())
+    else:
+        _ = cells.pop('Verdict', None)
+        _ = cells.pop('Date', None)
+    for column, value in cells.items():
+        if value:
+            _add_column(path, lines, target, column)
+    columns, first, _ = _table(path, lines, target)
+    _insert(lines, first, [_row(path, columns, {**dict.fromkeys(columns, ''), **cells})])
+    return VerdictRecorded(row_merge(cells))
+
+
+def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) -> None:
+    """Move a linked fault to To review before the next check or question."""
+    day = today()
+    local_row = row['#']
+    _ = _edit(path, production, day,
+              lambda lines: _write_linked_verdict(path, lines, local_row, row['Verdict'], day, None),
+              lambda _: f'reopen {local_row}')
+
+
 def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdict: str, day: date) -> None:
     """Write a closed row with its merge, history and recorded production."""
+    retain_fields = verdict == WITHDRAWN or bool(cells.get(ITEM))
     member = None
-    if verdict != WITHDRAWN:
+    if not retain_fields:
         identity = staff.initial_snapshot()
         member = identity.by_id(staff.StaffId(_plain(cells.get(PRODUCTION, ""))))
         if member is not None:
@@ -2602,7 +2979,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
     if cells.get(KIND):
         for column in (KIND, CHECK, PRODUCTION):
             _add_column(path, lines, REVIEWED, column)
-    if verdict == WITHDRAWN:
+    if retain_fields:
         for column, value in cells.items():
             if value:
                 _add_column(path, lines, REVIEWED, column)
@@ -2633,7 +3010,7 @@ def _verdict_write(
             return VerdictConflict(_plain(cells.get("Verdict", "")), _plain(cells.get("Date", "")))
         cells = dict(zip(columns, _cells(lines.pop(index))))
         image = _plain(cells.get(IMAGE, ""))
-        if image:
+        if image and not cells.get(ITEM):
             removed_image = image
             cells[IMAGE] = ""
         if superseded:
@@ -2673,7 +3050,7 @@ def record_verdict(
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
     commit_warning: Callable[[str], None] | None = None, file_linked_report: bool = False,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
-    """Record a verdict once and remove its image when no row uses it."""
+    """Record a verdict once. Remove unused images from unlinked rows."""
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
                    report_warning=commit_warning or report_warning, publish=publish)
@@ -2825,14 +3202,20 @@ def review_rows(path: Path) -> list[dict[str, str]]:
     return [*snapshot.pending, *snapshot.reviewed]
 
 
-def _review_table(path: Path, lines: list[str], section: str) -> list[dict[str, str]]:
+def _review_table(path: Path, lines: list[str], section: str, *,
+                  skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> list[dict[str, str]]:
     """Decode one review table and refuse rows with missing or extra cells."""
     columns, first, end = _table(path, lines, section)
     result: list[dict[str, str]] = []
     for line in lines[first:end]:
         cells = _cells(line)
         if len(cells) != len(columns):
-            raise ChangeReviewError(f"{path}: {cells[0] if cells else line.rstrip()} has the wrong number of cells")
+            identity = cells[0] if cells else line.rstrip()
+            error = ChangeReviewError(f"{path}: {identity} has the wrong number of cells")
+            if skipped_row is None:
+                raise error
+            skipped_row(identity, error)
+            continue
         result.append(dict(zip(columns, map(_plain, cells))))
     return result
 
@@ -2847,7 +3230,8 @@ class ReviewListSnapshot:
     owner_rows: list[dict[str, str]] = field(default_factory=list)
 
 
-def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners: bool = False) -> ReviewListSnapshot:
+def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners: bool = False,
+                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> ReviewListSnapshot:
     """Read selected tables and retain only owner fields from excluded history."""
     owner_rows: list[dict[str, str]] = []
     if include_reviewed or not path.exists():
@@ -2871,6 +3255,9 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
                     lines.append(line)
                 elif columns and line.startswith("| "):
                     cells = _cells(line)
+                    if len(cells) != len(columns):
+                        lines.append(line)
+                        continue
                     owner = {column:_plain(value) for column,value in zip(columns,cells)
                              if column in ("#", "Producer", "Production", "Verdict")}
                     if collect_owners:
@@ -2879,8 +3266,9 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
                         lines.append(line)
         text = "".join(lines)
     lines = text.splitlines(keepends=True)
-    pending = _review_table(path, lines, SECTION)
-    history = _review_table(path, lines, REVIEWED) if any(line.strip() == REVIEWED for line in lines) else []
+    pending = _review_table(path, lines, SECTION, skipped_row=skipped_row)
+    history = (_review_table(path, lines, REVIEWED, skipped_row=skipped_row)
+               if any(line.strip() == REVIEWED for line in lines) else [])
     return ReviewListSnapshot(text, pending, history, owner_rows)
 
 
@@ -2905,7 +3293,9 @@ def append_row_review_log(cells: dict[str, str], event: review_events.ReviewLog)
     cells["Review log"] = _cell(review_events.encode(review_events.append(events, event)))
 
 
-def _append_review_log(path: Path, lines: list[str], row: str, event: review_events.ReviewLog) -> None:
+def _append_review_log(path: Path, lines: list[str], row: str, event: review_events.ReviewLog, *,
+                       legacy: review_events.ReviewLog | None = None,
+                       before: review_events.ReviewLog | None = None) -> None:
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
             continue
@@ -2916,18 +3306,33 @@ def _append_review_log(path: Path, lines: list[str], row: str, event: review_eve
         columns, first, end = _table(path, lines, section)
         index = next(index for index in range(first, end) if lines[index].startswith(f"| {row} |"))
         cells = dict(zip(columns, _cells(lines[index])))
-        append_row_review_log(cells, event)
+        if legacy is None and before is None:
+            append_row_review_log(cells, event)
+        else:
+            events = review_events.decode(_plain(cells.get("Review log", "")))
+            if not any(saved.feedback_request_id == event.feedback_request_id for saved in events):
+                anchor = legacy or before
+                assert anchor is not None
+                event_index = len(events) - 1 - events[::-1].index(anchor)
+                tail = event_index
+                if legacy is not None:
+                    event = replace(legacy, feedback_request_id=event.feedback_request_id)
+                    tail += 1
+                cells["Review log"] = _cell(review_events.encode((*events[:event_index], event, *events[tail:])))
         lines[index] = _row(path, columns, cells)+"\n"
         return
 
 
 def record_review_log(path: Path, row: str, words: str, production: Path, who: str = "nate", *,
                       feedback_request_id: str = "",
-                      event_time: datetime | Literal["write-time"] = "write-time") -> None:
+                      event_time: datetime | Literal["write-time"] = "write-time",
+                      legacy: review_events.ReviewLog | None = None,
+                      before: review_events.ReviewLog | None = None) -> None:
     """Keep the user's Review action in the authoritative table row."""
     now = datetime.now().astimezone(user_zone())
     event = review_events.ReviewLog(now if event_time == "write-time" else event_time, who, words, feedback_request_id)
-    _edit(path, production, now.date(), lambda lines: _append_review_log(path, lines, row, event),
+    _edit(path, production, now.date(), lambda lines: _append_review_log(
+        path, lines, row, event, legacy=legacy, before=before),
           lambda _: f"review {row}")
 
 
@@ -3043,6 +3448,19 @@ NO_SAVED_WAIT_LOG_DESTINATION = NoSavedWaitLogDestination()
 
 
 @dataclass(frozen=True)
+class LinkedVerdictTarget:
+    keeper: staff.StaffId
+    item: str
+    attempt: str
+    validation_attempt: str = ''
+    fault_words: str = ''
+
+    def apply_fault(self, path: Path, row: str) -> None:
+        key = path.stem.removeprefix(PREFIX) + '/' + row
+        _list_items_api().apply_linked_change_fault(self.keeper, self.item, key, self.attempt, self.fault_words)
+
+
+@dataclass(frozen=True)
 class PendingVerdictCleanup:
     """Remove the saved row's scratch folders after the response."""
 
@@ -3054,6 +3472,7 @@ class PendingVerdictCleanup:
     superseded_wait: str = ''
     wait_log: WaitSupersessionDestination | NoSavedWaitLogDestination = NO_SAVED_WAIT_LOG_DESTINATION
     require_git_commit: bool = True
+    list_target: LinkedVerdictTarget | None = None
 
     @classmethod
     def for_row(cls, root: Path, path: Path, row: str) -> PendingVerdictCleanup:
@@ -3092,6 +3511,11 @@ class PendingVerdictCleanup:
                                    and event.words.endswith(' before the answer arrived.')), '')
                     cleanup = replace(cleanup, superseded_wait=reason)
                     break
+        if 'list_target' in fields:
+            target = cast(dict[str, str], fields['list_target'])
+            cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
+                staff.StaffId(target['keeper']), target['item'], target['attempt'],
+                target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
         return cleanup
 
     def commit_failed(self, reason: str) -> None:
@@ -3117,6 +3541,11 @@ class PendingVerdictCleanup:
             fields['require_git_commit'] = False
         if isinstance(self.wait_log, WaitSupersessionDestination):
             fields['wait_log'] = self.wait_log.fields()
+        if self.list_target is not None:
+            fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
+                                     'attempt': self.list_target.attempt,
+                                     'validation_attempt': self.list_target.validation_attempt,
+                                     'fault_words': self.list_target.fault_words}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:
@@ -3176,13 +3605,44 @@ def clear_change_later(path: Path, row: str) -> Generator[None, None, None]:
         yield
 
 
-def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots) -> str:
-    fields = cast(dict[str, object], json.loads(delivery.read_text()))
+COMPLETED_VALIDATION = 'completed_validation'
+
+
+def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots, *, linked: bool,
+                        completed_attempt: str = '') -> str:
+    fields = delivery_state.read_fields(delivery)
     # A null slot prevents older fields from restoring the completed validation.
     fields["validation"] = None
-    if isinstance(slots.question, delivery_state.OpenQuestion):
+    if completed_attempt:
+        fields[COMPLETED_VALIDATION] = completed_attempt
+    else:
+        _ = fields.pop(COMPLETED_VALIDATION, None)
+    if not linked and isinstance(slots.question, delivery_state.OpenQuestion):
         fields["question"] = None
     return json.dumps(fields)+"\n"
+
+
+def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots, validation_id: str,
+                            path: Path, row: str, verdict: str, *, lines: list[str] | None = None
+                            ) -> VerdictAlreadyRecorded | VerdictConflict | None:
+    """Confirm a retry of a saved Works check with the same validation ID."""
+    if not validation_id or slots.validation_requested:
+        return None
+    try:
+        fields = delivery_state.read_fields(delivery)
+    except (OSError, ValueError):
+        return None
+    if fields.get(COMPLETED_VALIDATION) != validation_id:
+        return None
+    if lines is None:
+        lines = read(path).splitlines(keepends=True)
+    for _, _, cells in _row_locations(path, lines, row, (REVIEWED,)):
+        saved, day = _plain(cells.get('Verdict', '')), _plain(cells.get('Date', ''))
+        if cells.get(ITEM) and lands(saved):
+            if saved == verdict:
+                return VerdictAlreadyRecorded(saved, day, row_merge(cells))
+            return VerdictConflict(saved, day)
+    return None
 
 
 def _validation_fault_output(shown: str) -> list[str]:
@@ -3202,14 +3662,20 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     delivery = change_routing.delivery_path(root, path, local_row)
     with review_delivery_lock(root):
         slots = change_routing.delivery_slots(delivery)
-        if superseded and isinstance(cleanup, PendingVerdictCleanup):
+        retry = _saved_validation_retry(delivery, slots, validation_id, path, local_row, verdict)
+        if retry is not None:
+            return _verdict_output(path, local_row, shown, verdict, retry, warnings, cleanup=cleanup)
+        if isinstance(cleanup, PendingVerdictCleanup) and (superseded or cleanup.list_target is not None):
             slots = replace(slots, validation=delivery_state.NoDelivery(), question=delivery_state.NoQuestion())
         try:
             _require_verdict_exchange(slots, verdict, validation_id)
         except ChangeReviewError as error:
             return VerdictRefused([], str(error))
-        if slots.validation_requested and not lands(verdict) and any(item["#"] == local_row for item in pending(path)):
-            cleared = _cleared_validation(delivery, slots)
+        checking = (next((record for record in review_rows(path) if record["#"] == local_row), None)
+                    if slots.validation_requested else None)
+        linked = checking is not None and bool(checking.get(ITEM))
+        if checking is not None and not checking.get("Verdict") and not lands(verdict):
+            cleared = _cleared_validation(delivery, slots, linked=linked)
             event = _validation_fault_event(production, verdict)
             _edit(path, production, event.time.date(), lambda lines: _append_review_log(path, lines, local_row, event),
                   lambda _: f"review {local_row}", report_warning=warnings.append)
@@ -3226,13 +3692,24 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                 except VerdictDurabilityUnconfirmed:
                     cleanup.sync()
 
-        if isinstance(cleanup, NoVerdictCleanup):
+        if isinstance(cleanup, PendingVerdictCleanup) and cleanup.list_target is not None:
+            day = today()
+            attempt = cleanup.list_target.attempt
+            result = _edit(path, production, day,
+                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
+                           lambda _: f'verdict {local_row}', publish=publish,
+                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+        elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     publish=publish, superseded=superseded, file_linked_report=file_linked_report,
                                     commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+        if linked and not isinstance(result, VerdictConflict):
+            with clear_change_later(path, local_row):
+                write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True,
+                                                               completed_attempt=validation_id if lands(verdict) else ''))
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
@@ -3653,6 +4130,10 @@ class CommandLine(argparse.Namespace):
     from_name: str = ""
     to_name: str = ""
     dry_run: bool = False
+    owner: list[str] | None = None
+    matches: str = ""
+    trial: str = ""
+    slices: int | None = None
 
 
 def _list(options: CommandLine) -> Path:
@@ -3716,7 +4197,7 @@ def resolve_row(value: str, *, production: str = "", review_list: Path | None = 
         else:
             path = scope_list(doc)
     if not separator:
-        return ReviewRowTarget(path, row)
+        return _joined_target(path, row) or ReviewRowTarget(path, row)
     paths = ((path,) if review_list is not None or selected_list_only else tuple(dict.fromkeys((path, list_file(name),
         *sorted(lists_directory().glob(PREFIX + "*.md"))))))
     snapshots = _review_snapshots(paths)
@@ -3734,7 +4215,19 @@ def resolve_row(value: str, *, production: str = "", review_list: Path | None = 
         raise ChangeReviewError(f"{value} matches several lists; pass --list: {choices}")
     if review_list is not None or selected_list_only:
         raise ChangeReviewError(f"--row {value} differs from --list {path}; no matching row belongs to that showrunner")
+    if moved := _joined_target(list_file(name), row):
+        return moved
     raise RowNotListed(f"{value} is not on a review list")
+
+
+def _joined_target(path: Path, row: str) -> ReviewRowTarget | None:
+    """Follow a join for a command written before the join moved its row."""
+    if path.exists() and any(item["#"] == row for item in review_rows(path)):
+        return None
+    if (moved := joined_key(f"{_owner(path)}/{row}", folder=path.parent)) is None:
+        return None
+    owner, _, current = moved.rpartition("/")
+    return ReviewRowTarget(path.with_name(f"{PREFIX}{owner}.md"), current)
 
 
 def _row_id(name: str, value: str) -> str:
@@ -3843,16 +4336,27 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
         def record(lines: list[str]) -> Callable[[], list[str]]:
             delivery = change_routing.delivery_path(review_root, path, target.row)
             slots = change_routing.delivery_slots(delivery)
+            retry = _saved_validation_retry(delivery, slots, validation_id, path, target.row, verdict, lines=lines)
+            if isinstance(retry, VerdictConflict):
+                raise ChangeReviewError(f'{target.row} has the verdict "{retry.recorded}" from {retry.day}')
+            if retry is not None:
+                return lambda: _verdict_output(path, target.row, shown, verdict, retry, []).lines
             _require_verdict_exchange(slots, verdict, validation_id)
-            if slots.validation_requested and not lands(verdict):
-                _, first, end = _table(path, lines, SECTION)
-                if any(line.startswith(f"| {target.row} |") for line in lines[first:end]):
-                    cleared_validations[target] = _cleared_validation(delivery, slots)
+            linked = False
+            if slots.validation_requested:
+                pending_row = next((row for row in _review_table(path, lines, SECTION) if row["#"] == target.row), None)
+                linked = bool(pending_row and pending_row.get(ITEM))
+                if pending_row is not None and not lands(verdict):
+                    cleared_validations[target] = _cleared_validation(delivery, slots, linked=linked)
                     _append_review_log(path, lines, target.row, _validation_fault_event(doc, verdict))
                     return lambda: _validation_fault_output(shown)
             result = change_verdict.write(lines)
             if isinstance(result, VerdictConflict):
                 raise ChangeReviewError(f'{target.row} has the verdict "{result.recorded}" from {result.day}')
+
+            if linked:
+                cleared_validations[target] = _cleared_validation(delivery, slots, linked=True,
+                                                                  completed_attempt=validation_id)
 
             def after() -> list[str]:
                 change_verdict.after()
@@ -3957,7 +4461,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "list-path": ("production",),
     "showrunner": ("production",),
     "backfill-production": ("list", "write"),
-    "backfill-items": ("list", "repo", "dry_run"),
+    "backfill-items": ("list", "repo", "dry_run", "write", "owner", "matches", "production", "trial", "slices"),
     "list-ready": ("repo", "production", "merge_branch", "list"),
     "live": ("repo", "production", "merge_branch", "list", "merged", "step"),
     "check": ("repo", "checkpoint", "previous", "merge_branch"),
@@ -3966,7 +4470,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
-        default = "." if name == "repo" else None if name == "hold" else False if name in {"write", "dry_run"} else ""
+        default = "." if name == "repo" else None if name in {"hold", "owner", "slices"} else False if name in {"write", "dry_run"} else ""
         if name != "action" and value != default and name not in ACTION_OPTIONS[options.action]:
             raise ChangeReviewError(f"{options.action} does not accept --{name.replace('_', '-')}")
     if options.image and options.output:
@@ -4077,7 +4581,22 @@ def _run(options: CommandLine) -> int:
                     print(f"  {row}: untraced, {why}")
         case "backfill-items":
             paths = [Path(options.list).expanduser()] if options.list else sorted(lists_directory().glob(f"{PREFIX}*.md"))
-            for line in backfill_items(paths, Path(options.repo).expanduser().resolve()):
+            repo = Path(options.repo).expanduser().resolve()
+            if not options.write and (options.owner or options.matches):
+                raise ChangeReviewError("backfill-items takes --owner and --matches only with --write")
+            if sum((options.write, options.dry_run, bool(options.trial))) > 1:
+                raise ChangeReviewError("backfill-items takes one of --write, --dry-run or --trial")
+            if bool(options.trial) != (options.slices is not None):
+                raise ChangeReviewError("backfill-items takes --trial and --slices together")
+            if options.trial:
+                lines = trial_items(paths, repo, Path(options.trial).expanduser(), cast(int, options.slices))
+            elif options.write:
+                matches = read_matches(Path(options.matches).expanduser()) if options.matches else {}
+                lines = write_items(paths, repo, production_doc(options.production),
+                                    backfill_owners(options.owner or (), staff.snapshot()), matches)
+            else:
+                lines = backfill_items(paths, repo)
+            for line in lines:
                 print(line)
         case "list-ready" | "live":
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
@@ -4116,6 +4635,10 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--to", dest="to_name", default="")
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--hold", action="append")
+    _ = parser.add_argument("--owner", action="append")
+    _ = parser.add_argument("--matches", default="")
+    _ = parser.add_argument("--trial", default="")
+    _ = parser.add_argument("--slices", type=int)
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
     except (ChangeReviewError, OSError, Refusal, ValueError) as error:

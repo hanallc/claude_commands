@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import fuzzy_search, page_frame
 
 
 DELIVERY_WINDOW_SECONDS = 30
@@ -94,11 +94,16 @@ OWNER_QUERY_KEYS = ("owner", "showrunner")
 LIST_QUERY_FIELDS = ("show", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
 
 
-def identity_attribute(value: str) -> str:
-    """Preserve identity characters that the HTML parser changes."""
+def identity_value(value: str) -> str:
+    """Encode the identity characters that the HTML parser changes."""
     if "%" in value or "\r" in value or "\0" in value:
         value = value.replace("%", "%25").replace("\r", "%0D").replace("\0", "%00")
-    return html.escape(value, quote=True)
+    return value
+
+
+def identity_attribute(value: str) -> str:
+    """Preserve identity characters that the HTML parser changes."""
+    return html.escape(identity_value(value), quote=True)
 
 
 def chip_row(name: str, chips: Iterable[Chip], selected: str, *, encode_values: bool = False,
@@ -250,6 +255,12 @@ function updateEmptyResult(table,{empty,noun='item',search='',labels=[],clearSea
  return true;
 }
 '''
+
+
+
+def with_empty_result(source: str) -> str:
+    """Include the shared empty row in a published page."""
+    return source.replace('</head>', EMPTY_RESULT_STYLE + '<script>' + EMPTY_RESULT_SCRIPT + '</script></head>', 1)
 
 
 STYLE = EMPTY_RESULT_STYLE + '''<style>
@@ -433,7 +444,7 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 }
 '''
 
-SCRIPT = (DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
           + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
           + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
@@ -678,7 +689,7 @@ const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
 const pendingFilterIds=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false;
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='';
 let placeHash=location.hash;
 let highlightedRow,highlightTimer;
 const opened=new Set(),filterNames=options.filters || [],filters={};
@@ -1022,7 +1033,7 @@ function keepOpenRow(){
  const children=[...recordDetails(next).childNodes],wasMissing=!detailMissing.hidden;
  next.replaceWith(item);
  detailMissing.hidden=true;
- presentNewDetail(item,children,wasMissing);
+ if(children.length || !options.retainEmptyDetail) presentNewDetail(item,children,wasMissing);
 }
 function mount(data){
  const key=data.key;
@@ -1164,6 +1175,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  const params=placeParams();
  const {key,pending}=recordItemLink(params,linkLookup);
  if(!key) return false;
+ const focusTarget=Boolean(params.get('jump')) || resolveStoredItem(key)===awaitedJump;
  const motion=rowMotion.size ? motionsByKey().get(key) : undefined;
  if(motion){
   const hash=location.hash;
@@ -1179,7 +1191,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  }
  const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
  readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
- jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved:pending});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending});
  return true;
 }
 function retryLinks(){
@@ -1350,7 +1362,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;
@@ -1457,6 +1469,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
  const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ // A page can count rows that it has not read yet; they show when they arrive.
+ if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
@@ -1525,6 +1539,8 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
+ // A clicked link to a row that loads later goes to that row when it arrives.
+ awaitedJump=!target && focusTarget ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){

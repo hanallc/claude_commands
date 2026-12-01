@@ -51,6 +51,20 @@ class CodeBlockTests(unittest.TestCase):
                     self.assertEqual(page_frame.code_block_html(match), page_frame.copy_code_block(code))
 
 
+class ImageZoomAssetTests(unittest.TestCase):
+    def test_a_served_page_gets_the_zoom_once(self) -> None:
+        page = b"<html><head><title>x</title></head><body><p>x</p></body></html>"
+        once = page_frame.with_zoom(page)
+        script, style = page_frame.ZOOM_SCRIPT.encode(), page_frame.ZOOM_STYLE.encode()
+        self.assertEqual((once.count(script), once.count(style)), (1, 1))
+        # The script adds its panel to the body, so it runs at the end of the body.
+        self.assertLess(once.index(style), once.index(b"</head>"))
+        self.assertLess(once.index(b"<p>x</p>"), once.index(script))
+        self.assertLess(once.index(script), once.index(b"</body>"))
+        self.assertEqual(page_frame.with_zoom(once), once)
+        self.assertEqual(page_frame.with_zoom(b"<p>fragment</p>"), b"<p>fragment</p>")
+
+
 class PageStatusTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -902,7 +916,7 @@ class PageStatusTests(unittest.TestCase):
         self.assertIn(b'>accounts</span></span>', page)
         self.assertNotIn(b'data-owner-new', page)
 
-    def test_accounts_moves_action_sits_between_the_owner_and_new_item(self) -> None:
+    def test_accounts_moves_and_faults_actions_sit_between_the_owner_and_new_item(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(root / "review_links.conf")
         showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
@@ -919,10 +933,15 @@ class PageStatusTests(unittest.TestCase):
             page = serve.owned_document(content, "accounts", accounts_page.page_actions()).decode()
         owner = page.index('class="page-owner-name"')
         action = page.index('data-page-action="accounts-moves"')
+        faults = page.index('data-page-action="accounts-faults"')
         self.assertLess(owner, action)
-        self.assertLess(action, page.index("data-owner-new"))
+        self.assertLess(action, faults)
+        self.assertLess(faults, page.index("data-owner-new"))
         self.assertIn('aria-label="Moves" title="Moves" aria-haspopup="dialog" aria-controls="accounts-moves-dialog"', page)
+        self.assertIn('aria-label="Active faults" title="Active faults" aria-haspopup="dialog"'
+                      + ' aria-controls="accounts-faults-dialog"', page)
         self.assertIn("lucide-arrow-right-left", page)
+        self.assertIn(page_frame.icon_svg("bug"), page)
 
     def test_each_page_uses_the_same_states_and_retains_the_last_good_read(self) -> None:
         for page, *_ in STATUS_PAGES:

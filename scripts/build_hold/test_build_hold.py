@@ -565,6 +565,20 @@ class CommandTests(PrivateReleaseBroadcastTest):
         self.assertEqual([(row["event"], row["hold_key"], row["holder"]) for row in rows],
                          [("began", "fixed-id-1", "old-name"), ("ended", "fixed-id-1", "new-name")])
 
+    def test_an_end_check_releases_a_hold_only_at_its_end_time(self) -> None:
+        folder = self.scratch / "holders"
+        self.session("id-1", "timed")
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        end = now + timedelta(hours=1)
+        _ = build_hold.start_hold(folder, build_hold.holder_of("timed"), "timed checks",
+                                  build_hold.DatedReleaseEta(end), now)
+        key = build_hold.held_key(folder, "timed")
+        self.assertEqual(build_hold.release_cycle(folder, key, ended_by=end - timedelta(seconds=1)),
+                         build_hold.HOLD_CONTINUES)
+        self.assertTrue(build_hold.holder_path(folder, key).is_file())
+        self.assertTrue(build_hold.release_cycle(folder, key, ended_by=end).startswith("released"))
+        self.assertFalse(build_hold.holder_path(folder, key).exists())
+
     def test_a_hold_is_kept_by_session_id_so_a_rename_between_hold_and_release_loses_nothing(self) -> None:
         folder = self.scratch / "holders"
         self.session("id-1", "old-name")

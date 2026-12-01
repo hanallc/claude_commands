@@ -306,7 +306,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('<a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"', source)
         self.assertIn("const pages = [...entries, rebuildLink];", source)
         self.assertIn("if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));", source)
-        self.assertIn("open: current === rebuildLink ? '' : current.dataset.page", source)
+        self.assertIn("const opened = current === rebuildLink || !document.hasFocus() ? '' : current.dataset.page;", source)
+        self.assertIn("body: new URLSearchParams({open: opened})", source)
         self.assertNotIn("<iframe", source)
         self.assertIn(".frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}", source)
 
@@ -594,7 +595,9 @@ class ForYouNotifierTests(unittest.TestCase):
             with self.subTest(available=available), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot((), failures)):
                 answer = console.for_you_payload()
                 self.assertEqual(answer["available"], available)
-                self.assertEqual(answer, {"available": True, "count": 0, "entries": []} if available else {"available": False})
+                expected: console.ForYouPayload = ({"available": True, "count": 0, "entries": []} if available
+                                                  else {"available": False, "unavailable": ["fixture"]})
+                self.assertEqual(answer, expected)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for notifier controls.")
     def test_notifier_controls_on_desktop_and_phone(self) -> None:

@@ -231,6 +231,8 @@ class MemberMoved:
     elapsed: timedelta
     recovered_holder: str = ""
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
+    # The move skipped the held row; the row started on the target later. Only a read sets it.
+    later: bool = False
 
 
 @dataclass(frozen=True)
@@ -243,7 +245,11 @@ class MemberAlreadyOnTarget:
 class MoveFailureKind(Enum):
     MOVE_IN_PROGRESS = "move in progress"
     NO_SAVED_SESSION = "no saved session"
+    ROW_HELD = "row held"
     OTHER = "other"
+
+
+ROW_HELD_REASON = "Another operation held this row."
 
 
 @dataclass(frozen=True)
@@ -325,9 +331,6 @@ def _progress_path(batch_id: str) -> Path:
     return store_file().parent / "move-progress" / f"{batch_id}.json"
 
 
-EARLIER_MOVE_LIMIT = 3
-
-
 def move_destination(target: object) -> MoveDestination:
     return target if isinstance(target, str) and _numbered_target(target) else MoveDestinationUnselected()
 
@@ -374,13 +377,17 @@ def _progress_time(value: object) -> datetime:
 def _read_failure_kind(fields: dict[str, object], reason: str) -> MoveFailureKind:
     if "failure_kind" in fields:
         try:
-            return MoveFailureKind(fields["failure_kind"])
+            kind = MoveFailureKind(fields["failure_kind"])
         except ValueError:
             return MoveFailureKind.OTHER
+        # Rows from before ROW_HELD saved a held row as OTHER; only the held-row path writes this reason.
+        return MoveFailureKind.ROW_HELD if kind is MoveFailureKind.OTHER and reason == ROW_HELD_REASON else kind
     if reason == "Another move is in progress.":
         return MoveFailureKind.MOVE_IN_PROGRESS
     if reason == "No saved session was found.":
         return MoveFailureKind.NO_SAVED_SESSION
+    if reason == ROW_HELD_REASON:
+        return MoveFailureKind.ROW_HELD
     return MoveFailureKind.OTHER
 
 
@@ -491,19 +498,35 @@ def write_move_progress(record: TrackedMove) -> None:
 
 
 def finish_move_progress(record: TrackedMove) -> None:
-    """Save the end mark before pruning only ended files."""
+    """Save the end mark. An ended batch stays until nate clears it on the Accounts page."""
     write_move_progress(replace(record, ended=record.updated))
-    completed: list[tuple[datetime, Path]] = []
-    for path in _progress_path(record.progress.batch_id).parent.glob("*.json"):
+
+
+class ActiveMoveNotCleared(ValueError):
+    """A running move cannot be cleared."""
+
+
+def clear_moves(batch_id: str | None) -> int:
+    """Remove one ended move, or all ended moves when batch_id is None; give the count removed."""
+    directory = store_file().parent / "move-progress"
+    paths = [_progress_path(batch_id)] if batch_id is not None else sorted(directory.glob("*.json"))
+    removed = 0
+    for path in paths:
         try:
-            ending = read_tracked_move(path.stem).ended
-        except (OSError, ValueError, RecursionError):
+            progress = visible_move_progress(read_tracked_move(path.stem))
+        except FileNotFoundError:
             continue
-        if isinstance(ending, datetime):
-            completed.append((ending, path))
-    completed.sort(reverse=True)
-    for _, path in completed[EARLIER_MOVE_LIMIT:]:
+        except (OSError, ValueError):
+            if batch_id is not None:
+                raise
+            continue
+        if progress.active:
+            if batch_id is not None:
+                raise ActiveMoveNotCleared("A running move cannot be cleared.")
+            continue
         path.unlink(missing_ok=True)
+        removed += 1
+    return removed
 
 
 def refusal_failure_kind(reason: str) -> MoveFailureKind:
@@ -539,6 +562,31 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
     return replace(progress, members=tuple(members))
 
 
+def _row_held(row: MoveMemberProgress) -> bool:
+    return (row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
+            and row.state.failure_kind is MoveFailureKind.ROW_HELD)
+
+
+def _staff_accounts() -> dict[str, str]:
+    """The account that each staff row last started on, by staff id."""
+    try:
+        rows = staff.initial_snapshot().rows
+    except (OSError, ValueError, staff.StaffRefused):
+        return {}
+    return {str(row.id): row.home.path.name.removeprefix(".") for row in rows if isinstance(row.home, staff.SessionHome)}
+
+
+def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveProgress:
+    """A member that the move skipped for a held row shows as moved when its row started on the target later."""
+    members: list[MoveMemberProgress] = []
+    for row in progress.members:
+        state = row.state
+        if _row_held(row) and isinstance(state, MemberMoveFailed) and accounts.get(row.member.reference) == state.target:
+            row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True))
+        members.append(row)
+    return replace(progress, members=tuple(members))
+
+
 def read_move_progress() -> tuple[MoveProgress, ...]:
     directory = store_file().parent / "move-progress"
     records: list[MoveProgress] = []
@@ -547,6 +595,9 @@ def read_move_progress() -> tuple[MoveProgress, ...]:
             records.append(visible_move_progress(read_tracked_move(path.stem)))
         except (OSError, ValueError):
             continue
+    if any(_row_held(row) for record in records for row in record.members):
+        accounts = _staff_accounts()
+        records = [_settle_held_rows(record, accounts) for record in records]
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
 
 

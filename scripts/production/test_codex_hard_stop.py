@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import select
 import signal
@@ -284,7 +285,7 @@ class CodexHardStopTests(unittest.TestCase):
             records[12017] = records[12015]
 
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
-              mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+              mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
               mock.patch.object(agent_program, "verified_claude_scripts",
                                 return_value=agent_program.VerifiedClaudeScripts(frozenset({script.resolve(), second.resolve()}))) as resolve,
               mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
@@ -322,15 +323,15 @@ class CodexHardStopTests(unittest.TestCase):
 
             kill = mock.Mock(side_effect=close_after_signal)
             reader.kill = kill
-            zero = codex_hard_stop.ClaudeWeeklyZero("fixture-login", datetime(2026, 11, 29, tzinfo=timezone.utc))
+            zero = codex_hard_stop.WeeklyZero("Claude", "fixture-login", datetime(2026, 11, 29, tzinfo=timezone.utc))
             with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
-                  mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+                  mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
                   mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
                   mock.patch.object(agent_program, "verified_claude_scripts",
                                     return_value=agent_program.VerifiedClaudeScripts(frozenset())),
                   mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
                 report = codex_hard_stop.stop_live(home, agent="claude",
-                    mac_authorization=codex_hard_stop.MacClaudeStopAuthorization(
+                    mac_authorization=codex_hard_stop.MacStopAuthorization(
                         codex_hard_stop.MacStopRequestChannel(read), zero))
         kill.assert_called_once_with(targets[pids[0]])
         self.assertEqual(report.killed, pids[:1])
@@ -347,7 +348,7 @@ class CodexHardStopTests(unittest.TestCase):
         now = datetime(2026, 11, 29, 18, tzinfo=timezone.utc)
         second = timedelta(seconds=1)
         observed_at = now - stale_after - 2 * second
-        zero = codex_hard_stop.ClaudeWeeklyZero("fixture-login", observed_at)
+        zero = codex_hard_stop.WeeklyZero("Claude", "fixture-login", observed_at)
         request = codex_hard_stop.MacClaudeStopRequest(".claude", zero,
             codex_hard_stop.ClaudeMoveProtection(frozenset()))
         payload = (1).to_bytes(4, sys.byteorder) + b"/opt/claude\0\0claude\0HOME=" + os.fsencode(root) + b"\0"
@@ -378,7 +379,7 @@ class CodexHardStopTests(unittest.TestCase):
               mock.patch.object(agent_accounts, "claude_on_disk",
                                 return_value=agent_accounts.Report("Claude", email=zero.login)),
               mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
-              mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+              mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
               mock.patch.object(agent_program, "verified_claude_scripts",
                                 return_value=agent_program.VerifiedClaudeScripts(frozenset())),
               mock.patch.object(codex_hard_stop, "datetime", wraps=datetime, now=mock.Mock(return_value=now)),
@@ -391,6 +392,112 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual(report.killed, pids[:-1])
         self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(pids[-1],
             "cannot kill process: a newer Mac weekly reading shows Claude allowance"),))
+
+    def test_mac_codex_stop_selects_each_tree_whose_nearest_codex_uses_the_account(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        home, other = root / ".codex1", root / ".codex2"
+        home.mkdir()
+        other.mkdir()
+        account = b"CODEX_HOME=" + os.fsencode(home)
+        elsewhere = b"CODEX_HOME=" + os.fsencode(other)
+
+        def payload(executable: bytes, env: tuple[bytes, ...], argv: tuple[bytes, ...] = (b"codex",)) -> bytes:
+            return len(argv).to_bytes(4, sys.byteorder) + b"\0".join((executable, b"", *argv, *env, b""))
+
+        rows: dict[int, tuple[int, str, bytes]] = {
+            13001: (1, "/opt/codex", payload(b"/opt/codex", (account,))),
+            13002: (13001, "/bin/zsh", payload(b"/bin/zsh", (account,), (b"zsh",))),
+            13003: (13002, "/bin/cargo", payload(b"/bin/cargo", (account,), (b"cargo", b"test"))),
+            13004: (1, "/opt/codex", payload(b"/opt/codex", (elsewhere,))),
+            13005: (13004, "/bin/zsh", payload(b"/bin/zsh", (account,), (b"zsh",))),
+            13006: (1, "/opt/codex", payload(b"/opt/codex", (b"HOME=" + os.fsencode(root),))),
+            13007: (1, "/bin/zsh", payload(b"/bin/zsh", (account,), (b"zsh",))),
+            13008: (13001, "/opt/claude", payload(b"/opt/claude", (account,), (b"claude",))),
+            13009: (1, "/opt/codex", payload(b"/opt/codex", (account,))),
+            13010: (1, "/opt/codex", payload(b"/opt/codex", (b"CODEX_HOME=relative",))),
+            # A short-lived process that exits during the read, and one read before its exec ends.
+            13011: (13001, "/usr/sbin/lsof", payload(b"/usr/sbin/lsof", (account,), (b"lsof",))),
+            13012: (13004, "/bin/zsh", payload(b"/bin/zsh", (elsewhere,), (b"zsh",))),
+        }
+        records = {pid: row[2] for pid, row in rows.items()}
+        executables = {pid: row[1] for pid, row in rows.items()}
+        targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, parent)
+                   for pid, (parent, _, _) in rows.items()}
+        failed_reads: set[int] = set()
+
+        def identity(pid: int) -> codex_hard_stop.MacSignalTarget | process_start.Gone:
+            return process_start.Gone() if pid == 13011 and pid in failed_reads else targets[pid]
+
+        def arguments(pid: int) -> bytes:
+            if pid in (13011, 13012) and pid not in failed_reads:
+                failed_reads.add(pid)
+                raise OSError(errno.EIO, "kernel process record unavailable")
+            return records[pid]
+
+        kill = mock.Mock()
+        reader = mock.Mock(pids=mock.Mock(return_value=tuple(rows)), identity=mock.Mock(side_effect=identity),
+                           executable=mock.Mock(side_effect=executables.__getitem__),
+                           arguments=mock.Mock(side_effect=arguments),
+                           exits=mock.Mock(return_value={13001, 13002, 13003}), kill=kill)
+
+        def before_signal(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
+            self.assertEqual({process.member.lifetime.pid: process.leader.pid for process in processes},
+                             {13001: 13001, 13002: 13001, 13003: 13001, 13009: 13009})
+            records[13009] = payload(b"/opt/codex", (elsewhere,))
+
+        with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
+              mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
+            report = codex_hard_stop.stop_live(home, before_signal=before_signal)
+        self.assertEqual(report.killed, (13001, 13002, 13003))
+        self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(
+            13009, "cannot kill process: the macOS process no longer uses the Codex account home"),))
+        self.assertEqual([failure.pid for failure in report.unverified], [13010])
+        self.assertEqual(kill.call_args_list, [mock.call(targets[pid]) for pid in report.killed])
+
+    def test_mac_codex_stop_runs_for_each_home_that_holds_the_login(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        homes = [root / name for name in (".codex", ".codex1", ".codex2", ".codex3")]
+        for home in homes[:3]:
+            home.mkdir()
+        homes[3].symlink_to(homes[1])
+        logins = {homes[0]: "other@example.invalid", homes[1]: "Fixture@example.invalid",
+                  homes[2]: "fixture@example.invalid", homes[3]: "fixture@example.invalid"}
+        zero = codex_hard_stop.WeeklyZero("Codex", "fixture@example.invalid", datetime(2026, 11, 29, tzinfo=timezone.utc))
+        request = codex_hard_stop.MacCodexStopRequest.decode(codex_hard_stop.MacCodexStopRequest(zero).encode())
+        self.assertEqual(request, codex_hard_stop.MacCodexStopRequest(zero))
+        for text in ('{"login": "", "observed_at": "2026-11-29T00:00:00+00:00"}',
+                     '{"login": "a", "observed_at": "2026-11-29T00:00:00"}',
+                     '{"login": "a", "observed_at": "2026-11-29T00:00:00+00:00", "home": ".codex1"}'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                _ = codex_hard_stop.MacCodexStopRequest.decode(text)
+        stopped: list[Path] = []
+
+        def stop_live(home: Path, **options: object) -> codex_hard_stop.HardStopReport:
+            stopped.append(home)
+            self.assertIsInstance(options["mac_authorization"], codex_hard_stop.MacStopAuthorization)
+            check = cast(codex_hard_stop.AccountCleanupStep, options["before_signal"])
+            if home == homes[2]:
+                logins[home] = "other@example.invalid"
+                with self.assertRaisesRegex(PermissionError, "login changed"):
+                    check(())
+                return codex_hard_stop.HardStopReport((), (codex_hard_stop.ProcessStopFailure(7, "login changed"),))
+            check(())
+            return codex_hard_stop.HardStopReport((5,), ())
+
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(agent_accounts, "codex_homes", return_value=homes),
+              mock.patch.object(agent_accounts, "codex_email_on_disk", side_effect=logins.__getitem__),
+              mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live)):
+            report = codex_hard_stop.run_mac_codex_stop(request, read)
+        self.assertEqual(stopped, homes[1:3])
+        self.assertEqual(report.killed, (5,))
+        self.assertEqual([failure.pid for failure in report.failures], [7])
 
     def test_mac_libproc_identity_and_signal_use_the_same_pid_version(self) -> None:
         pid, version = 12001, 75
@@ -423,7 +530,7 @@ class CodexHardStopTests(unittest.TestCase):
         signal_call = mock.Mock(side_effect=send)
         with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(
                 proc_pidinfo=read_info, proc_pidpath=read_path, proc_signal_with_audittoken=signal_call)):
-            processes = codex_hard_stop.MacClaudeProcesses()
+            processes = codex_hard_stop.MacProcesses()
             target = processes.identity(pid)
             assert isinstance(target, codex_hard_stop.MacSignalTarget)
             self.assertEqual(target.lifetime, ProcessLifetime(pid, "10.000234/987"))
@@ -452,7 +559,7 @@ class CodexHardStopTests(unittest.TestCase):
             return 0
 
         with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(sysctl=sysctl)):
-            processes = codex_hard_stop.MacClaudeProcesses()
+            processes = codex_hard_stop.MacProcesses()
             with self.assertRaisesRegex(OSError, "kernel process record may be truncated"):
                 _ = processes.arguments(pid)
             self.assertEqual(processes.arguments(pid + 1), payload)

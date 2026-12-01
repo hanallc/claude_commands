@@ -31,7 +31,7 @@ from enum import Enum
 from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Lock, local
+from threading import Barrier, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
@@ -63,6 +63,7 @@ from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, session_records, sessions
 from scripts.message import sessions as runtime_sessions
 from scripts.notify import pushover
+from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
 from scripts.notify.push_texts import RenderedPush, render
 from scripts.production import unit_lookup, test_worker
 from scripts.direct import progress_history, step_record
@@ -6664,8 +6665,8 @@ class StopResumeTests(unittest.TestCase):
             push = render("alert.decision", **values)
             full = render(push.id, **(values | {"body": "These sessions did not finish their move for showrunners: "
                                                 + ", ".join(row.name for row in rows) + "."}))
-            self.assertGreater(len(full.message), pushover.phone_message_limit(full.sender, full.id))
-            self.assertLessEqual(len(full.message), pushover.MESSAGE_MAX)
+            self.assertGreater(len(full.message), phone_message_limit(full.sender, full.id))
+            self.assertLessEqual(len(full.message), MESSAGE_MAX)
             with (patch.object(pushover, "read_keys", return_value={"user": "fixture", "token": "fixture"}),
                   patch.object(pushover, "log"), redirect_stdout(io.StringIO())):
                 self.assertEqual(pushover.post_message(push.sender, "1", push.title, push.message,
@@ -6707,7 +6708,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("stop_resume.py result", shown)
         self.assertIn("10 sessions did not finish their move for showrunners.", shown)
         self.assertTrue(shown.endswith("Sent by: shutdown · Template: alert.decision"))
-        self.assertLessEqual(len(shown), pushover.MESSAGE_MAX)
+        self.assertLessEqual(len(shown), MESSAGE_MAX)
         self.assertEqual(len(moves.pending_move_requests()), len(rows))
         for row in rows:
             self.assertIn(f"{row.name}: group:showrunners", result.getvalue().splitlines())
@@ -7381,6 +7382,10 @@ class MoveNowTests(unittest.TestCase):
         process.mkdir(parents=True, exist_ok=True)
         _ = (process / "stat").write_text(f"{pid} (bash) S 1 " + "0 " * 17 + start + "\n")
         _ = (process / "environ").write_bytes(f"CLAUDE_CODE_SESSION_ID={session}\0".encode())
+
+    def join_before_cleanup(self, worker: Thread) -> None:
+        """The thread ends while HOME is the fixture; a late write never reaches the live move files."""
+        self.addCleanup(lambda: worker.join() if worker.ident is not None else None)
 
     def hold_row(self, session: str = "alpha") -> ExitStack:
         holder = ExitStack()
@@ -8095,7 +8100,7 @@ finally:
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_move_by_hand_takes_the_row_of_an_automatic_move(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         for target in ("claude3", "claude4"):
             with self.subTest(target=target):
@@ -8112,6 +8117,7 @@ finally:
                         worker = Thread(target=lambda: hand.append(
                             stop_resume.move_sessions(["alpha"], target, why="by hand", user_command=True)))
                         workers.append(worker)
+                        self.join_before_cleanup(worker)
                         worker.start()
                         limit = time.monotonic() + 10
                         while moves.read_latest_request("alpha") == automatic and time.monotonic() < limit:
@@ -8359,7 +8365,7 @@ finally:
         return hooks
 
     def test_hand_moves_take_the_row_in_arrival_order(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         _ = self.moves_remove_their_requests()
         holder = self.hold_row()
@@ -8368,6 +8374,7 @@ finally:
         newer: list[list[stop_resume.MoveResult]] = []
         worker = Thread(target=lambda: newer.append(
             stop_resume.move_sessions(["alpha"], "claude4", why="second", user_command=True)), daemon=True)
+        self.join_before_cleanup(worker)
 
         def poll(_seconds: float) -> None:
             if current_thread() is main_thread():
