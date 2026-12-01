@@ -645,17 +645,12 @@ A known zero uses a quiet button and shows `No actions required.` in the panel.
 That function returns `/console/rebuilds.html`.
 `?page=rebuilds` still selects that page for commit details.
 The shell refreshes its grouped details while that page is visible.
-The status line shows session counts under `Review:`.
-The question count includes questions from staff that wait for Nate's answer.
-The same count includes questions from Nate that wait for the session's answer.
+The status line shows only the session's adhoc review items under `Review:` (List 1096, nate 2026-12-01).
+With no adhoc item, the status line has no `Review:` row.
 Review saves the delivery recipient with each pending follow-up.
-The footer uses that recipient for the count.
-For older follow-ups without a saved recipient, the footer uses the question's relay.
-Older questions from New item use the record owner.
 Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
-When staff answer a question from Nate, Review shows the answer under Responses and the footer count drops.
-The List's other-page counts include only questions that wait for Nate.
+When staff answer a question from Nate, Review shows the answer under Responses.
 The status line names waiting rebuilds and counts other open actions under `For you:`.
 `assignment.py` reads both rows before it replaces itself with jq.
 The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
@@ -2652,9 +2647,9 @@ A failed or timed-out counts request keeps waiting rows on “Checking linked re
 A refresh lets an active counts request finish.
 The response updates linked Review status only when the row version matches the request and the response.
 If a row starts waiting for linked Review status during a request, the List starts a follow-up when that request ends.
-The counts strip uses the status line readers for questions, changes, and rebuilds.
-Each count links to its existing page.
-The strip omits proposals and efficiencies.
+The counts strip shows only the waiting rebuilds (List 1096, nate 2026-12-01).
+The rebuilds count links to the Rebuilds page.
+With no waiting rebuild, the strip is absent.
 Closed items show no check text in the page or CLI.
 
 #### Asks for nate's Go
@@ -3033,6 +3028,11 @@ The fallback preserves the route for recovery if the keeper returns before the c
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
 An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
+The question card shows the question, so the body omits a description with the same words.
+A latest status that repeats the question shows `Answered by <name>.` or nothing.
+The log omits each field whose value is the question or its start.
+The open item body has no State section; the state pill in the row shows the state (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
 A choice keeps the item number, its words and its log.
 The item becomes an ordinary item in **Working**, and its unread mark clears.

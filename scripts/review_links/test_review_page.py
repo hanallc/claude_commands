@@ -52,7 +52,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import page_version, question_path, question_record, review_link
-from scripts.review_links import decision_items, list_page, send_hold, staff_names, test_change_page
+from scripts.review_links import decision_items, list_page, send_hold, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -60,7 +60,7 @@ from scripts.review_links.browser_test_support import (
 )
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
-from scripts.statusline import counts_row, rebuild_row
+from scripts.statusline import counts_row
 
 
 def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
@@ -8534,7 +8534,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             questions = counts_row.question_counts(owner, user_zone(), identities, None)
             queues = [next_item.read_queue(kind, self.fixture.production)
                       for kind in ('question', 'change', 'investigation', 'proposal', 'efficiency')]
-            return counts, questions, queues, list_page.counts_strip(members, staff_names.StaffNames(members))
+            return counts, questions, queues, list_page.counts_strip()
 
         with patch.object(review_items, 'read_kind', side_effect=all_states):
             before = results()
@@ -8892,10 +8892,6 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         identities = update_registration.QuestionStaff.for_record(members)
         self.assertIn(key, {item.key for item in review_items.read_open(self.root)})
         self.assertEqual(counts_row.question_counts(owner, user_zone(), identities, None), (1, ''))
-        with patch.object(rebuild_row, 'read', return_value=Mock(machines=())):
-            chips = list_page.counts_strip(members, staff_names.StaffNames(members))
-        self.assertIn('<b>1</b> question', chips)
-        self.assertNotIn('<b>2</b> questions', chips)
 
     def test_response_to_nate_stays_on_review_without_a_footer_count(self) -> None:
         producer = fixture_member('producer', name='bob')
