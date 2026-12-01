@@ -990,20 +990,28 @@ try {
               name_parts:[{kind:'text',text:'queue: test all'}]},
             {...mac, key:'every-mac', kill_ref:undefined, started_at:fixtureTime - 60},
           ];
-          servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[],
+          // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
+          const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
+          assert.ok(below, 'The fixture needs an outside test command.');
+          const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
+          servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
             staff_names:{...real.staff_names, ...reading.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const result = await evaluate(`(async () => {
             await refreshKill();
-            return [...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
-              row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]);
+            return [...[...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
+              row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]),
+              ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
+                'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
           if (comparison) {
-            // An optional dark desktop shot of the Running table for the change review.
+            // An optional dark desktop shot of the Running table and the outside table for the change review.
             const clip = await evaluate(`(() => {
-              const box = document.querySelector('#walk').getBoundingClientRect();
-              return {x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1};
+              const top = document.querySelector('#walk').getBoundingClientRect();
+              const bottom = document.querySelector('#outside-queue').getBoundingClientRect();
+              return {x:top.left+scrollX,y:top.top+scrollY,width:Math.max(top.width,bottom.width),
+                height:bottom.bottom-top.top,scale:1};
             })()`);
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
@@ -1012,7 +1020,7 @@ try {
             ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
             ['row:every-guest', 'Kill this run'],
             // Expected gap until List 1010 row m: the Mac row has no stop route yet.
-            ['row:every-mac', null]]);
+            ['row:every-mac', null], ['outside:ffff', 'Kill this run']]);
           console.log(JSON.stringify({pass:true, rows:result}));
           break browserProof;
         }

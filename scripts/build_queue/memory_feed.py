@@ -2973,6 +2973,8 @@ class OutsideQueueScan:
         self.boot_now = time.clock_gettime(time.CLOCK_BOOTTIME)
         self.groups: dict[int, Path | None] = {}
         self.for_table = for_table
+        self.running = inputs.running
+        self.gate_runs: dict[tuple[int, str], str] | None = None
         self.commands: dict[int, tuple[str, ...]] = {}
         self.native_sessions: dict[int, str | OutsideThreadHost | OutsideIdentityUnreadable] = {}
         self.herdr_pids: set[int] = set()
@@ -3166,8 +3168,22 @@ class OutsideQueueScan:
                 row["unit"] = staff_unit(owner)
                 row["owner"] = public_queue_text(owner.session)
             if self.for_table and pid > 1:
-                row["kill_ref"] = kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference
+                row["kill_ref"] = (self.gate_run_reference(pid)
+                                   or kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference)
             rows[index] = replace(command, caller=caller)
+
+    def gate_run_reference(self, pid: int) -> str:
+        """A row below a test run with a stop route stops through that run, so both rows share one Kill (List 1010)."""
+        if self.gate_runs is None:
+            try:
+                targets = kill_action.gate_targets(self.running, host_name(), lambda: self.staff_members.members,
+                                                   lambda: gate.process_table(PROC))
+            except (OSError, ValueError):
+                targets = {}
+            self.gate_runs = {(target.candidate.row_pid, target.candidate.row_start): reference
+                              for reference, target in targets.items()}
+        return next((reference for ancestor in self.ancestors(pid)
+                     if (reference := self.gate_runs.get((ancestor, self.processes[ancestor].start)))), "")
 
     def has_queue_work(self, pids: Iterable[int], scopes: set[Path]) -> bool:
         return any(pid in self.queued or pid in self.queue_ancestors or (

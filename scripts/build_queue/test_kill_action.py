@@ -68,6 +68,8 @@ class KillActionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
         _ = self.enterContext(patch.object(send, "send", return_value=send.Result("sent", "fixture delivery")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
+        # The test run source reads the machine's live queue; a test that needs it patches it again.
+        _ = self.enterContext(patch.object(kill_action, "live_gate_targets", return_value={}))
 
     def launch_record(self, caller: detached_runs.Caller, command: list[str],
                       launch_supervisor: Callable[[list[str], IO[bytes]], object]) -> Path:
@@ -925,6 +927,48 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     self.assertIsInstance(route, kill_action.NoStopRoute)
         with patch.object(kill_action, "live", return_value=False):
             self.assertIsInstance(kill_action.gate_child_route(run, table), kill_action.NoStopRoute)
+
+    def test_gate_targets_resolve_each_test_run_once_and_read_nothing_without_one(self) -> None:
+        step = self.gate_step(LiveBuildRun(40, "100", 0.0))
+        run = kill_action.GateRunCandidate(40, "100", "session", "test all")
+        route = kill_action.GateChild(41, "101")
+        members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("unit"), "unit", "report", staff.StaffRoot(),
+                                                      current_session=staff.StaffId("session")),))
+        reads: list[str] = []
+
+        def read_members() -> staff.StaffSnapshot:
+            reads.append("staff")
+            return members
+
+        def read_processes() -> dict[int, memory_admit.ProcessIdentity]:
+            reads.append("processes")
+            return {}
+
+        with patch.object(kill_action, "gate_child_route", return_value=route) as routes:
+            targets = kill_action.gate_targets((step, step, replace(step, step="nextest")), "natedev",
+                                               read_members, read_processes)
+            self.assertEqual(targets, {run.reference: kill_action.GateKillTarget(
+                run, route, staff.StaffId("unit"), "report, a unit director", "report", "unit director")})
+            routes.assert_called_once()
+            self.assertEqual(reads, ["staff", "processes"])
+            reads.clear()
+            self.assertEqual(kill_action.gate_targets((replace(step, step="nextest"),), "natedev",
+                                                      read_members, read_processes), {})
+            self.assertEqual(kill_action.gate_targets((step,), "mac", read_members, read_processes), {})
+            self.assertEqual(reads, [])
+
+    def test_a_failed_target_read_leaves_the_other_rows_their_kill(self) -> None:
+        run = kill_action.GateRunCandidate(40, "100", "session", "test all")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(41, "101"), staff.StaffId("unit"),
+                                            "report, a unit director", "report", "unit director")
+        actions = kill_action.KillActions(self.root)
+        for failure in (OSError("proc"), ValueError("staff"), admission_wire.AdmissionUnavailable("queue")):
+            with (self.subTest(failure=type(failure).__name__),
+                  patch.object(kill_action, "live_targets", side_effect=failure),
+                  patch.object(kill_action, "live_gate_targets", return_value={run.reference: target})):
+                offers, _ = actions.options(15)
+                self.assertEqual(list(offers), [run.reference])
+                self.assertEqual(offers[run.reference]["step"], "test all")
 
     def gate_run(self) -> subprocess.Popen[bytes]:
         """Start a copies.py fixture whose gate.py child waits for TERM; copies.py then ends with 143."""

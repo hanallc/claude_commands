@@ -774,6 +774,26 @@ class MemoryFeedTests(unittest.TestCase):
             unproved_command = next(row for row in rows if row["pid"] == 8200)
             self.assertNotIn("kill_ref", unproved_command)
 
+    def test_an_outside_row_below_a_test_run_shares_the_test_run_kill(self) -> None:
+        members = write_outside_queue_fixture(self.root, siblings=(8200,))
+        inputs = captured_reading().explanation.decided_from
+        run = kill_action.GateRunCandidate(8102, "8102", "runner-session", "test affected")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(9102, "9102"), staff.StaffId("builds"),
+                                            "builds, a showrunner", "builds", "showrunner")
+        owners = memory_feed.FeedStaff(members)
+        with (mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)),
+              mock.patch.object(kill_action, "gate_targets", return_value={run.reference: target}) as targets):
+            rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
+            self.assertEqual(rows[8102].get("kill_ref"), run.reference)
+            self.assertEqual(rows[8200].get("kill_ref"),
+                             kill_action.OutsideKillCandidate(8200, "8200", rows[8200]["command"]).reference)
+            targets.assert_called_once()
+            stale = kill_action.GateRunCandidate(8102, "1", "runner-session", "test affected")
+            targets.return_value = {stale.reference: replace(target, candidate=stale)}
+            rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
+            self.assertEqual(rows[8102].get("kill_ref"),
+                             kill_action.OutsideKillCandidate(8102, "8102", rows[8102]["command"]).reference)
+
     def test_outside_detached_kill_requires_a_registered_agent_ancestor(self) -> None:
         members = write_outside_queue_fixture(self.root)
         _ = write_outside_detached_fixture(self.root)
@@ -7344,7 +7364,8 @@ class BuildsPageProofTests(unittest.TestCase):
         # List 1010: nate wants Kill on every run. The proof names the Mac row as the one gap left.
         _, verdict = self.run_page_proof(gate=True, mode="--kill-every-row")
         self.assertEqual(verdict.get("rows"), [["row:every-verify", "Kill this run"], ["row:every-aws", "Kill this run"],
-                                               ["row:every-guest", "Kill this run"], ["row:every-mac", None]])
+                                               ["row:every-guest", "Kill this run"], ["row:every-mac", None],
+                                           ["outside:ffff", "Kill this run"]])
 
     def check_kill_cell(self, cell: str) -> None:
         # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -739,16 +739,24 @@ def live_gate_targets() -> dict[str, GateKillTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
+    return gate_targets((entry.step for entry in admission_client.view().explanation.running), machine,
+                        staff.snapshot, lambda: memory_admit.process_table(PROC))
+
+
+def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
+                 read_members: Callable[[], staff.StaffSnapshot],
+                 read_processes: Callable[[], dict[int, memory_admit.ProcessIdentity]]) -> dict[str, GateKillTarget]:
+    """Resolve each test run row once; the staff and process reads happen only when a row is a candidate."""
     names = read_step_names()
     candidates: dict[str, GateRunCandidate] = {}
-    for entry in admission_client.view().explanation.running:
-        run = gate_candidate(entry.step, machine, names)
+    for step in steps:
+        run = gate_candidate(step, machine, names)
         if isinstance(run, GateRunCandidate):
             _ = candidates.setdefault(run.reference, run)
     if not candidates:
         return {}
-    members = staff.snapshot()
-    processes = memory_admit.process_table(PROC)
+    members = read_members()
+    processes = read_processes()
     result: dict[str, GateKillTarget] = {}
     for reference, run in candidates.items():
         target = gate_target(run, members, processes)
@@ -1083,13 +1091,14 @@ class KillActions:
             except FileNotFoundError:
                 _ = actions.pop(reference, None)
         targets: dict[str, KillTarget | OutsideKillTarget | GateKillTarget] = {}
-        try:
-            targets.update(live_targets())
-            targets.update(live_gate_targets())
-            if self._outside_targets is not None:
-                targets.update(self._outside_targets())
-        except (OSError, ValueError, admission_wire.AdmissionUnavailable):
-            pass
+        # Each source reads on its own, so one failed read leaves the other rows their Kill.
+        sources: tuple[Callable[[], Mapping[str, KillTarget | OutsideKillTarget | GateKillTarget]], ...] = (
+            live_targets, live_gate_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
+        for source in sources:
+            try:
+                targets.update(source())
+            except (OSError, ValueError, admission_wire.AdmissionUnavailable):
+                continue
         now_in_zone = datetime.now(user_zone())
         offers: dict[str, KillOffer] = {}
         for reference, target in targets.items():
