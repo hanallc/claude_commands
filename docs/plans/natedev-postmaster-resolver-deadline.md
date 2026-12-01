@@ -265,7 +265,7 @@ As built (commits 6e6600788d and 508f4d2237, branch `postmaster-norcapush`, on m
 - A kept restart_failed push renders again at silence release, or drops with one log line when it lacks the session.
 - Tests: `scripts/agents/test_stop_resume.py`, `test_shutdown_cli.py`, `test_pause_exit.py`, `test_shutdown_status.py`, `scripts/notify/test_push_texts.py`, `test_pushover.py`.
 
-### Phase 21 — Every Builds page run shows its unit and its showrunner  · status: todo
+### Phase 21 — Every Builds page run shows its unit and its showrunner  · status: tip 9cceb5d3f6 sent to linus
 
 List item 373: nate, Nov 24 13:10 PST: "handler doesn't show a showrunner in its tooltip - that should be impossible - it's an invariant". Sent by builds.
 
