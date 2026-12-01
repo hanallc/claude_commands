@@ -17,9 +17,9 @@ def commit(checkout: Path, subject: str) -> None:
                            "commit", "--allow-empty", "-m", subject)
 
 
-def record(number: int, title: str, state: the_list.ItemState = the_list.ItemState.DONE) -> list_page.ListRecord:
+def record(number: int, title: str, state: the_list.ItemState = the_list.ItemState.DELIVERED) -> list_page.ListRecord:
     return list_page.ListRecord(staff.StaffId("fixture"), Mock(spec=the_list.ListItem,
-        id=f"L{number}", number=number, title=title, state=state))
+        id=f"L{number}", number=number, title=title, state=state, latest_status=""))
 
 
 def new_checkout(test: unittest.TestCase) -> tuple[Path, Path]:

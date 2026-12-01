@@ -36,7 +36,7 @@ from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -84,7 +84,8 @@ from scripts.review_links import (
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
-from scripts.lib.process_group import run_process_group, stop_process_group, watch_group_leader_exit
+from scripts.lib.process_group import run_process_group
+from scripts.lib.process_supervisor import launch as launch_process
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -151,8 +152,12 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(area.top>=notice.getBoundingClientRect().bottom && Math.abs(area.height-workspace.clientHeight)<=1,
         'The Studio page moves down below the notice with its full height.');
   const buttons=[...window.querySelectorAll('button')].filter(button=>button.getClientRects().length);
-  const last=box.top+buttons.at(-1).getBoundingClientRect().bottom;
-  check(last<=workspace.getBoundingClientRect().bottom,'The page scroll shows the item down to its buttons.');
+  // A tall item can pass the window bottom; the page scroll must reach its last button.
+  const bottom=workspace.getBoundingClientRect().bottom;
+  workspace.scrollTop+=Math.max(0,box.top+buttons.at(-1).getBoundingClientRect().bottom-bottom);
+  const last=card.getBoundingClientRect().top+buttons.at(-1).getBoundingClientRect().bottom;
+  check(last<=bottom+1,'The page scroll shows the item down to its buttons.');
+  workspace.scrollTop=0;
  };
   await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
   const page=list().contentDocument;
@@ -319,6 +324,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
     _ = write_config_fixture(configuration / "scratch.conf", "record_lock_attempts=3\n")
+    _ = write_config_fixture(configuration / "the_list.conf", "# whole: 1..\nmax_tags=3\n")
     _ = write_config_fixture(configuration / "staff.conf",
                              f"producer_folder_root={configuration.parent / 'vault'}\n")
     _ = (configuration / "statusline.conf").write_text(ROLE_COLOR_CONFIG, encoding="utf-8")
@@ -1048,7 +1054,9 @@ addEventListener('DOMContentLoaded', async () => {
   dialog.querySelector('[name="kind"][value="bug"]').click();
   dialog.querySelector('[name="recipient_id"][value=__MORTY__]').click();
   route.querySelector('[data-route-change]').click();
-  route.querySelector('[name="assignee_id"][value=""]').click();
+  const menu = route.querySelector('[data-assignees]');
+  if (menu.hidden) throw new Error('Change did not open the assignee menu.');
+  menu.querySelector('[name="assignee_id"][value=""]').click();
   const include = dialog.querySelector('[name="include_page"]');
   if (include.checked) include.click();
   const words = dialog.querySelector('textarea');
@@ -2915,11 +2923,6 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.check_new_item_command(kind=new_item.ItemType.PROPOSAL, review_type=review_items.ReviewType.PROPOSAL,
                                         words_for_limit=lambda _limit: "frame time graph")
 
-    def test_feedback_command_notifies_the_recipient_and_files_an_investigation(self) -> None:
-        words = "The queue chart is easy to read."
-        _ = self.check_new_item_command(kind=new_item.ItemType.FEEDBACK, review_type=review_items.ReviewType.INVESTIGATION,
-                                        words_for_limit=lambda _limit: words)
-
     def test_new_item_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         for change_mapping in (False, True):
             with self.subTest(change_mapping=change_mapping), self.lose_list_send_response() as responses:
@@ -3091,7 +3094,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
-        label = kind.capitalize() if kind in (new_item.ItemType.FEEDBACK, new_item.ItemType.ENHANCEMENT) else kind.value
+        label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
         expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
@@ -6795,7 +6798,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.review_fixture()
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
@@ -6850,7 +6853,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                    "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
                    "recipient_id": producer.id, "assignee_id": case.fixture.unit.id,
@@ -6878,7 +6881,7 @@ addEventListener('DOMContentLoaded', async () => {
         case = self.review_fixture()
         producer = fixture_member("producer", name="dwight")
         _ = fixture_member("producer", name="morty")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"),
                                  "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=page-owner\n")
         draft = "s1-" + uuid4().hex
@@ -6971,7 +6974,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="bob")
         keeper = self.configure_list_keeper()
         self.server.verified_tailscale_address = self.server.bound_address
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "builds",
                            "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
                            "recipient_id": producer.id, "assignee_id": None,
@@ -6994,7 +6997,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
@@ -7036,7 +7039,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
@@ -7080,7 +7083,7 @@ addEventListener('DOMContentLoaded', async () => {
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\npage.review.owner={showrunner.id}\nowner.default={showrunner.id}\n")
         _ = write_config_fixture(conf.path("producer_map"), f"{showrunner.id}={producer.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -8087,8 +8090,10 @@ addEventListener('DOMContentLoaded', async () => {
   const openRow=()=>page.querySelector('[data-number="504"]');
   const visibleRows=()=>page.querySelectorAll('tbody[data-list-item]:not([hidden])');
   const producer=CSS.escape('staff:'+openRow().dataset.producer);
+  // All shows Closed items too; their rows load after the first paint.
+  await until(()=>page.querySelector('[data-closed-row]'),'The Closed rows did not load.');
   page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
-  check(visibleRows().length===51,'The producer filter must show 51 items.');
+  check(visibleRows().length===52,'The producer filter must show 52 items.');
   const tell=async(realm,item,words)=>{
    const feedbackForm=()=>realm.recordDetails(item)?.querySelector('[data-feedback-form]');
    await until(feedbackForm,'The Tell form did not load.');
@@ -8114,7 +8119,7 @@ addEventListener('DOMContentLoaded', async () => {
   await until(toast,'Tell from the notice did not show Undo.');
   check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
   await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
-  check(studio().contentDocument===page && visibleRows().length===51,'The saved Tell keeps the filtered Studio.');
+  check(studio().contentDocument===page && visibleRows().length===52,'The saved Tell keeps the filtered Studio.');
 """), undo_seconds=2, extra_items=49)
         tells = [cast(str, call.args[2]) for call in send.call_args_list]
         self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
@@ -8263,9 +8268,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
-        process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
-        self.addCleanup(stop_process_group, process)
-        close = Mock(side_effect=lambda: stop_process_group(process))
+        process = self.enterContext(launch_process([sys.executable, "-c", "pass"]))
+        close = Mock(side_effect=process.close)
         start = Mock(side_effect=failure)
         join = Mock()
         browser = Mock(spec=Firefox, process=process, close=close)
@@ -8285,30 +8289,26 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIs(self.server.RequestHandlerClass, handler)
         join.assert_not_called()
 
-    def test_version_notice_probe_leaves_firefox_unreaped_until_cleanup(self) -> None:
-        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
-        self.addCleanup(stop_process_group, process)
+    def test_version_notice_probe_reports_the_firefox_exit_status(self) -> None:
+        process = self.enterContext(launch_process([sys.executable, "-c", "raise SystemExit(7)"]))
 
         @contextmanager
         def page(*_args: object, **_kwargs: object) -> Generator[None]:
-            try:
-                yield
-            finally:
-                self.assertIsNone(process.returncode)
-                stop_process_group(process)
+            yield
 
         def open_browser(folder: Path, *, timeout: float) -> SimpleNamespace:
             self.assertEqual(timeout, TEST_HANG_GUARD_SECS)
             _ = (folder / "firefox.log").write_text("fixture exit\n")
-            return SimpleNamespace(process=process, page=page, close=lambda: stop_process_group(process))
+            return SimpleNamespace(process=process, page=page, close=process.close)
 
         with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
              self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
             _ = self.check_version_notice_browser(b"")
 
     def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
-        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
-        self.addCleanup(stop_process_group, process)
+        # The workload runs until the browser closes, so the watch registers before the exit.
+        process = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read(); raise SystemExit(7)"],
+                                                   stdin=subprocess.PIPE))
         failure = RuntimeError("The page did not open.")
         event = object()
         operations: list[str] = []
@@ -8338,6 +8338,8 @@ addEventListener('DOMContentLoaded', async () => {
             return SimpleNamespace(start=Mock(), join=join)
 
         def close_browser() -> None:
+            assert process.stdin is not None
+            process.stdin.close()
             self.assertEqual(process.wait(timeout=5), 7)
 
         def open_browser(*_args: object, **_kwargs: object) -> SimpleNamespace:
@@ -8384,7 +8386,8 @@ addEventListener('DOMContentLoaded', async () => {
         for number, title in (
             (493, "Umbrella items show their linked items and state."),
             (499, "The Review window shows its List item number."),
-            (504, "The Studio picture filters stay in view when you scroll."),
+            # The row's type icon takes title width, so a long title wraps past the 900 px console.
+            (504, "The Studio filters stay in view."),
         ):
             item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", number=number,
                                 changes={"next_step": "Read the change in the console."})
@@ -8449,7 +8452,7 @@ addEventListener('DOMContentLoaded', async () => {
             started_watcher: threading.Thread | None = None
             browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
             try:
-                wait_for_exit = process_watches.enter_context(watch_group_leader_exit(browser.process))
+                wait_for_exit = process_watches.enter_context(browser.process.exit_watch())
 
                 def watch_exit() -> None:
                     wait_for_exit(inf)
@@ -8480,6 +8483,8 @@ addEventListener('DOMContentLoaded', async () => {
                     state.unlink()
                 run(route)
             except FirefoxExited as error:
+                with suppress(subprocess.TimeoutExpired):
+                    _ = browser.process.wait(TEST_HANG_GUARD_SECS)
                 self.fail(f"Firefox exited with status {browser.process.returncode} {error}")
             finally:
                 self.server.RequestHandlerClass = handler
@@ -11038,7 +11043,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_studio_inline_team_question_uses_the_review_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(row.item.number)])
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [str(row.item.number)])
         studio = self.request(studio_page.PAGE_PATH)
         self.assertNotIn(b'>Answer question</a>', studio.body)
         detail = self.studio_detail(row.keeper, row.item)
@@ -11061,7 +11066,7 @@ addEventListener('DOMContentLoaded', async () => {
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(status, 200, answer)
         self.assert_studio_question_message(send, row, "Use the wide layout.")
-        self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
         stored = the_list.load(row.keeper, row.item.id)
         self.assertEqual(stored.state, the_list.ItemState.WORKING)
         exchange, = stored.filed_exchanges
@@ -11091,7 +11096,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 200, reply)
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
             self.assert_studio_question_message(send, row, "Wait for the desktop check.")
-            self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
+            self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
             item = the_list.load(row.keeper, row.item.id)
             self.assertEqual(item.parked_until, later)
             self.assertIn("Later: Wait for the desktop check.", [entry.what for entry in item.log])
@@ -11745,7 +11750,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index}",
                                                     "--text", "Use the wide layout."]), 0)
 
-    def test_studio_followup_keeps_two_replies_unread_under_producer_answering(self) -> None:
+    def test_studio_followup_keeps_two_replies_unread_under_working(self) -> None:
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
         item = self.working_studio_question(keeper.id, owner.id)
@@ -11764,11 +11769,11 @@ addEventListener('DOMContentLoaded', async () => {
             change_page.deliver(the_list.ask_question(keeper.id, item.id, followup, status), status)
         pending = the_list.load(keeper.id, item.id)
         self.assertEqual(the_list.unread_answer_ids(pending), {"Q1", "Q2"})
-        self.assertEqual(self.list_filter_markup("?show=answers")[0], [])
-        self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
-        visible, chips = self.list_filter_markup("?show=producer-answering")
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        visible, chips = self.list_filter_markup("?show=working")
         self.assertEqual(visible, [str(item.number)])
-        self.assertEqual(chips["show", "producer-answering"], ("true", "1"))
+        self.assertEqual(chips["show", "working"], ("true", "1"))
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
         self.assertTrue(the_list.has_open_followup(read))
@@ -11795,7 +11800,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index + 1}", "--text", answer]), 0)
                 answered = the_list.load(keeper.id, item.id)
                 self.assertIs(answered.state, the_list.ItemState.ANSWERED)
-                self.assertEqual(self.list_filter_markup("?show=answers")[0], [str(item.number)])
+                self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [str(item.number)])
                 if index + 1 == len(questions):
                     break
                 route = the_list.ListQuestionRouting(staff.snapshot()).followup_receiver(keeper.id, answered.producer)
@@ -11816,9 +11821,9 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
                 status, _, saved = self.held_http("GET", endpoint)
                 self.assertEqual((status, saved.get("open_followup")), (200, "true"), saved)
-                self.assertEqual(self.list_filter_markup("?show=answers")[0], [])
-                self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
-                self.assertEqual(self.list_filter_markup("?show=producer-answering")[0], [str(item.number)])
+                self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+                self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+                self.assertEqual(self.list_filter_markup("?show=working")[0], [str(item.number)])
                 self.assertEqual(send.call_args.args[0], owner.id)
             self.assertEqual(send.call_count, 3)
         saved_item, = the_list.records(keeper.id)
@@ -11888,7 +11893,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(current.native_question, item.native_question)
         answer, = the_list.unread_answer_ids(current)
         self.assertEqual(answer, the_list.ReturnedAnswerId(f"submission/question/{question.request_id}", "followup:1"))
-        page = self.request(f"{studio_page.PAGE_PATH}?show=answers")
+        page = self.request(f"{studio_page.PAGE_PATH}?show=needs-me")
         self.assertEqual(page.status, 200, page.body)
         summary = re.search(rb'<tbody data-list-item[^>]*data-state="Working"[^>]*>', page.body)
         assert summary is not None
@@ -11914,7 +11919,7 @@ addEventListener('DOMContentLoaded', async () => {
         with self.assertRaisesRegex(the_list.ListError, "Only the asker can close this question"):
             _ = the_list.close(keeper.id, item.id, "Cancel the work.", source="fixture")
         with self.assertRaisesRegex(the_list.ListError, "You cannot set a question's state directly"):
-            _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DONE}, source="fixture")
+            _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="fixture")
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
@@ -14027,8 +14032,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         visible, chips = self.list_filter_markup("?q=parked")
         self.assertEqual(visible, ["1"])
-        self.assertEqual(chips["show", "answers"], ("false", "1"))
-        self.assertEqual(chips["show", "needs-me"], ("false", "0"))
+        # Item 941: an unread answer shows under Needs me, not under Parked.
+        self.assertEqual(chips["show", "needs-me"], ("false", "1"))
         self.assertEqual(chips["show", "parked"], ("false", "0"))
 
     def test_list_drops_a_missing_linked_item_before_counting(self) -> None:
@@ -14037,11 +14042,11 @@ addEventListener('DOMContentLoaded', async () => {
         for keys, expected, all_count in (
                 ([missing], ["4", "5"], "5"), ([missing, f"{keeper}/L4"], ["4"], "1")):
             with self.subTest(keys=keys):
-                query = urlencode({"show": "working", "key": keys, "item": missing}, doseq=True)
+                query = urlencode({"show": "new", "key": keys, "item": missing}, doseq=True)
                 visible, chips = self.list_filter_markup("?" + query)
                 self.assertCountEqual(visible, expected)
                 self.assertEqual(chips["show", "all"], ("false", all_count))
-                self.assertEqual(chips["show", "working"], ("true", str(len(expected))))
+                self.assertEqual(chips["show", "new"], ("true", str(len(expected))))
 
     def test_list_without_a_query_keeps_the_plain_rows_and_counts(self) -> None:
         _ = self.add_list_filter_items()
@@ -14050,7 +14055,7 @@ addEventListener('DOMContentLoaded', async () => {
         for group in ("owner", "producer", "show"):
             self.assertEqual(chips[group, "all"], ("true", "5"))
         self.assertEqual(chips["show", "parked"], ("false", "3"))
-        self.assertEqual(chips["show", "working"], ("false", "2"))
+        self.assertEqual(chips["show", "new"], ("false", "2"))
 
     def test_list_reads_a_change_missing_from_a_partial_review_snapshot(self) -> None:
         case = self.review_fixture(changes=1)
@@ -14726,9 +14731,11 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(list_page, "deliver", side_effect=complete_delivery),
               patch.object(change_page, "send_to_staff", side_effect=send) as delivery):
             request = list_page.ListFormRequestPrefix(uuid4().hex, the_list.unread_update(item)).format()
+            # The park deadline must stay in the future of the real clock.
+            until = (date.today() + timedelta(days=2)).isoformat()
             fields = {"keeper": morty.id, "id": item.id, "request": request,
                     "token": list_page.request_token(self.root, morty.id, item.id, request),
-                    "action": "read", "words": "Explain this simply.", "until": "2026-12-03"}
+                    "action": "read", "words": "Explain this simply.", "until": until}
             verdict = {**fields, "action": "not works", "words": "x" * 10001}
             code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
             self.assertEqual(code, 400)
@@ -14773,7 +14780,7 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
                         expected = ("nate's words for item 1" if action == "tell" else
                                 "nate closed item 1." if action == "remove" else
-                                "nate parked item 1 until 2026-12-03.")
+                                f"nate parked item 1 until {until}.")
                         self.assertIn(expected, cast(str, delivery.call_args.args[2]))
             self.assertEqual(the_list.load(morty.id, item.id).state, the_list.ItemState.CLOSED)
             fields["action"] = "tell"
@@ -14809,7 +14816,7 @@ addEventListener('DOMContentLoaded', async () => {
         report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
         target = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=keeper.id,
                                      unit="", source="nate", state=the_list.ItemState.WORKING)
-        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.REPAIRED,
+        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.DELIVERED,
                                                               "next_step": "Check the menu."}, source=keeper.name)
         request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
                                                       list_page.form_secret(self.root))
@@ -14899,7 +14906,7 @@ addEventListener('DOMContentLoaded', async () => {
                                               unit="", source="nate", state=the_list.ItemState.WORKING)
                 number = destination.number
                 repaired = the_list.update(keeper.id, f"L{number}", {
-                    "state": the_list.ItemState.REPAIRED, "next_step": "Open the menu."
+                    "state": the_list.ItemState.DELIVERED, "next_step": "Open the menu."
                 }, source="dwight")
                 request, token = list_page.signed_item_request(
                     list_page.ListRecord(keeper.id, repaired), list_page.form_secret(self.root))
@@ -14943,7 +14950,7 @@ addEventListener('DOMContentLoaded', async () => {
             _ = the_list.update(keeper.id, identity, {"state": the_list.ItemState.WORKING}, source=keeper.name)
             for words in ("", "\x85", "\x1c\t\u2028\u3000"):
                 with self.subTest(words=words):
-                    repaired = the_list.update(keeper.id, identity, {"state": the_list.ItemState.REPAIRED,
+                    repaired = the_list.update(keeper.id, identity, {"state": the_list.ItemState.DELIVERED,
                                                "next_step": "Check the menu."}, source=keeper.name)
                     request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, repaired),
                                                                   list_page.form_secret(self.root))
@@ -14982,7 +14989,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         if waiting:
-            _ = the_list.update(morty.id, item.id, {"state": the_list.ItemState.WAITING_FOR_NATE}, source="morty")
+            _ = the_list.update(morty.id, item.id, {"state": the_list.ItemState.NEEDS_ME}, source="morty")
         if producer is not None:
             with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(rows)):
                 _ = the_list.move_open_producer(morty.id, item.id, morty.id, producer.id, source="morty")

@@ -2996,6 +2996,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
             self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
             return
+        if query == list_page.CLOSED_ROWS_QUERY:
+            self.list_closed_rows()
+            return
         fields = parse_qs(query)
         if "change-card" in fields:
             try:
@@ -3852,6 +3855,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
             self.html_response(200, content.encode())
+
+    def list_closed_rows(self) -> None:
+        """Serve the Closed rows that the List reads after its first paint."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            with server.list_store_access(), server.staff_read_scope():
+                content = list_page.render_closed_rows(server.root)
+        except (OSError, ValueError) as error:
+            print(f"review-links List closed rows: {error}", file=sys.stderr)
+            self.html_response(503, b"")
+            return
+        self.html_response(200, content)
 
     def list_tag_fields(self, fields: dict[str, list[str]]) -> None:
         """Sign the tag request for an open List item."""

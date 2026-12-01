@@ -37,6 +37,8 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
+from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -172,7 +174,7 @@ def _aws_call_limit() -> float:
 
 
 class CloudGateProvider(Protocol):
-    def availability(self, *, mode: SuiteMode
+    def availability(self, *, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                      ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
     def reconcile_dispatch(self, binding: gate_dispatch.GateDispatchBinding) -> None: ...
@@ -187,9 +189,10 @@ def scaler_provider() -> CloudGateProvider:
 type ScalerEligibility = placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded
 
 
-def scaler_availability(mode: SuiteMode) -> ScalerEligibility:
+def scaler_availability(mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                        pin: GatePin = NO_PIN) -> ScalerEligibility:
     try:
-        result = scaler_provider().availability(mode=mode)
+        result = scaler_provider().availability(mode=mode, daily_limit=daily_limit, pin=pin)
     except AttributeError:
         return placement.TemporaryExclusion("AWS availability is unavailable")
     if isinstance(result, placement.Available):
@@ -199,10 +202,11 @@ def scaler_availability(mode: SuiteMode) -> ScalerEligibility:
 
 
 class ScalerReader(Protocol):
-    def read(self, mode: SuiteMode) -> ScalerEligibility: ...
+    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+             pin: GatePin = NO_PIN) -> ScalerEligibility: ...
 
-    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[ScalerEligibility]: ...
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]: ...
 
     def close(self) -> None: ...
 
@@ -210,18 +214,19 @@ class ScalerReader(Protocol):
 class InProcessScalerReader:
     """Read AWS availability and check AWS spending on the calling thread."""
 
-    def read(self, mode: SuiteMode) -> ScalerEligibility:
-        return scaler_availability(mode)
+    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+             pin: GatePin = NO_PIN) -> ScalerEligibility:
+        return scaler_availability(mode, daily_limit, pin)
 
-    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[ScalerEligibility]:
+    def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending
 
         _ = wake
 
         answer: Future[ScalerEligibility] = Future()
-        answer.set_result(aws_gate_spending(bindings, now))
+        answer.set_result(aws_gate_spending(bindings, now, daily_limit=daily_limit))
         return answer
 
     def close(self) -> None:
@@ -234,11 +239,6 @@ class SpendingAnswer:
     bindings: tuple[gate_dispatch.GateDispatchBinding, ...]
     started_at: float
     eligibility: Future[ScalerEligibility]
-
-
-@dataclass(frozen=True)
-class NoSpendingAnswer:
-    """No AWS spending check has started."""
 
 
 @dataclass(frozen=True)
@@ -2828,7 +2828,8 @@ class AdmissionServer:
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
-                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None,
+                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -2845,6 +2846,9 @@ class AdmissionServer:
         # List 845: a request that names machines needs a showrunner session on the peer's process chain.
         self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
+        # A Mac queue route passes List 845 only from the nightly service with this tree's mac_queue_run.py on the chain.
+        self.mac_queue_caller: Callable[[int], bool] = (mac_queue_caller if mac_queue_caller is not None
+            else lambda pid: named_machines.nightly_mac_queue_run(pid, proc=proc.path))
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -2891,11 +2895,11 @@ class AdmissionServer:
         self.mac_disk_retry_at: dict[str, float] = {}
         self.background_local_evidence: bool = host_probe is None
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
-        self.scaler_readings: dict[tuple[str, SuiteMode], ScalerReading] = {}
+        self.scaler_readings: dict[tuple[str, SuiteMode, type[DailyLimitScope], GatePin], ScalerReading] = {}
         self.scaler_reader: ScalerReader = scaler_reader if scaler_reader is not None else InProcessScalerReader()
-        # The newest finished AWS spending check, and the check that runs.
-        self.aws_spending: SpendingAnswer | NoSpendingAnswer = NoSpendingAnswer()
-        self.aws_spending_check: SpendingAnswer | NoSpendingAnswer = NoSpendingAnswer()
+        # The newest finished AWS spending check, and the check that runs, for each daily limit scope.
+        self.aws_spending: dict[type[DailyLimitScope], SpendingAnswer] = {}
+        self.aws_spending_check: dict[type[DailyLimitScope], SpendingAnswer] = {}
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -4024,6 +4028,13 @@ class AdmissionServer:
                 del self.places[key]
         self.persist()
 
+    def _killed_peak(self, run: wire.RunIdentity | wire.NoRun) -> int:
+        """Read the peak of the run's step that a memory stop killed, from the slot the run holds (List 888)."""
+        if not isinstance(run, wire.RunIdentity):
+            return 0
+        return max((held.ended_peak for held in map(gate.between_steps, self.slots.values())
+                    if held.run.pid == run.pid and held.run.start_time == run.start_time), default=0)
+
     def _row(self, request: wire.AdmitRequest | wire.LaunchRequest, place: WaiterPlace | records.NoWaiter) -> records.Waiter:
         profile, identity = request.profile, request.identity
         since = request.since if isinstance(place, records.NoWaiter) else place.since
@@ -4043,6 +4054,9 @@ class AdmissionServer:
         }
         if isinstance(place, WaiterPlace) and place.episode == request.episode and place.move_id:
             row["move_id"] = place.move_id
+        if isinstance(request, wire.AdmitRequest) and request.memory_kill_retry:
+            row["memory_kill_retry"] = True
+            row["need"] = max(row["need"], self._killed_peak(request.run))
         if identity.what:
             row["what"] = identity.what
         if isinstance(identity.verify, records.VerifyCall):
@@ -5256,7 +5270,8 @@ class AdmissionServer:
         cloud = isinstance(request.place, wire.CloudPlace)
         queue_waiter = records.stored_waiter(waiting.row)
         _ = queue_waiter.pop("move_id", None)
-        record = ReservationRecord(request.episode, str(stem), request.owner, 0 if cloud else profile.peak.bytes,
+        # The row need is the profile need, raised to the killed peak for a retry after a memory stop.
+        record = ReservationRecord(request.episode, str(stem), request.owner, 0 if cloud else waiting.row["need"],
             profile.repo, profile.step, profile.worktree, store.utc_iso(now), request.sidecar,
             request.test_width, request.call, stem.name, queue_waiter,
             profile.repository.key if isinstance(profile.repository, records.RepositoryIdentity) else "",
@@ -5709,18 +5724,20 @@ class AdmissionServer:
                 reader.seed_cached_evidence(previous)
         return self.host_readers[key]
 
-    def _scaler_reading(self, target: str, mode: SuiteMode) -> ScalerReading:
-        """Read AWS availability at most once in each waiting pass for all scaler keys of the target and gate mode.
+    def _scaler_reading(self, target: str, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin) -> ScalerReading:
+        """Read AWS availability at most once in each waiting pass for all scaler keys of the target, mode, scope and pin.
 
         Each key of a waiting AWS run has its own probe. One reading costs seconds of CPU, so the keys share it.
         A shared reading keeps its start time, so its evidence expires as if each key had read it.
+        A run outside the daily limit gets the reading of its own scope, and a pinned run reads only its pinned rows.
         """
-        reading = self.scaler_readings.get((target, mode))
+        shared = (target, mode, type(daily_limit), pin)
+        reading = self.scaler_readings.get(shared)
         if reading is None or self.clock.now() - reading.finished_at >= self._waiting_pass_interval():
             started_at = self.clock.now()
-            eligibility = self.scaler_reader.read(mode)
+            eligibility = self.scaler_reader.read(mode, daily_limit, pin)
             reading = ScalerReading(started_at, self.clock.now(), eligibility)
-            self.scaler_readings[(target, mode)] = reading
+            self.scaler_readings[shared] = reading
         return reading
 
     def read_provider_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
@@ -5982,7 +5999,7 @@ class AdmissionServer:
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
                 mode = SuiteMode.TARGETED if SuiteMode.step(key.step) == SuiteMode.TARGETED.value else SuiteMode.GATE
-                reading = self._scaler_reading(destination.target, mode)
+                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
         if is_mac_linux_guest(destination):
@@ -6621,7 +6638,8 @@ done
             return wire.LaunchRequest(request.episode, owner, request.since, identity, request.profile)
         return wire.AdmitRequest(request.episode, owner, local.argv, local.cwd, request.since, local.sidecar,
             identity, local.call, local.test_width, request.profile, local.fresh_test, local.token_back_at, request.run,
-            session=request.constraints.session, trace_sampling=local.trace_sampling)
+            session=request.constraints.session, trace_sampling=local.trace_sampling,
+            memory_kill_retry=local.memory_kill_retry)
 
     def _placement_row(self, request: wire.PlacementRequest) -> records.Waiter:
         admission = self._placement_admission(request)
@@ -6976,11 +6994,13 @@ done
         except OSError:
             store.note_error(f"mac grant record: {path}")
 
-    def _aws_gate_spending(self) -> placement.AllowedHost | placement.TemporaryExclusion | None:
+    def _aws_gate_spending(self, daily_limit: DailyLimitScope
+                           ) -> placement.AllowedHost | placement.TemporaryExclusion | None:
         """Give the spending answer for the current AWS grants, or None while the check for them runs.
 
         The check runs off the loop thread. An answer applies only to the grants that it read, so a new grant makes
         the next AWS gate wait for a new answer. A new check starts after each waiting pass.
+        A run outside the daily limit gets the answer of its own scope.
         """
         try:
             bindings = tuple(sorted((self._aws_gate_binding(self.assignments[key].assignment)
@@ -6990,20 +7010,23 @@ done
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
         now = self.clock.now()
-        check = self.aws_spending_check
-        if isinstance(check, SpendingAnswer) and check.eligibility.done():
-            self.aws_spending, self.aws_spending_check = check, NoSpendingAnswer()
-        answer = self.aws_spending
-        if isinstance(answer, SpendingAnswer) and answer.bindings != bindings:
-            answer = NoSpendingAnswer()
-        if isinstance(self.aws_spending_check, NoSpendingAnswer) and (
-                isinstance(answer, NoSpendingAnswer) or now - answer.started_at >= self._waiting_pass_interval()):
-            check = SpendingAnswer(bindings, now, self.scaler_reader.spending(bindings, int(now), self._wake_loop))
+        scope = type(daily_limit)
+        check = self.aws_spending_check.get(scope)
+        if check is not None and check.eligibility.done():
+            self.aws_spending[scope] = check
+            del self.aws_spending_check[scope]
+        answer = self.aws_spending.get(scope)
+        if answer is not None and answer.bindings != bindings:
+            answer = None
+        if scope not in self.aws_spending_check and (
+                answer is None or now - answer.started_at >= self._waiting_pass_interval()):
+            check = SpendingAnswer(bindings, now,
+                                   self.scaler_reader.spending(bindings, int(now), self._wake_loop, daily_limit))
             if check.eligibility.done():
-                self.aws_spending = answer = check
+                self.aws_spending[scope] = answer = check
             else:
-                self.aws_spending_check = check
-        if isinstance(answer, NoSpendingAnswer):
+                self.aws_spending_check[scope] = check
+        if answer is None:
             return None
         # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
         lifetime = self._waiting_pass_interval() + _aws_call_limit()
@@ -7313,7 +7336,7 @@ done
         eligibility = candidate.eligibility
         due = (isinstance(eligibility, placement.EvidenceNeeded)
                or isinstance(eligibility, placement.AllowedHost) and not self._cloud_slots_full()
-               and self._aws_gate_spending() is None)
+               and self._aws_gate_spending(command_daily_limit(request.constraints.command)) is None)
         if not due:
             _ = self.aws_answer_deadlines.pop(pair, None)
             return False
@@ -7425,7 +7448,8 @@ done
                         break
                     continue
                 if destination.provider == "scaler":
-                    spending = CLOUD_SLOTS_FULL if self._cloud_slots_full() else self._aws_gate_spending()
+                    spending = (CLOUD_SLOTS_FULL if self._cloud_slots_full()
+                                else self._aws_gate_spending(command_daily_limit(request.constraints.command)))
                     if spending is None:
                         # The check for the current AWS grants runs; its answer wakes the loop.
                         continue
@@ -8512,6 +8536,9 @@ done
         if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
             return ""
         pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if (isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.MacQueueRoute)
+                and self.mac_queue_caller(pid)):
+            return ""
         role = self.caller_role(pid)
         return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotShowrunner) else ""
 

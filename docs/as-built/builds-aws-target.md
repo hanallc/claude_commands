@@ -1127,6 +1127,9 @@ The minimum charge applies once per lifetime.
 The older builder and paired trials use the same daily rate rule.
 Reservations without a region use the highest configured regional rate.
 A region without a usable bill rate uses the configured rate ceiling.
+A closed gate in such a region uses the lowest zone price for its type and region in `spot-prices.json`.
+That rate has the source `saved Spot price`. A closed gate with no saved price keeps the ceiling.
+An open gate keeps the ceiling, so the reserve stays the same.
 Completed gates also use bill rates for non-compute costs.
 Public IPv4 and gp3 root storage use regional rates over the gate's actual box hours.
 The root charge uses `root_gib` and the number of hours in the bill's month.
@@ -1161,6 +1164,8 @@ Within the lookback, the last `cost_explorer_unchanged_reads` reads after the UT
 Reads less than `cost_explorer_interval_seconds` apart count once.
 A different amount starts a new count. The AWS service logs the day and both amounts when the day becomes unsettled.
 Outside the lookback, the latest valid amount qualifies.
+The spend days and the AWS page show a bill day as the bill only after this rule settles it.
+Until then the day shows the ledger estimate, labeled “estimate”. An early read never shows as the bill.
 The adjustment preserves query fees and any open gate allowances or reservations already in the total.
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
@@ -1203,6 +1208,26 @@ A missing or damaged bill gives no record.
 Missing cost rows contribute zero.
 The configured allowance supplies the cost when no needed bill rows exist or the S3 share has no launch count.
 The spending limits do not change.
+
+### A run outside the daily limit
+
+nate can put a gate run outside `daily_limit_usd` (List 930).
+The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be empty.
+`scripts/aws_target/daily_limit.py` holds the flag, the saved key and the scope types.
+The marked run can start when the day is at its limit.
+The monthly limit still counts the run.
+
+1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
+2. Admission keeps one scaler reading and one spending answer for each scope type.
+3. `cloud_gate.run` writes the words in the worker request key `outside_daily_limit`.
+4. The worker books the run with the scope. The ledger saves `outside_daily_limit` on the reservation only for a marked run.
+5. The daily count of every check leaves out the charges of marked runs (source `gate:<attempt>`). The guard does the same for open runs.
+
+The Builds page reads the words from the run owner's command line.
+A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
+On a day with marked runs, the AWS page spend day shows two amounts side by side, at the same size.
+The first is the cost inside the daily limit, and the second, in the warning color, is the cost outside it.
+Its note gives the count of runs inside and outside and the day total, and its tooltip gives the words.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.

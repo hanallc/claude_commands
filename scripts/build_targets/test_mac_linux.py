@@ -40,6 +40,7 @@ from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.process_supervisor import run as managed_run
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV, startup_pythonpath
@@ -3774,9 +3775,8 @@ with (patch.object(conf, 'read', read_config),
 
         source = mac_linux.candidate_source(self.repo, ALL_MODULES)
         shell = mac_linux.run_shell(settings, source, 0, armed)
-        run = subprocess.run(['bash', '-c', shell], env={**os.environ, 'HOME': str(self.guest_home)},
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-                             timeout=6, start_new_session=True)
+        run = managed_run(['bash', '-c', shell], env={**os.environ, 'HOME': str(self.guest_home)},
+                          stdin=subprocess.DEVNULL, timeout=6)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('attempt was cancelled', run.stderr)
         self.assertEqual(self.run_lock().read_bytes(), b'')
@@ -3792,9 +3792,8 @@ with (patch.object(conf, 'read', read_config),
         record = git / f'{mac_linux.ARM_RECORD_PREFIX}.{armed.boot_id}.{armed.deadline_ns}.{armed.attempt}'
         _ = record.rename(git / f'{mac_linux.ARM_RECORD_PREFIX}.{expired.boot_id}.{expired.deadline_ns}.{expired.attempt}')
         shell = mac_linux.run_shell(settings, source, 0, expired)
-        run = subprocess.run(['bash', '-c', shell],
-                             env={**os.environ, 'HOME': str(self.guest_home)}, stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, check=False, timeout=6, start_new_session=True)
+        run = managed_run(['bash', '-c', shell], env={**os.environ, 'HOME': str(self.guest_home)},
+                          stdin=subprocess.DEVNULL, timeout=6)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn('armed deadline passed', run.stderr)
         self.assertEqual(self.run_lock().read_bytes(), b'')

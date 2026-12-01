@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table
+from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf
 from scripts.review_links import page_frame
@@ -40,6 +41,16 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
         self.assertIn(f'<a href="{url}">{url}</a>', steps[2])
         self.assertEqual(block.count('<a href='), 1)
         self.assertEqual(re.findall(r'<p>(.*?)</p>', unescape(block)), [console_help.WRONG_ACCOUNT])
+
+    def test_accounts_card_lists_each_account_and_marks_what_is_not_in_aws_yet(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        section = page.read_text().split('<section class="card" id="accounts">', 1)[1].split('</section>', 1)[0]
+        rows: list[tuple[str, str, str]] = re.findall(r'<tr><td>(.*?)</td><td>(.*?)</td><td>(.*?)</td></tr>', section)
+        self.assertEqual([re.sub(r'<[^>]+>', '', row[0]).split()[0] for row in rows],
+                         ['build-scaler', 'build-cost-reader', 'build-admin', 'aws-build-plan', 'GateRole', 'GateExpiryRole'])
+        marked = [re.sub(r'<[^>]+>', '', row[0]).split()[0] for row in rows if 'class="later"' in ''.join(row)]
+        self.assertEqual(marked, ['build-scaler', 'build-cost-reader'])
 
     def test_quota_help_uses_the_shared_words(self) -> None:
         with (mock.patch.object(console_help, 'QUOTA_CASE_STEPS', ('Open the test console.',)),
@@ -248,6 +259,25 @@ class AwsPageLaunchStateTests(PageCostFixture):
         self.assertEqual((settings.whole('spend_pace_days'), settings.whole('run_cost_days'),
                           settings.number('billed_hours_gap_max_ratio')), (3, 5, 0.2))
         self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
+
+
+class AwsPageOutsideDailyLimitTests(unittest.TestCase):
+    def test_spend_day_names_the_runs_outside_the_daily_limit_and_their_words(self) -> None:
+        counted = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4)
+        outside = replace(counted, outside_daily_limit=ledger.OutsideDailyLimitSpend(
+            2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')))
+        spend = aws_spend.Spend((outside,), Decimal(10), Decimal(400))
+        tile = aws_page.day_tile('Today', '2026-11-30', spend, True)
+        self.assertEqual(tile['usd'], '$0.75')
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
+                                       + ' 2 outside. Day total $2.00.')
+        self.assertEqual((tile.get('inside'), tile.get('outside')),
+                         ('inside the daily limit', {'usd': '$1.25', 'label': 'outside the daily limit'}))
+        self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
+        plain = aws_page.day_tile('Today', '2026-11-30', replace(spend, days=(counted,)), True)
+        self.assertNotIn('title', plain)
+        self.assertNotIn('outside', plain)
+        self.assertNotIn('outside', plain['note'])
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):

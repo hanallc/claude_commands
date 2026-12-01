@@ -29,6 +29,7 @@ Both hooks write only for the session transcript in an account folder.
 The first typed prompt after deploy starts `prompt_record.py import` in its own process.
 It writes an `imported` line for each typed and queued prompt of the last 7 days, sets the record start and sets the offset of each file.
 It reads the files without the record lock. A second import that starts while the first runs stops at once.
+A quote check that starts while the import runs waits for the import to end, then reads its lines.
 A row that an agent wrote in a conversation file in those 7 days is imported as if Nate typed it.
 
 A quote counts when a `typed`, `queued` or `imported` line agrees on session, prompt hash and time within `match_seconds`.

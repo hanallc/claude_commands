@@ -1,4 +1,4 @@
-"""Keep the shared marker for a local producer creation record."""
+"""Keep the shared marker for a local producer creation record, and admit producer clones."""
 from __future__ import annotations
 
 import json
@@ -54,6 +54,14 @@ def recovery_command(*arguments: str) -> str:
 
 def retry(name: str) -> str:
     return recovery_command("add-producer", name)
+
+
+def check_name(name: str) -> None:
+    if name.casefold() == "morty":
+        raise ValueError("morty: reserved producer name")
+    staff.validate_name("producer", name)
+    if name in {".", ".."} or any(mark in name for mark in "#[]="):
+        raise ValueError(f"{name!r}: invalid producer name")
 
 
 @dataclass(frozen=True)
@@ -145,3 +153,52 @@ def owner_registry_action(action: str, name: str, value: str,
         after = registry_rows.replay(before, edits, False)
         _ = models_registry.store_registry(path, before, after, f"{action} producer creation for {name}")
         return staff.ProducerCreationRegistryStatus.UPDATED
+
+
+@dataclass(frozen=True)
+class _CloneProfile:
+    """The clone's launch profile in the shared registry."""
+
+    name: str
+    profile: models_registry.ProducerProfile
+
+    def check(self, source: staff.StaffRow) -> None:
+        profiles = models_registry.parse_registry(models_registry.registry_text()).get("producers", {})
+        if any(key.casefold() == self.name.casefold() for key in profiles):
+            raise staff.StaffRefused(f"{self.name}: the registry already has a producer key")
+        if profiles.get(source.name) != self.profile.value():
+            raise staff.StaffRefused(f"{source.name}: the registered profile changed before clone admission")
+
+    def write(self) -> None:
+        _ = models_registry.store_producer(self.name, *self.profile)
+
+    def remove(self) -> None:
+        models_registry.remove_failed_clone_profile(self.name, self.profile)
+
+
+def admit_clone(name: str, identity: str, clone_of: staff.ProducerClone, folder: staff.PresentWorktree,
+                home: staff.SessionHome, *, profile: models_registry.ProducerProfile) -> staff.StaffRow:
+    """Publish the launch profile before admitting the producer clone."""
+    staff.validate_name("session", name)
+    check_name(name)
+    if not home.path.is_absolute():
+        raise staff.StaffRefused(f"{name}: the session home must be absolute")
+    if not staff.is_owner():
+        row = staff.remote_producer_clone(name, identity, clone_of, folder, home, profile.value())
+        try:
+            sync_profile(name)
+        except (OSError, ValueError) as error:
+            raise staff.StaffUnreadable(f"{name}: cannot read the shared launch profile: {error}") from error
+        return row
+    with staff.slot_operation("producer-marker-" + name.casefold(), name):
+        try:
+            _ = require_record(name, {})
+        except ValueError as error:
+            raise staff.StaffRefused(str(error)) from error
+        return staff.admit_producer_clone(name, identity, clone_of, folder, home, profile=_CloneProfile(name, profile))
+
+
+def cli_admit_clone(name: str, identity: str, clone_of: staff.ProducerClone, folder: staff.PresentWorktree,
+                    home: staff.SessionHome, profile: str) -> staff.StaffRow:
+    """Run the create-producer-clone verb of the staff command on the staff owner."""
+    return admit_clone(name, identity, clone_of, folder, home, profile=models_registry.parse_producer_profile(profile))

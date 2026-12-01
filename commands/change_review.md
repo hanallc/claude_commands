@@ -137,6 +137,33 @@ Conflicting List numbers cause the command to propose a new item.
 It reads all configured Change Review lists unless you pass `--list`.
 Use `--repo` to supply a checkout for the commit search.
 
+```sh
+… backfill-items --write --production <name> [--list <path>] [--repo <directory>] [--owner <list>=<name>] [--matches <tsv>]
+```
+
+`--write` saves the List item of each row in the row's Item cell (List 753).
+1. A row that matches a List item gets that item. The match comes from the saved item, the reviews key, the commit text or the row text.
+2. `--matches` names a tsv file with the columns `key` and `item`. Each item is a List number such as `L698`, or `new`. A `new` row gets no link.
+3. A row with no match and a closed verdict stays out of the List. Its Item cell says `before the List`.
+4. A row with no match and no closed verdict gets a new open item.
+A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
+A verdict that starts with `not works` or `returned` is not closed.
+The row's routed owner owns a new item. `--owner hanadocs=sdlc` gives the owner for a list with no routed owner.
+The command prints one line for each new item, then the count of each result.
+A second run changes nothing, because each row then names its item or `before the List`.
+
+```sh
+… backfill-items --trial <folder> --slices <n> [--list <path>] [--repo <directory>]
+```
+
+`--trial` maps each row to an existing List item or to a new item, and writes no List item (List 753).
+Each backfill action also links a row when its cells other than the title name one List item.
+`trial.tsv` holds every row with its item, its match and its plan:
+`link, item closed`, `link, item open`, `before the List` or `new item, open`.
+Each `slice-<n>.tsv` holds an equal share of the rows with no match, in list order.
+In each slice row, write a List item number such as `L698` or `new` in the `item` cell.
+The command prints the matched and left counts of each list, then the totals.
+
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.

@@ -5783,6 +5783,49 @@ class RunnerAuthorizationTests(unittest.TestCase):
                     self.assertIsInstance(fixture.connect(wire.BuildHistoryRequest()).replies()[0], wire.BuildHistoryReply)
                     fixture.release(grant)
 
+    def test_a_memory_stop_retry_mark_reaches_its_waiter_row(self) -> None:
+        with AdmissionFixture() as fixture:
+            # The step that starts alone keeps the next two in the line.
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=200 * GIB)))
+            first = fixture.request(need=200 * GIB)
+            retry = replace(fixture.request(need=200 * GIB), memory_kill_retry=True)
+            for request in (first, retry):
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.Wait)
+            snapshot = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+            assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
+            rows = {row["pid"]: row for _, row in snapshot.inputs.ordered}
+            self.assertNotIn("memory_kill_retry", rows[first.owner.pid])
+            self.assertIs(rows[retry.owner.pid].get("memory_kill_retry"), True)
+
+    def test_a_memory_stop_retry_needs_at_least_the_killed_peak(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            fixture.allow_next_start()
+            with fixture.loop_turn():
+                killed = only_admitted(fixture.server.handle_request(fixture.request(need=4 * GIB, run=run)))
+            # The killed step peaked above its 4 GiB estimate.
+            fixture.scoped_peak(killed, 20 * GIB)
+            with fixture.loop_turn():
+                reply, = fixture.server.handle_request(wire.ReleaseRequest("killed-release", killed.reservation, 137))
+            self.assertEqual(reply, wire.Ok())
+            self.assertEqual(gate.between_steps(fixture.server.slots[killed.reservation]).ended_peak, 20 * GIB)
+
+            # The retry asks for its 4 GiB estimate and is charged the 20 GiB killed peak.
+            fixture.allow_next_start()
+            retry = replace(fixture.request(need=4 * GIB, run=run), memory_kill_retry=True)
+            with fixture.loop_turn():
+                admitted = only_admitted(fixture.server.handle_request(retry))
+            self.assertEqual(admitted.need, 20 * GIB)
+            self.assertEqual(fixture.server.reservations[retry.episode].need, 20 * GIB)
+
+            # A first attempt of the same run keeps its estimate.
+            fixture.release(admitted)
+            fixture.allow_next_start()
+            with fixture.loop_turn():
+                first = only_admitted(fixture.server.handle_request(fixture.request(need=4 * GIB, run=run)))
+            self.assertEqual(first.need, 4 * GIB)
+
     def test_release_completes_when_the_runner_owns_a_read_only_sample_folder(self) -> None:
         with AdmissionFixture() as fixture:
             folder = fixture.root / "runner-samples"
@@ -13005,7 +13048,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                     ["/bin/sh", "-c", 'exec 3>&2; exec /bin/sh -c "$@"', "scope-test",
                      scope_script.replace('"/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)"', f'"{scope}"'),
                      str(marker), sys.executable, "-c", guard, str(lock), "caller", "cat", str(sidecar)],
-                    env={**os.environ, "BUILDLOG_DEFER_SCOPE_SIDECAR": "1",
+                    env={**os.environ, "BUILDLOG_DEFER_SCOPE_SIDECAR": "1", "VERIFY_STEP_OWNER_SOURCE": guard,
                          "VERIFY_PROCESS_GROUP_LIB": str(scripts / "lib"), "VERIFY_TOKEN_LOST_FILE": str(lost)},
                     capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
                 )

@@ -2156,6 +2156,7 @@ function stepTooltip(key, data) {
       return {...field(partsText(parts), group.parts[index][1].text), labelParts:parts};
     }))];
   rows.push(...ownerFields(row), ...detailFields, ...stepFields);
+  if (row.outside_daily_limit) rows.push(field('Outside the daily limit', row.outside_daily_limit));
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
@@ -2182,6 +2183,8 @@ function stepTooltip(key, data) {
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
+    // List 661: the exact CPU seconds of a running item. The feed leaves cpu out when no exact number exists.
+    if (row.cpu) rows.push(...groupRows([field('CPU used', `${Math.round(row.cpu.seconds).toLocaleString('en-US')} s`)]));
     // The user, 11-30 (List 875): show the run time on each machine and the total.
     if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));
@@ -2355,7 +2358,9 @@ function rowMemory(tip, note = "") {
     `<div class="amounts">${esc(note)}</div></div>`;
 }
 function cloudStatus(row, tip) {
-  const status = row.chart_status ?? row.status;
+  // nate, List 930: a run outside the daily limit says so on its row; the tooltip gives his words.
+  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '']
+    .filter(Boolean).join(' · ');
   return `<div class="row-memory cloud-status" data-tip="${tip}"><div class="track" data-tip="${tip}"></div><div class="amounts">${esc(status)}` +
     (row.stale ? `${status ? " · " : ""}<span class="cap">no update for ${esc(row.late_age)}</span>` : "") + `</div></div>`;
 }
@@ -3213,7 +3218,7 @@ function renderReport(report) {
   const days = report.days;
   $("cost-window").textContent = `Last ${report.recent_days} days: ${reportDate(report.start, report.zone)} – ${reportDate(report.end, report.zone)} · ${report.zone}`;
   $("top-costs").innerHTML = report.top.length ? report.top.map(row =>
-    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${esc(row.action)}</span></p>`).join("") : "No data yet for this window.";
+    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${breakableName(row.action)}</span></p>`).join("") : "No data yet for this window.";
   restoreReportView(view);
 }
 
@@ -4448,6 +4453,10 @@ window.addEventListener("resize", fitLabels);
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+// bob, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
+function breakableName(text) {
+  return String(text).split(/(?<=::|_)(?=.)/).map(esc).join("<wbr>");
 }
 
 const consoleHidden = () => window.frameElement?.hidden === true;
