@@ -41,6 +41,7 @@ from types import FrameType
 from typing import IO, Literal, NamedTuple, NoReturn, NotRequired, TypedDict, cast, override
 from xml.parsers.expat import ExpatError
 
+from scripts.alerts import switch
 from scripts.lib import build_folders
 from scripts.lib import conf, process_group, process_start, scratch
 from scripts.lib.conf import UseConfiguredValue
@@ -857,6 +858,8 @@ class MacConsole(StrEnum):
 
 
 MAC_LOCK_TEXT = "hana_shot.mac_locked"
+# The Mac locked row on the Alerts page (scripts/alerts/registry.py).
+MAC_LOCK_ALERT = 5
 SSH_PROBE = ("ssh", "-T", "-o", "BatchMode=yes", "--")
 
 
@@ -990,9 +993,12 @@ class Session:
         self.retire_mac_lock_alert()
 
     def send_mac_lock_alert(self) -> None:
-        """Send the first confirmed lock alert for this run."""
+        """Send the first confirmed lock alert for this run. A switched-off alert counts as sent and leaves no key to retire."""
         from scripts.notify import review
 
+        if not switch.allowed(MAC_LOCK_ALERT):
+            self.mac_lock_alert_sent = True
+            return
         pid = os.getpid()
         identity = process_start.process_start(pid)
         if not isinstance(identity, process_start.Started):

@@ -29,7 +29,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, user_zone
-from scripts.alerts import active
+from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
@@ -1854,8 +1854,15 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
     return {conf.decimal(text(row, 'actual_usd')) for row in rows(record, 'settled_change_notices_sent')}
 
 
+# The Cost read limit and Settled cost changed rows on the Alerts page (scripts/alerts/registry.py).
+READ_LIMIT_ALERT = 25
+SETTLED_CHANGE_ALERT = 26
+
+
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
-    """Send one keyed notice for the current changes."""
+    """Send one keyed notice for the current changes. A switched-off alert counts as sent."""
+    if not switch.allowed(SETTLED_CHANGE_ALERT):
+        return True
     identities = tuple((notice.day, notice.change.newest_usd.as_integer_ratio()) for notice in changes)
     key = 'aws-settled-changes:' + sha256(repr(identities).encode()).hexdigest()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
@@ -1873,6 +1880,8 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                            last_good: ChargeRead | MeasurementUnavailable) -> bool:
     """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
+    if not switch.allowed(READ_LIMIT_ALERT):
+        return True
     day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     message = (f'AWS paid calls: get-cost-and-usage made {reads} calls today (UTC), at the limit of '
@@ -2600,6 +2609,9 @@ def send_limit_event(event: LimitEvent) -> bool:
     _, _, period_key = event.event_id.partition(":")
     notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
               + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}.")
+    if not switch.allowed(SPENDING_LIMIT_ALERT):
+        record_limit_alert(event, notice)
+        return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
                              notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)

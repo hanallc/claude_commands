@@ -58,6 +58,7 @@ from xml.etree import ElementTree
 
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings
+from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
@@ -1607,26 +1608,28 @@ addEventListener('DOMContentLoaded', async () => {
             with self.subTest(page=page):
                 self.assertEqual(fixture.results, [])
 
-    def test_alerts_page_serves_its_rows_and_saves_only_its_one_switch(self) -> None:
+    def test_alerts_page_serves_its_rows_and_saves_one_row_switch(self) -> None:
         owner = fixture_member("producer", name="console-owner")
         _ = write_config_fixture(conf.path("console"), f"page.alerts.owner={owner.id}\n")
+        _ = write_config_fixture(conf.path(switch.FILE), f"{switch.KEY}={switch.NONE}\n")
         origin = f"http://127.0.0.1:{self.port}"
         page = self.request(alerts_page.PAGE_PATH)
         self.assertEqual(page.status, 200, page.body)
         self.assertIn(b'data-page-owner="alerts"', page.body)
         self.assertIn(b"data-alerts", page.body)
-        self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=on", origin=origin)[0], 403)
+        self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin)[0], 403)
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
-            self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=on", origin=origin), (200, b'{"switch": "on"}'))
-            for body in ("switch=maybe", "switch=on&switch=off", "other=on"):
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin),
+                             (200, b'{"switch": "on"}'))
+            for body in ("alert=4&switch=maybe", "alert=4&switch=on&switch=off", "switch=on", "alert=6&switch=on"):
                 with self.subTest(body=body):
                     self.assertEqual(self.post(alerts_page.PAGE_PATH, body, origin=origin)[0], 400)
-            self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=off")[0], 403)
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off")[0], 403)
         publish.assert_called_once()
-        self.assertEqual(publish.call_args.args, (alerts_page.SWITCH_FILE, alerts_page.SWITCH_KEY, "on"))
+        self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "none"))
         with patch.object(console_tune, "publish_setting", return_value=console_tune.SaveFailed("tune refused")):
-            self.assertEqual(self.post(alerts_page.PAGE_PATH, "switch=off", origin=origin),
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off", origin=origin),
                              (503, b'{"reason": "tune refused"}'))
         mark = {"level": "urgent", "name": "1 alert active"}
         with (patch.object(alerts_page, "nav_alert", return_value=mark),

@@ -52,14 +52,15 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual(registry.shown_value(unit, value), shown)
 
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
-        numbers = sorted(alert.number for alert in registry.alerts())
-        self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
+        # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
+        numbers = [alert.number for alert in registry.alerts()]
+        self.assertEqual(len(numbers), len(set(numbers)))
         for alert in registry.alerts():
             with self.subTest(alert=alert.number):
                 if isinstance(alert.sender, registry.Missing):
                     self.assertIs(alert.switch, registry.Switch.LOCKED)
                     continue
-                self.assertIsNot(alert.switch, registry.Switch.LOCKED)
+                self.assertEqual(alert.switch is registry.Switch.LOCKED, bool(alert.locked))
                 for program in alert.program.split(", "):
                     if not program.startswith("/etc/"):
                         self.assertTrue((REPOSITORY / program).is_file(), program)

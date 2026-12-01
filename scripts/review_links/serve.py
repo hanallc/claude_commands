@@ -3795,7 +3795,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
 
     def alerts_post(self, query: str) -> None:
-        """Save the Machine down switch from the Alerts page."""
+        """Save one alert switch from the Alerts page."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Alerts on this console."})
             return
@@ -3806,12 +3806,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not 0 < length <= 64:
                 raise ValueError("Invalid Alerts request size.")
             fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
-            if set(fields) != {"switch"} or len(fields["switch"]) != 1:
+            if set(fields) != {"alert", "switch"} or any(len(values) != 1 for values in fields.values()):
                 raise ValueError("Use the Alerts switch.")
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
             return
-        result = alerts_page.save_switch(fields["switch"][0])
+        result = alerts_page.save_switch(fields["alert"][0], fields["switch"][0])
         if isinstance(result, console_tune.Refused):
             self.json_response(400, {"reason": result.reason})
         elif isinstance(result, console_tune.SaveFailed):

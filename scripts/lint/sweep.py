@@ -53,6 +53,7 @@ from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Literal, NoReturn, TypeGuard, cast, overload, override
 
+from scripts.alerts import switch
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
@@ -921,15 +922,26 @@ class FloorMachine(Enum):
     MAC = "Mac"
 
 
+# The sweep rows on the Alerts page (scripts/alerts/registry.py).
+DISK_FLOOR_ALERT = 10
+LOCK_ALERT = 11
+FLOOR_HOLDER_ALERT = 49
+OUT_OF_REACH_ALERT = 50
+WALK_ALERT = 51
+SWEEP_FAILURE_ALERT = 52
+
+
 class FloorChannelOutcome(Enum):
     NOT_ATTEMPTED = "not_attempted"
     DELIVERED = "delivered"
     QUEUED = "queued"
     FAILED = "failed"
+    # The Alerts page switched the alert off; it counts as accepted, so no retry follows.
+    SWITCHED_OFF = "switched_off"
 
     @property
     def accepted(self) -> bool:
-        return self in (FloorChannelOutcome.DELIVERED, FloorChannelOutcome.QUEUED)
+        return self in (FloorChannelOutcome.DELIVERED, FloorChannelOutcome.QUEUED, FloorChannelOutcome.SWITCHED_OFF)
 
 
 @dataclass(frozen=True)
@@ -1567,7 +1579,8 @@ def alert_floor_lock(path: str, free: int, floor: int, *,
             message = (f"natedev has {gib(free)} free, under the {gib(floor)} floor. "
                        f"The disk floor sweep cannot run: pid {candidate.pid} ({candidate.command}) "
                        f"has held floor.lock since {when(candidate.started_at)}.")
-            delivery = send_floor_alert(message, lint_settings=lint_settings)
+            delivery = (send_floor_alert(message, lint_settings=lint_settings) if switch.allowed(LOCK_ALERT)
+                        else FloorChannelOutcome.SWITCHED_OFF)
             if delivery.accepted:
                 state = candidate.receipt
         if state != current.lock_alert:
@@ -3641,7 +3654,7 @@ def finish_disk_walk_request(now: float, *, lint_settings: conf.ConfigRead) -> N
             f"Folder walk for the {request['alert_at']} fall:",
             *disk_measurement_lines(measurement, 0, 0, now, False, width, lint_settings=lint_settings),
         ]), lint_settings=lint_settings)
-        if send_floor_alert(message, lint_settings=lint_settings).accepted:
+        if not switch.allowed(WALK_ALERT) or send_floor_alert(message, lint_settings=lint_settings).accepted:
             (store.root() / store.DISK_WALK_REQUEST_NAME).unlink()
 
 
@@ -5467,11 +5480,15 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
                 repeat = (CrossingSendKey(f"natedev:{crossing.identity}", lint_settings.number("sweep_crossing_repeat_minutes"))
                           if identity_saved else CrossingSendKey(UNSAVED_CROSSING_KEY,
                                                                  lint_settings.number("sweep_alert_interval_seconds") / 60))
-            delivery = send_floor_alert(message, repeat=repeat, lint_settings=lint_settings)
+            allowed = switch.allowed(SWEEP_FAILURE_ALERT if pending_failure else DISK_FLOOR_ALERT)
+            delivery = (send_floor_alert(message, repeat=repeat, lint_settings=lint_settings) if allowed
+                        else FloorChannelOutcome.SWITCHED_OFF)
             save_delivery(FloorAlertDelivery(delivery, FloorChannelOutcome.NOT_ATTEMPTED))
         if phone_pending and identity_saved and isinstance(crossing, OpenPhoneCrossing):
             phone = fit_disk_floor_push(free, phone_floor, choices, lint_settings=lint_settings, machine=machine)
-            if not isinstance(phone, NoPhoneAlert):
+            if not switch.allowed(DISK_FLOOR_ALERT):
+                save_delivery(FloorAlertDelivery(FloorChannelOutcome.NOT_ATTEMPTED, FloorChannelOutcome.SWITCHED_OFF))
+            elif not isinstance(phone, NoPhoneAlert):
                 result = send_phone_push(phone,
                                         repeat=CrossingSendKey(f"phone:{crossing.identity}",
                                                                lint_settings.number("sweep_crossing_repeat_minutes")),
@@ -5787,13 +5804,15 @@ def _hold_floor_pass(floor: int, dry_run: bool, *,
                         holders.extend(FloorHolder(root, 0, None, f"{use.holder} holds natedev builds", None)
                                        for root, protection in busy.items()
                                        if isinstance(use := direct_use(protection), BuildHoldTarget))
-                        told = send_floor_holder_messages(holders, after_free, floor, 0, lint_settings=lint_settings)
+                        told = (send_floor_holder_messages(holders, after_free, floor, 0, lint_settings=lint_settings)
+                                if switch.allowed(FLOOR_HOLDER_ALERT) else frozenset[str]())
                         measurement = (read_disk_measurement() if not isinstance(filesystem, FilesystemFloor)
                                        or filesystem.root_device else UnavailableDiskMeasurement("missing"))
                         message = floor_out_of_reach_text(now, 0, after_free, floor, holders, told,
                                                           ci_bytes, measurement, failures, protected=protected,
                                                           lint_settings=lint_settings)
-                        delivered = send_floor_alert(message, lint_settings=lint_settings)
+                        delivered = (send_floor_alert(message, lint_settings=lint_settings)
+                                     if switch.allowed(OUT_OF_REACH_ALERT) else FloorChannelOutcome.SWITCHED_OFF)
                         if delivered.accepted or told:
                             push_history = DeliveredAlert(time.time())
                     write_floor_record(record_path, replace(

@@ -33,6 +33,7 @@ from threading import Event, Lock
 from typing import Literal, cast
 
 from scripts.agents import detached_runs, restart
+from scripts.alerts import switch
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
@@ -333,7 +334,14 @@ def _fault_lines(parent: staff.StaffRow, outcomes: list[WorkerStopped | WorkerNo
             + [f"{parent.name}: {_pane_line(item, item.pane)}" for item in stopped if item.pane is not None])
 
 
+# The Codex capacity end row on the Alerts page (scripts/alerts/registry.py).
+CAPACITY_ALERT = 36
+
+
 def _send(recipient: str, text: str, *options: str) -> bool:
+    """Send one stop report. A switched-off alert counts as delivered."""
+    if not switch.allowed(CAPACITY_ALERT):
+        return True
     failure = broadcast.send(recipient, SENDER, text, *options)
     if failure:
         with _PANE_RECOVERY:

@@ -74,6 +74,8 @@ class Alert:
     program: str
     sender: Built | Missing = BUILT
     switch: Switch = Switch.ON
+    # Why a built alert has no switch; the page shows it as the tip of Locked.
+    locked: str = ""
 
 
 @dataclass(frozen=True)
@@ -180,6 +182,8 @@ def _fixed(text: str, source: str = "") -> tuple[Part, ...]:
     return (Fixed(text, source),)
 
 
+NIXOS = "A nixos module sends it; a switch needs a nixos change."
+
 SECTIONS: tuple[Section, ...] = (
     Section("Machines and power", (
         Alert(1, "Machine down", "A machine does not answer, or runs no waiting step",
@@ -198,11 +202,13 @@ SECTIONS: tuple[Section, ...] = (
               "Mac unlocked", "scripts/hana_shot/hana_shot.py"),
         Alert(6, "UPS", "On battery, low battery, replace battery, no contact",
               _fixed("30 s · 30 % · 5 min", "ups.nix override.battery.charge.low"), "Phone", _fixed("Per event"),
-              "Power back", "/etc/nixos/modules/linux/ups.nix"),
+              "Power back", "/etc/nixos/modules/linux/ups.nix",
+              switch=Switch.LOCKED, locked=NIXOS),
         Alert(7, "GPU stopped", "Fatal NVIDIA Xid in the journal", NONE, "Phone", _fixed("Once per boot"), "Reboot",
-              "/etc/nixos/modules/linux/gpu-watch.nix"),
+              "/etc/nixos/modules/linux/gpu-watch.nix", switch=Switch.LOCKED, locked=NIXOS),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
-              _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/darwin/setup-check.nix"),
+              _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/darwin/setup-check.nix",
+              switch=Switch.LOCKED, locked=NIXOS),
         Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
               Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
@@ -230,8 +236,6 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("lint", "sweep_alert_interval_seconds", Unit.SECONDS, "Every "),), "Floor reached", SWEEP),
         Alert(51, "Folder walk result", "A disk walk request ends", NONE, "natedev", _fixed("Per request"), "—", SWEEP),
         Alert(52, "Sweep failure", "A sweep fails", NONE, "natedev", _fixed("Per failure"), "Next good sweep", SWEEP),
-        Alert(53, "Nightly sweep failed", "The nightly folder sweep fails", NONE, "builds", _fixed("Once per nightly"),
-              "Next nightly", GATE),
         Alert(54, "Mac floor wait", "The Mac floor sweep does not end", (_seconds("mac_test", "floor_sweep_timeout_s"),),
               "—", NONE, "—", "scripts/lib/build_folders.py",
               Missing("A stuck Mac floor sweep is only printed; nobody gets a notice.",
@@ -245,8 +249,12 @@ SECTIONS: tuple[Section, ...] = (
         Alert(16, "Queue head stall", "The head build does not start",
               (_minutes("build_admission", "head_stall_alert_minutes"),), "builds, bob", _fixed("Once per stall"),
               "Head starts", HEAD_STALL),
-        Alert(17, "Build hold", "A hold blocks work", (_minutes("holds", "watch_minutes"),), "Phone",
-              _fixed("Once per hold"), "Hold released", "scripts/build_hold/build_hold.py"),
+        Alert(17, "Self-edit watch", "A director makes many code edits with no hold in force",
+              (_minutes("holds", "watch_minutes"),), "Phone", _fixed("Once per episode"), "No counted edit for the watch time",
+              "scripts/hooks/post-tool-use-self-edit-watch.py",
+              Missing("The watch is security-holds phase 3, and it is not built yet.",
+                      "Many self-made code edits send no phone push.",
+                      "Build security-holds phase 3, the watch on self-made code edits."), Switch.LOCKED),
         Alert(18, "Nightly gate", "The nightly gate ends or does not run", NONE, "Phone", _fixed("Daily"),
               "Next nightly", "scripts/production/nightly_run.py"),
         Alert(19, "Rust release", "A rust release check ends", NONE, "Phone", _fixed("Per run"), "—",
@@ -288,7 +296,8 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("aws_target", "budget_notice_low_percent", Unit.PERCENT),
                Setting("aws_target", "budget_notice_high_percent", Unit.PERCENT),
                Setting("aws_target", "budget_stop_percent", Unit.PERCENT)),
-              "Email", _fixed("Per step"), "Month end", "scripts/aws_target/config.py"),
+              "Email", _fixed("Per step"), "Month end", "scripts/aws_target/config.py",
+              switch=Switch.LOCKED, locked="AWS Budgets sends this email, not our code."),
         Alert(23, "Hana AWS budget", "Hana GPU spend reaches the budget",
               (Setting("hana_aws", "daily_budget_usd", Unit.USD, after="/day"),), "—", NONE, "Day end",
               "scripts/aws_target/hana_spend.py",

@@ -31,6 +31,7 @@ from urllib.parse import quote
 
 
 from scripts.agents import worker_lifecycle
+from scripts.alerts import switch
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
@@ -1034,6 +1035,10 @@ def delivery_target(delivery: MessageDelivery) -> str:
     return delivery.holder
 
 
+# The Mac claim idle row on the Alerts page (scripts/alerts/registry.py): the idle claim and the block time warning.
+CLAIM_IDLE_ALERT = 4
+
+
 def send_message(
     target: str,
     summary: str,
@@ -1873,7 +1878,7 @@ def apply_claim_activity(
         + f"--what {quoted_what} --worktree {quoted_worktree}{remote_argument} (see /build:mac)."
     )
     print(text, flush=True)
-    if "holder_session" in current:
+    if "holder_session" in current and switch.allowed(CLAIM_IDLE_ALERT):
         _ = send_message(
             f"session:{current['holder_session']}", "Mac claim released",
             f"mac-claim-idle-{current['pid']}-{current['since']}", 0, text,
@@ -2051,7 +2056,7 @@ def full_settle(
         with locked(paths.lock):
             write_block(paths.block, block)
 
-    if block.expires - now <= timedelta(minutes=config.block_warn_minutes):
+    if block.expires - now <= timedelta(minutes=config.block_warn_minutes) and switch.allowed(CLAIM_IDLE_ALERT):
         _ = send_message(
             delivery_target(block.delivery),
             f"{'Mac' if paths.target == 'mac' else paths.target} block nearing its time limit",

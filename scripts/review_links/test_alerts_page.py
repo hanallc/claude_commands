@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.alerts import active, registry
+from scripts.alerts import active, registry, switch
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.review_links import alerts_page, console_tune
@@ -34,9 +34,13 @@ class AlertsPageTests(unittest.TestCase):
         for name in ("console", "change_review", "review_links"):
             _ = write_config_fixture(config / f"{name}.conf")
         files = {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats)
-                 if isinstance(part, registry.Setting)} | {alerts_page.SWITCH_FILE}
+                 if isinstance(part, registry.Setting)} | {file for file, _ in alerts_page.OWN_SETTINGS.values()}
         for name in files:
             _ = copy_config_file_fixture(REPOSITORY / "config" / f"{name}.conf", config / f"{name}.conf")
+        # A fixture copy omits word values, so the test writes each switch value it reads.
+        for file, key in alerts_page.OWN_SETTINGS.values():
+            _ = write_config_fixture(config / f"{file}.conf", f"{key}=on\n")
+        _ = write_config_fixture(config / f"{switch.FILE}.conf", f"{switch.KEY}={switch.NONE}\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "XDG_STATE_HOME": str(self.root / "state"), "USER_ZONE": "America/New_York",
             "REVIEW_LINKS_ROOT": str(self.root / "reviews")})))
@@ -55,7 +59,7 @@ class AlertsPageTests(unittest.TestCase):
             with self.subTest(number=number):
                 self.assertIn('data-state="yellow"', self.row(body, number))
                 self.assertIn(f'data-open="{number}"', self.row(body, number))
-                self.assertIn('>Locked</td>', self.row(body, number))
+                self.assertIn(f'>{registry.Switch.LOCKED.value}</span>', self.row(body, number))
         self.assertEqual(body.count("Locked until a sender exists."), len(DEGRADED))
         self.assertIn('data-state="green"', self.row(body, 22))
         self.assertNotIn("data-open=", self.row(body, 22))
@@ -70,18 +74,31 @@ class AlertsPageTests(unittest.TestCase):
         body = alerts_page.render(10_000.0).decode()
         self.assertIn('data-state="green"', self.row(body, 21))
 
-    def test_only_the_first_row_has_a_switch_and_it_shows_the_live_setting(self) -> None:
+    def test_each_working_row_has_a_switch_and_the_rest_show_locked(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / f"{switch.FILE}.conf", f"{switch.KEY}=4\n")
         body = alerts_page.render().decode()
-        live = "true" if alerts_page.switch_on() else "false"
-        self.assertEqual(body.count('class="alert-switch" role="switch"'), 1)
-        self.assertIn(f'aria-checked="{live}"', self.row(body, alerts_page.SWITCHED_ALERT))
-        self.assertIn(">On</td>", self.row(body, 2))
+        switchable = [alert for alert in registry.alerts() if alerts_page.switchable(alert)]
+        self.assertEqual(body.count('class="alert-switch" role="switch"'), len(switchable))
+        self.assertIn('aria-checked="false"', self.row(body, 4))
+        self.assertIn('aria-checked="true"', self.row(body, 5))
+        for number in alerts_page.OWN_SETTINGS:
+            self.assertIn('aria-checked="true"', self.row(body, number))
+        for alert in registry.alerts():
+            if not alerts_page.switchable(alert):
+                with self.subTest(alert=alert.number):
+                    self.assertIn(f">{alert.switch.value}</span>", self.row(body, alert.number))
+                    if alert.locked:
+                        self.assertIn(f'title="{alert.locked}"', self.row(body, alert.number))
 
     def test_the_switch_saves_only_on_or_off(self) -> None:
-        self.assertIsInstance(alerts_page.save_switch("maybe"), console_tune.Refused)
+        self.assertIsInstance(alerts_page.save_switch("4", "maybe"), console_tune.Refused)
+        self.assertIsInstance(alerts_page.save_switch("6", "off"), console_tune.Refused)
+        self.assertIsInstance(alerts_page.save_switch("99", "off"), console_tune.Refused)
         with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
-            self.assertIsInstance(alerts_page.save_switch("off"), console_tune.Saved)
-        self.assertEqual(publish.call_args.args, (alerts_page.SWITCH_FILE, alerts_page.SWITCH_KEY, "off"))
+            self.assertIsInstance(alerts_page.save_switch("4", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "4"))
+            self.assertIsInstance(alerts_page.save_switch("1", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[1], "off"))
 
     def test_the_navigation_mark_names_the_worst_state(self) -> None:
         self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "warning", "name": f"{len(DEGRADED)} alerts degraded"})
@@ -109,7 +126,7 @@ class AlertsPageTests(unittest.TestCase):
   q('[data-filter="yellow"]').click();
   check(shownRows().length===DEGRADED && shownRows().every(row=>row.dataset.state==='yellow'),'show only the degraded rows');
   check(all('[data-section]').filter(section=>!section.hidden).every(section=>section.open),'open each section with a shown row');
-  check(q('#alerts-builds').hidden,'hide a section with no shown row');
+  check(q('#alerts-sessions').hidden,'hide a section with no shown row');
   q('[data-filter="yellow"]').click();
   check(shownRows().length===all('tr[data-state]').length && !q('#alerts-disk').open && q('#alerts-aws').open,
    'restore the rows and the open sections');

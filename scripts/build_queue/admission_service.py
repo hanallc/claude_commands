@@ -37,6 +37,7 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
 from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
 from scripts.build_queue import execution_identity
@@ -497,6 +498,12 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
     return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
 
 
+# The Queue reading, Placement recovery and Source refusal rows on the Alerts page (scripts/alerts/registry.py).
+READING_ALERT = 55
+PLACEMENT_ALERT = 58
+SOURCE_ALERT = 59
+
+
 def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
@@ -517,7 +524,10 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
 
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
                           hold: UnreadableReadingHold, elapsed: float) -> None:
-    """Send the claimed alert outside the admission pass."""
+    """Send the claimed alert outside the admission pass. A switched-off alert counts as delivered."""
+    if not switch.allowed(READING_ALERT):
+        outage_alerts.delivered(claimed)
+        return
     message = (f"Build admission: {hold.path} is unreadable.\nReason: {hold.reason}\n"
                f"This reading has held build starts for {elapsed:g} seconds.\n"
                "Restore the reading on natedev. Admission holds starts until the reading works.")
@@ -535,7 +545,9 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
 
 def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], bool],
                            now: Callable[[], float] = time.time) -> bool:
-    """Claim and send the source alert."""
+    """Claim and send the source alert. A switched-off alert counts as delivered."""
+    if not switch.allowed(SOURCE_ALERT):
+        return True
     try:
         claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
@@ -3138,6 +3150,8 @@ class AdmissionServer:
             steps.append(f"{key!r} (ledger-wide cleanup, queue unit: run {shlex.join(command)})")
         message = "memory admission: placement settlement requires manual recovery. " + ", ".join(steps)
         print(message, file=sys.stderr, flush=True)
+        if not switch.allowed(PLACEMENT_ALERT):
+            return
         try:
             thread = threading.Thread(target=self.settlement_alert_send.send, args=("builds", message),
                                       name="admission-settlement-alert", daemon=True)

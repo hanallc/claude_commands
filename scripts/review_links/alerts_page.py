@@ -8,16 +8,14 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 
-from scripts.alerts import active, registry
+from scripts.alerts import active, registry, switch
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.review_links import change_page, console_tune, page_frame, page_version
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
-# The one alert whose sender reads a switch today: the Mac phone push of Machine down.
-SWITCHED_ALERT = 1
-SWITCH_FILE = "build_targets"
-SWITCH_KEY = "notices.mac"
+# These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
+OWN_SETTINGS = {1: ("build_targets", "notices.mac"), 18: ("gate", "nightly_result_push")}
 # The class of the Notice text in an open row.
 QUOTE = ' class="quote"'
 
@@ -43,6 +41,8 @@ class Row:
     # The live config values, read once for each render.
     threshold: str
     repeats: str
+    # The live switch: True on, False off, None when the alert has no switch or its setting cannot be read.
+    on: bool | None
 
 
 def page_url() -> str:
@@ -71,20 +71,46 @@ def nav_alert(now: float | None = None) -> dict[str, str]:
     return {"level": "none", "name": ""}
 
 
-def switch_on() -> bool | None:
-    """The live state of the one working switch, or None when the setting cannot be read."""
-    try:
-        return conf.read(SWITCH_FILE).text(SWITCH_KEY) == "on"
-    except (conf.Unusable, KeyError, ValueError):
+def switchable(alert: registry.Alert) -> bool:
+    return isinstance(alert.sender, registry.Built) and alert.switch is registry.Switch.ON
+
+
+def own_settings() -> dict[int, bool | None]:
+    """Each own on/off setting by alert number; None when it cannot be read."""
+    states: dict[int, bool | None] = {}
+    for number, (file, key) in OWN_SETTINGS.items():
+        try:
+            states[number] = conf.read(file).text(key) == "on"
+        except (conf.Unusable, KeyError, ValueError):
+            states[number] = None
+    return states
+
+
+def switch_state(alert: registry.Alert, off: frozenset[int] | None, own: dict[int, bool | None]) -> bool | None:
+    if not switchable(alert):
         return None
+    if alert.number in own:
+        return own[alert.number]
+    return None if off is None else alert.number not in off
 
 
-def save_switch(value: str) -> console_tune.Saved | console_tune.Refused | console_tune.SaveFailed:
+def save_switch(number: str, value: str) -> console_tune.Saved | console_tune.Refused | console_tune.SaveFailed:
+    """Save one row's switch through tune."""
+    alert = next((alert for alert in registry.alerts() if str(alert.number) == number), None)
+    if alert is None or not switchable(alert):
+        return console_tune.Refused("This alert has no switch.")
     if value not in ("on", "off"):
         return console_tune.Refused("Use on or off.")
-    return console_tune.publish_setting(
-        SWITCH_FILE, SWITCH_KEY, value, why="The user switched the Machine down alert on the console Alerts page.",
-        user_words=f"Machine down Mac phone push {value} with the switch on the console Alerts page")
+    words = f"{alert.name} alert {value} with the switch on the console Alerts page"
+    why = f"The user switched the {alert.name} alert {value} on the console Alerts page."
+    if alert.number in OWN_SETTINGS:
+        file, key = OWN_SETTINGS[alert.number]
+        return console_tune.publish_setting(file, key, value, why=why, user_words=words)
+    off = switch.switched_off()
+    if off is None:
+        return console_tune.SaveFailed("The Alerts switch setting cannot be read.")
+    return console_tune.publish_setting(switch.FILE, switch.KEY, switch.changed(off, alert.number, value == "on"),
+                                        why=why, user_words=words)
 
 
 def _since(moment: float) -> str:
@@ -100,7 +126,7 @@ def detail(row: Row) -> str:
                  ("Notice", found.notice), ("Sent to", found.sent_to), ("Clears when", found.clears))
     elif isinstance(alert.sender, registry.Missing):
         items = (("What is wrong", alert.sender.wrong), ("Effect", alert.sender.effect),
-                 ("Repair", alert.sender.repair), ("Switch", "Locked until a sender exists."))
+                 ("Repair", alert.sender.repair), ("Switch", f"{registry.Switch.LOCKED.value} until a sender exists."))
     else:
         return ""
     cells = "".join(f'<dt>{html.escape(name)}</dt><dd{QUOTE if name == "Notice" else ""}>{html.escape(value)}</dd>'
@@ -109,14 +135,15 @@ def detail(row: Row) -> str:
             f'<dl class="alert-detail">{cells}</dl></td></tr>')
 
 
-def _switch(alert: registry.Alert) -> str:
-    if alert.number != SWITCHED_ALERT:
-        return html.escape(alert.switch.value)
-    on = switch_on()
-    if on is None:
+def _switch(row: Row) -> str:
+    alert = row.alert
+    if not switchable(alert):
+        tip = f' title="{html.escape(alert.locked)}"' if alert.locked else ""
+        return f"<span{tip}>{html.escape(alert.switch.value)}</span>"
+    if row.on is None:
         return "—"
-    return (f'<button type="button" class="alert-switch" role="switch" aria-checked="{str(on).lower()}" '
-            f'aria-label="{html.escape(alert.name)} on" data-alert-switch></button>')
+    return (f'<button type="button" class="alert-switch" role="switch" aria-checked="{str(row.on).lower()}" '
+            f'aria-label="{html.escape(alert.name)} on" data-alert-switch="{alert.number}"></button>')
 
 
 def _value(row: Row) -> str:
@@ -140,7 +167,7 @@ def row_html(row: Row) -> str:
             f'<td class="name">{opener}</td><td>{html.escape(alert.starts)}</td>'
             f'<td class="value">{_value(row)}</td><td>{html.escape(alert.goes_to)}</td>'
             f'<td>{html.escape(row.repeats)}</td><td>{html.escape(alert.clears)}</td>'
-             f'<td class="program">{program}</td><td class="toggle">{_switch(alert)}</td></tr>') + detail(row))
+             f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row))
 
 
 def slug(title: str) -> str:
@@ -173,9 +200,10 @@ def section_html(section: registry.Section, rows: list[Row]) -> str:
 
 
 def content(now: float | None = None) -> str:
-    found, configs = active.active(now), registry.Configs()
+    found, configs, off, own = active.active(now), registry.Configs(), switch.switched_off(), own_settings()
     sections = [(section, [Row(alert, state_of(alert, found), found.get(alert.number),
-                               registry.parts_text(alert.threshold, configs), registry.parts_text(alert.repeats, configs))
+                               registry.parts_text(alert.threshold, configs), registry.parts_text(alert.repeats, configs),
+                               switch_state(alert, off, own))
                            for alert in section.alerts])
                 for section in registry.SECTIONS]
     every = [row for _, rows in sections for row in rows]
@@ -352,7 +380,7 @@ function bind(){
   let saved=false;
   try{
    const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-    body:new URLSearchParams({switch:next ? 'on' : 'off'})});
+    body:new URLSearchParams({alert:button.dataset.alertSwitch,switch:next ? 'on' : 'off'})});
    if(!response.ok){const reply=await response.json();throw new Error(reply.reason || 'HTTP '+response.status);}
    button.setAttribute('aria-checked',String(next));saved=true;
   }catch(error){showActionFailure(status,saveTimeoutWords(error) || 'Not saved: '+error.message);}

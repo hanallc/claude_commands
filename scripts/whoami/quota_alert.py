@@ -48,6 +48,7 @@ from scripts.whoami import mac_fallback_token, note_file, token_expiry
 from scripts.lib import conf, file_lock, models_registry  # noqa: E402
 
 from scripts.lib.user_zone import user_zone
+from scripts.alerts import switch
 from scripts.whoami import agent_accounts
 from scripts.accounts import moves, next_moves, refusals, role_map
 from scripts.whoami import quota_state, run_out, usage_store
@@ -89,6 +90,10 @@ READ_CURRENT_CODEX_READINGS = ReadCurrentCodexReadings()
 UNKNOWN_REFUSAL_WINDOW = refusals.UnknownWindow()
 QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 WORKER_OWNER_LOOKUP_SECONDS = 0.25
+# The Low quota row on the Alerts page (scripts/alerts/registry.py).
+LOW_QUOTA_ALERT = 29
+# The Claude login ends row on the Alerts page (scripts/alerts/registry.py).
+CLAUDE_LOGIN_ALERT = 30
 
 
 def codex_alert_pass(home: Path | NoWorkersHome, reports: list[Report], observed_at: datetime) -> CodexAlertPassReadings:
@@ -1875,10 +1880,19 @@ def _push_outcome(delivery: PushDelivery) -> str:
     return f"not delivered: {delivery.why}"
 
 
+def alert_allowed(push_id: str) -> bool:
+    """False when the Alerts page switched off the alert of this push."""
+    if push_id in token_expiry.ALERT_IDS:
+        return token_expiry.allowed(push_id)
+    return switch.allowed(CLAUDE_LOGIN_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
+
+
 def tell_user(push: RenderedPush) -> PushDelivery:
     """Convert the sender process result into the user delivery state."""
     from scripts.notify.push_texts import user_send_argv
 
+    if not alert_allowed(push.id):
+        return PushSent()
     expiry = push.id == "quota.claude_expiry"
     needs_confirmation = expiry or push.id in token_expiry.ALERT_IDS
     user_send_timeout = review.user_send_seconds()
@@ -3167,7 +3181,7 @@ def _send_mac_token_login(now: datetime, zone: tzinfo) -> list[str]:
                                   attempted_at=now.isoformat(), delivered=False)
         state["mac_token_login_claim"] = claim
     time = failure.astimezone(zone).strftime(WEEKLY_EMPTY_FORMAT)
-    return _deliver_token_attempt(render("quota.mac_token_login", time=time), claim)
+    return _deliver_token_attempt(render(token_expiry.MAC_LOGIN_ID, time=time), claim)
 
 
 def token_alerts(now: datetime) -> list[str]:
