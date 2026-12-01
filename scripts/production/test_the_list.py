@@ -452,6 +452,14 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(reread.log[-2].what, note)
         self.assertEqual(reread.tags, ())
 
+    def test_an_item_takes_at_most_three_tags(self) -> None:
+        item = self.add()
+        for word in ("one", "two", "three"):
+            item = the_list.add_tag(MORTY.id, item.id, the_list.Tag(word), source="nate")
+        with self.assertRaisesRegex(the_list.ListError, "at most 3 tags"):
+            _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("four"), source="nate")
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
     def test_duplicate_tags_are_refused_in_edits_and_headers(self) -> None:
         item = self.add()
         tags = (the_list.Tag("build"), the_list.Tag("BUILD"))

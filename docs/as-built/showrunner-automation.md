@@ -861,13 +861,13 @@ The limit applies when the CLI next sets that text. Existing text stays readable
 Either option with no values clears its field.
 References use numbers in the folder of the item that the command edits.
 On update, a producer can link its own item to another producer's item.
-The update writes only the item that the producer edits.
+A link update writes only the item that the producer edits.
 Add and update check references when they set dependency or related fields.
 The store refuses missing references, self-dependencies, and dependency cycles.
 Other changes, including mark-read, do not read referenced records.
-Closing a prerequisite preserves its dependents' conditions.
+Closing or delivering a prerequisite keeps its dependents' conditions and moves a Blocked dependent to Working (see the item model rules).
 
-Use `the_list.py tag --id L<n> --add <tag>` to add a tag.
+Use `the_list.py tag --id L<n> --add <tag>` to add a tag. An item has at most 3 tags; a save refuses a fourth.
 Use `--remove <tag>` to remove it.
 Morty supplies `--source`. For other producers, the command uses the caller's staff name.
 The writer checks the assigned producer under the write lock.

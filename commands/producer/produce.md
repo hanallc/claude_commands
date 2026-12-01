@@ -126,7 +126,7 @@ Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 
-Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use.
+Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 Ask morty only to assign an item to a different producer.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.

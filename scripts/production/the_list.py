@@ -2162,6 +2162,11 @@ def item_type(item: ListItem) -> ItemType:
     return ItemType.TASK
 
 
+# The item model allows 0 to 3 tags (item 941). Only a save checks it, so an older record stays readable.
+MAX_TAGS = 3
+TOO_MANY_TAGS = f"An item has at most {MAX_TAGS} tags. Remove a tag first."
+
+
 def _validate_tags(tags: tuple[Tag, ...]) -> None:
     if len(tags) != len(set(tags)):
         raise ListError("an item cannot have duplicate tags")
@@ -2737,6 +2742,8 @@ def _goal_status(item: ListItem) -> goal.ItemStatus:
 
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     _validate(item)
+    if len(item.tags) > MAX_TAGS:
+        raise ListError(TOO_MANY_TAGS)
     before = _folder_stamp(store.folder())
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
