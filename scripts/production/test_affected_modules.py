@@ -430,8 +430,9 @@ FILES = collect(Path(__file__).parent)
                 self.record_configs({})
                 self.write(changed, "# after\n")
                 _ = self.commit()
+                fresh = affected.RecordsFresh(datetime.now(UTC), 48)
                 for cached in (False, True):
-                    with self.subTest(cached=cached):
+                    with self.subTest(cached=cached), mock.patch.object(affected, "record_age", return_value=fresh):
                         result = affected.select_affected(self.repo, self.base, self.modules,
                             affected.dirty_paths(self.repo), state_dir=self.cache_dir())
                         if declaration in declaration_errors:
