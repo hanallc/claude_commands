@@ -319,6 +319,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
     _ = write_config_fixture(configuration / "scratch.conf", "record_lock_attempts=3\n")
+    _ = write_config_fixture(configuration / "the_list.conf", "# whole: 1..\nmax_tags=3\n")
     _ = write_config_fixture(configuration / "staff.conf",
                              f"producer_folder_root={configuration.parent / 'vault'}\n")
     _ = (configuration / "statusline.conf").write_text(ROLE_COLOR_CONFIG, encoding="utf-8")
@@ -6795,7 +6796,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.review_fixture()
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
@@ -6850,7 +6851,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                    "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
                    "recipient_id": producer.id, "assignee_id": case.fixture.unit.id,
@@ -6878,7 +6879,7 @@ addEventListener('DOMContentLoaded', async () => {
         case = self.review_fixture()
         producer = fixture_member("producer", name="dwight")
         _ = fixture_member("producer", name="morty")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"),
                                  "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=page-owner\n")
         draft = "s1-" + uuid4().hex
@@ -6971,7 +6972,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="bob")
         keeper = self.configure_list_keeper()
         self.server.verified_tailscale_address = self.server.bound_address
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "builds",
                            "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
                            "recipient_id": producer.id, "assignee_id": None,
@@ -6994,7 +6995,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
@@ -7036,7 +7037,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
@@ -7080,7 +7081,7 @@ addEventListener('DOMContentLoaded', async () => {
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\npage.review.owner={showrunner.id}\nowner.default={showrunner.id}\n")
         _ = write_config_fixture(conf.path("producer_map"), f"{showrunner.id}={producer.id}\n")
-        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)

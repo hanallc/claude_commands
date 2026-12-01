@@ -2680,8 +2680,9 @@ window.fetch=()=>new Promise(resolve=>{
  const first=rows.find(row=>row.dataset.number==='1');
  const title=first.querySelector('[data-label="Item"]');
  const review=title.querySelector('[data-tag-row][data-list-tag="review flow"]');
- check(title.querySelector('strong').textContent==='Item 1' && review && title.children.length===2,
-       'Tag chips are under the title.');
+ // Item 941: the type icon, the title and the tag chips fill the Item cell.
+ check(title.querySelector('strong').textContent==='Item 1' && review && title.querySelector('.list-type') &&
+       title.children.length===3,'Tag chips are under the title.');
  check(pressed(all) && all.querySelector('b').textContent==='4' &&
        tag('review flow').querySelector('b').textContent==='2' && tag('keyboard').querySelector('b').textContent==='2',
        'The Tag row shows All followed by the tags and their counts.');
@@ -14555,7 +14556,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=False), expected)
                 self.assertIs(list_page.list_chip(state, parked=True), chips.PARKED)
                 self.assertIs(list_page.list_chip(state, parked=False, open_followup=True), chips.WORKING)
-        self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.ALL)
+        self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.CLOSED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, unread_answer=True,
                                           question_item=True), chips.NEEDS_ME)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
@@ -16133,7 +16134,7 @@ window.fetch=async(_url,options)=>{
                       patch.object(change_page, "alert_delivery_failures", return_value=False),
                       self.studio_review_server() as origin):
                     try:
-                        self.open_not_fixed_probe(origin, item, show="needs-me")
+                        self.open_not_fixed_probe(origin, item, show="delivered")
                         self.studio_click("repairButton()")
                         # The row shows Working at Undo end; the pending status follows with the server reply.
                         pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
@@ -16164,7 +16165,7 @@ window.fetch=async(_url,options)=>{
               patch.object(change_page, "alert_delivery_failures", return_value=False),
               self.studio_review_server() as origin):
             try:
-                self.open_not_fixed_probe(origin, item, show="needs-me")
+                self.open_not_fixed_probe(origin, item, show="delivered")
                 self.studio_click("repairButton()")
                 self.studio_wait("repairRow().hasAttribute('data-send-held')")
                 self.studio_click(other_toggle)
@@ -16274,8 +16275,9 @@ window.fetch=async(_url,options)=>{
  const text=REPAIR_WORDS;
  const reject=form.querySelector('[value="not works"]');
  const toast=()=>document.querySelector('[data-send-undo]:has(button)');
- show('needs-me');
- check(row.getClientRects().length && recordIsOpen(row),'Needs me contains the open Repaired item.');
+ // Item 941: a Delivered repair shows under Delivered.
+ show('delivered');
+ check(row.getClientRects().length && recordIsOpen(row),'Delivered contains the open Repaired item.');
  check(recordDetails(row).textContent.includes('Open the menu and count all six choices.'),'The panel shows how to try it.');
  check(!reject.disabled,'Not fixed accepts an empty box.');
  for(const action of ['tell','question']){
@@ -16316,11 +16318,13 @@ window.fetch=async(_url,options)=>{
    'Works offers Undo before it changes the state.');
   toast().querySelector('button').click();
   await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the repair.');
-  check(row.dataset.state==='Delivered' && undos===2,'Undo keeps the repair in Needs me.');
+  check(row.dataset.state==='Delivered' && undos===2,'Undo keeps the repair in Delivered.');
   submit('works');
   await until(toast,'Works did not offer Undo again.');
   toast().getAnimations()[0].finish();
-  await until(()=>row.dataset.state==='Delivered' && row.hidden,'Works did not leave Needs me.');
+  // Item 941: Works keeps the Delivered item under Delivered, with its saved Delivered time.
+  await until(()=>row.dataset.state==='Delivered' && !row.hidden &&
+   row.querySelector('[data-list-state-time]')?.textContent==='13:00','Works did not save the Delivered item.');
   show('all');
   check(row.getClientRects().length && row.dataset.state==='Delivered','All shows the Delivered item.');
   check(row.querySelector('[data-list-state-time]').textContent==='13:00','The row shows the Delivered time.');
@@ -16568,13 +16572,13 @@ window.fetch=async(_url,options)=>{
    await new Promise(resolve=>requestAnimationFrame(resolve));
   }
  };
- show('needs-me');
+ show('delivered');
  const text='The last choice is missing.', words=form.elements.words;
  words.value=text;words.dispatchEvent(new Event('input'));
  const first=submit('not works');
  const receipt=state=>({not_fixed_receipt:{request:first.id,state}});
  finishPost({...result,...receipt(expected ? 'delivered' : 'accepted')});
- await until(()=>row.dataset.state==='Working' && row.hidden,'The saved item did not leave Needs me.');
+ await until(()=>row.dataset.state==='Working' && row.hidden,'The saved item did not leave Delivered.');
  show('working');
  row.querySelector('.list-toggle').click();
  await until(()=>recordDetails(row)?.querySelector('[data-feedback-form]'),'Working did not open the saved card.');
