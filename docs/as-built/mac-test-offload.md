@@ -37,8 +37,10 @@ The remote claim checks the place again before the step starts.
 
 A gate that runs in the Mac Linux guest runs its requested type checks and tests in the same numbered copy.
 The guest puts the type-check environment in the copy's gate tool folder.
-For a run with type checks, the guest checks for `basedpyright` and `uv` before it starts the gate.
-If a tool is missing, the guest stops the run before a test starts.
+For a run with type checks, natedev puts its own basedpyright version in the request (`type_checker`, from `gate.type_checker_requirement`).
+The guest image has no basedpyright. Before the gate starts, the guest installs that version with `uv` and runs it with the guest node, as the AWS box does (`gate.install_type_checker`).
+A set `GATE_BASEDPYRIGHT` names the tool, and then the guest installs nothing.
+If `uv` is missing, the request has no version, or the install fails, the guest stops the run before a test starts.
 The guest returns the type-check result with the test results.
 The guest runner writes the `mac-linux run start` line to standard error before the gate starts its suites.
 The caller reads guest standard error while the run is active and keeps all its bytes for the result.
