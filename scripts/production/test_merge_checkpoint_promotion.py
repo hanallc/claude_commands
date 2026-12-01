@@ -156,6 +156,17 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(stop.exception.detail, failure)
         self.assertEqual(stop.exception.message, "resolve the console check failure and rerun this checkpoint")
 
+    def test_an_export_failure_names_its_own_next_step(self) -> None:
+        tip = self.advance_production()
+        error = subprocess.CalledProcessError(128, ["git", "archive"])
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()), mock.patch.object(
+                console_check, "export_tree", side_effect=error), self.assertRaises(checkpoint_gate.Stop) as stop:
+            self.publish_checkpoint(tip)
+        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        self.assertIn(f"could not export {tip}", stop.exception.detail)
+        self.assertEqual(stop.exception.message,
+                         "check that the tip exists in the source repository, then rerun this checkpoint")
+
     def test_hook_failure_warns_without_stopping_either_promotion_path(self) -> None:
         self.write(self.promote, land_main.HOOK_PATH, "#!/bin/sh\nexit 9\n")
         for advances in (False, True):

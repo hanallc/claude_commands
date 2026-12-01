@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import cast, override
 
 
-from scripts.lib.process_group import send_process_group
 from scripts.lint.memory_test_support import write_config_fixture
 SCRIPT = Path(__file__).with_name("screen_record.py")
 REAL_TIMEOUT = shutil.which("timeout")

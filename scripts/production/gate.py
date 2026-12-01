@@ -2699,6 +2699,10 @@ class ConsolePromotionRefused(GateRefused):
     """The console check found a fault that holds promotion."""
 
 
+class PromotionExportFailed(GateRefused):
+    """The target commit could not be exported for the promotion checks."""
+
+
 def check_promotion(repo: Path, target: str) -> None:
     """Check the exported target before main moves."""
     with tempfile.TemporaryDirectory(prefix="promotion-state-") as temporary:
@@ -2706,7 +2710,7 @@ def check_promotion(repo: Path, target: str) -> None:
         try:
             console_check.export_tree(repo, target, tree)
         except (OSError, subprocess.SubprocessError) as error:
-            raise GateRefused(f"promotion refused: live state check could not export {target}: {error}") from error
+            raise PromotionExportFailed(f"promotion refused: could not export {target}: {error}") from error
         if refusal := live_state_refusal(tree, target):
             raise GateRefused(refusal)
         if refusal := console_check.compare_to_main(repo, "origin/main", tree):
