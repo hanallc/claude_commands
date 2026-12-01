@@ -582,3 +582,16 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 4. Prove 0 errors with the whole check on the Mac (natedev runs out of node heap under the 2 GB probe cap), then run `--affected`.
 
 **Constraints:** builds 01:17 EST Dec 1: one tip, after the L899 green log and the List 943 rejoin; keep `reportImportCycles` on; weaken no check. nate's rule of 11-19: no type check on merges.
+
+### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: todo
+
+#### Work Order
+
+**Goal:** a Firefox test start under load reads the Marionette port, never an empty port file.
+
+**Spec:**
+1. Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and then writes the port in one separate write call. The helpers waited only for the file to exist, so a read between the two calls got `''` (bugU batch, 378 s under load).
+2. `marionette_port` in `browser_test_support.py` waits until the file holds the port text. `Firefox` and `MarionetteFirefox` both use it. The deadline and the exit check stay.
+3. `test_browser_test_support` starts with the empty file. The old wait fails it with the bugU `ValueError`.
+
+**Constraints:** builds 03:30 EST Dec 1: before the List 943 rejoin; no longer limit; no skip.
