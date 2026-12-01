@@ -6727,8 +6727,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const item=row(1);
- item.querySelector('.list-toggle').click();await paint();
- const menu=recordDetails(item).querySelector('[data-work-item-menu]');
+ const menu=(await openRow(item)).querySelector('[data-work-item-menu]');
  const toggle=menu.querySelector('[data-work-item-toggle]'),choices=menu.querySelector('[role=menu]');
  check(choices.hidden && toggle.textContent==='Make it a work item ▾','The menu starts closed.');
  toggle.click();await paint();
