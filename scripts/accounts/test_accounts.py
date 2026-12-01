@@ -7693,6 +7693,29 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_reading_that_a_refused_probe_cannot_renew_counts_as_current(self) -> None:
+        self.login_directory("claude2", "idle@example.invalid")
+        read = datetime.now(timezone.utc) - timedelta(days=2)
+        usage_store.save([self.reading("idle@example.invalid", None,
+                                       agent_accounts.Quota("Weekly", 100, read + timedelta(days=3)))], read)
+        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], read + timedelta(days=1))
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for result, current in ((accounts.LoginProbeRefused("refused"), True),
+                                (accounts.LoginRenewalFailed("probe exited with status 7"), False)):
+            attempt = accounts.LoginRenewalAttempt(read + timedelta(days=1), result)
+            _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+            with self.subTest(result=type(result).__name__):
+                code, output, error = self.run_cli("status", "--stored", "--json")
+                self.assertEqual((code, error), (0, ""))
+                document = cast(accounts.StatusDocument, json.loads(output))
+                row, = (row for row in document["accounts"] if row["label"] == "claude2")
+                self.assertIs(row["read_ok"], current)
+                self.assertEqual(row["weekly_left_percent"], 0)
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_failed_read_causes_show_old_date_star_and_one_footnote_until_a_good_read(self) -> None:
         self.login_directory("claude2", "idle@example.invalid")
         old = datetime(2001, 1, 2, 13, 29, tzinfo=timezone.utc)
