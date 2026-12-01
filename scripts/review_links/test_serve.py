@@ -14726,9 +14726,11 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(list_page, "deliver", side_effect=complete_delivery),
               patch.object(change_page, "send_to_staff", side_effect=send) as delivery):
             request = list_page.ListFormRequestPrefix(uuid4().hex, the_list.unread_update(item)).format()
+            # The park deadline must stay in the future of the real clock.
+            until = (date.today() + timedelta(days=2)).isoformat()
             fields = {"keeper": morty.id, "id": item.id, "request": request,
                     "token": list_page.request_token(self.root, morty.id, item.id, request),
-                    "action": "read", "words": "Explain this simply.", "until": "2026-12-03"}
+                    "action": "read", "words": "Explain this simply.", "until": until}
             verdict = {**fields, "action": "not works", "words": "x" * 10001}
             code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
             self.assertEqual(code, 400)
@@ -14773,7 +14775,7 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
                         expected = ("nate's words for item 1" if action == "tell" else
                                 "nate closed item 1." if action == "remove" else
-                                "nate parked item 1 until 2026-12-03.")
+                                f"nate parked item 1 until {until}.")
                         self.assertIn(expected, cast(str, delivery.call_args.args[2]))
             self.assertEqual(the_list.load(morty.id, item.id).state, the_list.ItemState.CLOSED)
             fields["action"] = "tell"
