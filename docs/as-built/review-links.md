@@ -2989,6 +2989,38 @@ Saved New item requests with either page name use the same List filing path.
 `page.studio.owner` sets the owner when the console shows the Studio as unavailable.
 The Studio uses the List status age limit and has no `status.studio` key.
 
+#### Org chart view
+
+The Studio has two views: **List** and **Org chart** (List 1103). The switch sits under the page title.
+The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
+In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
+`org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
+It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
+
+- Each active producer has a column with its picture and the count of its own queue.
+- Columns go by their count of people, largest first, then by name.
+- `producer_map.producer_for` gives the producer of each showrunner and unit. The page adds no map row.
+- A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
+- A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.
+- A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
+- The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
+
+A click on a person opens its queue under the chart. A second click or the fold button closes it.
+The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
+It has three parts in this order: Working, Queued and New. An empty part does not show.
+- Each row shows the item number, the producer, the type icon, the title and pills for the state mark, New answer and Parked.
+- A Working row shows its ETA. Needs me, Blocked and Paused items show under Working with their state as the mark.
+- A Queued row shows a grip and its place. Drag the grip, or press Arrow Up or Arrow Down on it, to move the row.
+- A New row has three buttons: **Bottom of queue**, **Top of queue** and **Start now**.
+- The item number switches to the List view and opens the item.
+
+Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
+`queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+**Start now** is one click (morty, Dec 1). An item with no date ETA starts with the ETA **No time yet**.
+Start now sends the owner the words `Studio: nate started item N from your queue.`
+When the item has no time, the words also ask the owner to set an ETA with `the_list.py update`.
+A failed save shows its reason in the queue head and reads the queue again.
+
 #### Question and answer inventory
 
 Run `./scripts/lib/py -m scripts.review_links.answer_sources count` to count saved questions and answers.
