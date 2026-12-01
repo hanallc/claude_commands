@@ -138,12 +138,23 @@ def _perform(part: Part) -> int:
         if part is Part.NOTES:
             for line in agent_notes.update(include_warnings=False):
                 print(line)
-            from scripts.accounts import role_activity
+            from scripts.accounts import account_faults, accounts, role_activity
             # The notes are written. Any other error fails this part with its traceback, so a defect shows.
+            now = datetime.now(timezone.utc)
             try:
-                role_activity.sample_now(datetime.now(timezone.utc))
+                reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                role_activity.sample(reading, now)
             except (OSError, ValueError) as error:
                 print(f"role activity: {' '.join(str(error).split())}")
+            else:
+                from scripts.agents import remote
+                # The List lives on natedev, so only natedev files fault bugs.
+                if remote.this_machine() == "natedev":
+                    try:
+                        for line in account_faults.run(reading.notes, reading.hand_steps, now, reading.zone):
+                            print(line)
+                    except (OSError, ValueError) as error:
+                        print(f"account faults: {' '.join(str(error).split())}")
         elif part is Part.QUOTA:
             from scripts.accounts import accounts
             from scripts.lib import live_settings, mac_wake

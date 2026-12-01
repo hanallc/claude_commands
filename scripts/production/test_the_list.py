@@ -45,11 +45,17 @@ BOB = staff.StaffRow(staff.StaffId("a02a55c8-a2c4-47d9-bf99-fd30ffe75247"), "pro
                      current_session=staff.StaffId("32c954ea-25b3-44e7-9eed-3218ce9df1d6"))
 START = datetime(2026, 11, 16, 18, tzinfo=UTC)
 UPKEEP_INTERVAL = timedelta(minutes=2)
+# The process tests stop a send after this many seconds; the live budget is send.py's.
+SHORT_SEND_SECONDS = 2.0
 LIST_TEXT_LIMITS = {
     "max_chars.latest_status": 80,
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+
+
+def scheduled_send_seconds() -> float:
+    return cast(Callable[[], float], getattr(the_list, "_scheduled_send_seconds"))()
 
 
 @contextmanager
@@ -1003,9 +1009,8 @@ else:
                     if case == "timeout":
                         self.assertIn("No confirmation", str(result_entry.what))
                         self.assertEqual([args[args.index("--to") + 1] for args in rows],
-                                         [f"staff:{RUNNER.id}", f"staff:{BOB.id}", "user", f"staff:{BOB.id}"])
-                        self.assertEqual(rows[2][rows[2].index("--text-id") + 1], "nate.adhoc")
-                        self.assertIn("has no confirmation", rows[3][-1])
+                                         [f"staff:{RUNNER.id}", f"staff:{BOB.id}", f"staff:{BOB.id}"])
+                        self.assertIn("has no confirmation", rows[2][-1])
                     else:
                         self.assertIn("Confirmed", str(result_entry.what))
                         self.assertEqual(rows, starts)
@@ -1055,6 +1060,58 @@ else:
                         case "orphan sender" | "exited sender":
                             self.check_scheduled_sender_stops_after_upkeep_dies(sender, sender_exits=case == "exited sender")
 
+    def test_timeout_tells_only_the_producer_and_older_phone_notices_stay_unsent(self) -> None:
+        schedule = the_list.ScheduledRun(START, "Check the figures.")
+        older_timeouts = cast(tuple[the_list.RunNotice, ...], getattr(the_list, "_OLDER_TIMEOUT_NOTICES"))
+        sends: list[the_list.RunNotice] = []
+        with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
+              accept_scheduled_sends(lambda _identity, notice: sends.append(notice))):
+            # A run saved before the change still holds the phone notice; the List must not send it.
+            for timeouts in (None, older_timeouts):
+                with self.subTest(older=timeouts is not None):
+                    sends.clear()
+                    item = self.add(f"No answer {len(older_timeouts) if timeouts else 1}", changes={
+                        "state": the_list.ItemState.SCHEDULED, "schedule": schedule, "producer": BOB.id})
+                    with patch.object(the_list, "now", return_value=START):
+                        the_list.fire_scheduled(UPKEEP_INTERVAL)
+                    with (patch.object(the_list, "now", return_value=START + timedelta(hours=1)),
+                          patch.object(the_list, "_TIMEOUT_NOTICES", timeouts or ())
+                          if timeouts else nullcontext()):
+                        the_list.fire_scheduled(UPKEEP_INTERVAL)
+                    saved = the_list.load(MORTY.id, item.id)
+                    self.assertEqual(sends, [the_list.RunNotice.OWNER_START, the_list.RunNotice.PRODUCER_START,
+                                             the_list.RunNotice.PRODUCER_TIMEOUT])
+                    self.assertEqual(saved.run_deliveries, ())
+                    self.assertIn("No confirmation", "\n".join(str(entry.what) for entry in saved.log))
+
+    def test_upkeep_starts_one_scheduled_unit_with_the_full_send_budget(self) -> None:
+        def ran(code: int, error: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess([], code, "", error)
+
+        with patch.object(remote, "local_machine", return_value="mac"), patch.object(subprocess, "run") as run:
+            the_list.start_scheduled_job(UPKEEP_INTERVAL)
+        run.assert_not_called()
+        with (patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(subprocess, "run", return_value=ran(0)) as run):
+            the_list.start_scheduled_job(UPKEEP_INTERVAL)
+        command = cast(list[str], run.call_args.args[0])
+        self.assertEqual(command[:5], ["systemd-run", "--user", "--collect", "--quiet",
+                                       f"--unit={the_list.SCHEDULED_JOB_UNIT}"])
+        self.assertEqual(command[-3:], ["fire-scheduled", "--interval-seconds", "120.0"])
+        limit = int(next(part for part in command if part.startswith("--property=RuntimeMaxSec=")).split("=")[-1])
+        self.assertGreater(limit, 4 * scheduled_send_seconds())
+        for active, raised in ((0, False), (3, True)):
+            with (self.subTest(active=active), patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(subprocess, "run", side_effect=[ran(1, "unit exists"), ran(active)])):
+                if raised:
+                    with self.assertRaisesRegex(the_list.ListError, "unit exists"):
+                        the_list.start_scheduled_job(UPKEEP_INTERVAL)
+                else:
+                    the_list.start_scheduled_job(UPKEEP_INTERVAL)
+        with patch.object(the_list, "fire_scheduled") as fire:
+            self.assertEqual(self.command("fire-scheduled", "--interval-seconds", "120"), (0, "", ""))
+        fire.assert_called_once_with(UPKEEP_INTERVAL)
+
     def test_slow_owner_leaves_producer_notice_ready_for_the_next_pass(self) -> None:
         schedule = the_list.ScheduledRun(START, "Check the figures.")
         item = self.add("Slow owner", changes={"state": the_list.ItemState.SCHEDULED,
@@ -1067,7 +1124,7 @@ else:
         def record(_identity: str, notice: the_list.RunNotice) -> None:
             sends.append(notice)
             if notice is owner:
-                clock.return_value = cast(float, getattr(the_list, "_SCHEDULED_SEND_SECONDS"))
+                clock.return_value = scheduled_send_seconds()
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
               patch.object(remote, "local_machine", return_value="natedev"),
@@ -1097,7 +1154,7 @@ else:
         second = self.add("Second", changes=changes)
         owner, producer = the_list.RunNotice.OWNER_START, the_list.RunNotice.PRODUCER_START
         sends: list[tuple[str, the_list.RunNotice]] = []
-        budget = cast(float, getattr(the_list, "_SCHEDULED_SEND_SECONDS")) / 2
+        budget = scheduled_send_seconds() / 2
 
         def record(identity: str, notice: the_list.RunNotice) -> None:
             sends.append((identity, notice))
@@ -1127,7 +1184,7 @@ else:
         def expire(*_args: object) -> list[str]:
             delivery = the_list.load(MORTY.id, item.id).run_deliveries[0]
             self.assertEqual(delivery.notices[0], the_list.ScheduledNotice(owner, the_list.NoticeState.SENDING))
-            clock.return_value = cast(float, getattr(the_list, "_SCHEDULED_ITEM_SECONDS"))
+            clock.return_value = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_ITEM_SENDS"))
             return ["unused"]
 
         with (patch.object(time, "monotonic", clock), patch.object(the_list, "monotonic", clock),
@@ -1147,8 +1204,8 @@ else:
         item = self.add("Slow preparation", changes={"state": the_list.ItemState.SCHEDULED, "schedule": schedule})
         clock = Mock(return_value=0.0)
         owner, producer = the_list.RunNotice.OWNER_START, the_list.RunNotice.PRODUCER_START
-        send_budget = cast(float, getattr(the_list, "_SCHEDULED_SEND_SECONDS"))
-        item_budget = cast(float, getattr(the_list, "_SCHEDULED_ITEM_SECONDS"))
+        send_budget = scheduled_send_seconds()
+        item_budget = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_ITEM_SENDS"))
         prepared: list[the_list.RunNotice] = []
         sends: list[the_list.RunNotice] = []
 
@@ -1205,14 +1262,16 @@ else:
             the_list.fire_scheduled(UPKEEP_INTERVAL)
         rows = [cast(list[str], json.loads(row)) for row in attempted.read_text().splitlines()]
         self.assertEqual([args[args.index("--key") + 1].split(":")[-1] for args in rows],
-                         ["producer_start", "user_timeout", "producer_timeout"])
+                         ["producer_start", "producer_timeout"])
 
     def check_slow_scheduled_notice(self, sent: Path, attempted: Path, *, accepted: bool) -> None:
         schedule = the_list.ScheduledRun(START, "Check the figures.")
         changes: the_list.ItemChanges = {"state": the_list.ItemState.SCHEDULED, "schedule": schedule}
         slow = self.add("Accepted notice" if accepted else "Slow notice", changes=changes)
         later = self.add("Later item", changes=changes)
-        with fixed_scheduled_clock(), redirect_stderr(io.StringIO()) as errors:
+        # A short send budget makes the slow sender time out.
+        with (fixed_scheduled_clock(), patch.object(the_list, "_scheduled_send_seconds", return_value=SHORT_SEND_SECONDS),
+              redirect_stderr(io.StringIO()) as errors):
             the_list.fire_scheduled(UPKEEP_INTERVAL)
         self.assertIn("timed out", errors.getvalue())
         with sent.with_name("sender-child.lock").open("r+") as lock:
@@ -1251,6 +1310,7 @@ from scripts.production import the_list
 session_send.SEND_SCRIPT = Path(sys.argv[1])
 the_list.now = lambda: datetime.fromisoformat(sys.argv[2])
 remote.local_machine = lambda: "natedev"
+setattr(the_list, "_scheduled_send_seconds", lambda: float(sys.argv[3]))
 the_list.fire_scheduled(timedelta(minutes=2))
 """
         with socket.socket() as listener:
@@ -1260,7 +1320,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             listener.settimeout(30)
             address = cast(tuple[str, int], listener.getsockname())
             env = {**os.environ, "SCHEDFIRE_TEST_READY_PORT": str(address[1])}
-            with subprocess.Popen([sys.executable, "-c", program, str(sender), START.isoformat()],
+            with subprocess.Popen([sys.executable, "-c", program, str(sender), START.isoformat(), str(SHORT_SEND_SECONDS)],
                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as upkeep:
                 try:
                     connection = listener.accept()[0]
@@ -1283,7 +1343,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         clock = Mock(return_value=0.0)
 
         def timeout_sender(*_args: object, **_kwargs: object) -> None:
-            clock.return_value = cast(float, getattr(the_list, "_SCHEDULED_CHECK_SECONDS"))
+            clock.return_value = scheduled_send_seconds() * cast(float, getattr(the_list, "_SCHEDULED_CHECK_SENDS"))
             raise the_list.ListError("message delivery timed out")
 
         with redirect_stderr(io.StringIO()):
