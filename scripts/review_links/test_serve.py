@@ -10870,6 +10870,66 @@ addEventListener('DOMContentLoaded', async () => {
                                  (200, {'outcome': 'saved', 'words_saved': True}))
         self.assertEqual(investigation.records(morty.id), [])
 
+    def check_response_after_native_result_loss(self, *, sent: bool, receipt_fails: bool) -> None:
+        """Lose the native delivery result and the reply. Then restart and recover."""
+        morty, case, cache = self.review_save_bug_fixture()
+        key, owner, snapshot = self.answered_review_submission(case, cache)
+        form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
+        attempt = secrets.token_hex(16)
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=0\ndelivery_tries=1\n')
+        folder = self.server.review_attempts.folder
+        write_closeout = case.status.write_closeout
+
+        def lose_result(path: Path, fields: change_page.StoredDeliveryCloseout) -> None:
+            dispatch = fields.get('review_dispatch')
+            if dispatch is not None and dispatch['state'] == 'finished':
+                raise OSError('The delivery result cannot be written.')
+            write_closeout(path, fields)
+
+        handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
+        respond = handler.json_response
+
+        def lose_reply(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                       hold: send_hold.HoldHeader | None = None) -> None:
+            if active.path == review_page.PAGE_PATH and status == 200:
+                active.close_connection = True
+            else:
+                respond(active, status, fields, hold=hold)
+
+        receipts = self.fail_finished_receipts(folder, started='delivery_running' if receipt_fails else '"saved"')
+        with (patch.object(case.status, 'write_closeout', side_effect=lose_result),
+              patch.object(atomic_file, 'write_text_atomic', side_effect=receipts),
+              patch.object(change_page, 'send_to_staff', side_effect=None if sent else OSError('The owner is offline.'),
+                           return_value=None),
+              patch.object(handler, 'json_response', lose_reply)):
+            with self.assertRaises(RemoteDisconnected):
+                _ = self.post(review_page.PAGE_PATH, form,
+                              headers={send_hold.HOLD_HEADER: '1', review_page.SAVE_ATTEMPT_HEADER: attempt})
+            self.assertTrue(self.review_posts.wait_until_none_run())
+        self.assertEqual(len(investigation.records(morty.id)), 0 if sent else 1)
+        case.status.startup_recovery_pending.set()
+        saved = (200, {'outcome': 'saved', 'words_saved': True})
+        with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
+              patch.object(change_page, 'send_to_staff', return_value='skipped' if sent else None) as send):
+            if not (sent and not receipt_fails):
+                self.assertEqual(self.review_save_report(form, attempt, 'The save reply was lost.'),
+                                 (202, {'outcome': 'pending'}))
+            change_page.recover_pending(case.status)
+            case.status.startup_recovery_pending.clear()
+            send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=ANY)
+            for _ in range(2):
+                self.assertEqual(self.review_save_report(form, attempt, 'The save reply was lost.'), saved)
+        self.assertEqual(len(investigation.records(morty.id)), 0 if sent else 1)
+
+    def test_review_restart_keeps_a_confirmed_delivery_when_its_result_cannot_persist(self) -> None:
+        self.check_response_after_native_result_loss(sent=True, receipt_fails=False)
+
+    def test_review_restart_keeps_a_confirmed_delivery_when_no_store_can_persist(self) -> None:
+        self.check_response_after_native_result_loss(sent=True, receipt_fails=True)
+
+    def test_review_restart_clears_the_failure_of_a_recovered_delivery(self) -> None:
+        self.check_response_after_native_result_loss(sent=False, receipt_fails=False)
+
     def test_review_restart_can_retry_when_the_delivery_result_write_fails(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         key, _, snapshot = self.answered_review_submission(case, cache)

@@ -1402,7 +1402,9 @@ class ReviewSaveAttempts:
         with self._lock:
             record, receipt = self._record(attempt)
             if isinstance(receipt, SavedReviewAttempt) and not isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress):
-                return receipt
+                if (receipt.delivery_outcome is ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE or record in self._active
+                        or not isinstance(receipt.response_delivery, ResponseFeedbackDeliveryTarget)):
+                    return receipt
             if isinstance(receipt, (ReviewSaveAttemptState, RefusedReviewSave)):
                 return receipt
             if record in self._active or isinstance(receipt, StartedReviewSave):
@@ -1422,10 +1424,17 @@ class ReviewSaveAttempts:
         if not isinstance(target, ResponseFeedbackDeliveryTarget) or not isinstance(delivery_id, str):
             return ReviewSaveAttemptState.PENDING
         outcome = target.native_outcome(status, delivery_id)
-        if outcome is ReviewSaveAttemptState.PENDING:
-            return outcome
         saved = receipt.confirmed_save() if isinstance(receipt, ReservedResponseSave) else receipt
         running = saved.delivery_outcome
+        if isinstance(running, ReviewDeliveryFailure):
+            if outcome is ReviewSaveAttemptState.PENDING and status.startup_recovery_pending.is_set():
+                return outcome
+            if not isinstance(outcome, change_page.DeliveryConfirmed):
+                return saved
+            # Startup recovery delivered the message after this failure.
+            running = ReviewDeliveryInProgress(running.failure_attempt)
+        if outcome is ReviewSaveAttemptState.PENDING:
+            return outcome
         if not isinstance(running, ReviewDeliveryInProgress):
             return saved
         unconfirmed = isinstance(outcome, change_page.DeliveryUnconfirmed)
