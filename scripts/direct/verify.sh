@@ -79,8 +79,9 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
-# With --target hana-gpu, --box-type <type> and --region <region> pin the GPU box,
-# and --outside-daily-limit "<nate's words>" puts the run outside daily_limit_usd.
+# With --target hana-gpu, --box-type <type> and --region <region> pin the box,
+# and --outside-daily-limit "<nate's words>" puts the run outside
+# daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.

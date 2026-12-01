@@ -26,8 +26,8 @@ from uuid import UUID
 
 from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
-from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
-from scripts.aws_target.gate_pin import UNPINNED, Pinned, PinValue
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
+from scripts.aws_target.gate_pin import REGION_PIN, UNPINNED, Pinned, PinValue
 from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
@@ -1438,7 +1438,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
     def nextest_cli(self, types: tuple[str, ...], arguments: tuple[str, ...], region: PinValue = UNPINNED,
                     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> tuple[int, str, str]:
         self.fake.manifest['tree'] = 'b' * 40
-        self.fake.manifest['hana_nextest'] = trial.HanaGpuRequest(arguments, types, region, daily_limit).fields()
+        # A raw manifest, not HanaGpuRequest.fields(): the box must refuse arguments that the request refuses.
+        self.fake.manifest['hana_nextest'] = {'arguments': list(arguments), 'instance_types': list(types),
+            **({REGION_PIN: region.value} if isinstance(region, Pinned) else {}),
+            **({OUTSIDE_DAILY_LIMIT: daily_limit.words} if isinstance(daily_limit, OutsideDailyLimit) else {})}
         self.fake.manifest['sha256'] = {name: checksum for name, checksum in
             trial.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
