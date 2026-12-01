@@ -31,6 +31,10 @@ For Mac places only, a lower step's newer free reading clears a higher step's bu
 The higher step can take the place in that pass.
 The queue keeps each step's other eligibility results.
 A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
+A waiting Mac route or Mac pin also holds the Mac place for one probe after a blocked, backoff or unreachable result.
+An explicit `--mac-only` request keeps its refusal and holds no place.
+On the Mac, the oldest waiter decides: its probe answer ends the hold, and a younger waiter cannot start a new hold.
+A free probe that finishes during the pass gives the older step the place in that pass.
 The remote claim checks the place again before the step starts.
 
 ## Mac Linux gate type checks

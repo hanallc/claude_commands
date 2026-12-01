@@ -2117,14 +2117,33 @@ def same_remote_resource(first: placement.PlacementDestination, second: placemen
             and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
+def _hold_exclusion(request: wire.PlacementRequest, destination: placement.PlacementDestination,
+                    eligibility: placement.HostEligibility) -> bool:
+    """Check if an exclusion permits one more remote probe while the request keeps its place."""
+    if not isinstance(eligibility, placement.TemporaryExclusion):
+        return False
+    if eligibility.reason == "busy":
+        return True
+    if destination.provider != "mac" or destination.target != "mac" or eligibility.reason not in (
+            "blocked", "backoff", "unreachable"):
+        return False
+    # A waiting Mac route or Mac pin keeps its place. An explicit --mac-only request keeps its refusal.
+    selection, route = request.constraints.selection, request.route
+    if isinstance(selection, placement.PinnedHost):
+        return selection.target == "mac"
+    return isinstance(selection, placement.ConfiguredOrder) and (
+        isinstance(route, target_config.MacOnly) or isinstance(route, target_config.PinnedTarget) and route.target == "mac")
+
+
 @dataclass(frozen=True)
 class PlacementHold:
-    """An older waiting request that permits a remote destination but has no current free reading for it."""
+    """A remote wait and the reading that can start or end its hold."""
 
     episode: str
     destination: placement.PlacementDestination
     key: placement.HostEvidenceKey
     observed_at: float
+    answered: bool
 
 
 @dataclass(frozen=True)
@@ -7176,6 +7195,8 @@ done
         owners = {records.waiter_owner(self._placement_row(request)): request
                   for request in self.placement_requests.values() if self._placement_waiting(request)}
         queued = [request for _, row in ordered if (request := owners.get(records.waiter_owner(row))) is not None]
+        for request in queued:
+            self._use_finished_mac_probe(request, keys)
         shared_free_at = self._newer_remote_free_readings(queued)
         local_occupied = inputs.occupied_cargo_folders
         choices = {owner: self._placement_choices(request) for owner, request in owners.items()}
@@ -7369,37 +7390,68 @@ done
             and mac_test.copy_gives_way(claim.record)
             for claim in claims)
 
+    def _use_finished_mac_probe(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys) -> None:
+        """Read the candidates again when a waiting Mac probe finished free after the pass prepared them.
+
+        The older waiter then uses its own free reading in this pass, and a younger waiter cannot take its place.
+        """
+        if not isinstance(request.purpose, placement.NormalStep):
+            return
+        for candidate in self.placement_eligibility.get(request.episode, ()):
+            destination = candidate.destination
+            if destination.provider != "mac" or not (isinstance(candidate.eligibility, placement.EvidenceNeeded)
+                                                     or _hold_exclusion(request, destination, candidate.eligibility)):
+                continue
+            key = self.placement_host_keys.get((request.episode, destination))
+            reader = self.host_readers.get(key) if key is not None else None
+            # Only a reading that arrived after the pass prepared its candidates can change them.
+            if key is None or reader is None or reader.latest == self.host_observations.get(key):
+                continue
+            evidence = self.host_evidence(key)
+            if isinstance(evidence, placement.FreshHostEvidence) and isinstance(evidence.eligibility, placement.AllowedHost):
+                candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys)
+                self.placement_eligibility[request.episode] = candidates
+                self.local_hold_holders[request.episode] = local_holder
+                self.provider_hold_holders[request.episode] = provider_holders
+                return
+
     def _placement_hold(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility,
                         answers: dict[tuple[str, placement.PlacementDestination], float]) -> PlacementHold | None:
         """Return the hold that keeps a remote destination for a waiting request that can use it now.
 
         The request can use it when its last reading allowed it or said busy, or when it has no reading.
+        A waiting Mac route or Mac pin can also use it after a blocked, backoff or unreachable reading.
         A reading that answered an earlier hold starts no new hold: the request cannot use the destination now.
+        On the Mac, that answer stays in the queue order, so a younger waiter cannot start a new hold.
         """
         destination = candidate.destination
         eligibility = candidate.eligibility
         key = self.placement_host_keys.get((request.episode, destination))
         if (key is None or not isinstance(request.purpose, placement.NormalStep)
-                or destination.provider in ("local", "scaler")
-                or not (isinstance(eligibility, placement.EvidenceNeeded)
-                        or isinstance(eligibility, placement.TemporaryExclusion) and eligibility.reason == "busy")):
+                or destination.provider in ("local", "scaler")):
             return None
         reader = self.host_readers.get(key)
         if reader is None:
-            return None
-        latest = reader.latest
-        if (isinstance(latest, placement.FreshHostEvidence) and not isinstance(latest.eligibility, placement.AllowedHost)
-                and not (isinstance(latest.eligibility, placement.TemporaryExclusion) and latest.eligibility.reason == "busy")):
             return None
         pair = (request.episode, destination)
         observed_at = self.host_evidence(key).observed_at
         start = self.placement_holds.get(pair)
         answer = observed_at if start is not None and observed_at >= start else self.placement_hold_answers.get(pair)
+        answered = answer == observed_at
+        if not (answered and destination.provider == "mac"):
+            if not (isinstance(eligibility, placement.EvidenceNeeded)
+                    or _hold_exclusion(request, destination, eligibility)):
+                return None
+            latest = reader.latest
+            if (isinstance(latest, placement.FreshHostEvidence)
+                    and not isinstance(latest.eligibility, placement.AllowedHost)
+                    and not _hold_exclusion(request, destination, latest.eligibility)):
+                return None
         if answer is not None:
             answers[pair] = answer
-        if answer == observed_at:
+        if answered and destination.provider != "mac":
             return None
-        return PlacementHold(request.episode, destination, key, observed_at)
+        return PlacementHold(request.episode, destination, key, observed_at, answered)
 
     def _held_for_older(self, destination: placement.PlacementDestination, observed_at: float,
                         held: list[PlacementHold], holds: dict[tuple[str, placement.PlacementDestination], float]) -> bool:
@@ -7409,18 +7461,26 @@ done
         """
         now = self.clock.now()
         for hold in held:
-            if not same_remote_resource(hold.destination, destination) or hold.observed_at >= observed_at:
+            if not same_remote_resource(hold.destination, destination):
+                continue
+            if hold.answered or hold.observed_at >= observed_at:
+                # On the Mac, the oldest waiter decides. Its answer ends the wait for all younger waiters.
+                if destination.provider == "mac":
+                    return False
                 continue
             reader = self.host_readers.get(hold.key)
             if reader is None:
                 continue
-            start = holds.get((hold.episode, hold.destination))
+            pair = (hold.episode, hold.destination)
+            start = holds.get(pair)
             if start is None:
                 start = now
-                holds[(hold.episode, hold.destination)] = start
+                holds[pair] = start
                 reader.worker.expedite(hold.key)
-            if now - start <= self._waiting_pass_interval() + reader.timeout:
-                return True
+            active = now - start <= self._waiting_pass_interval() + reader.timeout
+            # A second Mac waiter cannot extend the oldest waiter's hold.
+            if active or destination.provider == "mac":
+                return active
         return False
 
     def _held_for_other_reason(self, destination: placement.PlacementDestination, observed_at: float,
