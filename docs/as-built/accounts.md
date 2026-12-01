@@ -614,6 +614,16 @@ Before the first signal for an account, the quota pass checks eligibility again 
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
 It resolves the account's sessions directory before checking the rollout path.
 It records which leaders receive SIGKILL before it waits for exit.
+On natedev, the quota pass also stops the same Codex login on the Mac.
+It sends `accounts.py codex-stop-local` over ssh with the login and the time of the zero reading.
+The SSH input stays open until the weekly reset, and the Mac checks it before each signal.
+The Mac stops each Codex home that holds the login, and skips a linked home.
+It selects a process when its own Codex home and its nearest Codex ancestor use that account.
+It reads processes through libproc and signals each one by its PID version.
+It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
+The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
+The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
+So a failed Mac stop is tried again on the next pass, also with a stale reading.
 A shared Codex server's rollout does not identify a worker.
 Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
 After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
