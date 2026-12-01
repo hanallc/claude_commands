@@ -23,12 +23,16 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 ROOT = Path(__file__).resolve().parents[2]
 PAUSE = "import signal; signal.pause()"
-TREE = """
+# Nine tree processes and their owner share one stdout pipe. An unbuffered print writes each
+# field in its own call, so each process writes its whole line in one os.write call.
+# chr(10) is the newline; an escape would change meaning at each nesting level below.
+REPORT = "os.write(1, (' '.join(map(str, (os.getpid(), os.getpgrp(), os.getsid(0)))) + chr(10)).encode())"
+TREE = f"""
 import os, signal, subprocess, sys
-leaf = "import os, signal; print(os.getpid(), os.getpgrp(), os.getsid(0), flush=True); signal.pause()"
-branch = "import os, signal, subprocess, sys; print(os.getpid(), os.getpgrp(), os.getsid(0), flush=True); " + (
+leaf = "import os, signal; {REPORT}; signal.pause()"
+branch = "import os, signal, subprocess, sys; {REPORT}; " + (
     "subprocess.Popen([sys.executable, '-c', sys.argv[1]]); signal.pause()")
-print(os.getpid(), os.getpgrp(), os.getsid(0), flush=True)
+{REPORT}
 subprocess.Popen([sys.executable, "-c", branch, leaf], process_group=0)
 signal.pause()
 """
@@ -38,7 +42,7 @@ from scripts.lib.process_supervisor import launch
 mode, source = sys.argv[1:]
 if mode == "several":
     workloads = [launch([sys.executable, "-c", source]) for _ in range(3)]
-    print(os.getpid(), flush=True)
+    os.write(1, f"{os.getpid()}\\n".encode())
 elif mode == "siblings":
     workload = launch([sys.executable, "-c", source])
     forked = os.fork()
