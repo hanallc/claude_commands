@@ -260,12 +260,12 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
     ExternalLiteral(
-        "scripts/notify/pushover.py", "TITLE_MAX",
-        "The Pushover Message API sets the title character limit.",
+        "scripts/notify/phone_footer.py", "MESSAGE_MAX",
+        "The Pushover Message API sets the message character limit.",
     ),
     ExternalLiteral(
-        "scripts/notify/pushover.py", "MESSAGE_MAX",
-        "The Pushover Message API sets the message character limit.",
+        "scripts/notify/pushover.py", "TITLE_MAX",
+        "The Pushover Message API sets the title character limit.",
     ),
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
