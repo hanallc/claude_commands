@@ -1781,6 +1781,7 @@ Past times and past range end times use the same warning color as Check overdue.
 The ETA, next check, and parking time use the local date and time in the form Nov 20 09:00 EST.
 The Park picker uses this date form for the selected time.
 Active parking hides the next check.
+A Closed item shows no next check.
 When parking ends, the row shows the current check.
 The server puts parked items after other items in the default order.
 Within each group, the List uses `the_list.order`.
@@ -1837,8 +1838,8 @@ Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
-Each open item shows under one Show chip, which follows its state (item 941).
-New, Working, Needs me, Blocked, Paused, and Delivered each hold the items in that state.
+Each item shows under one Show chip, which follows its state (item 941).
+New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
 Needs me also holds Answered items, because they wait for Nate to read the answer.
@@ -1854,8 +1855,11 @@ A question that Nate asks does not change the chip.
 Saved links with the retired Show values still open: `questions` and `answers` select Needs me.
 `producer-answering`, `waiting-answer`, and `morty-answering` select Working.
 `scheduled` selects New.
-`done` and `closed` select All.
-All includes every open item, including parked items.
+`done` selects Closed.
+All includes every item, including parked and Closed items.
+The Closed rows load after the first paint (`?closed-rows=1`), so they do not slow the first paint.
+Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
+A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
 An unread item shows a dot. The total does not count unread items.
 Each chip count reflects the words box and the filters in the other rows.
@@ -1895,7 +1899,7 @@ The table clears each filter that excludes the target and keeps each filter that
 The table scrolls to the target and highlights it briefly.
 The table leaves a gap below the frozen top.
 A missing target shows “Item #N is not on the List”.
-A closed target shows “Item #N is closed”.
+A closed target opens when the Closed rows load. If they cannot load, it shows “Item #N is closed”.
 The source row keeps its form and draft while it shows the target notice.
 Changing a filter or the sort order clears this notice.
 Back restores the previous filters, open item, and table scroll position.
@@ -2032,8 +2036,7 @@ The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
 The State column shows the saved state of each item.
 Closing an item clears its unread mark.
-An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
-A link to a Closed item shows “Item #N is closed.”
+An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
 The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts.
@@ -2245,9 +2248,9 @@ A related link appears in Linked items. Links shows blockers and URLs.
 A full snapshot replaces the links that an action response kept, even when the last link is gone.
 A missing record shows `#N not found`.
 The titled link opens the item.
-A Closed item opens outside the results with its linked items and no actions.
-The snapshot keeps the Closed row summary. The page requests its detail when the row opens.
-A Closed item does not affect filter counts.
+A Closed item opens with its linked items and no actions.
+The snapshot keeps the Closed row summary of a linked item, so its link opens before the Closed rows load.
+The page requests the detail when the row opens.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.

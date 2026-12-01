@@ -470,6 +470,15 @@ document.body.append(result);
         check = list_page.saved_action_state(MORTY.id, item.id)["check_html"]
         self.assertIn('<span class="warning">Check overdue Nov 16 12:00 EST</span>', check)
 
+    def test_closed_item_omits_the_overdue_check(self) -> None:
+        item = self.add("Publish the closed change", number=124, next_check=NOW - timedelta(hours=1))
+        _ = the_list.close(MORTY.id, item.id, "The change is live.", source="nate")
+        rows = list_page.render_closed_rows(self.root / "reviews").decode()
+        row = rows.split('data-number="124"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn("Publish the closed change", row)
+        self.assertNotIn("<small data-list-check>", row)
+        self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["check_html"], "")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_window_send_files_one_linked_row_before_the_notice(self) -> None:
         self.check_live_window_send(lose_reply=False)
@@ -2085,7 +2094,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  link.click();await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
   !recordDetails(opened()).querySelector('form') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
- check(recordIsOpen(source) && leaf.hidden && middle.hidden,'The Studio keeps the original row open.');
+ check(recordIsOpen(source) && !recordIsOpen(leaf) && !recordIsOpen(middle),'The Studio keeps the original row open.');
 """)
 
     def linked_overlay_fixture(self) -> list_page.ListRecord:
@@ -3127,8 +3136,9 @@ window.fetch=()=>new Promise(resolve=>{
   if(lost && (reads!==1 || (!noReceipt && recordIsOpen(row))))
    failures.push('The Remove receipt confirms the action and closes the panel.');
   if(testCase==='last-run-state' && (row.dataset.state!=='Closed' ||
-      row.querySelector('.list-state').textContent!=='Closed' || !row.hidden || form().elements.words.value!==draft))
-   failures.push('The Closed reply updates the reopened row and keeps its draft.');
+      row.querySelector('.list-state').textContent!=='Closed' || form().elements.words.value!==draft ||
+      row.hidden===['all','closed'].includes(document.querySelector('[data-filter-row="show"] [aria-pressed="true"]').dataset.filterValue)))
+   failures.push('The Closed reply updates the reopened row and keeps its draft; All and Closed show the row.');
   if(noReceipt){
    const notice=document.querySelector('[data-hidden-action-status]');
    if(row.dataset.state!=='Closed' || form().elements.words.value!==draft ||
@@ -7838,6 +7848,9 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                 records[index] = list_page.ListRecord(entry.keeper, replace(entry.item, unread_since=NOW))
         with patch.object(list_page, "records", return_value=records), patch.object(list_page, "counts_strip", return_value=""):
             listing = self.render_card_fixture(self.root / "reviews")
+            closed_rows = list_page.render_closed_rows(self.root / "reviews")
+        # The closed case reads no Closed rows, so its link shows the closed notice.
+        closed_read_fails = [False]
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
@@ -7873,6 +7886,9 @@ frame.addEventListener('load',async()=>{
  try{
   const doc=frame.contentDocument,win=frame.contentWindow;
   const row=id=>doc.querySelector('[data-number="'+id+'"]');
+  const closedRead=()=>win.performance.getEntriesByType('resource').some(entry=>entry.name.includes('closed-rows=1'));
+  for(let tries=0;tries<100 && !closedRead();tries++) await frames(win);
+  await frames(win);
   const source=row(1),target=row(number),search=doc.querySelector('#list-search');
   if(scenario==='open'){
    const address=new URL(location.href);
@@ -7946,7 +7962,7 @@ frame.addEventListener('load',async()=>{
    sourceForm.elements.words.value==='Keep the source draft.';
   check(doc===frame.contentDocument,'the click stays inside the same console frame');
   check(consolePlace()===win.location.href,'the console recorded '+consolePlace()+' instead of '+win.location.href);
-  if(number==='99' || number==='29'){
+  if(number==='99' || scenario==='closed'){
    const message=number==='29' ? 'Item #29 is closed' : 'Item #99 is not on the List';
    const notice=missing();
    check((!target || target.hidden) && pageNotice.hidden && notice===sourceNotice() && !notice.hidden &&
@@ -7954,7 +7970,7 @@ frame.addEventListener('load',async()=>{
    if(scenario==='closed') check(keptSource(),'A closed target keeps the source form and draft.');
   }else{
    const title=target.querySelector('.list-row');
-   const fallback=['producer','open','pending-words','retired-unread'].includes(scenario);
+   const fallback=['producer','open','pending-words','retired-unread','repeat'].includes(scenario);
    check(selected('show')===(fallback ? 'all' : 'working'),'the view after the click is '+selected('show'));
    check(!target.hidden && expanded(target),'the target is visible and open');
    check(inView(title),'the target row is outside the viewport at '+title.getBoundingClientRect().top);
@@ -8064,9 +8080,15 @@ frame.addEventListener('load',async()=>{
 
         class Probe(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                path = urlsplit(self.path).path
+                address = urlsplit(self.path)
+                path = address.path
                 if path == '/list-jump-ready':
                     _ = complete.wait(35)
+                if address.query == list_page.CLOSED_ROWS_QUERY:
+                    self.send_response(503 if closed_read_fails[0] else 200)
+                    self.end_headers()
+                    _ = self.wfile.write(b'' if closed_read_fails[0] else closed_rows)
+                    return
                 body = listing if path == studio_page.PAGE_PATH else shell.encode() if path == "/console/" else b'{}'
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8' if body != b'{}' else 'application/json')
@@ -8101,6 +8123,7 @@ frame.addEventListener('load',async()=>{
                     with self.subTest(link=case):
                         complete.clear()
                         results.clear()
+                        closed_read_fails[0] = case == "closed"
                         filters = {"sort": "#", "item": f"{MORTY.id}/{source.id}"}
                         if case in ("open", "closed", "producer", "missing"):
                             filters.update(owner=OWNER.id, producer=MORTY.id, q="linked item")
@@ -9733,10 +9756,11 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
 const chip=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
 const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')];
-check(chip('all').querySelector('b').textContent==='1','All counts only the open item.');
-check(visible().map(row=>row.dataset.number).join() === '1','the page shows only the open item');
+check(chip('all').querySelector('b').textContent==='2' && chip('closed').querySelector('b').textContent==='1',
+ 'All and Closed count the closed item.');
+check(chip('needs-me').querySelector('b').textContent==='0','The stored unread time does not count under Needs me.');
+check(visible().map(row=>row.dataset.number).join() === '1','The first paint shows only the open row.');
 check(document.querySelector('[data-list-count]').textContent.endsWith(' need you'),'the page total has no unread count');
-check(!chip('closed') && !document.querySelector('[data-number="2"]'),'Closed has no chip or row.');
 const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
 document.body.append(result);
 </script>'''
@@ -13326,9 +13350,9 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_shows_a_lost_remove_notice_when_its_details_are_closed(self) -> None:
         self.browser_action_sequence('''
- show('all');
+ show('working');
  submit('remove');
- check(row.hidden,'the row leaves All during Remove');
+ check(row.hidden,'the row leaves Working during Remove');
  check(document.querySelector('[data-record-motion]'),'Remove starts its exit animation');
  await finishRowMotion();
  losePost();await flush();
@@ -14457,6 +14481,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         closed = replace(base, number=len(rows) + 1, state=the_list.ItemState.CLOSED, closed=NOW,
                          closing_words="The work is complete.", questions=(question,))
         rows.append(list_page.ListRecord(MORTY.id, closed))
+        expected[list_page.ListChip.ALL].append(closed.number)
+        expected[list_page.ListChip.CLOSED].append(closed.number)
         with (patch.object(list_page, "records", return_value=rows),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
             markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
@@ -14465,14 +14491,16 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             self.assertEqual(re.findall(rf'data-filter-value="{chip}"[^>]*data-filter-count="(\d+)"', controls),
                              [str(len(numbers))], chip)
         probe = r'''<script>
-const [expected,pending]=MATRIX;
+const [expected,pending,closedNumber]=MATRIX;
 const failures=[];
 const chip=name=>document.querySelector('#filter-show-'+name);
 for(const [name,numbers] of Object.entries(expected)){
  const button=chip(name);
  button.click();
  const visible=[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>Number(row.dataset.number));
- if(visible.sort((a,b)=>a-b).join()!==numbers.join() || Number(button.dataset.filterCount)!==numbers.length)
+ // This fixture never loads the Closed row, but the chips count it.
+ const shown=numbers.filter(number=>number!==closedNumber);
+ if(visible.sort((a,b)=>a-b).join()!==shown.join() || Number(button.dataset.filterCount)!==numbers.length)
   failures.push(name+' has the wrong rows or count.');
 }
 chip('all').click();
@@ -14486,7 +14514,7 @@ const result=document.createElement('p');
 result.id='probe-results';
 result.textContent=JSON.stringify(failures);
 document.body.append(result);
-</script>'''.replace('MATRIX', json.dumps((expected, pending)))
+</script>'''.replace('MATRIX', json.dumps((expected, pending, closed.number)))
         self.browser_actions(markup, "", probe)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -14893,29 +14921,38 @@ document.body.append(result);
         _ = path.write_text(stored)
         self.assertEqual(the_list.load(MORTY.id, item.id), replace(closed, questions=(question,)))
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        self.assertNotIn("Closed with a waiting question", markup)
-        self.assertNotIn(f'data-filter-value="staff:{OTHER.id}"', markup)
+        # The first paint leaves out the Closed row but counts it, with its owner chip.
+        self.assertNotIn("<strong>Closed with a waiting question</strong>", markup)
+        self.assertIn(f'data-filter-value="staff:{OTHER.id}"', markup)
+        closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
+        self.assertIn("<strong>Closed with a waiting question</strong>", closed_rows)
         self.browser_action_sequence(r'''
  const chip=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
  const selected=()=>document.querySelector('[data-filter-row="show"] [aria-pressed="true"]');
  const count=()=>document.querySelector('[data-list-count]').textContent;
+ const closedRow=()=>document.querySelector('[data-list-item][data-number="2"]');
  const navigate=async params=>{
   const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
   location.hash=new URLSearchParams(params);
   await changed;
  };
- check(!chip('closed'),'Show has no Closed chip.');
- check(chip('needs-me').dataset.filterCount==='0','The closed question does not count.');
- check(count()==='1 of 1 items shown · 0 need you','The totals count the open item.');
- for(const params of [{show:'closed'},{state:'Closed'}]){
+ check(chip('closed').dataset.filterCount==='1' && chip('all').dataset.filterCount==='2',
+  'All and Closed count the closed item before its row loads: '+chip('all').dataset.filterCount);
+ check(chip('needs-me').dataset.filterCount==='0','The closed question does not count under Needs me.');
+ check(count()==='1 of 2 items shown · 0 need you','The total counts the closed item before its row loads: '+count());
+ for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
+ check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The closed row loads after the first paint and shows under All.');
+ check(count()==='2 of 2 items shown · 0 need you' && chip('closed').dataset.filterCount==='1','The counts stay the same after the load: '+count());
+ for(const params of [{show:'closed'},{state:'Closed'},{show:'done'}]){
   await navigate(params);
-  check(selected().dataset.filterValue==='all' && count().startsWith('1 of 1'),'A legacy address selects All.');
+  check(selected().dataset.filterValue==='closed' && count().startsWith('1 of 2') && !closedRow().hidden,
+   'An address with '+JSON.stringify(params)+' selects Closed.');
  }
  await navigate({item:row.dataset.key.replace(/L1$/,'L2')});
  const notice=document.querySelector('[data-missing-item]');
- check(!notice.hidden && notice.textContent==='Item #2 is closed','A closed item link shows one line.');
- check(count().startsWith('1 of 1'),'The closed link does not change the count.');
-''', add_item=False)
+ check(notice.hidden && !closedRow().hidden && closedRow().querySelector('.list-toggle').getAttribute('aria-expanded')==='true',
+  'A closed item link opens the closed item.');
+''', add_item=False, closed_rows=closed_rows)
         self.assertEqual(path.read_text(), stored)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -17827,7 +17864,8 @@ const park=preset=>card=>{
 
     def browser_action_sequence(self, steps: str, *, reduced_motion: bool = False, add_item: bool = True,
                                 window_size: tuple[int, int] | None = None, in_frame: bool = False,
-                                markup: str | None = None, open_number: int = 1) -> None:
+                                markup: str | None = None, open_number: int = 1,
+                                closed_rows: str | None = None) -> None:
         if add_item:
             _ = self.add("Test List action retries", number=1)
         if markup is None:
@@ -17839,9 +17877,15 @@ const park=preset=>card=>{
 const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
+let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
 window.fetch=async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
+  if(query.has('closed-rows')){
+   closedRowReads++;
+   if(closedRowsMarkup===undefined) throw new Error('Fixture closed rows refused');
+   return {ok:true,text:async()=>closedRowsMarkup};
+  }
   if(query.get('detail')==='1'){
    const key=query.get('item');
    const snapshot=refreshMarkup && new DOMParser().parseFromString(refreshMarkup,'text/html');
@@ -19933,8 +19977,8 @@ try{
  }
  show('needs-me');check(visible().map(row=>row.dataset.number).sort().join()==='58,63','Needs me shows the Needs me and Delivered rows.');
  show('parked');check(visible().length===1 && visible()[0].dataset.number==='41','Parked');
- check(!chip('closed'),'Show has no Closed chip.');
- show('all');check(visible().length===5 && count('all')===5,'All shows and counts every open row.');
+ check(chip('closed') && count('closed')===0,'Closed has its own chip and no closed row here.');
+ show('all');check(visible().length===5 && count('all')===5,'All shows and counts every row.');
  show('working');
  const showRow=chip('working').closest('[data-filter-row]');
  const showValues=filterControl.buttons(showRow).map(button=>button.dataset.filterValue);
@@ -20157,11 +20201,9 @@ try{
  await replaced;
  realFeedback=false;failRefresh=true;
  location.hash=new URLSearchParams({show:'closed',sort:'#',dir:'desc'});await flush();
- check(visible().map(row=>row.dataset.number).join(',')==='106,105,63,58,41' && selectedShow()==='all',
-  'An old Closed address opens All in the requested sort order.');
+ check(visible().length===0 && selectedShow()==='closed','A Closed address opens Closed.');
  location.hash=new URLSearchParams({show:'done'});await flush();
- check(selectedShow()==='all' && visible().map(row=>row.dataset.number).sort().join()==='105,106,41,58,63',
-  'An old Done address opens All.');
+ check(visible().length===0 && selectedShow()==='closed','An old Done address opens Closed.');
  location.hash=new URLSearchParams({show:'all',producer:DWIGHT});await flush();
  check(selectedFilter('producer')==='staff:'+DWIGHT && visible().map(row=>row.dataset.number).join(',')==='105,41',
    'an address restores the producer filter');

@@ -41,6 +41,10 @@ PAGE_PATH = page_frame.LIST_PAGE_PATH
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
+# The page reads the Closed rows after its first paint.
+CLOSED_ROWS_QUERY = "closed-rows=1"
+# Closed rows sort after every open row, and their panel ids never meet an open row's id.
+CLOSED_ROW_ORDER = 1_000_000
 NO_CHANGE_KEYS: frozenset[str] = frozenset()
 _BOOTSTRAP_FORM_SECRET = secrets.token_bytes(32)
 _list_producer_availability = the_list.ListProducerAvailabilityCache()
@@ -136,6 +140,7 @@ class ListChip(StrEnum):
     BLOCKED = "blocked"
     PAUSED = "paused"
     DELIVERED = "delivered"
+    CLOSED = "closed"
     PARKED = "parked"
 
     @property
@@ -154,13 +159,13 @@ CHIP_BY_STATE = {
     the_list.ItemState.NEEDS_ME: ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: ListChip.DELIVERED,
     the_list.ItemState.PAUSED: ListChip.PAUSED,
-    the_list.ItemState.CLOSED: ListChip.ALL,
+    the_list.ItemState.CLOSED: ListChip.CLOSED,
 }
 # Old links can name a Show chip that the model removed.
 RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.NEEDS_ME,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
                  "morty-answering": ListChip.WORKING, "scheduled": ListChip.NEW,
-                 "done": ListChip.ALL, "closed": ListChip.ALL}
+                 "done": ListChip.CLOSED}
 
 FILTER_FIELDS = {"type": "itemType", "show": "chip", "owner": "owner", "producer": "producer"}
 FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
@@ -197,7 +202,7 @@ class SearchText(NamedTuple):
 def show_aliases() -> dict[str, dict[str, ListChip]]:
     aliases: dict[str, dict[str, ListChip]] = {}
     for show in ("", "*", "open", RETIRED_UNREAD_SHOW, *ListChip, *RETIRED_SHOWS):
-        states = {"Closed": ListChip.ALL}
+        states = {"Closed": ListChip.CLOSED}
         if show in ("", "open", ListChip.ALL, RETIRED_UNREAD_SHOW):
             states.update({state.value: chip for state, chip in CHIP_BY_STATE.items()})
         if show == RETIRED_UNREAD_SHOW:
@@ -216,7 +221,7 @@ def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = 
     """Find the one Show chip. Needs me holds what waits for nate, Parked the hidden items, else the state."""
     if state is the_list.ItemState.CLOSED:
         # A closed question stays in view until nate reads its answer.
-        return ListChip.NEEDS_ME if question_item and unread_answer else ListChip.ALL
+        return ListChip.NEEDS_ME if question_item and unread_answer else ListChip.CLOSED
     if open_followup and not parked:
         # The producer has the next move: an answer to nate's follow-up.
         return ListChip.WORKING
@@ -386,9 +391,11 @@ def displayed_work(item: the_list.ListItem, schedule: DisplayedSchedule) -> tupl
     return item.eta, item.next_step
 
 
-def check_row_html(check: the_list.NextCheck, today: datetime, *, parked: bool) -> str:
-    if parked:
+def check_row_html(item: the_list.ListItem, today: datetime, *, parked: bool) -> str:
+    # A closed item has no next check to show.
+    if parked or item.state == the_list.ItemState.CLOSED:
         return ""
+    check = item.next_check
     if isinstance(check, datetime):
         value = html.escape(short_list_time(check, today.tzinfo))
         if check < today:
@@ -2040,8 +2047,6 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     keys = linked_review_keys(item)
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
-    if item.state is the_list.ItemState.CLOSED:
-        attributes["linked-closed-item"] = ""
     attrs = ''
     for name, value in attributes.items():
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
@@ -2068,7 +2073,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         state += '<small data-list-state-time>' + stamp + '</small>'
     if open_question:
         state += producer_answering_note(names)
-    state += check_row_html(item.next_check, today, parked=parked or scheduled)
+    state += check_row_html(item, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
@@ -2311,7 +2316,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
                                "parked": str(parked).lower(), "parked_until": parked_until,
-                               "check_html": check_row_html(item.next_check, local_today, parked=parked or scheduled),
+                               "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
                                "open_followup": str(the_list.has_open_followup(item)).lower(),
@@ -3433,6 +3438,89 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
 
+def owner_displays(names: staff_names.StaffNames) -> Callable[[the_list.ItemOwner], tuple[str, str, str]]:
+    """Give the owner cell, sort text and search text, read once for each owner."""
+    @cache
+    def owner_display(identity: the_list.ItemOwner) -> tuple[str, str, str]:
+        owner = owner_name(names.members, identity)
+        cell = ('<span class="list-owner-name">' + '<wbr>'.join(
+            f'<span>{names.html(identity, part[0])}</span>' for part in re.finditer(r"[^-]*-|[^-]+", owner)) + '</span>')
+        return cell, owner.casefold(), normalize_search_text(owner)
+    return owner_display
+
+
+def closed_entries(snapshot: list[ListRecord]) -> list[ListRecord]:
+    """Find the Closed items. A closed question stays open until nate reads its answer."""
+    return [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED
+            and not (isinstance(entry.item.native_question, the_list.NativeQuestionItem)
+                     and the_list.unread_answer_ids(entry.item))]
+
+
+def closed_search_text(entry: ListRecord,
+                       owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]]) -> SearchText:
+    return SearchText(owner_display(entry.item.owner)[2], normalize_search_text(entry.item.title),
+                      normalize_search_text(request_search_words(entry.item)))
+
+
+def closed_filter_rows(closed: list[ListRecord],
+                       owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]]) -> str:
+    """Give the filter values of the Closed rows, so the first paint counts them before they load."""
+    rows: list[dict[str, str]] = []
+    for entry in closed:
+        item, text = entry.item, closed_search_text(entry, owner_display)
+        row = {"key": entry.key, "number": str(item.number), "owner": record_table.identity_value(str(item.owner)),
+               "producer": record_table.identity_value(item.producer), "itemType": type_value(the_list.item_type(item)),
+               "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner,
+               "requestWords": text.request}
+        if item.tags:
+            row["tags"] = json.dumps([tag.text for tag in item.tags], ensure_ascii=False)
+        rows.append(row)
+    return json.dumps(rows, ensure_ascii=False)
+
+
+def closed_version(filter_rows: str, today: datetime) -> str:
+    """Change when the Closed items or the day change, so a refresh keeps the rows it already read."""
+    return hashlib.sha256(f"{today.date()}\n{filter_rows}".encode()).hexdigest()[:24]
+
+
+def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
+               routing: the_list.ListQuestionRouting, linked_records: Mapping[tuple[Path, int], ListRecord],
+               selected_tags: frozenset[str],
+               owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]]) -> str:
+    owner_cell, owner_sort, _ = owner_display(entry.item.owner)
+    return item_rows(
+        entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, owner_cell=owner_cell, owner_sort=owner_sort,
+        search_text=closed_search_text(entry, owner_display), parked=False, open_question=False, open_ask=False,
+        visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
+        mark=TopPriorityMark.HIDDEN, routing=routing, selected_tags=selected_tags, hidden=True,
+        linked_records=linked_records)
+
+
+def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
+    seconds = settings.number("page_refresh_seconds")
+    availability_seconds = settings.value("list.producer_availability_seconds", float, default=seconds)
+    return the_list.ListQuestionRouting(
+        members, check_available=partial(_list_producer_availability.check, max_age=availability_seconds))
+
+
+def render_closed_rows(root: Path) -> bytes:
+    """Render the Closed rows that the page reads after its first paint."""
+    members = staff.snapshot()
+    names = staff_names.StaffNames(members)
+    snapshot = records(include_closed=True)
+    targets = {(the_list.list_folder_identity(entry.keeper), number)
+               for entry in snapshot if entry.item.related_to for number in entry.item.related_to}
+    linked_records = {key: entry for entry in snapshot
+                      if targets and (key := the_list.destination_key(entry.destination)) in targets}
+    today = datetime.now(user_zone())
+    secret = form_secret(root)
+    routing = list_routing(members, conf.read("review_links"))
+    owner_display = owner_displays(names)
+    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret, routing=routing,
+                              linked_records=linked_records, selected_tags=frozenset(), owner_display=owner_display)
+                   for index, entry in enumerate(closed_entries(snapshot))).encode()
+
+
 TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
     + '<a data-record-jump></a><div class="list-top-next"></div></div>'
     + '<div class="list-top-meta"><small></small></div>')
@@ -3451,9 +3539,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
-    closed = [entry for entry in snapshot if version_item is None and entry.item.state is the_list.ItemState.CLOSED
-              and not (isinstance(entry.item.native_question, the_list.NativeQuestionItem)
-                       and the_list.unread_answer_ids(entry.item))]
+    closed = closed_entries(snapshot) if version_item is None else []
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
@@ -3487,7 +3573,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                          if parked and isinstance(deadline := entry.item.parked_until, datetime)), default=None)
     deadline_attr = f' data-park-deadline="{park_deadline}"' if park_deadline is not None else ''
     secret = form_secret(root)
-    producers = studio_page.producer_ids(members, (entry.item.producer for entry in items))
+    producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
     selection = ListQuery.read(query, items, producers, aliases)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     tag_totals: Counter[str] = Counter()
@@ -3503,16 +3589,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     changes = review_page.read_linked_changes(root, {key for entry in items for key in entry.item.reviews}, members, zone=zone)
     change_browser_view = change_card_browser(root) if changes else None
     seconds = settings.number("page_refresh_seconds")
-    availability_seconds = settings.value("list.producer_availability_seconds", float, default=seconds)
-    routing = the_list.ListQuestionRouting(
-        members, check_available=partial(_list_producer_availability.check, max_age=availability_seconds))
+    routing = list_routing(members, settings)
 
-    @cache
-    def owner_display(identity: the_list.ItemOwner) -> tuple[str, str, str]:
-        owner = owner_name(members, identity)
-        cell = ('<span class="list-owner-name">' + '<wbr>'.join(
-            f'<span>{names.html(identity, part[0])}</span>' for part in re.finditer(r"[^-]*-|[^-]+", owner)) + '</span>')
-        return cell, owner.casefold(), normalize_search_text(owner)
+    owner_display = owner_displays(names)
 
     for index, (entry, parked, schedule) in enumerate(ordered_items):
         owners.add(entry.item.owner)
@@ -3571,16 +3650,25 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             linked_row = row
         else:
             rows.append(row)
-    for index, entry in enumerate(closed, start=len(items)):
+    # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
+    for index, entry in enumerate(closed):
+        owners.add(entry.item.owner)
+        tags = {tag.text for tag in entry.item.tags}
+        matches_tags = selection.tags <= tags
+        counted = selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False) and (
+            record_table.count_filter_row(
+                FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": ListChip.CLOSED,
+                                "owner": entry.item.owner, "producer": entry.item.producer},
+                selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags))
+        tag_all_count += counted
+        for tag in tags:
+            tag_totals[tag] += counted
+        # A Related to link opens its closed item before the Closed rows load.
         if the_list.destination_key(entry.destination) in linked_records:
-            owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
-            rows.append(item_rows(
-                entry, names, today, index, secret, {}, owner_cell=owner_cell, owner_sort=owner_sort,
-                search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
-                open_question=False, open_ask=False, visibility=the_list.QuestionAttention(), unread_answers=frozenset(),
-                schedule=the_list.NoSchedule.UNSET, mark=TopPriorityMark.HIDDEN, routing=routing,
-                selected_tags=selection.tags, hidden=True,
-                linked_records=linked_records))
+            rows.append(closed_row(entry, index, names=names, today=today, secret=secret, routing=routing,
+                                   linked_records=linked_records, selected_tags=selection.tags,
+                                   owner_display=owner_display))
+    closed_rows = closed_filter_rows(closed, owner_display)
     shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
              for chip in ListChip]
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
@@ -3635,7 +3723,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-tag-undo-seconds="{undo_seconds}"'
                + f' {card_motion.attributes()}'
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
-               + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
+               + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
+               + f' data-closed-version="{closed_version(closed_rows, today)}"'
+               + (f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"' if version_item is None else '')
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls)
                + '<div data-record-filters>'
@@ -4458,7 +4548,7 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.state==='Closed') return questionNeedsRead(data) ? 'needs-me' : undefined;
+ if(data.state==='Closed') return questionNeedsRead(data) ? 'needs-me' : 'closed';
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(data.openFollowup==='true' && !parked) return 'working';
  const native=data.questionItem!==undefined;
@@ -4484,7 +4574,78 @@ const versionItem=content.hasAttribute('data-version-item') ? content.querySelec
 const versionHost=versionItem && window.frameElement?.hasAttribute('data-version-card') ? window.frameElement : null;
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
-let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
+const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
+let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
+// Until the Closed rows load, the filters count them from their filter values.
+let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
+function pendingClosedRows(list){
+ return closedFilterRows(list).filter(row=>!rowIn(list,row.key)).map(dataset=>({dataset}));
+}
+function firstContentfulPaint(){
+ const painted=()=>performance.getEntriesByName('first-contentful-paint').length>0;
+ return new Promise(done=>{
+  const after=()=>setTimeout(done,0);
+  // A hidden page paints nothing until it shows.
+  if(painted() || document.visibilityState==='hidden' || typeof PerformanceObserver!=='function') return after();
+  const observer=new PerformanceObserver(()=>{
+   if(!painted()) return;
+   observer.disconnect();after();
+  });
+  observer.observe({type:'paint'});
+ });
+}
+async function readClosedRows(list){
+ try{
+  const response=await fetch(list.dataset.closedRowsUrl,{cache:'no-store',signal:listRequestSignal()});
+  if(response.ok) return await response.text();
+ }catch(_){}
+ return undefined;
+}
+function loadClosedRows(){
+ const list=content;
+ if(!list.dataset.closedRowsUrl || closedRowsRead || list.dataset.closedVersion===closedRowsVersion) return closedRowsRead;
+ closedRowsRead=(async()=>{
+  const markup=await readClosedRows(list);
+  // Add the rows after the first contentful paint, so that paint never waits for them.
+  await firstContentfulPaint();
+  if(list!==content) return;
+  closedRowsFailed=markup===undefined;
+  if(closedRowsFailed){
+   // A link to a closed item now shows its notice; the next refresh reads the rows again.
+   tableView.apply(false);
+   return;
+  }
+  const rows=document.createElement('template');
+  rows.innerHTML='<table>'+markup+'</table>';
+  const table=list.querySelector('.list-table table');
+  for(const row of rows.content.querySelectorAll('[data-list-item]')){
+   if(row.dataset.key.includes('%')) row.dataset.key=decodeURIComponent(row.dataset.key);
+   if(!closedKeys.has(row.dataset.key)) continue;
+   const existing=rowIn(list,row.dataset.key);
+   row.dataset.closedRow='';
+   // The open row keeps its card; the server rows of linked items are already current.
+   if(!existing) table.append(row);
+   else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
+  }
+  closedPending=[];
+  closedRowsVersion=list.dataset.closedVersion;
+  const linked=tableView.linkedItem;
+  // A link that named a closed item before its row loaded opens the item now.
+  if(linked && closedKeys.has(linked) && !tableView.opened.has(linked)) tableView.followItemLink({inheritFilters:true});
+  else tableView.preserveRecordRowTop(()=>tableView.apply(false));
+ })().finally(()=>{closedRowsRead=null;});
+ return closedRowsRead;
+}
+// A refresh keeps each Closed row it already has, also a row that just closed; a new version reads them again.
+function keepClosedRows(fresh){
+ const table=fresh.querySelector('.list-table table');
+ const closed=new Set(closedFilterRows(fresh).map(row=>row.key));
+ for(const row of content.querySelectorAll('[data-list-item]')){
+  if(!closed.has(row.dataset.key) || rowIn(fresh,row.dataset.key)) continue;
+  row.dataset.closedRow='';
+  table.append(row);
+ }
+}
 const clearsAwaitingSnapshot=new Set();
 const prioritySaves=new Set();
 const signedClearButtons=new WeakSet();
@@ -5415,24 +5576,20 @@ const tableView=createRecordTable({content:()=>content,
  retainedDetailSlot:'[data-list-review-links]',
  detailInstalled:installListDetail,
  resolveStoredItem:key=>resolveListKey(content,key),
- hasKey:raw=>{
-  const key=resolveListKey(content,raw);
-  const row=rowIn(content,key);
-  if(!closedKeys.has(key)) return Boolean(row);
-  if(!row?.hasAttribute('data-linked-closed-item')) return false;
-  const place=recordPlaceParams();
-  return resolveListKey(content,place.get('item'))===key && place.get('reveal')==='1';
- },
+ hasKey:raw=>Boolean(rowIn(content,resolveListKey(content,raw))),
+ pendingEntries:()=>closedPending,
  revealLinked:data=>linkRevealFields.some(([field,value])=>(data[field] || 'false')===value),
  missingItem:raw=>{
   const key=resolveListKey(content,raw);
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
   if(!number) return '';
-  return 'Item #'+number+(closedKeys.has(key) ? ' is closed' : ' is not on the List');
+  // A closed item opens when the Closed rows load.
+  if(closedKeys.has(key)) return closedRowsFailed ? 'Item #'+number+' is closed' : '';
+  return 'Item #'+number+' is not on the List';
  },
  applied:(_items,active,{rows,matches})=>{
   releaseClosedQuestionUpdate();
-  showListTagSelection(active,rows,matches);
+  showListTagSelection(active,[...rows,...closedPending],matches);
   mountTitleControls(tableView.openItem);
   placeUndoNotices();
  },
@@ -5447,10 +5604,8 @@ const tableView=createRecordTable({content:()=>content,
   return chipFor(data);
  },
  filterFacets,
- counts:(items,count,{counts})=>{
-  const open=items.filter(item=>item.dataset.state!=='Closed' || questionNeedsRead(item.dataset));
-  return count+' of '+open.length+' items shown · '+(counts.show['needs-me'] ?? 0)+' need you';
- },
+ counts:(items,count,{counts,keys})=>
+  count+' of '+(items.length+(keys.size ? 0 : closedPending.length))+' items shown · '+(counts.show['needs-me'] ?? 0)+' need you',
 });
 function listOwnsFocus(){
  if(parent===window || document.hasFocus()) return true;
@@ -7133,6 +7288,7 @@ function applyListSnapshot(fresh){
   for(const name of ['src','srcset']) next?.setAttribute(name,picture.getAttribute(name));
  }
  restoreEvidenceDetails(fresh);
+ keepClosedRows(fresh);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
  if(nextItem && !recordDetails(nextItem).firstElementChild){
@@ -7156,7 +7312,8 @@ function applyListSnapshot(fresh){
  controls.replaceChildren(...nextTop.querySelector('[data-page-top-controls]').childNodes);
  nextTop.replaceWith(top);
  content.replaceWith(fresh);content=fresh;
- closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
+ closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
+ closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
  controls.scrollTop=tabScroll;
  const clearingOverlay=activeListCard?.item;
@@ -7196,6 +7353,7 @@ function applyListSnapshot(fresh){
   (button || row?.querySelector('.list-toggle') || content.querySelector('#list-search')).focus({preventScroll:true});
  }
  void loadListCounts();
+ void loadClosedRows();
 }
 const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
@@ -7857,6 +8015,7 @@ document.addEventListener('review-item-saved',refreshAfterNewItem);
 document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 void loadListCounts();
+void loadClosedRows();
 })();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
