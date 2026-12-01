@@ -2328,6 +2328,24 @@ class SourcesUnchanged:
 
 
 @dataclass(frozen=True)
+class PendingReload:
+    """A producer or a showrunner asked for a reload; it starts after the Ok reaches the caller (List 1066)."""
+
+    connection: Connection | NoConnection
+    actor: str
+    words: str
+
+
+@dataclass(frozen=True)
+class NoPendingReload:
+    pass
+
+
+RELOAD_ROLES = frozenset({"producer", "showrunner"})
+RELOAD_REFUSAL = "only a producer or a showrunner can reload the build queue. Send the reason to your showrunner"
+
+
+@dataclass(frozen=True)
 class SourceMissing:
     pass
 
@@ -2986,6 +3004,9 @@ class AdmissionServer:
         self.inherited_listener: bool = False
         # A source change under systemd runs the new code in this process and keeps the socket.
         self.replace_in_place: bool = False
+        self.pending_reload: PendingReload | NoPendingReload = NoPendingReload()
+        # The journal line names the cause of each reload in place.
+        self.reload_cause: str = ""
         self.stopped: bool = False
         self.closed: bool = False
         self.next_pass: float = float("inf")
@@ -8603,6 +8624,8 @@ done
             return "queue moves require the service account"
         if isinstance(request, wire.KeptPlaceEndRequest):
             return "ending a kept place requires the service account"
+        if isinstance(request, wire.ServiceReloadRequest):
+            return "a service reload requires the service account"
         if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
             return ""
         key = (request.episode if isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest))
@@ -8759,7 +8782,8 @@ done
 
     def handle_request(self, request: wire.Request, connection: Connection | NoConnection = NO_CONNECTION
                        ) -> list[wire.Reply]:
-        if self.stopped:
+        # After an accepted reload, only the new code answers, so the caller can time the reload.
+        if self.stopped or isinstance(self.pending_reload, PendingReload):
             return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
         try:
@@ -8874,6 +8898,8 @@ done
             return self._move_queue(request)
         if isinstance(request, wire.KeptPlaceEndRequest):
             return self._end_kept_place(request)
+        if isinstance(request, wire.ServiceReloadRequest):
+            return [self._request_reload(request, connection)]
         key = request.episode if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)) else request.request_id
         replay = self.ledger.get(key)
         if replay is not None:
@@ -9585,15 +9611,49 @@ done
         return True
 
     def _stop_for_source_change(self, *, configuration_unusable: bool = False) -> None:
+        self.reload_cause = "for changed source " + ", ".join(str(path) for path in sorted(self.changed_sources))
+        timing = ("without waiting for changes to settle because the configuration is unusable"
+                  if configuration_unusable else "after the changes settled")
+        self._stop_to_reload(lambda action: f"source watch will {action} {timing}")
+
+    def _stop_to_reload(self, line: Callable[[str], str]) -> None:
+        """Save the state and stop; under systemd the process then runs the new code with the same socket."""
         self.persist()
         self.replace_in_place = self.inherited_listener
         action = "reload" if self.replace_in_place else "stop"
-        timing = ("without waiting for changes to settle because the configuration is unusable"
-                  if configuration_unusable else "after the changes settled")
-        print(f"memory admission: source watch will {action} {timing}", file=sys.stderr)
+        print("memory admission: " + line(action), file=sys.stderr)
         _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
                 else "STOPPING=1")
         self.stopped = True
+
+    def _request_reload(self, request: wire.ServiceReloadRequest,
+                        connection: Connection | NoConnection) -> wire.Ok | wire.Refused:
+        """Accept a reload from a producer or a showrunner; the reload starts after the Ok is sent (List 1066)."""
+        words = request.words.strip()
+        if not words:
+            return wire.Refused("a reload needs the reason in words; the service did not reload")
+        try:
+            row = staff.local_snapshot().by_member_reference(request.session)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so the service did not reload: {error}")
+        if row is None or row.kind not in RELOAD_ROLES:
+            return wire.Refused(RELOAD_REFUSAL)
+        print(f"memory admission: reload requested by {row.name} ({row.id}): {words}", file=sys.stderr, flush=True)
+        self.pending_reload = PendingReload(connection, row.name, words)
+        return wire.Ok()
+
+    def _start_requested_reload(self) -> None:
+        """Stop for the reload once the caller's connection has its Ok or is gone."""
+        pending = self.pending_reload
+        if not isinstance(pending, PendingReload):
+            return
+        connection = pending.connection
+        if (isinstance(connection, Connection) and connection.socket.fileno() >= 0
+                and self.connections.get(connection.socket.fileno()) is connection):
+            return
+        self.pending_reload = NoPendingReload()
+        self.reload_cause = f"requested by {pending.actor}: {pending.words}"
+        self._stop_to_reload(lambda action: f"will {action} as {pending.actor} requested")
 
     def _reload_for_unusable_configuration(self,
             configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration) -> bool:
@@ -9679,6 +9739,7 @@ done
             print(f"memory admission: cannot clear outage alert: {error}", file=sys.stderr)
 
     def run_once(self, timeout: float = 0) -> None:
+        self._start_requested_reload()
         if self.stopped:
             return
         self.start()
@@ -9837,12 +9898,13 @@ done
         self.scaler_reader.close()
         for recovery in recoveries:
             recovery.controller.close_captures()
-        for recovery in recoveries:
-            recovery.thread.join()
-        for (provider, target), worker in self.host_targets.items():
-            # Other SSH and scaler workers can wait on locks outside this service.
-            if provider == "local" or provider == "mac" or target == "mac-linux":
-                worker.thread.join()
+        # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
+        # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
+        joins = [recovery.thread for recovery in recoveries]
+        joins.extend(worker.thread for (provider, target), worker in self.host_targets.items()
+                     # Other SSH and scaler workers can wait on locks outside this service.
+                     if provider == "local" or provider == "mac" or target == "mac-linux")
+        _join_within_watchdog(joins)
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
         if isinstance(self.pending_priority, PendingPriorityRoster):
@@ -9869,6 +9931,17 @@ done
                 if not os.environ.get("LISTEN_FDS"):
                     self.socket_path.unlink(missing_ok=True)
         self.epoll.close()
+
+
+def _join_within_watchdog(threads: Sequence[threading.Thread]) -> None:
+    """Join each thread by one shared deadline of half the watchdog interval; without a watchdog, wait for each."""
+    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
+    deadline = time.monotonic() + watchdog / 2_000_000 if watchdog > 0 else math.inf
+    for thread in threads:
+        thread.join(None if math.isinf(deadline) else max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            print(f"memory admission: {thread.name} did not end within half the watchdog interval; close continues",
+                  file=sys.stderr, flush=True)
 
 
 # These scripts retain admission functions for the lifetime of their process.
@@ -10113,8 +10186,7 @@ def main() -> int:
             # The new code takes the same socket without the systemd restart delay; a failed start restarts as before.
             os.set_inheritable(LISTEN_FD, True)
             os.environ[ADMISSION_SOURCE_RELOAD] = "1"
-            changed = ", ".join(str(path) for path in sorted(server.changed_sources))
-            print(f"memory admission: reload for changed source {changed}", file=sys.stderr, flush=True)
+            print(f"memory admission: reload {server.reload_cause}", file=sys.stderr, flush=True)
             os.execv(sys.executable, sys.orig_argv)
         return 0
     except override_guard.SharedStateWriteRefused as error:

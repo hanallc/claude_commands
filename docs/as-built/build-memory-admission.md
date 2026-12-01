@@ -1493,6 +1493,21 @@ Under systemd, the service then runs the new code in the same process with `exec
 It sends `RELOADING=1` before `execv` and `READY=1` when the new listener is ready, so the systemd restart delay does not apply.
 One case keeps the delay: a source change found while the service restores its state at start, with an unusable first configuration, stops the service before it takes the inherited socket. systemd then restarts it after its normal delay.
 The service logs the changed source paths before `execv`.
+
+A producer or a showrunner can ask for the same reload in place with `/build:reload "<reason>"` (List 1066).
+The skill runs `admission_client.py reload --words "<reason>"`.
+The client sends one `service_reload` request with its session id and the words.
+The service reads the staff record and accepts only a `producer` or `showrunner` row.
+It refuses any other session with "Refused: only a producer or a showrunner can reload the build queue. Send the reason to your showrunner."
+It also refuses empty words, an unreadable staff record and a caller with another uid.
+On acceptance the service writes the actor, the staff id and the words in the journal and sends `Ok`.
+It answers no other request after that.
+When the `Ok` has left the caller's connection, it saves its state and runs the same `execv` reload.
+The journal line before `execv` names the actor and the words.
+The client then reads the view from the new process and prints three lines:
+the request time in the user zone with the actor and the words,
+the reload time and the source revision,
+and the waiting and running run counts before and after the reload.
 The replacement sends `READY=1`, then hashes the Python sources under `scripts` and logs the hash.
 The hash includes sources that load only after startup.
 A failed start of the new code exits, and `Restart=always` starts the service again.

@@ -18,6 +18,9 @@ from scripts.production.gate_routes import SuiteMode
 # The live reading costs about 0.7 s of CPU time for each mode.
 READING_CPU_SECONDS = 0.3
 TARGETED_FULL = "the AWS test slots are full"
+# A run pinned to this box type gets a reading that never returns, as a stuck AWS call does.
+STUCK_BOX_TYPE = "stuck.reading"
+STUCK_SECONDS = 3600
 VIEW_ANSWER_SECONDS = 0.5
 # A live view makes about ten times the blocking calls of a fixture view. After each call, the loop thread waits for
 # the Python lock up to one switch interval. Ten times the default interval gives the fixture view the live wait.
@@ -28,6 +31,8 @@ def availability(*, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                  ) -> placement.Available | placement.Unavailable:
     """Use CPU time without a pause, as the ledger reading of the real provider does."""
     _ = daily_limit
+    if pin == gate_pin(STUCK_BOX_TYPE, ""):
+        time.sleep(STUCK_SECONDS)
     if pin.pinned:
         return placement.Unavailable(pin.words())
     if mode is SuiteMode.TARGETED:
@@ -193,6 +198,36 @@ class ScalerChildTests(unittest.TestCase):
         self.assertFalse(reader.is_alive())
         self.assertEqual([seconds for seconds in answer_seconds if seconds >= VIEW_ANSWER_SECONDS], [])
         self.assertIn(placement.AllowedHost(), readings)
+
+    def test_an_aws_reading_stuck_in_the_pipe_read_does_not_block_the_service_close(self) -> None:
+        from scripts.build_queue.admission_test_support import AdmissionFixture
+
+        child = ScalerChild(__name__)
+        failures: list[ScalerReadingFailed] = []
+
+        def read_stuck() -> None:
+            try:
+                _ = child.read(SuiteMode.GATE, pin=gate_pin(STUCK_BOX_TYPE, ""))
+            except ScalerReadingFailed as error:
+                failures.append(error)
+
+        with AdmissionFixture() as fixture:
+            fixture.server.scaler_reader = child
+            reader = threading.Thread(target=read_stuck, name="placement-evidence-aws", daemon=True)
+            reader.start()
+            deadline = time.monotonic() + READING_CPU_SECONDS * 10
+            while child.availability.process is None or not child.availability.lock.locked():
+                self.assertLess(time.monotonic(), deadline, "the AWS reading did not start")
+                time.sleep(0.01)
+            process = child.availability.process
+            started = time.monotonic()
+            fixture.server.close()
+            seconds = time.monotonic() - started
+            reader.join(timeout=READING_CPU_SECONDS * 10)
+        self.assertLess(seconds, READING_CPU_SECONDS * 10)
+        self.assertFalse(reader.is_alive())
+        self.assertIsNotNone(process.poll())
+        self.assertEqual(len(failures), 1)
 
 
 if __name__ == "__main__":

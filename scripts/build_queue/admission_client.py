@@ -1650,6 +1650,50 @@ def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refus
                                               lambda waiting: None))
 
 
+def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
+    """Ask the service to reload in place; only a producer or a showrunner session can (List 1066)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.ServiceReloadRequest(uuid.uuid4().hex, session, words),
+                                              lambda waiting: None, report_refusal=False))
+
+
+def _print_reload(words: str | wire.WordsNotGiven) -> int:
+    """Reload the service, then show the reload time and the queue counts before and after it."""
+    from scripts.build_queue import admission_records as records
+    from scripts.lib import user_zone
+    from scripts.production import staff
+
+    if isinstance(words, wire.WordsNotGiven) or not words.strip():
+        print('Refused: a reload needs the reason in words, for example /build:reload "AWS reads stuck since 10:56".',
+              file=sys.stderr)
+        return 2
+    before = view().view
+    asked = datetime.now(UTC)
+    started = CLOCK.monotonic()
+    session = records.queue_command_actor()
+    answer = reload_service(session, words)
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
+    after = view().view
+    seconds = CLOCK.monotonic() - started
+    zone = user_zone.user_zone()
+    revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
+                              capture_output=True, text=True, check=False,
+                              timeout=records.read_memory_config().query_timeout_seconds).stdout.strip() or "unavailable"
+    try:
+        row = staff.local_snapshot().by_member_reference(session)
+    except staff.StaffUnreadable:
+        row = None
+    actor = session if row is None else row.name
+    waiting = f"Waiting runs: {len(before.waiting)} before, {len(after.waiting)} after."
+    running = f"Running runs: {len(before.running)} before, {len(after.running)} after."
+    print(f'Reload requested by {actor} at {asked.astimezone(zone).strftime("%H:%M:%S %Z")}: "{words.strip()}".')
+    print(f"The service reloaded in {seconds:.1f} s (revision {revision}).")
+    print(f"{waiting} {running}")
+    return 0
+
+
 def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
     return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
 
@@ -2425,7 +2469,8 @@ def main(argv: list[str] | None = None) -> int:
     priority_parser = subcommands.add_parser("priority-set")
     _ = priority_parser.add_argument("unit")
     clear_parser = subcommands.add_parser("priority-clear")
-    for words_parser in (priority_parser, clear_parser):
+    reload_parser = subcommands.add_parser("reload", help="reload the service in place (a producer or a showrunner)")
+    for words_parser in (priority_parser, clear_parser, reload_parser):
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
@@ -2475,6 +2520,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command in ("place-step", "cancel-placement"):
             return _place_step(args, output)
+        if args.command == "reload":
+            return _print_reload(args.words)
         def command_actor() -> str:
             from scripts.build_queue import admission_records as records
             return records.queue_command_actor()
