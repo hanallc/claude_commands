@@ -10758,7 +10758,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  try{
   for(const mode of ['stall','pending','disconnect']){
    const hold='a'.repeat(24);
-   let reads=0,postSignal,resultSignal;
+   let reads=0,postSignal,resultSignal,lastSignal;
    window.fetch=async(url,options)=>{
     if(url==='/save'){
      postSignal=options.signal;
@@ -10767,8 +10767,11 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
     }
     check(url==='/send-hold/'+hold,mode+': the read uses the returned hold ID');
     if(reads===0) resultSignal=options.signal;
-    check(resultSignal instanceof AbortSignal && resultSignal!==postSignal,mode+': the result has a fresh signal');
-    check(options.signal===resultSignal,mode+': each read uses the same result signal');
+    check(options.signal instanceof AbortSignal && options.signal!==postSignal,mode+': the result has a fresh signal');
+    // A pending answer shows that the server is alive, so the next read gets a new time limit.
+    check(mode==='pending' && reads>0 ? options.signal!==resultSignal : options.signal===resultSignal,
+          mode+': a read gets a new signal only after a pending answer');
+    lastSignal=options.signal;
     reads++;
     if(reads===1 && mode==='pending')
      return Response.json({}, {headers:{'X-Send-Hold':'pending'}});
@@ -10784,9 +10787,45 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
     new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),1900);}),
    ]);
    clearTimeout(guard);
-   check(result?.name==='TimeoutError' && result===resultSignal?.reason,mode+': the wait ends at the result timeout');
+   check(result?.name==='TimeoutError' && result===lastSignal?.reason,mode+': the wait ends at the result timeout');
    check(reads===(mode==='pending' ? 2 : 1),mode+': no retry starts after the timeout');
   }
+ }catch(error){failures.push(String(error));}
+ window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_waits_while_the_server_reports_the_send_pending(self) -> None:
+        # List 924: a delivery that ran past the page time limit left a sent update as a draft.
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const realFetch=window.fetch,hold='d'.repeat(24),requestTimeoutSeconds=.18;
+ let reads=0;
+ window.fetch=async(url,options)=>{
+  if(url==='/save') return Response.json({hold,seconds:.05},{status:202,headers:{'X-Send-Hold':'held'}});
+  check(url==='/send-hold/'+hold,'The read uses the hold ID.');
+  reads++;
+  // The server answers each read before the page time limit. The delivery ends after three answers.
+  await new Promise(resolve=>setTimeout(resolve,120));
+  options.signal?.throwIfAborted();
+  if(reads<4) return Response.json({pending:true},{status:202,headers:{'X-Send-Hold':'pending'}});
+  return Response.json({state:'sent'});
+ };
+ let guard;
+ try{
+  const result=await Promise.race([
+   heldFetch('/save',{method:'POST',body:'Long delivery',requestTimeoutSeconds},null).catch(error=>error),
+   new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),3000);}),
+  ]);
+  clearTimeout(guard);
+  check(result instanceof Response,'The page reads the result after a delivery longer than the time limit: '+result);
+  check(result instanceof Response && (await result.json()).state==='sent','The result says sent.');
+  check(reads===4,'The page reads until the server has the result: '+reads);
  }catch(error){failures.push(String(error));}
  window.fetch=realFetch;
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
