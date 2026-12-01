@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 
-from scripts.aws_target.daily_limit import DailyLimitScope
+from scripts.aws_target.daily_limit import DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.gate_pin import GatePin, gate_pin
 from scripts.build_queue import placement
 from scripts.build_queue.scaler_reading import UNAVAILABLE_PROVIDER, ScalerChild, ScalerReadingFailed
@@ -18,9 +18,6 @@ from scripts.production.gate_routes import SuiteMode
 # The live reading costs about 0.7 s of CPU time for each mode.
 READING_CPU_SECONDS = 0.3
 TARGETED_FULL = "the AWS test slots are full"
-# A run pinned to this box type gets a reading that never returns, as a stuck AWS call does.
-STUCK_BOX_TYPE = "stuck.reading"
-STUCK_SECONDS = 3600
 VIEW_ANSWER_SECONDS = 0.5
 # A live view makes about ten times the blocking calls of a fixture view. After each call, the loop thread waits for
 # the Python lock up to one switch interval. Ten times the default interval gives the fixture view the live wait.
@@ -30,9 +27,8 @@ LIVE_SWITCH_INTERVAL = 0.05
 def availability(*, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                  ) -> placement.Available | placement.Unavailable:
     """Use CPU time without a pause, as the ledger reading of the real provider does."""
-    _ = daily_limit
-    if pin == gate_pin(STUCK_BOX_TYPE, ""):
-        time.sleep(STUCK_SECONDS)
+    if isinstance(daily_limit, OutsideDailyLimit):
+        time.sleep(3600)
     if pin.pinned:
         return placement.Unavailable(pin.words())
     if mode is SuiteMode.TARGETED:
@@ -207,7 +203,8 @@ class ScalerChildTests(unittest.TestCase):
 
         def read_stuck() -> None:
             try:
-                _ = child.read(SuiteMode.GATE, pin=gate_pin(STUCK_BOX_TYPE, ""))
+                # The fake provider never answers a run outside the daily limit.
+                _ = child.read(SuiteMode.GATE, OutsideDailyLimit("nate: test"))
             except ScalerReadingFailed as error:
                 failures.append(error)
 
