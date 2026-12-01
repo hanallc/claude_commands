@@ -1675,7 +1675,7 @@ if(example.filterOn){
  check(states()==='Working,Working,Waiting for nate','The section shows the states from the first page.');
  check(heading()==='Linked items · 0 of 3 closed','The heading counts all links and no Closed items.');
  const [longTitle,shortTitle]=links().querySelectorAll('a');
- check(longTitle.offsetHeight>shortTitle.offsetHeight,'The long title wraps.');
+ check(longTitle.closest('.link-item').offsetHeight>shortTitle.closest('.link-item').offsetHeight,'The long title wraps.');
  const titleStyle=getComputedStyle(longTitle);
  const topStyle=getComputedStyle(document.querySelector('[data-top-band] .list-top-link'));
  check(longTitle!==document.activeElement && titleStyle.color===getComputedStyle(links().querySelector('.list-state')).color &&

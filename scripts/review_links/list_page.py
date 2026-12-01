@@ -3998,7 +3998,6 @@ border-top:1px solid var(--line);overflow-wrap:anywhere}
 .item-links .link-table>li.link-head,.list-changes .link-table>li.link-head{padding-top:0;border-top:0;font-size:11px;
 font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)}
 .link-table .not-yet{color:var(--ink-3)}
-.link-table .link-item>a{font-weight:400}
 .link-table .list-state{font-size:11px;padding:1px 7px}
 .link-table>li>:last-child{justify-self:end}
 [data-unlink-item]{min-height:26px;margin:0;padding:0 8px;border:1px solid var(--line);border-radius:5px;
