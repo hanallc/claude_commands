@@ -255,15 +255,12 @@ def _request(name: str, log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled =
     else:
         default = staff.ShowrunnerLog(Path("docs") / f"{name}-log.md")
         if standing.doc.exists() or standing.doc.is_symlink():
-            log = (session_staff.showrunner_log_binding(standing.doc, log, default=default)
-                   if standing.doc.is_file() else default)
+            log = session_staff.showrunner_log_binding(standing.doc, log, default=default)
             route = _enrolled_style_checkout(standing, log)
         else:
             route = _unfinished_style_checkout(standing)
         if route is not None:
             checkout, doc, branch = route.checkout, route.doc, route.branch
-            if doc != standing.doc and doc.is_file():
-                log = session_staff.showrunner_log_binding(doc, log, default=default)
         else:
             from scripts.production.production_lifecycle import require_guard_ready
 

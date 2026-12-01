@@ -1106,6 +1106,20 @@ def pane_holds_other_work(client: herdr.Herdr, pane_id: str, identity: str) -> b
     return False
 
 
+def _place_conversation(row: staff.StaffRow, folder: Path) -> None:
+    """Move a stopped Claude conversation into its launch folder's project before the resume."""
+    from scripts.worktree import worktree_links
+
+    try:
+        move = worktree_links.conversation_move(str(row.current_session), folder)
+        move.apply()
+    except (OSError, ValueError) as error:
+        _anomaly(row, f"conversation file kept in place: {_error_reason(error)}")
+        return
+    if move.steps:
+        print(f"{row.name}: conversation moved to the project folder of {folder}")
+
+
 def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
               present: bool = False, target_account: str | accounts.AccountSelection = "", deadline: float = math.inf,
               resolver: session_staff.RowResolver | None = None,
@@ -1157,6 +1171,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if row.kind != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
                         row.kind, session_id=row.current_session, configuration=configuration)]
+        if kind == "claude":
+            _place_conversation(row, Path(folder))
         selected = member_account.resume_account(kind, row, to=target_account)
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
                     if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)

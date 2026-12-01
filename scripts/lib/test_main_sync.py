@@ -241,11 +241,12 @@ class MainSyncTests(unittest.TestCase):
         integration = self.root / "integration"
         _ = git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, integration, log="live/log.md")
+        enrolled_document(doc, integration)
         log = self.checkout / "live/log.md"
         log.parent.mkdir()
         _ = log.write_text("current log\n")
-        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc))
+        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("live/log.md")))
         refs = git(self.checkout, "for-each-ref", "--format=%(refname) %(objectname)")
         doc_bytes = doc.read_bytes()
         base = git(self.writer, "rev-parse", "HEAD")
@@ -278,10 +279,11 @@ class MainSyncTests(unittest.TestCase):
         hana_integration = self.root / "hana-integration"
         _ = git(other, "worktree", "add", "-qb", "init/catalyst", str(hana_integration))
         hana_doc = other / "docs/plans/hana-production-live.md"
-        enrolled_document(hana_doc, hana_integration, log="docs/plans/hana-log.md")
+        enrolled_document(hana_doc, hana_integration)
         hana_log = other / "docs/plans/hana-log.md"
         _ = hana_log.write_text("hana log\n")
-        _ = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), hana_doc))
+        _ = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), hana_doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("docs/plans/hana-log.md")))
         later = self.commit("hana-update")
         _ = git(self.writer, "push", "-q", str(other_origin), "HEAD:main")
         self.assertEqual(main_sync.sync(other).state, main_sync.ADVANCED)

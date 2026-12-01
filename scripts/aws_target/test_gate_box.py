@@ -538,8 +538,10 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + inspect.getsource(gate.SuiteMode)
                     + 'WholeMachine = lambda times: times\nSelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
+                    + 'def box_type_dirs(requested, checker): return (*requested, checker)\n'
                     + 'def run_suites(*args, **kwargs):\n'
                     + '    if os.environ["FAIL_STAGE"] == "tests start": raise RuntimeError("fixture tests start failure")\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-types", "w") as output: output.write(" ".join(args[1]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-limit", "w") as output: output.write(str(kwargs["time_limit"]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-mode", "w") as output: output.write(kwargs["mode"].value)\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-location", "w") as output: output.write(kwargs["suite_location"])\n'
@@ -577,7 +579,7 @@ def run_guest(root, links, result):
                                  if failure == 'source rejection upload' else {})
                 _ = (root / 'request.json').write_text(json.dumps({
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
-                    'mode': request_mode,
+                    'mode': request_mode, 'type_dirs': ['scripts'], 'type_checker': 'basedpyright==1.39.10',
                     'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
                 # Isolated mode, no site import and late imports keep each stub start small.
                 stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
@@ -874,6 +876,8 @@ elif name == 'runuser':
                         self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual((root / 'received-location').read_text(), 'box /fixture/gate-root')
+                    # The box gives the requested type dirs and type checker to its own install step.
+                    self.assertEqual((root / 'received-types').read_text(), 'scripts basedpyright==1.39.10')
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
                     result = results[-1]
                     self.assertGreaterEqual(float(str(result['nix_ready_at'])), int(str(result['user_data_started_at'])))

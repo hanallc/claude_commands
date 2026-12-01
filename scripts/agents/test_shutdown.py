@@ -64,9 +64,10 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         _ = commit_repository(self.repository, "Fixture", allow_empty=True, env=self.environment)
         _ = self.git("worktree", "add", "-qb", "integration", str(self.integration))
         self.document = self.repository / "docs/plans/fixture-production-live.md"
-        enrolled_document(self.document, self.integration, log="docs/plans/fixture-log.md")
+        enrolled_document(self.document, self.integration)
         owner = fixture_member(
-            "showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), self.document))
+            "showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), self.document),
+            showrunner_log=staff.ShowrunnerLog(Path("docs/plans/fixture-log.md")))
         self.owner_id = owner.id
 
     @property

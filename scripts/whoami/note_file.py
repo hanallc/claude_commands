@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import os
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Protocol
@@ -17,6 +17,11 @@ AGENTS_DIR = Path.home() / "rust" / "hanadocs" / "agents"
 _INITIAL_AGENTS_DIR = AGENTS_DIR
 FIELD = re.compile(r"^([A-Za-z_][\w-]*):[ \t]*(.*?)[ \t]*$")
 ACCOUNT_STEM = re.compile(r"(claude|codex) ?([1-9][0-9]*)")
+
+
+def observation_max_age() -> timedelta:
+    """Read the maximum age for observations in shared notes."""
+    return timedelta(hours=conf.read("accounts").whole("note_observation_max_age_hours"))
 
 
 @dataclass(frozen=True)

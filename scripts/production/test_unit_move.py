@@ -1312,6 +1312,32 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
               mock.patch.object(unit_move, "processes_inside", return_value=[])):
             yield
 
+    def test_showrunner_move_names_ended_background_tasks_to_the_restarted_session(self) -> None:
+        # List 921: a move ended four background tasks of the hana session without a word.
+        jobs = (worktree_links.BackgroundJob("bgate", "zsh -c gate.py"),)
+        openings: list[str] = []
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  target_account: str | accounts.AccountSelection = "",
+                  opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = restart.NO_RESTART_MESSAGE) -> str:
+            del target_account
+            self.assertEqual(row.id, self.showrunner.id)
+            if isinstance(opening, herdr.OpeningPrompt):
+                openings.append(opening.text)
+            self.live = True
+            return "w1:p1"
+
+        def background(session: str) -> tuple[worktree_links.BackgroundJob, ...]:
+            return jobs if session == str(self.showrunner.current_session) else ()
+
+        with (self.native_session(), mock.patch.object(restart, "start_row", side_effect=start),
+              mock.patch.object(worktree_links, "session_background_jobs", side_effect=background)):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("info: runner: the move ends background task bgate: zsh -c gate.py", result.stdout)
+        self.assertEqual(len(openings), 1)
+        self.assertIn("ended its background tasks bgate", openings[0])
+
     def test_showrunner_move_checks_workers_against_the_moved_document(self) -> None:
         # List 921: worker checks after the move read the old document path.
         worker = fixture_worker("idle-worker", self.showrunner.id)

@@ -39,7 +39,7 @@ STARTED_NS = time.time_ns()
 
 from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
-from scripts.aws_target import aws_page, machines_page
+from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.lib import atomic_file, conf, scratch, session_folder
 from scripts.lib.file_lock import exclusive
@@ -47,7 +47,7 @@ from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import version_notice
 from scripts.whoami import agent_accounts, usage_store
@@ -55,6 +55,8 @@ from scripts.whoami import agent_accounts, usage_store
 # A restart passes the listening socket to the new process in this variable.
 LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
 QUEUE_MOVE_PATH = "/console/builds/queue-move"
+# The AWS page saves the quota request amounts the user tracks; nothing goes to AWS.
+QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 HELD_SEND_PATHS = frozenset((review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
                             images.PAGE_PATH, review_page.NEW_ITEM_PATH))
@@ -1678,7 +1680,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(200, owned_document(content, "accounts", accounts_page.page_actions()), cache_gzip=True)
             return None
         if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
-            self.redirect(review_page.legacy_url(route.path, route.query))
+            location = ''
+            if any(name in parse_qs(route.query) for name in ('item', 'row', 'jump')):
+                with server.staff_read_scope():
+                    try:
+                        location = review_page.legacy_completed_item(root, route.path, route.query, staff.snapshot())
+                    except (OSError, ValueError):
+                        pass
+            self.redirect(location or review_page.legacy_url(route.path, route.query))
             return None
         if route.path == QUEUE_MOVE_PATH:
             self.queue_move_token(route.query)
@@ -1690,6 +1699,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.go_check(route.query)
             return None
         if route.path == console_tune.PAGE_PATH:
+            self.tune_token(route.query)
+            return None
+        if route.path == QUOTA_AMOUNTS_PATH:
             self.tune_token(route.query)
             return None
         if route.path == review_page.NEW_ITEM_PATH:
@@ -1733,7 +1745,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     try:
                         key = fields['body'][0]
                         include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
-                        content = (snapshot.linked_card(root, key, view=view) if include_done else snapshot.body(key))
+                        legacy = fields.get('legacy', [''])[0]
+                        content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
+                                   if include_done else snapshot.body(key))
                     except LookupError as error:
                         message = str(error)
                         content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
@@ -2075,6 +2089,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == accounts_page.PAGE_PATH:
             self.accounts_post(route.query)
             return
+        if route.path == QUOTA_AMOUNTS_PATH:
+            self.quota_amounts_post(route.query)
+            return
         if not self.same_origin():
             self.send_error(403)
             return
@@ -2238,7 +2255,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             remaining = branch_page.page_at(server.root, self.path)
         except (OSError, ValueError) as error:
             print(f"review-links branch results: {error}", file=sys.stderr)
-            self.html_response(503, branch_page.unavailable_page())
+            confirmed = f'Deletion confirmed for {len(deleted)} branches.' if deleted else ''
+            notice = '\n'.join(part for part in (confirmed, failure, 'The refreshed branch results are unavailable.') if part)
+            self.branch_response(branch_page.without_branches(page, deleted), status=503, failure=notice)
             return
         self.branch_response(branch_page.without_branches(remaining, deleted), failure=failure)
 
@@ -2977,6 +2996,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
             self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
             return
+        if query == list_page.CLOSED_ROWS_QUERY:
+            self.list_closed_rows()
+            return
         fields = parse_qs(query)
         if "change-card" in fields:
             try:
@@ -3095,14 +3117,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 members = staff.snapshot()
                 keeper = the_list.producer_id(members, "morty")
                 with staff.supplied_snapshot(members):
-                    item = review_actions.file_review_save_bug(failure, keeper, members)
+                    item = review_save_bug.file_review_save_bug(failure, keeper, members)
             if isinstance(item, the_list.ListItem):
                 result['bug'] = FiledReviewSaveBug(
                     label=new_item.filing_number_label(item.number, label="Bug"),
                     href=studio_page.PAGE_PATH + list_page.item_link(keeper, item.number, only_item=True),
                 )
                 server.review_cache.invalidate()
-            elif item is review_actions.ReviewSaveBugListState.AWAITING_PUBLICATION:
+            elif item is review_save_bug.ReviewSaveBugListState.AWAITING_PUBLICATION:
                 result['bug_pending'] = True
         except Exception as error:
             result['bug_pending'] = True
@@ -3604,6 +3626,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {"reason": result.reason})
         else:
             content = cast(dict[str, object], json.loads(admission.encode_record(result)))
+            if isinstance(result, admission.QueueMoved):
+                # A Builds reading written after this time holds the move; the page keeps it until then (List 944).
+                content["answered_at"] = time.time()
             self.json_response(409 if isinstance(result, admission.QueueMoveConflict) else 200, content)
 
     def tune_token(self, query: str) -> None:
@@ -3651,6 +3676,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {**response, "reason": result.reason})
         else:
             self.json_response(200, {**response, "state": "saved"})
+
+    def quota_amounts_post(self, query: str) -> None:
+        """Save the quota request amounts from the AWS page, then publish the page again."""
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Open Save on the AWS page of this console."})
+            return
+        try:
+            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError("Use Save on the AWS page.")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 8192:
+                raise ValueError("Invalid amounts request size.")
+            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True, max_num_fields=2)
+            if set(fields) != {"token", "amounts"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError("Send one token and one amounts document.")
+            if not self.valid_request_token(fields["token"][0]):
+                self.json_response(403, {"reason": "The Save token expired. Save again."})
+                return
+            document: object = json.loads(fields["amounts"][0])  # pyright: ignore[reportAny]
+            saved = quota_amounts.save(quota_amounts.configured_directory(), document)
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        except OSError as error:
+            self.browser_failure(503, "The amounts could not be saved.", error)
+            return
+        try:
+            _ = aws_page.publish_configured()
+        except (OSError, ValueError) as error:
+            print(f"review-links AWS page publish after a save: {error}", file=sys.stderr)
+        self.json_response(200, {"amounts": saved})
 
     def settings_post(self, query: str) -> None:
         """Save the selected Undo time or theme from the console form."""
@@ -3799,6 +3855,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
             self.html_response(200, content.encode())
+
+    def list_closed_rows(self) -> None:
+        """Serve the Closed rows that the List reads after its first paint."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            with server.list_store_access(), server.staff_read_scope():
+                content = list_page.render_closed_rows(server.root)
+        except (OSError, ValueError) as error:
+            print(f"review-links List closed rows: {error}", file=sys.stderr)
+            self.html_response(503, b"")
+            return
+        self.html_response(200, content)
 
     def list_tag_fields(self, fields: dict[str, list[str]]) -> None:
         """Sign the tag request for an open List item."""
@@ -4425,7 +4493,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": refusal or "Read the send from the console page."})
             return
         preview = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
-        wait = 0.25 if preview else send_hold.RESULT_WAIT_SECONDS
+        page_limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        wait = 0.25 if preview else send_hold.result_wait(page_limit)
         result = server.send_holds.result(hold_id, wait=wait) if send_hold.valid_hold_id(hold_id) else send_hold.HoldState.MISSING
         if result is send_hold.HoldState.PENDING:
             saved = server.saved_repair(hold_id) if preview else {}

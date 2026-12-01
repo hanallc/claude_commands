@@ -52,6 +52,8 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 STRIP_SCENE_TOOL = Path(".local/share/hana-tools/strip_scene.py")
 # Hana writes these when it replaces a saved scene instead of loading it.
 SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
+# The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
+WARMUP_LOG_TARGET = "hana::run_log_only"
 # Wakes the remote display and holds it until the run closes this shell's stdin; -t ends it if that never comes.
 
 ORBIT_CAM = "hana_lagrange::orbit_cam::OrbitCam"
@@ -2695,12 +2697,16 @@ class SavedScene:
         _ = shutil.copyfile(self.toolbox, folder / "toolbox.hana.ron")
 
 
-def check_saved_scene_kept(log: Path) -> None:
-    """Fail when Hana replaced the saved scene instead of loading it."""
-    text = log.read_text(errors="replace")
-    for marker in SCENE_LOST_MARKERS:
-        if marker in text:
-            raise Failure(f"Hana did not keep the saved scene: {log} shows '{marker}'")
+def check_saved_scene_kept(log: Path, port: int) -> None:
+    """Fail when Hana replaced the saved scene instead of loading it, and keep a copy of the log."""
+    lines = log.read_text(errors="replace").splitlines()
+    for number, line in enumerate(lines, start=1):
+        marker = next((marker for marker in SCENE_LOST_MARKERS if marker in line), None)
+        if marker is None or WARMUP_LOG_TARGET in line:
+            continue
+        kept = scratch.new(word=f"hana-shot-{port}-scene-lost") / log.name
+        _ = shutil.copyfile(log, kept)
+        raise Failure(f"Hana did not keep the saved scene: line {number} shows '{marker}': {line.strip()} (log kept at {kept})")
 
 
 def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
@@ -2787,7 +2793,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             _ = record.launch(state_path, root)
             wait_ready(Brp(port, settings=hana_shot_settings), process, log)
             if saved is not None:
-                check_saved_scene_kept(log)
+                check_saved_scene_kept(log, port)
             print(f"hana_shot: Hana pid {process.pid} ready on port {port} in {time.monotonic() - start:.1f} s (log {log})", file=sys.stderr)
             _ = cleanup.pop_all()
             return state, process
