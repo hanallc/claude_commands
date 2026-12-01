@@ -4399,14 +4399,19 @@ STEPS
   const reads=number=>requests.filter(key=>key==='change-'+number).length;
   const at=name=>content.dataset.version===snapshots[name].version;
   const reload=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  // A DOM change marks the card time. A frame wait would add the 1 s frame fallback when Firefox draws no frames.
   const click=async(number,ready)=>{
+   let shownAt;
+   const mark=()=>{if(shownAt===undefined && ready()) shownAt=performance.now();};
+   const changes=new MutationObserver(mark);
+   changes.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
    const start=performance.now();
-   summary(number).querySelector('.list-toggle').click();
-   while(!ready()){
-    if(performance.now()-start>=1000) throw new Error('Card '+number+' took more than one second.');
-    await nextFrame();
-   }
-   check(performance.now()-start<1000,'The card result shows in under one second.');
+   try{
+    summary(number).querySelector('.list-toggle').click();
+    mark();
+    await until(()=>shownAt!==undefined,'card '+number);
+   }finally{changes.disconnect();}
+   check(shownAt-start<1000,'The card result shows in under one second.');
   };
   shown='fresh';holdIndex=true;
   await click(1,()=>marker(1)==='fresh');
