@@ -991,6 +991,8 @@ class ListItem:
     legacy_read_replies: frozenset[UnreadAnswerId] = frozenset()
     keyless_question_kind: QuestionItemKind | NoQuestionItem = NoQuestionItem.ORDINARY
     tags: tuple[Tag, ...] = ()
+    # The one thing nate does before a Needs me item can go on.
+    needs_me_sentence: str = ""
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -1163,6 +1165,7 @@ class ItemFieldChanges(TypedDict, total=False):
     evidence: str
     done_when: str
     schedule: Schedule
+    needs_me_sentence: str
 
 
 class ItemChanges(ItemFieldChanges, total=False):
@@ -2035,6 +2038,8 @@ def _validate(item: ListItem) -> None:
     _ = staff_id(item.producer, "producer")
     _validate_unit(item.unit)
     _ = _item_state(item.state)
+    if item.needs_me_sentence:
+        _line(item.needs_me_sentence, "Needs me sentence")
     if (item.state is ItemState.ANSWERED and item.native_question is NoQuestionItem.ORDINARY
             and item.keyless_question_kind is NoQuestionItem.ORDINARY):
         raise ListError("Only a question can be Answered.")
@@ -2232,7 +2237,7 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                 case "parked_until":
                     values[field] = parking_value(text)
                 case _:
-                    if field == "title":
+                    if field == "title" or field == "needs_me_sentence" and text:
                         _line(text, field)
                     elif field == "unit":
                         _validate_unit(text)
@@ -2684,7 +2689,8 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     _read_run_deliveries(fields), list_draft.read_list_draft(fields),
                     _read_asks(fields.get("asks", "[]")),
                     _read_report(fields.get("report", ""), fields.get("report_review_key", "")),
-                    exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags)
+                    exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags,
+                    needs_me_sentence=fields.get("needs_me_sentence", ""))
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -2771,6 +2777,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
         fields["legacy_read_replies"] = _write_legacy_reply_marks(item.legacy_read_replies)
     if item.asks:
         fields["asks"] = json.dumps([_stored_ask(ask) for ask in item.asks], ensure_ascii=False)
+    if item.needs_me_sentence:
+        fields["needs_me_sentence"] = item.needs_me_sentence
     if isinstance(item.report, ListReport):
         fields["report"] = _stored_report(item.report)
         if item.report.original_evidence_key:

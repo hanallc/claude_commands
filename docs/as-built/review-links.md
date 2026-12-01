@@ -1775,6 +1775,8 @@ A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.
 The ETA cell shows a time only for a Working item or a scheduled run; other rows show —, and — sorts last.
+A Needs me row shows **You:** and the item's Needs me sentence below its state, in the Needs me color.
+The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
 A Closed row shows — as its next step.
 On desktop, the ETA cell stays on one line and shows an ellipsis if the text is too long.

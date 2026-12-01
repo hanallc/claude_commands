@@ -4217,6 +4217,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = path.write_text(stored.replace(field, 'state: "Waiting for nate"\n', 1))
         self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.NEEDS_ME)
 
+    def test_needs_me_sentence_saves_reloads_and_logs(self) -> None:
+        item = self.add()
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        self.assertNotIn("needs_me_sentence", path.read_text())
+        sentence = "Name the tags you want: speed, list page."
+        changed = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.NEEDS_ME,
+                                                      "needs_me_sentence": sentence}, source="morty")
+        loaded = the_list.load(MORTY.id, item.id)
+        self.assertEqual((loaded.state, loaded.needs_me_sentence), (the_list.ItemState.NEEDS_ME, sentence))
+        self.assertEqual(loaded, changed)
+        cleared = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.WORKING, "needs_me_sentence": ""},
+                                  source="morty")
+        self.assertEqual(the_list.load(MORTY.id, item.id), cleared)
+        self.assertNotIn("needs_me_sentence", path.read_text().split("\n---\n", 1)[0])
+        with self.assertRaisesRegex(the_list.ListError, "Needs me sentence must have one nonempty line"):
+            _ = the_list.update(MORTY.id, item.id, {"needs_me_sentence": "Two\nlines"}, source="morty")
+
     def test_load_reads_legacy_repaired_as_delivered_and_done_as_closed_at_its_update(self) -> None:
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -4370,6 +4387,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
              {"start": "2026-03-08T02:30:00-08:00[America/Los_Angeles]", "do": "Check the figures."}),
             ("parked_until", START.replace(tzinfo=None), START.replace(tzinfo=None).isoformat()),
             ("closing_words", " ", " "),
+            ("needs_me_sentence", "first\nsecond", "first\nsecond"),
         )
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:

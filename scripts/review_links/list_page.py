@@ -53,7 +53,7 @@ FIELD_LABELS = {
     "next_check": "Next check", "eta": "ETA", "blocked_by": "Blocked by", "related_to": "Related to",
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
-    "closing_words": "Closing words",
+    "closing_words": "Closing words", "needs_me_sentence": "Needs me",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
            *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Update")
@@ -667,14 +667,17 @@ def state_badge(state: the_list.ItemState) -> str:
 
 
 def state_note_html(item: the_list.ListItem) -> str:
-    """Say under the state pill what a Blocked item waits for."""
-    if item.state != the_list.ItemState.BLOCKED or not item.blocked_by:
+    """Say under the state pill what nate does for a Needs me item, or what a Blocked item waits for."""
+    if item.state == the_list.ItemState.NEEDS_ME and item.needs_me_sentence:
+        words = "You: " + html.escape(item.needs_me_sentence)
+    elif item.state == the_list.ItemState.BLOCKED and item.blocked_by:
+        numbers = [str(dependency.number) for dependency in item.blocked_by]
+        words = "Waits for " + ("item " + numbers[0] if len(numbers) == 1
+                                else "items " + ", ".join(numbers[:-1]) + " and " + numbers[-1])
+    else:
         return ""
-    numbers = [str(dependency.number) for dependency in item.blocked_by]
-    words = ("item " + numbers[0] if len(numbers) == 1
-             else "items " + ", ".join(numbers[:-1]) + " and " + numbers[-1])
     return (f'<small class="list-state-note {STATE_TONES[item.state]}" data-state-note="{item.state.value}">'
-            f'Waits for {words}</small>')
+            f'{words}</small>')
 
 
 def shows_eta(item: the_list.ListItem, eta: the_list.Eta, *, scheduled: bool) -> bool:

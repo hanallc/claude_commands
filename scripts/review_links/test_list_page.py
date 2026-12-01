@@ -9004,6 +9004,8 @@ document.body.append(result);
             the_list.ItemDependency(2, "Item 2 is delivered."))}, source="morty")
         closed = self.add("Closed with a next step", number=4)
         _ = the_list.close(MORTY.id, closed.id, "The work is complete.", source="morty")
+        needs_me = self.add("Waits for nate", the_list.ItemState.NEEDS_ME, number=5)
+        _ = the_list.update(MORTY.id, needs_me.id, {"needs_me_sentence": "Name the tags <you> want"}, source="morty")
         page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
 
@@ -9019,6 +9021,8 @@ document.body.append(result);
         note = '<small class="list-state-note state-blocked" data-state-note="Blocked">Waits for items 1 and 2</small>'
         self.assertIn(note, cell(row(page, 3), "State"))
         self.assertNotIn('data-state-note', cell(row(page, 2), "State"))
+        self.assertIn('<small class="list-state-note state-needs-me" data-state-note="Needs me">'
+                      + 'You: Name the tags &lt;you&gt; want</small>', cell(row(page, 5), "State"))
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
         self.assertEqual(cell(row(closed_rows, 4), "ETA").count(">—<"), 2)
 
