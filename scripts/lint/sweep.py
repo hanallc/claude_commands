@@ -57,7 +57,7 @@ from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_folder_lock, build_folders, conf, removal_guard
+from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
@@ -2489,7 +2489,12 @@ def mac_process_table_use(processes: MacProcessTable | BuildProcessScanUnavailab
     return NoBuildProcessUse()
 
 
-def form_folder_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
+def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
+                    uses: Mapping[str, TargetUse] | None = None) -> str:
+    """Give the reason that a whole build folder is in use, or an empty text.
+
+    A caller that checks many folders passes one process scan for all of them in uses.
+    """
     from scripts.lint import tmp_sweep
 
     target = str(path)
@@ -2509,7 +2514,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
             return mac_use.reason
         if isinstance(mac_use, TargetUse):
             return f"pid {mac_use.pid} {mac_use.how}"
-    elif use := process_uses([target]).get(target):
+    elif use := (process_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
 
@@ -2558,20 +2563,27 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                 if inner.is_dir(follow_symlinks=False):
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
-        try:
-            with guard.check(path) as checked, form_folder_locks(path) as lease:
-                checked.recheck()
-                reason = lease if isinstance(lease, str) else form_folder_use(path, guard)
-                if reason:
-                    print(f"kept {str(path)!r}: {reason}")
-                    continue
-                size = directory_blocks(str(path))
-                stamp = removal_guard.fingerprint(path, checked)
-                if isinstance(plan, removal_guard.RemovalList):
-                    _ = plan.add_checked(checked, size, "idle build folder", stamp)
-                print(f"would remove {path}: {gib(size)}")
-        except (OSError, removal_guard.Refused) as error:
-            print(f"kept {path}: {removal_guard.single_line(error)}")
+        assess_whole_folder(guard, path, plan, "idle build folder")
+
+
+def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
+                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
+                        uses: Mapping[str, TargetUse] | None = None) -> None:
+    """List one whole folder that passes the guard, the folder locks and the use check."""
+    try:
+        with guard.check(path) as checked, form_folder_locks(path) as lease:
+            checked.recheck()
+            kept = lease if isinstance(lease, str) else form_folder_use(path, guard, uses)
+            if kept:
+                print(f"kept {str(path)!r}: {kept}")
+                return
+            size = directory_blocks(str(path))
+            stamp = removal_guard.fingerprint(path, checked)
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_checked(checked, size, reason, stamp)
+            print(f"would remove {path}: {gib(size)}" + ("" if reason == "idle build folder" else f" ({reason})"))
+    except (OSError, removal_guard.Refused) as error:
+        print(f"kept {path}: {removal_guard.single_line(error)}")
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
@@ -2590,7 +2602,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept("the build folder was used after assessment")
         row.verify(checked)
         account = remove_checked_entry(checked, lease)
-        cause = "floor take" if row.reason == "below the free-space floor" else "budget take"
+        cause: Literal["budget take", "floor take", "finished worktree"] = (
+            "floor take" if row.reason == "below the free-space floor"
+            else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
         extent = "partial" if account.failures else "whole"
         stamp_error = ""
         if account.removed and not account.failures:
@@ -5918,7 +5932,8 @@ def parse_sweep_removals(rows: Iterable[dict[str, object]]) -> list[SweepRemoval
     return events
 
 
-def record_sweep_removal(target: str, cause: Literal["budget take", "floor take", "abandoned session"],
+def record_sweep_removal(target: str,
+                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree"],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record
@@ -6157,8 +6172,7 @@ def rebuilds_main(argv: list[str]) -> int:
     return 0
 
 
-# A Cargo target folder holds its locks in <profile>/ or <target triple>/<profile>/.
-FINISHED_LOCK_DEPTH = 2
+FINISHED_REASON = "finished build folder"
 
 
 def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
@@ -6166,38 +6180,6 @@ def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
     repository = copy_record.worktree_root() / form.repo
     return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
             and not os.path.lexists(repository / form.unit / form.short_name))
-
-
-def folder_lock_files(path: Path, depth: int = FINISHED_LOCK_DEPTH) -> Iterator[Path]:
-    """List the Cargo locks in the top levels of an output folder."""
-    try:
-        entries = list(os.scandir(path))
-    except OSError:
-        return
-    for entry in entries:
-        if entry.name in LOCK_NAMES and entry.is_file(follow_symlinks=False):
-            yield Path(entry.path)
-        elif depth > 0 and entry.is_dir(follow_symlinks=False):
-            yield from folder_lock_files(Path(entry.path), depth - 1)
-
-
-def finished_folder_use(path: Path, uses: Mapping[str, TargetUse], *, mounts_clear: bool) -> str | None:
-    """Give the reason that a finished output folder is in use.
-
-    One process scan and one mount table read serve all folders. Each lock is tried without a wait,
-    because /proc/locks hides a holder in another process namespace.
-    """
-    if (use := uses.get(str(path))) is not None:
-        return f"process {use.pid} {use.how}"
-    if build_folder_lock.probe(path, build_folders.build_root(), lambda: build_folder_lock.NO_WAIT) == "held":
-        return "the build folder lock is held"
-    locks = lock_trees(sorted({str(lock.parent) for lock in folder_lock_files(path)}))
-    if isinstance(locks, TargetLockBusy):
-        return f"a process holds {locks.path}"
-    release(locks.held)
-    if not mounts_clear and not build_folders.may_remove_folder_tree(path):
-        return "a mount is at or below the folder"
-    return None
 
 
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
@@ -6228,19 +6210,23 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
         print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
         if isinstance(plan, removal_guard.RemovalList):
             _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
-    uses = process_uses([str(path) for path in finished]) if finished else {}
-    # One mount table read clears all folders. Only a found mount needs a check of each folder.
-    mounts_clear = not finished or build_folders.may_remove_folder_tree(*finished)
-    for path in finished:
-        if (reason := finished_folder_use(path, uses, mounts_clear=mounts_clear)) is not None:
-            print(f"lint sweep: {path}: finished build folder in use: {reason}")
-            continue
-        print(f"kept for a manual removal list: {path} (sweep, finished build folder)")
-        if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "finished build folder")
-    if isinstance(plan, removal_guard.RemovalList):
-        plan.report()
-    return 0
+    if finished:
+        try:
+            guard = removal_guard.read()
+        except removal_guard.Refused as error:
+            print(f"kept {len(finished)} finished build folders: {removal_guard.single_line(error)}")
+        else:
+            uses = process_uses([str(path) for path in finished])
+            for path in finished:
+                assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
+    if not isinstance(plan, removal_guard.RemovalList):
+        return 0
+    listing = plan.publish()
+    print(f"removal list: {listing}")
+    if not finished or settings.text("removal.mode") != "remove":
+        return 0
+    # The published list is the record of each removal, and it exists before the first removal.
+    return removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
 
 
 def switch_removal_list() -> int:

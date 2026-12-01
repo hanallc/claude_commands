@@ -1,28 +1,25 @@
-"""Check that the unused-folder sweep lists finished worktree output at once, and prove it in the platform sandbox."""
+"""Check that the unused-folder sweep handles finished worktree output, and prove it in the platform sandbox."""
 from __future__ import annotations
 
 import fcntl
 import io
 import os
-import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Generator
-from contextlib import contextmanager, redirect_stdout
+from collections.abc import Mapping
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
 
-LISTED = "kept for a manual removal list: {} (sweep, finished build folder)"
-IN_USE = "lint sweep: {}: finished build folder in use: "
 HOLD = """
 import os
 import sys
@@ -31,23 +28,6 @@ os.chdir(sys.argv[1])
 print("ready", flush=True)
 _ = sys.stdin.read()
 """
-
-
-@contextmanager
-def working_in(path: Path) -> Generator[None]:
-    """Keep a child process with its working folder in the path."""
-    child = subprocess.Popen([sys.executable, "-c", HOLD, str(path)], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, text=True)
-    try:
-        assert child.stdout is not None
-        assert child.stdout.readline() == "ready\n"
-        yield
-    finally:
-        if child.stdin is not None:
-            child.stdin.close()
-        _ = child.wait(timeout=10)
-        if child.stdout is not None:
-            child.stdout.close()
 
 
 def output(build: Path, name: str, repo: str = "proof", unit: str = "unit") -> Path:
@@ -60,6 +40,7 @@ def output(build: Path, name: str, repo: str = "proof", unit: str = "unit") -> P
 class FinishedFolderTests(unittest.TestCase):
     build: Path = Path()
     worktrees: Path = Path()
+    assessed: list[tuple[Path, str]] = []
 
     @override
     def setUp(self) -> None:
@@ -67,52 +48,45 @@ class FinishedFolderTests(unittest.TestCase):
         self.worktrees = base / "worktrees"
         environment = config_environment(base / "config")
         _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
-                                 f"roots.workspace={self.worktrees}\n")
+                                 f"roots.workspace={self.worktrees}\nremoval.mode=report\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**environment, "HOME": str(base)})))
         self.build = build_folders.build_root()
+        self.assessed = []
 
-    def sweep(self) -> str:
+    def assess(self, _guard: object, path: Path, _plan: object, reason: str,
+               _uses: Mapping[str, sweep.TargetUse] | None = None) -> None:
+        self.assessed.append((path, reason))
+
+    def sweep(self, guard: object = None) -> str:
         text = io.StringIO()
-        with redirect_stdout(text):
-            self.assertEqual(sweep.sweep_unused_folders(True, now=time.time(), lint_settings=conf.read("lint")), 0)
+        read = (mock.patch.object(removal_guard, "read", side_effect=guard) if isinstance(guard, Exception)
+                else mock.patch.object(removal_guard, "read", return_value=guard))
+        with read, mock.patch.object(sweep, "assess_whole_folder", self.assess), redirect_stdout(text):
+            self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint")), 0)
         return text.getvalue()
 
-    def test_output_of_a_removed_worktree_is_listed_at_once(self) -> None:
+    def test_only_output_of_a_removed_worktree_is_assessed(self) -> None:
         (self.worktrees / "proof" / "unit" / "present").mkdir(parents=True)
         gone = output(self.build, "gone")
-        present = output(self.build, "present")
-        hidden = output(self.build, "hidden", unit=".hidden")
-        other = output(self.build, "other", repo="test-runs")
-        copy = output(self.build, "7")
+        for name, unit, repo in (("present", "unit", "proof"), ("hidden", ".hidden", "proof"),
+                                 ("other", "unit", "test-runs"), ("7", "unit", "proof")):
+            _ = output(self.build, name, repo=repo, unit=unit)
         (self.build / "proof" / "unit" / "link").symlink_to(gone)
-        printed = self.sweep()
-        self.assertIn(LISTED.format(gone), printed)
-        for path in (present, hidden, other, copy, self.build / "proof" / "unit" / "link"):
-            self.assertNotIn(f"{path} ", printed)
-        self.assertEqual((gone / "debug" / "output").read_text(), CANARY)
+        _ = self.sweep()
+        self.assertEqual(self.assessed, [(gone, sweep.FINISHED_REASON)])
 
-    def test_a_repository_without_a_worktree_folder_lists_nothing(self) -> None:
-        gone = output(self.build, "gone")
-        self.assertNotIn(str(gone), self.sweep())
+    def test_a_repository_without_a_worktree_folder_assesses_nothing(self) -> None:
+        _ = output(self.build, "gone")
+        _ = self.sweep()
+        self.assertEqual(self.assessed, [])
 
-    def test_a_process_in_the_folder_keeps_it(self) -> None:
+    def test_a_refused_guard_keeps_every_finished_folder(self) -> None:
         (self.worktrees / "proof").mkdir(parents=True)
-        busy = output(self.build, "busy")
-        with working_in(busy / "debug"):
-            printed = self.sweep()
-        self.assertIn(IN_USE.format(busy) + "process ", printed)
-        self.assertNotIn(LISTED.format(busy), printed)
-
-    def test_a_held_lock_keeps_the_folder(self) -> None:
-        busy = output(self.build, "busy")
-        for lock in (busy / "debug" / ".cargo-lock", busy.with_name("busy.lock")):
-            with self.subTest(lock=lock):
-                _ = lock.write_text("")
-                reason = f"a process holds {lock}" if lock.name == ".cargo-lock" else "the build folder lock is held"
-                with open(lock) as handle:
-                    self.assertIsNone(sweep.finished_folder_use(busy, {}, mounts_clear=True))
-                    fcntl.flock(handle, fcntl.LOCK_SH)
-                    self.assertEqual(sweep.finished_folder_use(busy, {}, mounts_clear=True), reason)
+        for name in ("one", "two"):
+            _ = output(self.build, name)
+        printed = self.sweep(removal_guard.Refused(removal_guard.RefusalReason.UNAVAILABLE_STAFF))
+        self.assertIn("kept 2 finished build folders: ", printed)
+        self.assertEqual(self.assessed, [])
 
 
 PROOF = """
@@ -137,24 +111,37 @@ print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
 """
+PRIVATE = Path("/build/proof/unit")
+BUSY = {
+    "busy-cwd": "pid ",
+    "busy-cargo": "the Cargo lock is busy: ",
+    "busy-lease": "the folder or a child holds a lease",
+}
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedFolderProofTests(unittest.TestCase):
-    def test_the_sweep_lists_only_free_finished_output_and_removes_nothing(self) -> None:
+    def run_sweep(self, mode: str) -> tuple[RemovalSandbox, dict[str, Path], str]:
+        """Run the sweep in the sandbox with free, busy and linked folders."""
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-finished-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
+        settings = sandbox.host_path(sandbox.home / "config/build_folders.conf")
+        text = settings.read_text()
+        self.assertIn("\nremoval.mode=report\n", text)
+        _ = settings.write_text(text.replace("\nremoval.mode=report\n", f"\nremoval.mode={mode}\n"))
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
         sandbox.host_path(sandbox.home / "worktrees/proof/unit/merged").mkdir(parents=True)
-        names = ("gone", "busy-cwd", "busy-cargo", "busy-lease", "merged")
-        folders = {name: output(build, name) for name in names}
-        others = (output(build, "one", repo="test-runs", unit="run"), output(build, "7"))
+        folders = {name: output(build, name) for name in ("gone", *BUSY, "merged")}
+        folders["test-runs"] = output(build, "one", repo="test-runs", unit="run")
+        folders["copy"] = output(build, "7")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
         (folders["gone"] / "escape").symlink_to(sandbox.home / "keep.txt")
         (build / "proof" / "unit" / "link").symlink_to(sandbox.home)
+        # Cargo makes the .fingerprint folder of a build tree right after it takes the tree lock.
+        (folders["busy-cargo"] / "debug" / ".fingerprint").mkdir()
         cargo = folders["busy-cargo"] / "debug" / ".cargo-lock"
         lease = build / "proof" / "unit" / "busy-lease.lock"
         for lock in (cargo, lease):
@@ -166,22 +153,38 @@ class FinishedFolderProofTests(unittest.TestCase):
             result = sandbox.python("-c", PROOF, str(LINUX_CHECKOUT), HOLD)
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
-        private = Path("/build/proof/unit")
-        self.assertIn(LISTED.format(private / "gone"), printed)
-        self.assertIn(IN_USE.format(private / "busy-cwd") + "process ", printed)
-        self.assertIn(IN_USE.format(private / "busy-cargo") + "a process holds ", printed)
-        self.assertIn(IN_USE.format(private / "busy-lease") + "the build folder lock is held", printed)
-        for name in ("busy-cwd", "busy-cargo", "busy-lease", "merged"):
-            self.assertNotIn(LISTED.format(private / name), printed)
+        self.assertIn(f"would remove {PRIVATE / 'gone'}: ", printed)
+        for name, reason in BUSY.items():
+            self.assertIn(f"kept {str(PRIVATE / name)!r}: {reason}", printed)
+        for name in (*BUSY, "merged"):
+            self.assertNotIn(f"would remove {PRIVATE / name}:", printed)
         self.assertNotIn("/build/test-runs", printed)
-        self.assertNotIn(f"{private / 'link'} ", printed)
-        lists = list(sandbox.host_path(sandbox.home / ".local/state/removal-lists").glob("*.jsonl"))
+        self.assertNotIn(f"{PRIVATE / 'link'}:", printed)
+        lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         self.assertEqual(len(lists), 1, printed)
-        self.assertIn('"path": "/build/proof/unit/gone"', lists[0].read_text())
-        for path in (*folders.values(), *others):
-            self.assertEqual((path / "debug" / "output").read_text(), CANARY, path)
+        rows = [removal_guard.ListedEntry.parse(line) for line in lists[0].read_text().splitlines()]
+        self.assertEqual([(row.path, row.reason) for row in rows], [(PRIVATE / "gone", sweep.FINISHED_REASON)])
+        self.assertTrue(rows[0].fingerprint)
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
+        for name, path in folders.items():
+            if name != "gone":
+                self.assertEqual((path / "debug" / "output").read_text(), CANARY, path)
+        return sandbox, folders, printed
+
+    def test_report_mode_lists_only_free_finished_output_and_removes_nothing(self) -> None:
+        _, folders, printed = self.run_sweep("report")
+        self.assertNotIn("removed ", printed)
+        self.assertEqual((folders["gone"] / "debug" / "output").read_text(), CANARY)
+
+    def test_remove_mode_removes_only_free_finished_output_and_records_it(self) -> None:
+        sandbox, folders, printed = self.run_sweep("remove")
+        self.assertIn(f"removed {str(PRIVATE / 'gone')!r}", printed)
+        self.assertFalse(folders["gone"].exists())
+        self.assertTrue((folders["gone"].parent / "link").is_symlink())
+        records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
+        self.assertIn('"finished worktree"', records)
+        self.assertIn(str(PRIVATE / "gone"), records)
 
 
 if __name__ == "__main__":
