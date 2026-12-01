@@ -1900,7 +1900,7 @@ document.querySelector('#result').textContent = JSON.stringify([
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [{
             "kind": "mac-unavailable", "name": "Mac builds", "unit": "—", "machine": "mac",
             "started_at": 0, "read_at": 0, "used": {"kind": "MacMemoryUnavailable"},
-            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac not read yet"}]}
+            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac reading is old · age unavailable"}]}
         result = cast(list[str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('row:fixture-run-0', data)])", data, walk=True))
         root = ElementTree.fromstring(f"<root>{result[0]}</root>")
@@ -1909,9 +1909,10 @@ document.querySelector('#result').textContent = JSON.stringify([
         for column in ("place", "duration", "pid", "vcpus"):
             self.assertEqual(row.findtext(f"td[@class='{column}']"), "—")
         self.assertEqual(step_text(row, "th[@class='step']"), "")
-        # List 913: the Mac row and its tooltip show the reading state, never unavailable.
-        self.assertNotIn("unavailable", result[0] + result[1])
-        self.assertEqual(result[1].count("Mac not read yet"), 1)
+        # List 913: only the Mac reading status says unavailable, once, in the tooltip; the row cells do not.
+        self.assertNotIn("unavailable", result[0])
+        self.assertEqual(result[1].count("unavailable"), 1)
+        self.assertNotIn("Mac not read yet", result[0] + result[1])
 
     def test_queue_notes_appear_once_in_their_row_tooltips(self) -> None:
         room = {"unavailable": "", "rows": [{"label": "Queue cap", "gib": 11.3},
