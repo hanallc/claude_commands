@@ -831,7 +831,6 @@ class AccruedCost:
     cost: Decimal
     limit_count: Decimal | CostEvidenceUnavailable
     reserves: Decimal
-    headroom: Decimal
     days: tuple[AccruedDay, ...]
 
 
@@ -2499,19 +2498,14 @@ class _LimitAmount:
     adjusted_usage: Decimal
     adjustment: Decimal
     reserves: Decimal
-    headroom: Decimal
-
-    @property
-    def before_headroom(self) -> Decimal:
-        return self.adjusted_usage + self.reserves
 
     @property
     def limit_count(self) -> Decimal:
-        return self.before_headroom + self.headroom
+        return self.adjusted_usage + self.reserves
 
 
-def _limit_amount(old_usage: Decimal, adjustment: Decimal, reserves: Decimal, headroom: Decimal) -> _LimitAmount:
-    return _LimitAmount(old_usage + adjustment, adjustment, reserves, headroom)
+def _limit_amount(old_usage: Decimal, adjustment: Decimal, reserves: Decimal) -> _LimitAmount:
+    return _LimitAmount(old_usage + adjustment, adjustment, reserves)
 
 
 @dataclass(frozen=True)
@@ -2545,7 +2539,7 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
     def for_window(old_usage: Decimal, reserves: Decimal, bounds: tuple[int, int]) -> _GuardAccrual:
         adjustments = _complete_day_adjustments(complete_days, costs.intervals, state.gate_reservations, *bounds)
         adjustment = sum((usd for _, usd in adjustments), Decimal(0))
-        amount = _limit_amount(old_usage, adjustment, reserves, settings.limit_reserve_usd)
+        amount = _limit_amount(old_usage, adjustment, reserves)
         return _GuardAccrual(amount, bounds, adjustments)
 
     # The daily count leaves out the runs outside the daily limit; the monthly count keeps them.
@@ -2631,8 +2625,7 @@ def decision_record(decision: SpendingDecision) -> dict[str, object]:
         record["costs_unavailable"] = evidence.costs.reason
     if isinstance(evidence.policy, SpendingSettings):
         record.update({"daily_limit_usd": str(evidence.policy.daily_limit_usd),
-                       "monthly_limit_usd": str(evidence.policy.monthly_limit_usd),
-                       "reserve_usd": str(evidence.policy.limit_reserve_usd)})
+                       "monthly_limit_usd": str(evidence.policy.monthly_limit_usd)})
     return record
 
 
@@ -2884,7 +2877,7 @@ class CostLedger:
 
     def accrued_cost(self, settings_path: Path, now: int, *,
                      window: Literal['day', 'month']) -> AccruedCost:
-        """Return the admission guard's limit_count, equal to cost plus reserves and headroom."""
+        """Return the admission guard's limit_count, equal to cost plus reserves."""
         state = self.read_snapshot()
         settings = read_settings(settings_path)
         pricing_reads: list[ChargeRead] = []
@@ -2940,7 +2933,7 @@ class CostLedger:
         cost = amount.adjusted_usage
         limit_count = amount.limit_count if unavailable is None else unavailable
         days = _accrued_days(cost, accrual, estimates, aws_amounts_so_far, final_days)
-        return AccruedCost(cost, limit_count, amount.reserves, amount.headroom, days)
+        return AccruedCost(cost, limit_count, amount.reserves, days)
 
     def reserve_gate(self, settings_path: Path, request: GateReservation) -> GateReserved | GateCapReached | GateAttemptEnded:
         """Reserve gate costs under the shared Rust accounting lock."""
@@ -3071,13 +3064,13 @@ class CostLedger:
             if day >= today:
                 bounds = period_bounds(date.fromisoformat(day), zone)
                 adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
-                count = _limit_amount(amount, adjustment, fixed_daily, settings.limit_reserve_usd).limit_count
+                count = _limit_amount(amount, adjustment, fixed_daily).limit_count
                 if count >= settings.daily_limit_usd:
                     reason = 'daily_limit'
         if not reason and any(_limit_amount(
                 amount, complete_day_adjustment(complete_days, intervals, state.gate_reservations,
                                                 *_month_bounds(date.fromisoformat(month + '-01'), zone)),
-                fixed_monthly, settings.limit_reserve_usd).limit_count >= settings.monthly_limit_usd
+                fixed_monthly).limit_count >= settings.monthly_limit_usd
                 for month, amount in monthly.items() if month >= today[:7]):
             reason = 'monthly_limit'
         return reason
@@ -3464,7 +3457,7 @@ class CostLedger:
                 reason = reason or f"{period}_limit"
                 event_id = f"{period}:{key}"
                 if not any(event.event_id == event_id for event in state.events):
-                    state.events.append(LimitEvent(event_id, now, period, amount.before_headroom, limit,
+                    state.events.append(LimitEvent(event_id, now, period, amount.limit_count, limit,
                                                    settings.notification_recipient, settings.notification_timeout_s))
             if not reason and placement_preview:
                 reason = self.priced_reservation_cap(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
@@ -4009,7 +4002,7 @@ def decode_permission(value: object) -> AdmissionPermission:
             raise LedgerUnavailable('live spending limits are missing')
         _ = instant(row, 'inventory_at')
         _ = instant(row, 'observation_at')
-        for key in ('daily_usd', 'monthly_usd', 'daily_limit_usd', 'monthly_limit_usd', 'reserve_usd'):
+        for key in ('daily_usd', 'monthly_usd', 'daily_limit_usd', 'monthly_limit_usd'):
             _ = money(text(row, key))
         return PermissionAllowed(at, row)
     except (KeyError, TypeError, ValueError, ArithmeticError) as error:

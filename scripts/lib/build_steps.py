@@ -38,8 +38,8 @@ class StepNames:
         return template.format(branch=job.branch, modules=job.modules)
 
     def changes(self, job: StepJob) -> str:
-        """What the job changes: a branch name, or the default text."""
-        template = self.settings.get(f"changes.{job.step}", self.settings.get("changes.default", ""))
+        """Name the branch the job changes, or return empty text when the job only tests."""
+        template = self.settings.get(f"changes.{job.step}", "")
         return template.format(branch=job.branch)
 
 
