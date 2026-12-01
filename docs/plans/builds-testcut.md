@@ -833,7 +833,7 @@ Two often-started tools import less at start, and six test files start 126 fewer
 - An in-process lint in `style/test_style_sync.py`: it checked the 15 s hang bound only after the verifier's 300 s sleep, a weaker check.
 - A lazy import change in `mac_test.py` for its own start: the gain was inside the noise.
 
-### Phase 27 — List 643: lighter imports on the verify.sh helper path (lever B)  · status: todo
+### Phase 27 — List 643: lighter imports on the verify.sh helper path (lever B)  · status: done
 
 #### Work Order
 
