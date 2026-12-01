@@ -26,6 +26,7 @@ from unittest import mock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
 from scripts.notify import pushover
+from scripts.notify.phone_footer import MESSAGE_MAX
 from scripts.notify import review
 from scripts.notify import push_texts
 from scripts.notify import push_reference
@@ -1193,7 +1194,7 @@ class PushoverTests(unittest.TestCase):
         code, form = self.run_send(["--action", "stop Owner", "Owner is blocked", "Session: Owner\n" + "x" * 1200])
         self.assertEqual(code, 0)
         message = form["message"][0]
-        self.assertEqual(len(message), pushover.MESSAGE_MAX)
+        self.assertEqual(len(message), MESSAGE_MAX)
         self.assertTrue(message.startswith("Session: Owner\nAction: stop Owner\n"))
 
     def test_session_cannot_push_the_action_past_the_message_limit(self) -> None:
@@ -1363,13 +1364,13 @@ class PushoverTests(unittest.TestCase):
 
     def test_overlong_title_and_message_log_the_posted_values(self) -> None:
         title = "T" * (pushover.TITLE_MAX + 3)
-        message = "M" * (pushover.MESSAGE_MAX + 3)
+        message = "M" * (MESSAGE_MAX + 3)
         code, form = self.run_send(["--no-action", title, message])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], [title[:pushover.TITLE_MAX]])
         footer = footed("")
-        posted = message[:pushover.MESSAGE_MAX - len(footer)] + footer
-        self.assertEqual(len(posted), pushover.MESSAGE_MAX)
+        posted = message[:MESSAGE_MAX - len(footer)] + footer
+        self.assertEqual(len(posted), MESSAGE_MAX)
         self.assertEqual(form["message"], [posted])
         self.assert_log("0", title[:pushover.TITLE_MAX], posted, "sent", header="")
 
@@ -1422,15 +1423,15 @@ class PushoverTests(unittest.TestCase):
         self.assert_log("0", "title", "body", "refused before sending: priority 1 requires --action")
 
     def test_cut_keeps_the_action_line_and_cuts_only_the_body(self) -> None:
-        body = "B" * (pushover.MESSAGE_MAX + 20)
+        body = "B" * (MESSAGE_MAX + 20)
         _, form = self.run_send(["--action", "restart the service", "title", body])
         posted = form["message"][0]
-        self.assertEqual(len(posted), pushover.MESSAGE_MAX)
+        self.assertEqual(len(posted), MESSAGE_MAX)
         self.assertTrue(posted.startswith("Action: restart the service\n"))
         self.assertTrue(posted.endswith("B\n\nSent by: python test_pushover.py · Template: fixture.admitted"))
 
     def test_action_too_long_for_its_line_is_refused_without_posting(self) -> None:
-        action = "A" * pushover.MESSAGE_MAX
+        action = "A" * MESSAGE_MAX
         errors = io.StringIO()
         with redirect_stderr(errors):
             code, form = self.run_send(["--action", action, "title", "body"])
@@ -1620,7 +1621,7 @@ class PushoverTests(unittest.TestCase):
             code = pushover.post_message("send.py in hana", "0", "t", "B" * 2000, self.keys, post,
                                          "", text_id="auto_mode.refused")
         self.assertEqual(code, 0)
-        self.assertEqual(len(sent[0]), pushover.MESSAGE_MAX)
+        self.assertEqual(len(sent[0]), MESSAGE_MAX)
         self.assertTrue(sent[0].startswith("BBB"))
         self.assert_footer(sent[0], "hana", "auto_mode.refused")
 
@@ -1638,7 +1639,7 @@ class PushoverTests(unittest.TestCase):
                 self.assertEqual(pushover.post_message(
                     f"send.py in {sender}", "0", "t", "No action needed.\n" + "B" * 2000,
                     self.keys, post, "", text_id="auto_mode.refused"), 0)
-            self.assertEqual(len(sent[-1]), pushover.MESSAGE_MAX)
+            self.assertEqual(len(sent[-1]), MESSAGE_MAX)
             self.assertTrue(sent[-1].startswith("BBB"), sent[-1][:40])
             self.assert_footer(sent[-1], sender[:limit], "auto_mode.refused")
 
