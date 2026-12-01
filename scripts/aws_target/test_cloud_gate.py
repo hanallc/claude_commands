@@ -416,9 +416,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             ledger.instant(self.request, 'expires')), placement_claim=attempt)
         self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
 
+        lowered = threading.Lock()
+
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             reply = self.fake(arguments, **options)
-            if 'put-object' in arguments:
+            # The uploads run at the same time; one of them lowers the cap.
+            if 'put-object' in arguments and lowered.acquire(blocking=False):
                 numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             return reply
 
@@ -3393,6 +3396,52 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(ledger.all_gate_launches(self.state), tuple(reversed(normal_rows)))
         cached_rows = ledger.GateSpendingReader(self.state).read_snapshot().recent_launches(0, self.now)
         self.assertEqual(tuple(dict(row) for row in cached_rows), tuple(reversed(normal_rows)))
+
+    def test_worker_writes_the_launch_inputs_at_the_same_time(self) -> None:
+        barrier = threading.Barrier(3, timeout=TEST_HANG_GUARD_SECS)
+        writers: set[int] = set()
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if arguments[6] == 'put-object':
+                writers.add(threading.get_ident())
+                # A sequential write never fills the barrier and breaks it.
+                _ = barrier.wait()
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        self.assertEqual(len(writers), 3)
+        keys = [command[command.index('--key') + 1] for command in self.fake.commands if 'put-object' in command]
+        attempt = ledger.text(self.request, 'attempt')
+        self.assertCountEqual(keys, [ledger.text(self.request, 'source_key'), f'requests/{attempt}.json',
+                                     f'requests/{attempt}.guest.py'])
+
+    def test_launch_rows_record_the_attempt_start_before_the_first_aws_call(self) -> None:
+        started_at = self.now
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.advance(.5)
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        reconcile = worker.reconcile
+
+        def local_work() -> None:
+            # The local checks before the first AWS call take 2 s.
+            self.advance(2)
+            reconcile()
+
+        with (mock.patch.object(cloud_gate, 'time', SimpleNamespace(monotonic=lambda: self.now)),
+              mock.patch.object(worker, 'reconcile', side_effect=local_work)):
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        batches = tuple(ledger.offline_gate_aws_cli_calls(self.state))
+        self.assertTrue(batches)
+        self.assertTrue(all(batch.attempt_started_at == started_at for batch in batches))
+        first = min(call.started_at for batch in batches for call in batch.calls)
+        self.assertEqual(first - started_at, 2)
+        self.assertTrue(all(ledger.GATE_ATTEMPT_STARTED_FIELD not in row for row in self.book.launches()))
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now
