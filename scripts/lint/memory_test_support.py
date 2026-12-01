@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import atomic_file, build_folders, conf, conf_fixture, conf_reads
+from scripts.lib import build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
@@ -239,7 +239,8 @@ def write_private_build_roots(path: Path, build_root: Path, *, hosts: tuple[str,
         separator = "\n\n" if lines and lines[-1].lstrip().startswith(conf_fixture.LIMIT_PREFIXES) else "\n"
         updated = updated.rstrip("\n") + separator + "\n".join(missing) + "\n"
     if updated != source:
-        atomic_file.write_text_atomic(path, updated)
+        # A fixture reader sees the old or the new file; a disposable fixture needs no fsync.
+        atomic_sample(path, updated)
 
 
 def _has_private_build_roots(path: Path, owner: Path) -> bool:

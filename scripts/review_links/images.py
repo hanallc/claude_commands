@@ -110,7 +110,7 @@ def shown_files(record: image_store.ImageRecord) -> tuple[tuple[str, str], ...]:
     return ("", record["file"]),
 
 
-def records(root: Path) -> list[image_store.ImageRecord]:
+def records(root: Path, *, unavailable: set[str] | None = None) -> list[image_store.ImageRecord]:
     """Read every registered image, oldest first; an unreadable record prints one line and stays out."""
     folder = images_root(root)
     found: list[image_store.ImageRecord] = []
@@ -118,13 +118,19 @@ def records(root: Path) -> list[image_store.ImageRecord]:
         entries = sorted(folder.iterdir())
     except FileNotFoundError:
         return found
+    except OSError:
+        if unavailable is None:
+            raise
+        unavailable.add('image records')
+        return found
     for entry in entries:
-        if not image_store.IDENTITY.fullmatch(entry.name) or entry.is_symlink() or not entry.is_dir():
-            continue
         try:
-            found.append(image_store.read_record(entry))
-        except (OSError, ValueError) as error:
+            if image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
+                found.append(image_store.read_record(entry))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
+            if unavailable is not None:
+                unavailable.add(f'image {entry.name}')
     # A new image goes to the end, so the cards above it keep their places.
     return sorted(found, key=lambda record: record["registered_at"])
 
@@ -533,16 +539,22 @@ def add_confirmed_drafts(directory: Path, image_token: str, saved: image_store.I
 
 def _pending_answer_cards(root: Path, token: str, members: staff.StaffSnapshot,
                           list_records: ImageListRecords, held: frozenset[str],
-                          confirmed: ConfirmedDrafts) -> list[str]:
+                          confirmed: ConfirmedDrafts, unavailable: set[str]) -> list[str]:
     directory = images_root(root)
     cards: list[str] = []
-    for identity in image_store.deleted_answer_ids(directory):
+    try:
+        deleted = image_store.deleted_answer_ids(directory)
+    except (OSError, ValueError):
+        unavailable.add('removed image answers')
+        return cards
+    for identity in deleted:
         if identity in held:
             continue
         try:
             saved = image_store.read_answers(directory, identity)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
+            unavailable.add(f'answers for image {identity}')
             continue
         removed = f"Removed picture {identity}"
         image_token = request_token(token, identity)
@@ -613,28 +625,34 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     cards: list[str] = []
     list_records = ImageListRecords()
     directory = images_root(root)
-    for record in records(root):
+    unavailable: set[str] = set()
+    for record in records(root, unavailable=unavailable):
         identity = record["id"]
         if identity in held:
             continue
-        review = image_review(status, record)
-        if review.visible():
-            cards.append(card(record, token, members, rows, names, open_questions=review.open_questions,
-                              directory=directory, list_records=list_records, confirmed=confirmed))
-        else:
-            image_token = request_token(token, identity)
-            suppress_drafts.add(image_token)
-            if review.open_questions:
-                waiting.append(identity)
+        try:
+            review = image_review(status, record)
+            if review.visible():
+                cards.append(card(record, token, members, rows, names, open_questions=review.open_questions,
+                                  directory=directory, list_records=list_records, confirmed=confirmed))
             else:
-                inactive_drafts.add(image_token)
-                try:
-                    saved = _image_answers(directory, record)
-                except (OSError, ValueError) as error:
-                    print(f"review-links image {identity}: {error}", file=sys.stderr)
+                image_token = request_token(token, identity)
+                suppress_drafts.add(image_token)
+                if review.open_questions:
+                    waiting.append(identity)
                 else:
-                    add_confirmed_drafts(directory, image_token, saved, confirmed)
-    cards.extend(_pending_answer_cards(root, token, members, list_records, held, confirmed))
+                    inactive_drafts.add(image_token)
+                    try:
+                        saved = _image_answers(directory, record)
+                    except (OSError, ValueError) as error:
+                        print(f"review-links image {identity}: {error}", file=sys.stderr)
+                    else:
+                        add_confirmed_drafts(directory, image_token, saved, confirmed)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            unavailable.add(f'image {identity}')
+    cards.extend(_pending_answer_cards(root, token, members, list_records, held, confirmed, unavailable))
+    read_status = ('<p role="status">Unavailable sources · ' + html.escape(', '.join(sorted(unavailable)))
+                   + '. <button type="button" data-retry-image-read>Retry</button></p>') if unavailable else ''
     refresh_seconds = settings.number("page_refresh_seconds")
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
     request_timeout = settings.whole("page_request_timeout_seconds")
@@ -649,7 +667,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + f' data-inactive-drafts="{" ".join(sorted(inactive_drafts))}"'
                + f' data-confirmed-drafts="{html.escape(json.dumps(confirmed), quote=True)}"'
                + f' data-waiting-images="{" ".join(waiting)}">'
-               + f'{"".join(cards)}</div><p hidden data-empty></p></div></div>'
+               + f'{read_status}{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-draft-template><article><h2 class="image-title"></h2>'
                + _answer_form("", "", "", rows, question=False) + '</article></template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
@@ -1467,6 +1485,9 @@ addEventListener('hashchange', () => {
   scrollToLinkedImage(true);
 });
 const pageRefresh = createPageRefresh(refresh, refreshSeconds);
+document.addEventListener('click', event => {
+  if (event.target.matches('[data-retry-image-read]')) void pageRefresh.refresh(true);
+});
 restoreForms(list);
 bind(list);
 // An image link opens its image at once.

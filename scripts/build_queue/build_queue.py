@@ -132,9 +132,9 @@ def bump(selector: str, actor: str, why: str) -> int:
     unit = row.get("unit", "")
     if not unit and session:
         unit = memory_admit.queue_unit(unit, session, memory_admit.priority_labels([session]))
-    if not unit or unit in (unit_labels.OWNER_NOT_RECORDED, "—"):
-        print(f"build queue: waiting step {selector} has no unit")
-        return 3
+    if unit in (unit_labels.OWNER_NOT_RECORDED, "—"):
+        # A run with no unit moves alone to the head of the line, as a drag on the Builds page does (List 949).
+        unit = ""
     step_key = row.get("move_id", "")
     if not step_key:
         print(f"build queue: waiting step {selector} has no queue key")

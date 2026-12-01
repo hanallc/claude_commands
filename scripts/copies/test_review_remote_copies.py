@@ -1,6 +1,7 @@
 """Check remote copy removal, admission and recovery through their entry points."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
@@ -37,7 +38,7 @@ from scripts.lib import build_folders, conf, file_lock, scratch
 from scripts.lib import process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.fork_test_support import ForkChildren
-from scripts.lib.process_group import open_descendant_pidfd, send_process_group
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -754,8 +755,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         command = [sys.executable, str(Path(copies.__file__)), "mirror-use", "--path", mirror.path,
                    "--owner", mirror.owner, "--repository", mirror.repository.name,
                    "--session", mirror.session, "--", sys.executable, "-c", program, str(lint)]
-        owner: subprocess.Popen[str] = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                 start_new_session=True)
+        owner = self.enterContext(launch_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         with ExitStack() as descriptors:
             try:
                 if owner.stdout is None:
@@ -790,7 +790,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
                         signal.pidfd_send_signal(child_end, signal.SIGKILL)
             finally:
                 if owner.poll() is None:
-                    send_process_group(owner.pid, signal.SIGKILL)
+                    owner.send_group_signal(signal.SIGKILL)
                 try:
                     _ = owner.communicate(timeout=TEST_HANG_GUARD_SECS)
                 except subprocess.TimeoutExpired:
@@ -902,7 +902,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         _ = staff.set_run(owner.id, staff.OpenRun(run))
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"UNIT_RUN_DIR", "UNIT_SESSION_DIR", "PLAN_DELEGATE_BOARD_DIR",
-                                      "PLAN_DELEGATE_SESSION_DIR", 
+                                      "PLAN_DELEGATE_SESSION_DIR",
                                       "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"}}
         environment.update(UNIT_RUN_DIR=str(run),
                            CLAUDE_CODE_SESSION_ID="worker-shell-session")

@@ -233,7 +233,8 @@ The hook reads the file on each call through `scripts.lib.conf`.
 The hook uses `transcript.tail_bytes` for the first scan.
 If this value is unusable, the hook scans once with the 4 MiB retry limit.
 Tests select a temporary config folder with `CONF_DIR`.
-The hook still reads the transcript and writes its debug log.
+The hook still reads the transcript.
+It writes a debug log only when `CLAUDE_CONTEXT_HOOK_DEBUG=1`, in the session folder.
 Compaction runs by itself during work.
 
 ## context_deferral.conf
@@ -466,7 +467,7 @@ The installed account file supplies these settings:
 - Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_reserve_usd`, `limit_action`, and `accounting_zone`.
 - Estimates: `fallback_usd_per_hour`, `fixed_usd_per_month`, `retained_storage_usd_per_month`, `root_storage_usd_per_month`, and `ipv4_usd_per_month`.
 - Other estimates: `gp3_iops_usd_per_month`, `gp3_throughput_usd_per_month`, `instance_type`, `spot_max_usd_per_hour`, and `box_minimum_seconds`.
-- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, and `cost_explorer_read_usd`.
+- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, and `paid_calls.cost_explorer.daily_limit`.
 - Notices: `notification_recipient`, `notification_timeout_s`, and `notification_retry_s`.
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
@@ -508,6 +509,9 @@ The reader makes one scheduled query each day.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
+`paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
+A read past the cap is refused, and gate starts use the last good costs.
+The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
 Both the controller and the gate worker use one Cost Explorer reader.

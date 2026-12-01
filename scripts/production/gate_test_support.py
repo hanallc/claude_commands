@@ -61,6 +61,8 @@ memory_stop_reruns=1
 rerun.max_failed_modules=8
 # whole: 3..4096
 nightly.type_line_bytes=512
+# whole: 1..100
+time_limit_notice.names=10
 """
 # The fixture has no Mac placement. The client refuses it without contacting the queue.
 MAC_GATE_TEST_SETTINGS = (
@@ -703,6 +705,9 @@ class MergeGateFixture(unittest.TestCase):
         history = Path(self.environment["BUILDLOG_DIR"])
         history.mkdir(parents=True, exist_ok=True)
         with contextlib.closing(sqlite3.connect(index.index_path_in(history))) as connection, connection:
+            # Each schema statement commits alone; a disposable fixture skips the fsync of each commit.
+            connection.execute("PRAGMA synchronous = OFF").close()
+            connection.execute("PRAGMA journal_mode = MEMORY").close()
             index.create_schema(connection)
             # A full run's limit reads runs with its own job count, so seed every count a gate can use.
             vcpus = os.cpu_count() or 1

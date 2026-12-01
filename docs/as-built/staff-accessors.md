@@ -157,9 +157,9 @@ Git in that worktree supplies the branch that receives checkpoints.
 The showrunner staff row stores `showrunner_log` as a relative path.
 `session_staff.showrunner_log` resolves the path below the document's Git top level.
 The log must be a separate file in that checkout.
-`session_staff.showrunner_log_binding` reads the legacy document field when the staff row has no path.
-`staff.py migrate-showrunner-logs` records those paths under the staff lock.
+`session_staff.showrunner_log_binding` gives the staff path, or the `<name>-log.md` default for a new row. It never reads the document.
 `agents rename` renames the log and saves the new path with the staff name.
+A rename to the same name repairs a `-log.md` log that carries another name, for example `natedev-log.md` to `linus-log.md`. A log with another file name, such as a handoff document, stays.
 Worktree migration uses the staff document for live and wrapped showrunners.
 
 The folder change updates these files.
@@ -199,7 +199,6 @@ The shared pane launch builder uses `set_home`.
 | `docs/producer/morty-operations.md` | read | staff.json (shell) |
 | `docs/as-built/showrunner-automation.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
-| `docs/as-built/staff-accessors.md` | write | staff.py migrate-showrunner-logs (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
 | `scripts/accounts/account_faults.py` | read | snapshot (List bug keeper and owner), StaffId |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
@@ -312,7 +311,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/nightly_review/efficiency_items.py` | read | snapshot routes each ledger line to its List owner and names the new owner in an Approve record |
-| `scripts/nightly_review/nightly_review.py` | read | active, snapshot |
 | `scripts/notify/pushover.py` | read | snapshot finds the List keeper and the open Go asks for a session.needs_go push |
 | `scripts/production/add_showrunner.py` | write | by_id, cli_result, initial_snapshot, native_id, operation, update_current_session, set_home |
 | `scripts/production/add_showrunner_test_support.py` | read | staff.json path |
@@ -414,6 +412,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
+| `scripts/review_links/review_save_bug.py` | read | snapshot and supplied_snapshot give the Review save Bug filer one staff record |
 | `scripts/review_links/review_page.py` | read | snapshot resolves the Review owner and source unit for the table and actions |
 | `scripts/review_links/review_submissions.py` | read | snapshot and by_id find the active recipient and locate the saved record for retries and replies. |
 | `scripts/review_links/new_item.py` | read | snapshot, active, by_current_session and caller_identity resolve the /new_item assignee and this session, name the active producers, and guess a name that is not known |

@@ -168,6 +168,7 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
     def test_failed_clone_removes_a_profile_already_on_the_remote(self) -> None:
+        from scripts.agents import producer_creation
         from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
@@ -201,7 +202,7 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             source = fixture_member("producer", name="morty")
 
             def admit() -> staff.StaffRow:
-                return staff.create_producer_clone("morty-copy", identity, staff.ProducerClone(source.id),
+                return producer_creation.admit_clone("morty-copy", identity, staff.ProducerClone(source.id),
                     staff.PresentWorktree("natedev", self.root / "launch"), staff.SessionHome(self.root / ".claude4"),
                     profile=profile)
 
