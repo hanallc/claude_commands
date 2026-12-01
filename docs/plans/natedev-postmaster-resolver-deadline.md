@@ -394,7 +394,7 @@ Plan:
 
 Base: phase 32 tip 22ddf73d9a, so the tip in the linus merge line stays as is.
 
-### Phase 921 — A folder move reads a moved production doc at its new path (List 921)  · status: tip A on main 8575fc177a; tip B f9ff615b9a sent to linus (gate green)
+### Phase 921 — A folder move reads a moved production doc at its new path (List 921)  · status: done (tip A on main 8575fc177a; tip B f9ff615b9a on main 93aecb92d4)
 
 linus 17:20 EST Nov 30: own the move fix, first priority. linus 17:22: name the root cause first; no guard; each reader resolves the doc at the time of use. bob 17:44 and 17:59 add the ended background tasks and the conversation file folders.
 
