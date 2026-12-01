@@ -32,6 +32,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+from scripts.lib import ssh_text
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.fork_test_support import forked_main
@@ -2916,7 +2917,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             commands.append(arguments[0])
             result = self.command(CHECKOUT, [sys.executable, "-m", "scripts.production.staff", *arguments, "--json"])
             self.assertEqual(result.returncode, 0, result.stderr)
-            return cast(object, json.loads(result.stdout))
+            return cast(object, json.loads(ssh_text.unpack(result.stdout) if "--gzip" in arguments else result.stdout))
 
         with (patch.dict(os.environ, self.environment, clear=True),
               patch.object(remote, "local_machine", return_value="mac"),

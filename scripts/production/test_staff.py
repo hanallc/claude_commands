@@ -3058,7 +3058,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_path("sdlc/registry/impl1"), worker)
         commands = self.ssh_commands()
         self.assertEqual(commands[:len(reads) + 1],
-                         [["show", "--snapshot", "--json"]] * len(reads) + [["show", "--json"]])
+                         [["show", "--snapshot", "--gzip", "--json"]] * len(reads) + [["show", "--json"]])
         self.assertEqual([command[0] for command in commands[len(reads) + 1:]], ["ensure-worker", "rename", "move", "retire", "show"])
 
     def test_mac_preserves_names_that_begin_with_a_dash(self) -> None:
@@ -3079,7 +3079,7 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"):
             self.assertEqual(staff.by_id(showrunner.id), showrunner)
         self.assertFalse(local_file.parent.exists())
-        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
 
     def test_explicit_staff_file_is_local_even_on_a_mac(self) -> None:
         with mock.patch.dict(os.environ, {"STAFF_FILE": str(self.mac_file)}), mock.patch(
@@ -3144,7 +3144,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertIsNone(record.by_id(MISSING_ID))
             self.assertIsNone(record.by_path("sdlc/missing"))
             self.assertEqual(record.find(kind="worker", parent=unit.id), [worker])
-            self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+            self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
             self.assertFalse(self.mac_file.exists())
         _ = staff.rename(unit.id, "panes")
         self.assertEqual(record.by_path("sdlc/models"), unit)
@@ -3192,7 +3192,7 @@ class StaffTests(StaffCommandTestCase):
                           mock.patch.object(status_entry, "inventory", side_effect=observed_inventory),
                           redirect_stdout(io.StringIO())):
                         self.assertEqual(shutdown.main(["status", "owner@example.com", "--here", "--json"]), 0)
-                    self.assertEqual(self.ssh_commands(), [] if supplied_roles else [["show", "--snapshot", "--json"]])
+                    self.assertEqual(self.ssh_commands(), [] if supplied_roles else [["show", "--snapshot", "--gzip", "--json"]])
                     self.assertEqual(role_reads, [] if supplied_roles else [("role-map-read",)])
 
     def test_local_snapshot_reads_retained_membership_without_contacting_the_owner(self) -> None:
@@ -3215,7 +3215,7 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"), mock.patch.dict(os.environ, {"STAFF_TEST_SSH_FAIL": "1"}):
             with self.assertRaisesRegex(staff.StaffUnreadable, "^natedev not reached$"):
                 _ = staff.snapshot()
-        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
         self.assertFalse(self.mac_file.exists())
         self.assertEqual(self.staff_file.read_bytes(), before)
 
@@ -3264,7 +3264,7 @@ class StaffTests(StaffCommandTestCase):
         for machine in ("natedev", "mac"):
             with self.subTest(machine=machine), self.machine(machine):
                 self.assertEqual(staff.initial_snapshot(), staff.StaffSnapshot(()))
-        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
         self.assertFalse(self.staff_file.exists())
         self.assertFalse(self.mac_file.exists())
 

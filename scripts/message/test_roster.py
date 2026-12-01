@@ -6,7 +6,7 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 from scripts.herdr import herdr_types
 
-from scripts.lib import names
+from scripts.lib import names, ssh_text
 from scripts.lib.test_names import clear_runtime_names, fixture_names, new_command_errors
 from scripts.agents.test_support import write_machine_config
 
@@ -160,10 +160,10 @@ class RosterTests(unittest.TestCase):
         fake_ssh = binaries / "ssh"
         _ = fake_ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import json, os, sys\n"
+            + "import base64, gzip, json, os, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             + "with open(os.environ['SSH_RECORD'] + '.stdin', 'w') as log: log.write(sys.stdin.read())\n"
-            + "print(os.environ['SSH_SNAPSHOT'])\n"
+            + "print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "raise SystemExit(int(os.environ.get('SSH_STATUS', '0')))\n",
             encoding="utf-8",
         )
@@ -2813,9 +2813,9 @@ class RosterTests(unittest.TestCase):
         self.assertTrue(all(row.machine != "mac" for row in result.entries[:-1]))
         commands = self.ssh_calls()
         self.assertEqual(len(commands), 1)
-        self.assertEqual(commands[0][:4], ["-o", "BatchMode=yes", "-o", "Compression=yes"])
-        self.assertIn("--here --snapshot", commands[0][-1])
-        authority = roster.PeerAuthority.decode(Path(str(self.ssh_log) + ".stdin").read_text())
+        self.assertEqual(commands[0][:2], ["-o", "BatchMode=yes"])
+        self.assertIn("--here --snapshot --gzip", commands[0][-1])
+        authority = roster.PeerAuthority.decode(ssh_text.unpack(Path(str(self.ssh_log) + ".stdin").read_text()))
         self.assertEqual(authority.membership, staff.initial_snapshot())
         self.assertEqual(authority.accounts, role_map.read_role_map())
         self.assertEqual(authority.documents, session_staff.RowResolver(authority.membership).production_document_facts())
