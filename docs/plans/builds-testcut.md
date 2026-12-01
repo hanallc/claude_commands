@@ -1065,43 +1065,52 @@ No repo change. Measure branch `testcut-d3profile` ade4f9851 (from origin/main d
 - cProfile about doubles the CPU, mostly on tiny calls. The share of a function with millions of tiny calls is an upper bound.
 - Under the profiler `review_links/test_serve` was red once (a tearDown "Directory not empty" after 524 s) and green on its rerun alone.
 
-### Phase 38 — base red: agents/test_stop_resume load flake  · status: todo
+### Phase 38 — base red: agents/test_stop_resume load flake  · status: done
+
+#### As-built
+Tip afec329bd6 on `testcut-srflake` (from origin/main dbad92b372). Source: builds, 17:07 EST Dec 1 (base red for linus).
+
+- `scripts/agents/test_stop_resume.py`: the two `escalated.wait(5)` calls wait `HOLDER_END_WAIT_SECONDS` (120 s). The bound only stops a test that hangs. The deadline under test stays 0.5 s and the kill grace 0.2 s. Each assert stays.
+- Proof: `--affected` on AWS with the override, 740 of 740 modules green; `agents/test_stop_resume.py` 33.6 s. Sent to builds Dec 1.
+
+**Gotchas:**
+- Under a load average of 55 to 63 a slow step needs more than 5 s for the deadline to end the holders.
+
+### Phase 39 — List 643: L1, cache the shift marks of a conf text  · status: done
+
+#### As-built
+Tip f772847153 on `testcut-l1cache` (from origin/main dbad92b372). Source: builds, 17:07 EST Dec 1.
+
+- `scripts/lib/conf_reads.py`: `shifted_values` has `lru_cache(maxsize=256)`, keyed by the text, and returns a tuple of `ShiftedValue`. The scan is the same.
+- `scripts/lib/test_conf.py`: `test_shift_marks_scan_each_text_one_time`.
+- Pair on AWS (10 modules, eu-north-1): 741.5 s before, 738.0 s after. Gain 3.5 CPU s (0.5%); 2.6 s in `review_links/test_serve`.
+- Proof: `--affected` on AWS with the override, 754 of 754 modules green.
+
+**Gotchas:**
+- The phase 37 profile gave 125 cumulative s for `shifted_values`; the real gain is 3.5 s. cProfile overstates functions with millions of tiny calls.
+
+### Phase 40 — List 643: D3b, the callers of the top stdlib leaves  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` b4b98fac44 (never merges). Source: builds, 17:07 EST Dec 1.
+
+- `module_run.py` prints "caller|" rows: the top 5 callers of each of the top 8 stdlib leaves, and the repository owner of each leaf.
+- Run: eu-north-1, c7a.8xlarge, the same 20 modules; 18 green. `review_links/test_serve` and `review_links/test_list_page_firefox` were red only under the profiler.
+- Findings:
+  1. The profile overstates in-process CPU by about 3.5x: 2,733 profiled s against 1,571 s for the 20 modules in a normal AWS run.
+  2. About 785 of the 1,571 s are in child processes, which cProfile does not see. D3 counted about 68,800 child starts.
+  3. `module_run.py` `preserve_child_shift_log.launch` owns the largest share of the leaf calls: each Popen builds the full box PATH list (about 150 entries) and encodes about 118 environment keys.
+  4. No in-process tiny-call lever is larger than L1.
+
+### Phase 41 — List 643: D4, the child processes of the 20 profiled modules  · status: todo
 
 #### Work Order
 
-**Goal:** `agents/test_stop_resume.py` `MoveNowTests.test_deadline_sends_both_terms_during_a_free_rows_start` passes under load, with the deadline it tests kept.
+**Goal:** name the programs and tests behind the about 785 s of child-process CPU in the 20 modules of phase 37.
 
-**Source:** builds, 17:07 EST Dec 1 (base red for linus, from typesafe on linus's order): "Make the test wait on the event, not on a fixed short time; keep the deadline it tests." Proof: base 579c0d0164, 4 direct runs FAIL, pass, FAIL, pass at load average 55 to 63; `self.assertTrue(escalated.wait(5))` fails in subtests `slow_step='prepare'` and `'start'`.
-
-**Spec:**
-1. Find what the 5 s wait guards. Change only the test's wait, not the product deadline.
-2. Each test and assert stays. No config change.
-3. A small tip on its own branch from origin/main; a green `--affected` run with the override.
-
-**Files:** `scripts/agents/test_stop_resume.py`, and its test support if the wait lives there.
-
-### Phase 39 — List 643: L1, cache the shift marks of a conf text  · status: todo
-
-#### Work Order
-
-**Goal:** each conf text is scanned for shift marks one time, as `conf._parsed` parses it one time.
-
-**Source:** builds, 17:07 EST Dec 1: "Then L1, the shifted_values cache, as a phase, with a pair on the 10 modules."
+**Source:** builds, 17:32 EST Dec 1: "D4: go. Record each child process of the 20 modules (os.wait4 in the module runner: program, count, child CPU), one box run on the measure branch, with the override. Then name the top programs and tests behind the 785 s and your next lever."
 
 **Spec:**
-1. `scripts/lib/conf_reads.py`: cache the shift marks of a text (an `lru_cache` of a tuple of `ShiftedValue`, keyed by the text). `shifted_values` keeps its result.
-2. No behavior change; each test and assert stays.
-3. A pair on AWS of the 10 modules where `shifted_values` is in the top 30, with the override.
-
-### Phase 40 — List 643: D3b, the callers of the top stdlib leaves  · status: todo
-
-#### Work Order
-
-**Goal:** name the callers behind the file and path work of phase 37.
-
-**Source:** builds, 17:07 EST Dec 1: "D3b (top 5 callers of the top 8 stdlib leaves, one box run) runs beside L1; go."
-
-**Spec:**
-1. On `testcut-d3profile` (never merges): from the profile's sub-call entries, print the top 5 callers of each of the top 8 stdlib leaves by own CPU.
-2. One box run of the same 20 modules, with the override. Each submit only when the previous run of the unit shows running.
-3. After the result: delete the remote branch, and put the worktree on the removal list.
+1. On `testcut-d3profile` (never merges): the module runner reaps each child with `os.wait4` and prints "child|" rows. The rows give CPU and count by program and by test, and the recorded CPU against all child CPU. The call profile is off.
+2. One box run of the same 20 modules, with the override.
+3. Send builds the top programs and tests and the next lever. Then delete the remote branch, and put the worktree on the removal list.
