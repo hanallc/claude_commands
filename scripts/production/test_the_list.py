@@ -452,6 +452,21 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(reread.log[-2].what, note)
         self.assertEqual(reread.tags, ())
 
+    def test_a_refreshed_evidence_line_adds_no_log_entry_and_no_unread_mark(self) -> None:
+        item = self.add(changes={"evidence": "1 read, first 11-30 14:00, last 11-30 14:00: fixture"})
+        _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+        before = the_list.load(MORTY.id, item.id)
+        evidence = "4 reads, first 11-30 14:00, last 11-30 14:09: fixture"
+        _ = the_list.refresh_evidence(MORTY.id, item.id, evidence)
+        after = the_list.load(MORTY.id, item.id)
+        self.assertEqual(after.evidence, evidence)
+        self.assertEqual((after.log, after.unread_since, after.updated),
+                         (before.log, before.unread_since, before.updated))
+        self.assertEqual(the_list.refresh_evidence(MORTY.id, item.id, evidence), after)
+        _ = the_list.close(MORTY.id, item.id, "fixture closed", source="morty")
+        with self.assertRaises(the_list.ListError):
+            _ = the_list.refresh_evidence(MORTY.id, item.id, "5 reads")
+
     def test_duplicate_tags_are_refused_in_edits_and_headers(self) -> None:
         item = self.add()
         tags = (the_list.Tag("build"), the_list.Tag("BUILD"))

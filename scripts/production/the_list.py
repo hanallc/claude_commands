@@ -5498,6 +5498,20 @@ def update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source
     return _update(keeper, identity, changes, source=source, schedule_edits={}).item
 
 
+def refresh_evidence(keeper: staff.StaffId, identity: str, evidence: str) -> ListItem:
+    """Rewrite an open item's evidence with no log entry and no unread mark: a repeat read is not news."""
+    store = _store(keeper)
+    with store.locked():
+        item = load(keeper, identity)
+        _open(item)
+        if item.evidence == evidence:
+            return item
+        changed = replace(item, evidence=evidence)
+        _validate(changed)
+        _save_ask_changes(store, item, changed)
+        return changed
+
+
 DELIVERED_MARK = "Done."
 NOTHING_OPEN = "Nothing is open."
 NOT_PROVED = "Live, not proved yet."
