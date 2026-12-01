@@ -2042,7 +2042,8 @@ function doneText(row) {
   return recorded(percent) ? formatPercent(percent, progress.done === progress.total) : "—";
 }
 function ownerFields(row) {
-  const showrunner = ownerText(row.showrunner);
+  const override = row.tooltip_owner_override;
+  const showrunner = override?.showrunner || ownerText(row.showrunner);
   const fields = [staffField('Showrunner', [showrunner], 'showrunner')];
   if (row.runner === 'worker') fields.push(staffField('Worker', [ownerText(row.worker)], 'worker'));
   if (row.caller) fields.push(field('Caller', row.caller));
@@ -2057,6 +2058,11 @@ function olderStepTitle(row) {
 }
 function stepTitle(row, value) {
   const {unit, step} = row.title ?? olderStepTitle(row);
+  const override = row.tooltip_owner_override;
+  if (override) {
+    const shownStep = unit ? step : row.row_step || step;
+    return staffTitle(override.unit, value, override.step_is_unit ? '' : ' · ' + shownStep);
+  }
   return unit ? staffTitle(unit, value, ' · ' + step) : field(step, value, 'title');
 }
 function detailRows(label, value, parts) {
