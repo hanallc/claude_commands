@@ -1507,7 +1507,9 @@ The console lists it as **Accounts**, with the Lucide `users` icon.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
-The **Moves** card precedes the Accounts table only while a move is in progress.
+The **Moves** card precedes the Accounts table while a move, by hand or automatic, is in progress (List 1061).
+It keeps each move for `accounts_moves_shown_after_end_minutes` after its last result, 10 at the start; 0 shows only running moves.
+An ended move shows **ended** and the end time in place of the time left. The key is in `config/review_links.conf`.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
 An **Active faults** button with the Lucide `bug` icon follows Moves.
@@ -1521,7 +1523,7 @@ Each member result keeps the requested account. An unknown account shows as movi
 The Now line shows which members move now.
 The Next line names the next unit and gives the number of other units that wait.
 It estimates the time left after the first result.
-**All N units** shows the state of each member.
+**All N <group>** (for example **All 5 producers**) shows the state of each member.
 A refusal without named members omits the unit list, count, and progress bar.
 It distinguishes members already on the target from moved members.
 It shows that a member stopped only when the result confirms the stop.

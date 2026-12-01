@@ -1347,7 +1347,7 @@ def _move_members(move: moves.MoveProgress) -> str:
     if not rows:
         return ""
     return (f'<details class="mv-units" data-move-details="{html.escape(move.batch_id, quote=True)}">'
-            + f'<summary>All {len(rows)} units</summary><div class="scroll"><table aria-label="Units of this move">'
+            + f'<summary>All {len(rows)} {html.escape(move.group)}</summary><div class="scroll"><table aria-label="Units of this move">'
             + '<thead><tr><th class="left">unit</th><th class="left">state</th><th class="right">time</th></tr></thead>'
             + "<tbody>" + "".join(rows) + "</tbody></table></div></details>")
 
@@ -1375,7 +1375,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
     total = len(move.members)
     target = html.escape(move.target) if isinstance(move.target, str) else "destination unavailable"
-    if ended:
+    if not move.active:
+        timing = f"ended {_move_time(_move_ended_at(move), zone)}"
+    elif ended:
         rate = (max(ended) - move.started) / len(ended)
         remaining = max(rate, rate * total - (now - move.started))
         timing = f"about {_move_duration(remaining)} left"
@@ -1444,15 +1446,32 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seco
             + "<tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
+def _move_ended_at(move: moves.MoveProgress) -> datetime:
+    """Give the time of the last member result, or the start when no member has a result."""
+    return max((row.state.ended for row in move.members
+                if isinstance(row.state, (moves.MemberMoved, moves.MemberAlreadyOnTarget, moves.MemberMoveFailed))),
+               default=move.started)
+
+
 def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
                 wait_seconds: float | Literal["configured"] = "configured",
-                retryable: Collection[tuple[str, str]] = ()) -> str:
-    """Show the running moves. With no running move, the card is not on the page."""
+                retryable: Collection[tuple[str, str]] = (), *,
+                shown_after_end: timedelta | Literal["configured"] = "configured") -> str:
+    """Show each running move, by hand or automatic, and each move that ended within the shown time.
+
+    With no such move, the card is not on the page.
+    """
+    if shown_after_end == "configured":
+        shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
     current = [f'<div class="mv-current">{_move_current(move, now, zone, wait_seconds, retryable)}</div>'
-               for move in history if move.active]
+               for move in history
+               if move.active or (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)]
     if not current:
         return ""
     return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + "</section>"
+
+
+MOVES_SHOWN_AFTER_END_KEY = "accounts_moves_shown_after_end_minutes"
 
 
 def page_actions() -> tuple[str, ...]:

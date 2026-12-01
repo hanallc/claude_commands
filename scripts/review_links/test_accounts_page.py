@@ -248,7 +248,7 @@ class MovesBoardTests(unittest.TestCase):
         refusal = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
             moves.MemberMoveFailed(AT, timedelta(), "Fixture target refused.", "claude1"), moves.MoveMemberKind.REQUEST)
         refused = replace(move, batch_id="e" * 32, members=(refusal,))
-        self.assertEqual(accounts_page.moves_board((refused,), AT, timezone.utc, 75), "")
+        self.assertEqual(accounts_page.moves_board((refused,), AT, timezone.utc, 75, shown_after_end=timedelta()), "")
         board = accounts_page.moves_dialog((refused,), timezone.utc, 75)
         self.assertIn("The retry did not start. Try again.", board)
         self.assertNotIn("Fixture target refused.", board)
@@ -347,6 +347,26 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("a hung task held unnamed session.", board)
         self.assertIn("after a hung task", board)
 
+    def test_an_ended_move_by_hand_or_automatic_stays_in_the_card_for_the_shown_time(self) -> None:
+        move = move_progress_fixture()
+        ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
+        automatic = replace(move, members=ended, group="producers", initiator=moves.MoveInitiator.AUTOMATIC,
+                            reason="claude3 at 0%")
+        by_hand = replace(automatic, batch_id="a" * 32, initiator=moves.HandMoveSession("brain"), reason="")
+        end = AT + timedelta(minutes=1)
+        for move in (automatic, by_hand):
+            with self.subTest(move=move.batch_id):
+                board = accounts_page.moves_board((move,), end + timedelta(minutes=2), timezone.utc, 75,
+                                                  shown_after_end=timedelta(minutes=3))
+                self.assertIn('<section class="card mv-card" aria-label="Moves">', board)
+                self.assertIn(f"ended {end:%a %H:%M} UTC", board)
+                self.assertNotIn(" left</span>", board)
+                self.assertIn("<summary>All 2 producers</summary>", board)
+                self.assertEqual(accounts_page.moves_board((move,), end + timedelta(minutes=3), timezone.utc, 75,
+                                                           shown_after_end=timedelta(minutes=3)), "")
+        self.assertIn("automatic · claude3 at 0%", accounts_page.moves_board(
+            (automatic,), end, timezone.utc, 75, shown_after_end=timedelta(minutes=3)))
+
     def test_completed_moves_show_the_duration_and_origins_in_earlier_moves(self) -> None:
         move = move_progress_fixture()
         ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
@@ -356,7 +376,8 @@ class MovesBoardTests(unittest.TestCase):
         automatic = replace(earlier, batch_id="b" * 32, group="units", target="claude4",
                             initiator=moves.MoveInitiator.AUTOMATIC, reason="claude3 at 0%")
         zone = ZoneInfo("America/Los_Angeles")
-        self.assertEqual(accounts_page.moves_board((finished, earlier, automatic), AT, zone, 75), "")
+        self.assertEqual(accounts_page.moves_board((finished, earlier, automatic), AT + timedelta(minutes=3), zone, 75,
+                                                   shown_after_end=timedelta(minutes=1)), "")
         board = accounts_page.moves_dialog((finished, earlier, automatic), zone, 75)
         self.assertIn('<table aria-label="Earlier moves">', board)
         self.assertIn('id="accounts-moves-dialog"', board)
@@ -541,7 +562,8 @@ class AccountsPageTests(unittest.TestCase):
         self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
-    def test_refresh_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
+    def test_refresh_with_no_shown_time_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.MOVES_SHOWN_AFTER_END_KEY}=0\n")
         move = move_progress_fixture()
         active = replace(move, members=move.members[2:])
         finished = replace(move, members=move.members[:1])
