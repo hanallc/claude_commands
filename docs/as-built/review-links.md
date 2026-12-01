@@ -2680,13 +2680,9 @@ The server reports the saved Go before it sends the message.
 If delivery fails, the item keeps the draft and offers **Retry Go delivery**.
 The retry uses the same Go ID and sends only to recipients whose delivery is pending.
 The retry keeps the ask closed and keeps any newer draft edits.
-For each click, the server reads natedev's current Tailscale IPv4 and IPv6 addresses.
-It refuses a client address that matches either address, is loopback, or belongs to natedev.
-A successful socket bind to the client address proves that natedev owns it.
-The server returns 403 for these addresses or for an invalid client address.
-It returns 503 if a Tailscale read fails or the bind fails with an error other than `EADDRNOTAVAIL`.
-A refusal writes no ledger record.
-The row shows a refusal in its normal status place, as for the other row actions.
+A Go from any device counts, natedev included: nate also presses Go in Chrome on natedev (List 1083).
+The ledger record keeps the client address.
+A refused Go writes no ledger record. The row shows the refusal in its normal status place, as for the other row actions.
 An accepted click does these steps in this order:
 
 1. The server writes one ledger record in `go-ledger/<go id>.json` under its state folder.
@@ -2762,7 +2758,7 @@ Risks:
 
 - The `caller` value is what the session says. A session that has a forwarded go id can name the target as the caller.
   morty and the List record both hold the go id. This is in the class of a session that breaks the rules on purpose.
-- An agent on the Mac that breaks the rules can still post a Go. The refusal stops only a click from natedev.
+- An agent that breaks the rules can post a Go from any device. The signed page token and the item log are the guards.
 - The item log shows nate every Go.
 A Go sends immediately.
 
