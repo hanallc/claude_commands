@@ -8945,7 +8945,8 @@ document.body.append(result);
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
                    " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each\n"
                    "/Users/n/Library/Application Support/CleanShot/media/media_AcLB/CleanShot 2026-11-24 at 10.34.06@2x.png"
-                   " the list page loads slowly")
+                   " the list page loads slowly\n"
+                   "/Users/n/Desktop/Phone shots/IMG 8812.HEIC is the phone view")
         item = the_list.add(MORTY.id, "Region in the tooltip", owner=OWNER.id, number=7, source="nate",
                             changes={"state": the_list.ItemState.WORKING, "latest_status": request})
         root = self.root / "reviews"
@@ -8956,10 +8957,11 @@ document.body.append(result);
             assert row is not None
             return not row[1].endswith(" hidden")
 
-        searches = ("749", "cleanshot", "scratch", "2026", "10.34", "support", "show the region", "/new_item", "loads slowly")
+        searches = ("749", "cleanshot", "scratch", "2026", "10.34", "support", "8812", "show the region", "/new_item",
+                    "loads slowly", "phone view")
         self.assertEqual({words: shown(words) for words in searches},
                          {"749": False, "cleanshot": False, "scratch": False, "2026": False, "10.34": False, "support": False,
-                          "show the region": True, "/new_item": True, "loads slowly": True})
+                          "8812": False, "show the region": True, "/new_item": True, "loads slowly": True, "phone view": True})
 
     def test_text_search_allows_a_typing_error(self) -> None:
         # List 817: the Studio filter uses fuzzy search, with the same rule as the page script.

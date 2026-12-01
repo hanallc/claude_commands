@@ -1960,7 +1960,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
 # A cut title can end inside an open quote.
 _PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
                                      r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)[^\n]*?"
-                                     + r"\.(?:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
+                                     + r"\.(?i:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
                                      r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
 
 
