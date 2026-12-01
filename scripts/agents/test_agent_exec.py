@@ -26,7 +26,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.accounts import accounts, worker_names
 from scripts.lib.nix_env_test_support import NixFixture
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
 
@@ -64,10 +64,11 @@ class CodexCliLauncherTests(NixFixture):
         _ = selection.write_text('{"workers": "codex1"}')
         registry = write_registry(Path(self.env["CONF_DIR"]) / "models.conf", {
             "assignments": {"cli": "codex"},
-            "cli.codex": {"interactive": "gpt-test:high", "merge_branch": "gpt-test:high"},
-            "cli.options": {"codex_service_tier": "default"},
             "codex.agents": {"gpt-test": "high"},
         })
+        _ = write_config_fixture(registry.with_name("cli.conf"),
+            "interactive.codex.model=gpt-test:high\nmerge_branch.codex.model=gpt-test:high\n"
+            + "interactive.codex.service_tier=default\nmerge_branch.codex.service_tier=default")
         self.launched = self.root / "codex-start.json"
         self.env.update(AGENT_NOTES_DIR=str(notes),
                         MODELS_CONFIG_PUBLISH="0", CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
@@ -183,7 +184,10 @@ class ClaudeLauncherTests(unittest.TestCase):
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude3"}))
         registry = self.home / "config/models.conf"
-        _ = write_registry(registry, {'assignments': {'cli': 'claude', 'sample': 'claude'}, 'cli.claude': {'interactive': 'opus:high'}, 'sample.claude': {'task': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,max'}})
+        _ = write_registry(registry, {'assignments': {'cli': 'claude', 'sample': 'claude'},
+            'sample.claude': {'task': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,max'}})
+        _ = write_config_fixture(registry.with_name("cli.conf"),
+            "interactive.claude.model=opus:high\ninteractive.codex.model=gpt-test:high")
         binary = self.home / "bin/claude"
         binary.parent.mkdir()
         _ = binary.write_text(f"#!{sys.executable}\nimport json, os, sys\n"

@@ -18,7 +18,7 @@ from typing import final, override
 import unittest
 from unittest import mock
 
-from scripts.lib import land_main, main_publish, main_sync, waiting_rows, zone
+from scripts.lib import land_main, live_settings, main_publish, main_sync, waiting_rows, zone
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.main_push_lock_test_support import publish_after_contender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -419,15 +419,26 @@ class MainPublishTests(PublicationTestCase):
             check=False, timeout=TEST_HANG_GUARD_SECS,
         )
 
+    def publish(self) -> subprocess.CompletedProcess[str]:
+        """Publish the waiting rows the way the next merge or the notes timer does after a Save."""
+        with mock.patch.dict(os.environ, self.repository.env, clear=True):
+            try:
+                lines = live_settings.publish(self.repository.checkout, wait=True) or []
+            except (main_publish.Refusal, OSError) as error:
+                return subprocess.CompletedProcess(["publish"], 2, "", f"publish: {' '.join(str(error).split())}\n")
+        return subprocess.CompletedProcess(["publish"], 0, "".join(f"{line}\n" for line in lines), "")
+
     def rejected_tune(self) -> str:
         repo = self.repository
         hook = repo.origin / "hooks/pre-receive"
         _ = hook.write_text("#!/bin/sh\necho fixture-rejected >&2\nexit 1\n")
         hook.chmod(0o755)
-        first = self.retry_tune()
+        saved = self.retry_tune()
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        first = self.publish()
         self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
         self.assertIn("not pushed", first.stderr)
-        self.assertIn("amount=3 stays live", first.stderr)
+        self.assertIn("amount=3", repo.config.read_text())
         self.assertNotEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.mac_pulls(), 0)
         hook.unlink()
@@ -442,6 +453,8 @@ class MainPublishTests(PublicationTestCase):
 
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(repeated.stdout, "already amount=3\n")
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.git(repo.checkout, "rev-parse", "HEAD^"), advanced)
         self.assertEqual(repo.git(repo.checkout, "rev-list", "--count", f"{advanced}..HEAD"), "1")
@@ -472,6 +485,8 @@ class MainPublishTests(PublicationTestCase):
 
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(repeated.stdout, "already amount=3\n")
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertEqual((repo.head(), repo.remote_tip()), (advanced, advanced))
         self.assertEqual(repo.git(repo.checkout, "rev-list", "--count", "HEAD"), count)
         self.assertEqual(repo.git(repo.checkout, "status", "--porcelain=v1"), "")
@@ -490,6 +505,8 @@ class MainPublishTests(PublicationTestCase):
 
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(repeated.stdout, "already amount=3\n")
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.git(repo.checkout, "rev-parse", "HEAD^"), advanced)
         self.assertEqual(repo.git(repo.checkout, "diff", "--name-only", advanced, "HEAD"), waiting_rows.ORDER_PATH)

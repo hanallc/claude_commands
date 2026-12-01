@@ -36,9 +36,11 @@ import os
 import re
 import socket
 import sys
+from collections.abc import Callable
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 from scripts.console_text import check as console_text
 
@@ -49,6 +51,10 @@ from scripts.lib import urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import staff
 from scripts.review_links import efficiency_reviews, review_events
+
+
+# The List item side imports the Review reader, which imports this module.
+DECISION_ITEMS = "scripts.review_links.decision_items"
 
 
 def state_root() -> Path:
@@ -324,8 +330,18 @@ class OutcomeRefused(ValueError):
 def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
     """Write one candidate's outcome on its own ledger line; E<n> is the line's number.
 
-    Returns whether the line changed, and the line.
+    A final outcome also closes the line's List item. Returns whether the line changed, and the line.
     """
+    changed, line = _write_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
+    if state != "deferred":
+        close_line = cast(Callable[[Path, int, str], None], import_module(DECISION_ITEMS).close_ledger_line)
+        found = EFFICIENCY_ID.match(identity)
+        assert found is not None
+        close_line(ledger, int(found["number"]) - 1, line)
+    return changed, line
+
+
+def _write_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
     reason = review_events.require_waiting_why(waiting_why) if state == "deferred" else ""
     found = EFFICIENCY_ID.match(identity)
     assert found is not None

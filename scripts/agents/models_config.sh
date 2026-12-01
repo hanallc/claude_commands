@@ -89,6 +89,42 @@ models_registry_store() {
     _models_table_load "$assignments"
 }
 
+_models_cli_edit() {
+    local command="$1" action="$2" reason="$3" catalog=""
+    shift 3
+    if [[ "$command" == cli-check ]]; then
+        catalog="${MODELS_LAUNCH_CONFIGURATION:-}"
+    fi
+    MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH" MODELS_LAUNCH_CONFIGURATION="$catalog" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@"
+}
+
+_models_registry_store_with_cli() {
+    local candidate="$1" reason="$2" action="$3" saved_rows
+    shift 3
+    if [[ $# -eq 0 ]]; then
+        models_registry_store "$candidate" "$reason"
+        return $?
+    fi
+    if ! _models_cli_edit cli-check "$action" "$reason" "$@"; then
+        rm -f "$candidate"
+        return 1
+    fi
+    saved_rows="$("$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" changed-rows \
+        --before <(models_registry_text) --after "$candidate")" || { rm -f "$candidate"; return 1; }
+    if [[ -n "$saved_rows" ]]; then
+        models_registry_store "$candidate" "$reason" || return $?
+    else
+        rm -f "$candidate"
+    fi
+    if ! _models_cli_edit cli-save "$action" "$reason" "$@"; then
+        if [[ -n "$saved_rows" ]]; then
+            printf 'Saved models.conf rows:\n%s\n' "$saved_rows" >&2
+        fi
+        return 1
+    fi
+}
+
 models_agent_environment() {
     unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE STAFF_OPERATION_FD
 }
@@ -132,12 +168,27 @@ _models_table_load() {
     _models_table_file="$MODELS_REGISTRY_PATH"
 }
 
+_models_cli_rows() {
+    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
+        cli-rows --family "$@"
+}
+
+_models_cli_value() {
+    source "$MODELS_CONFIG_DIR/../lib/conf.sh" || return
+    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" conf_value cli "$1"
+}
+
 _models_config_has_section() {
     _models_registry_read _models_table_has_section "$@"
 }
 
 _models_table_has_section() {
-    local want_section="$1" index
+    local want_section="$1" index keys
+    if [[ "$want_section" == cli.codex || "$want_section" == cli.claude ]]; then
+        keys="$(_models_cli_rows "${want_section#cli.}" --keys-only)" && [[ -n "$keys" ]]
+        return $?
+    fi
     for index in "${!_models_table_sections[@]}"; do
         if [[ "${_models_table_sections[index]}" == "$want_section" \
             && -z "${_models_table_keys[index]}" ]]; then
@@ -153,6 +204,10 @@ _models_config_section_values() {
 
 _models_table_section_values() {
     local want_section="$1" index
+    if [[ "$want_section" == cli.codex || "$want_section" == cli.claude ]]; then
+        _models_cli_rows "${want_section#cli.}"
+        return $?
+    fi
     for index in "${!_models_table_sections[@]}"; do
         [[ "${_models_table_sections[index]}" == "$want_section" ]] || continue
         [[ -n "${_models_table_keys[index]}" ]] || continue
@@ -198,7 +253,12 @@ _models_registry_has_key() {
 }
 
 _models_table_has_key() {
-    local section="$1" key="$2" index
+    local section="$1" key="$2" index keys
+    if [[ "$section" == cli.codex || "$section" == cli.claude ]]; then
+        keys="$(_models_cli_rows "${section#cli.}" --keys-only)" || return 1
+        [[ $'\n'"$keys"$'\n' == *$'\n'"$key"$'\n'* ]]
+        return $?
+    fi
     for index in "${!_models_table_sections[@]}"; do
         [[ "${_models_table_sections[index]}" == "$section" ]] || continue
         [[ "${_models_table_keys[index]}" == "$key" ]] && return 0
@@ -475,6 +535,11 @@ _agents_resolve_in_family_from_table() {
     function="${task%%.*}"
     subtask="${task#*.}"
     section="$function.$family"
+    if [[ "$function" == cli ]]; then
+        pair="$(_models_cli_value "$subtask.$family.model")" || return 1
+        _agents_resolve_pair "$task" "$family" "$pair"
+        return $?
+    fi
     if ! _models_config_has_section "$section"; then
         allowed_families="$(_agents_function_families_inline "$function")"
         echo "ERROR: [$task] missing set section [$section] in $MODELS_REGISTRY_PATH." >&2
@@ -489,6 +554,11 @@ _agents_resolve_in_family_from_table() {
         return 1
     fi
 
+    _agents_resolve_pair "$task" "$family" "$pair"
+}
+
+_agents_resolve_pair() {
+    local task="$1" family="$2" pair="$3"
     AGENT_FAMILY="$family"
     _agents_validate_pair "$task" "$family" "$pair" || return 1
     _agents_resolve_service_tier "$task" "$family" || return 1
@@ -539,6 +609,10 @@ _agents_stored_service_tier() {
 
 _agents_stored_service_tier_from_table() {
     local function="$1" subtask="$2" tier
+    if [[ "$function" == cli ]]; then
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-tier --task "$subtask"
+        return $?
+    fi
     tier="$(_models_registry_get "$function.options" "codex_service_tier.$subtask")"
     [[ -n "$tier" ]] || tier="$(_models_registry_get "$function.options" codex_service_tier)"
     printf '%s' "$tier"
@@ -555,7 +629,7 @@ _agents_resolve_service_tier_from_table() {
     AGENT_SERVICE_TIER_PACED=""
     [[ "$family" == "codex" ]] || return 0
     function="${task%%.*}"
-    tier="$(_agents_stored_service_tier "$function" "${task#*.}")"
+    tier="$(_agents_stored_service_tier "$function" "${task#*.}")" || return 1
     case "$tier" in
         ''|fast|flex|default) AGENT_SERVICE_TIER="$tier" ;;
         pace)
@@ -906,8 +980,9 @@ _agents_set_all_assignments() {
 agents_set_model() { models_registry_edit _agents_set_model "$@"; }
 
 _agents_set_model() {
-    local agent="$1" only="${2:-}" family line key fn section row pair pinned
+    local agent="$1" only="${2:-}" family line key fn section row pair pinned rows candidate
     local sections="" matched=0 tmp_file
+    local -a cli_changes=()
     AGENT_KEPT_FUNCTIONS=""
 
     if [[ -z "$agent" || "$agent" == *:* ]]; then
@@ -961,13 +1036,19 @@ _agents_set_model() {
             *" $section "*) continue ;;
         esac
         sections="$sections $section"
+        rows="$(_models_config_section_values "$section")" || return 1
         while IFS= read -r row; do
+            [[ -n "$row" ]] || continue
             models_config_trim "${row#*=}" pair
-            if ! _agents_validate_pair "$fn.${row%%=*}" "$family" "$agent${pair#"${pair%%:*}"}"; then
+            candidate="$agent${pair#"${pair%%:*}"}"
+            if ! _agents_validate_pair "$fn.${row%%=*}" "$family" "$candidate"; then
                 echo "ERROR: change rejected because [$section] row '${row%%=*}' keeps an effort '$agent' does not allow." >&2
                 return 1
             fi
-        done < <(_models_config_section_values "$section")
+            if [[ "$fn" == cli ]]; then
+                cli_changes+=("${row%%=*}.$family.model" "$candidate")
+            fi
+        done <<< "$rows"
     done < <(_models_config_section_values assignments)
     if [[ -n "$only" && "$matched" -eq 0 ]]; then
         echo "ERROR: no [assignments] entry for '$only'." >&2
@@ -1018,7 +1099,8 @@ _agents_set_model() {
         echo "ERROR: rewrite failed; $MODELS_REGISTRY_PATH was not changed." >&2
         return 1
     fi
-    models_registry_store "$tmp_file" "set ${only:-all functions} model to $agent" || return $?
+    _models_registry_store_with_cli "$tmp_file" "/default_models ${only:+$only }$agent" set \
+        "${cli_changes[@]}" || return $?
     AGENT_SWEEP_FAMILY="$family"
 }
 
@@ -1028,7 +1110,7 @@ agents_set_row() { models_registry_edit _agents_set_row "$@"; }
 
 _agents_set_row() {
     local task="$1" pair="$2" function subtask family families active
-    local section tmp_file configured pinned
+    local section tmp_file configured pinned reason
 
     function="${task%%.*}"
     subtask="${task#*.}"
@@ -1078,8 +1160,13 @@ _agents_set_row() {
     fi
     _agents_validate_pair "$task" "$family" "$pair" || return 1
 
-    tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
-    if ! NEW_PAIR="$pair" awk -v sec="$section" -v row="$subtask" '
+    if [[ "$function" == cli ]]; then
+        reason="/default_models $task $pair"
+        _models_cli_edit cli-check set "$reason" "$subtask.$family.model" "$pair" || return $?
+        _models_cli_edit cli-save set "$reason" "$subtask.$family.model" "$pair" || return $?
+    else
+        tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
+        if ! NEW_PAIR="$pair" awk -v sec="$section" -v row="$subtask" '
         /^\[/ {
             in_section = ($0 == "[" sec "]")
             print
@@ -1101,12 +1188,13 @@ _agents_set_row() {
         }
         { print }
         END { if (!found) exit 2 }
-    ' <(models_registry_text) > "$tmp_file"; then
-        rm -f "$tmp_file"
-        echo "ERROR: no [$section] row '$subtask'; $MODELS_REGISTRY_PATH was not changed." >&2
-        return 1
+        ' <(models_registry_text) > "$tmp_file"; then
+            rm -f "$tmp_file"
+            echo "ERROR: no [$section] row '$subtask'; $MODELS_REGISTRY_PATH was not changed." >&2
+            return 1
+        fi
+        models_registry_store "$tmp_file" "set $task to $pair" || return $?
     fi
-    models_registry_store "$tmp_file" "set $task to $pair" || return $?
 
     AGENT_ROW_FAMILY="$family"
     AGENT_ROW_ACTIVE_FAMILY="$active"
@@ -1130,10 +1218,12 @@ agents_set_service_tier() { models_registry_edit _agents_set_service_tier "$@"; 
 
 _agents_set_service_tier() {
     local tier="$1" scope="${2:-}" function subtask="" line fn fns="" value="" tmp_file
+    local registry_fns="" tasks task action=set
+    local -a cli_changes=()
 
     case "$tier" in
         fast|flex|default|pace) value="$tier" ;;
-        inherit) ;;
+        inherit) action=inherit ;;
         *)
             echo "ERROR: '$tier' is not a codex service tier." >&2
             echo "       Allowed: fast, flex, default, pace, or inherit to follow ~/.codex/config.toml" >&2
@@ -1177,8 +1267,21 @@ _agents_set_service_tier() {
         fns=" $function"
     fi
 
+    for fn in $fns; do
+        if [[ "$fn" == cli ]]; then
+            tasks="$subtask"
+            if [[ -z "$tasks" ]]; then
+                tasks="$(_models_cli_rows codex --keys-only)" || return 1
+            fi
+            while IFS= read -r task; do
+                cli_changes+=("$task.codex.service_tier" "$value")
+            done <<< "$tasks"
+        else
+            registry_fns="$registry_fns $fn"
+        fi
+    done
     tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
-    if ! TIER_FNS="$fns" TIER_ROW="$subtask" TIER_VALUE="$value" awk '
+    if ! TIER_FNS="$registry_fns" TIER_ROW="$subtask" TIER_VALUE="$value" awk '
         function key_of(line,    hash, equals, key) {
             hash = index(line, "#")
             if (hash) line = substr(line, 1, hash - 1)
@@ -1263,7 +1366,8 @@ _agents_set_service_tier() {
         echo "ERROR: rewrite failed; $MODELS_REGISTRY_PATH was not changed." >&2
         return 1
     fi
-    models_registry_store "$tmp_file" "set ${scope:-all functions} service tier to $tier" || return $?
+    _models_registry_store_with_cli "$tmp_file" "/default_models ${scope:+$scope }$tier" "$action" \
+        "${cli_changes[@]}" || return $?
     AGENT_TIER_FUNCTIONS="${fns# }"
 }
 

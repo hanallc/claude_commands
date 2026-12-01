@@ -113,7 +113,7 @@ gate_failure_log_kib=64
 # range: 0..
 slow_test_s=0.5
 # whole: 1..
-top_runs=5
+slowest.claude_commands.runs=5
 """,
     "build_steps": """names.gate=gate
 names.integrate=integrate
@@ -135,7 +135,6 @@ about.test-affected=Runs the test modules that the change affects
 about.test-nightly=Tests the {branch} branch each night and records a red result with its owner.
 changes.integrate={branch} branch
 changes.promote=main branch
-changes.default=no branch
 """,
 }
 
@@ -277,6 +276,11 @@ class MergeGateLedgerTests(MergeGateFixture):
     @override
     def install_fixture_runner(self) -> None:
         self.write(self.checkout / "scripts/test_times/module_run.py", LEDGER_RUNNER)
+
+    @override
+    def install_tool_runtime(self) -> None:
+        # The gate fixture installs the tool fakes in tools/bin.
+        self.bin.parent.mkdir()
 
     @override
     def bind_fixture(self, root: Path) -> None:

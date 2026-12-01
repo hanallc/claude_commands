@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import json
 import os
 import shlex
@@ -55,7 +57,10 @@ class NotifierTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(self.root / "config/user_zone.conf")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, fixture_zsh_environment())))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_zsh_environment(),
+            "NOTIFIER_PLATFORM": "linux",
+        })))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.owned = OwnedTestProcesses()
         self.addCleanup(self.owned.finish)
@@ -98,7 +103,7 @@ class NotifierTests(unittest.TestCase):
         doc = self.root / "production.md"
         _ = doc.write_text(f"# Production — demo\n\n## Production Context\n\n"
                            + "- **Merge branch:** main\n"
-                           + "- **Log:** production.log\n- **Updates:** every 2 minutes\n")
+                           + "- **Updates:** every 2 minutes\n")
         owner = recorded_showrunner("demo", doc)
         self.record(owner.current_session)
         return owner, doc
@@ -172,7 +177,6 @@ class NotifierTests(unittest.TestCase):
         _ = (self.sessions_dir / "live.json").write_text(json.dumps(record))
 
     def run_cli(self, *args: str, now: int = NOW, send_rc: int = 0) -> subprocess.CompletedProcess[str]:
-        owned = OwnedTestProcesses()
         command = ["zsh", str(SCRIPT), *args]
         environment = self.owned.environment({
             **os.environ,
@@ -193,17 +197,12 @@ class NotifierTests(unittest.TestCase):
                 environment["SHOWN_ZONE"] = ""
             else:
                 environment["SHOWN_ZONE"] = zone.stdout.rstrip("\n") if zone.returncode == 0 else ""
-        child = subprocess.Popen(
-            command,
-            env=environment,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        owned.track(child, group=True)
-        try:
-            output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
-            return subprocess.CompletedProcess(command, child.wait(), output, errors)
-        finally:
-            owned.finish()
+        # A tick can exit before its background jobs finish. Keep ownership until test cleanup.
+        child = self.enterContext(launch_process(
+            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
+        output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+        return subprocess.CompletedProcess(command, child.wait(), output, errors)
 
     def successful(self, *args: str, now: int = NOW, send_rc: int = 0) -> str:
         result = self.run_cli(*args, now=now, send_rc=send_rc)
@@ -545,6 +544,21 @@ class NotifierTests(unittest.TestCase):
             _ = self.successful("tick", send_rc=3)
         self.assertIn("clear-check: fake send result", (self.state_dir / "notifier.log").read_text())
 
+    def test_tick_retries_question_push_retirement_only_when_bindings_exist(self) -> None:
+        notify = self.root / "notify"
+        with mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(notify)}):
+            _ = self.successful("tick")
+            self.assertFalse(self.send_args.exists())
+            bindings = notify / "question-pushes"
+            bindings.mkdir(parents=True)
+            _ = (bindings / "fixture.json").write_text("{}")
+            _ = self.successful("tick")
+            self.assertEqual(self.send_args.read_text().splitlines(), ["question-push-drain"])
+            self.send_args.unlink()
+            _ = (notify / "silence-kept.jsonl").write_text("{}\n")
+            _ = self.successful("tick")
+        self.assertEqual(self.send_args.read_text().splitlines(), ["question-push-release"])
+
     def test_tick_on_another_notifier_state_never_reads_the_real_emergencies(self) -> None:
         state = self.root / "xdg"
         (state / "message").mkdir(parents=True)
@@ -565,7 +579,7 @@ class NotifierTests(unittest.TestCase):
             ["zsh", str(SCRIPT), "tick"],
             env=self.owned.environment({
                 **os.environ,
-                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "PATH": os.pathsep.join((str(fake_bin), str(self.launcher_dir), os.environ["PATH"])),
                 "NOTIFIER_STATE_DIR": str(self.state_dir),
                 "NOTIFIER_SESSIONS_DIR": str(self.sessions_dir),
                 "NOTIFIER_SEND": str(self.fake_send),
@@ -729,7 +743,7 @@ class NotifierTests(unittest.TestCase):
         )
         job.chmod(0o755)
         _ = self.successful("new", "example", "--every", "1", "--run", str(job))
-        tick = subprocess.Popen(
+        tick = self.enterContext(launch_process(
             ["zsh", str(SCRIPT), "tick"],
             env=self.owned.environment({
                 **os.environ,
@@ -738,9 +752,8 @@ class NotifierTests(unittest.TestCase):
                 "NOTIFIER_SESSIONS_DIR": str(self.sessions_dir),
                 "NOTIFIER_NOW_EPOCH": str(MINUTE + 60),
             }),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        self.owned.track(tick, group=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
         try:
             _, stderr = tick.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(tick.returncode, 0, stderr)

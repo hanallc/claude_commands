@@ -38,7 +38,7 @@ from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
-from scripts.production import holds, session_staff, staff, worker_admission
+from scripts.production import hold_registry, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, pane_record, shutdown_record, worker_lifecycle
@@ -599,15 +599,6 @@ def rename_workers(owner: staff.StaffRow, client: herdr.Herdr) -> None:
             if isinstance(observed, OpenWorker):
                 _ = client.run("agent", "rename", observed.pane, name)
             _ = client.retitle(observed.pane, name, tab=False)
-
-
-def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
-    """Keep the old owner name until every worker pane has its new name."""
-    client = herdr.Herdr(herdr.shared_session())
-    if row.name != name:
-        client.mark_tab_rename(row.id)
-    rename_workers(replace(row, name=name), client)
-    return staff.rename(row.id, name) if row.name != name else row
 
 
 def agent_inventory(client: herdr.Herdr) -> list[herdr.AgentOccupant]:
@@ -1590,10 +1581,10 @@ def start_hold(
              = ConfiguredWorkerAccount.CURRENT,
     *,
     claude_workers: Callable[[], bool] = lambda: True,
-) -> holds.Hold | None:
+) -> hold_registry.Hold | None:
     """Resolve the launch account only when an account hold can apply."""
     now = datetime.now(timezone.utc)
-    active = holds.in_force(now)
+    active = hold_registry.in_force(now)
     if not active:
         return None
     if universal := next((hold for hold in active if hold.scope == "workers"), None):
@@ -1619,7 +1610,7 @@ def start_hold(
         except (OSError, ValueError):
             # The launcher reports an account selection failure.
             pass
-    return holds.blocking(kind, label, datetime.now(timezone.utc))
+    return hold_registry.blocking(kind, label, datetime.now(timezone.utc))
 
 
 def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection,

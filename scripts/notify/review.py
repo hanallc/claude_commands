@@ -38,12 +38,12 @@ from uuid import uuid4
 from scripts.notify import push_reference, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
-from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env
+from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, take_exclusive
 
 from scripts.notify.user_action import (LEGACY_NO_ACTION_LINE, ActionRequired, NoActionRequired, UserAction,
-                         action_conflicts, notification_body, notification_header, notification_message, parse_user_action, read_notification,
+                         action_conflicts, notification_body, notification_header, notification_message, parse_user_action, phone_message, read_notification,
                          NotificationSession, NO_SESSION_LINE, SessionLine, split_session)
 
 if TYPE_CHECKING:
@@ -251,7 +251,8 @@ class QuestionKey:
         return hashlib.sha256((self.name + self.text).encode()).hexdigest()[:16]
 
 
-type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves"]
+type CaptionLayout = Literal["single picture", "before and after pair", "picture with two halves",
+                             "sequence of images"]
 
 
 @dataclass(frozen=True)
@@ -460,8 +461,9 @@ class ProcessRunner(Protocol):
 
 def run_process(argv: list[str], *, timeout: float,
                 env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    pass_fds = env.pass_fds if isinstance(env, session_folder.ClaudeLaunchEnvironment) else ()
     return subprocess.run(argv, capture_output=True, text=True, check=False,
-                          timeout=timeout, env=env)
+                          timeout=timeout, env=env, pass_fds=pass_fds)
 
 
 @dataclass(frozen=True)
@@ -531,7 +533,10 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
                "--json-schema", json.dumps(schema), "--output-format", "json",
                "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
     try:
-        result = runner(command, timeout=max(0.001, deadline - time.monotonic()), env=environment)
+        launch = session_folder.claude_launch(command[1:])
+        with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
+            result = runner([command[0], *launch.arguments], timeout=max(0.001, deadline - time.monotonic()),
+                            env=folder)
     except subprocess.TimeoutExpired:
         return StructuredCall(model, ModelTimeout())
     except (OSError, ValueError) as error:
@@ -639,7 +644,7 @@ def length_failures(draft: Draft) -> list[str]:
     failures: list[str] = []
     if len(draft.title) >= 45:
         failures.append("push-title-under-45")
-    if len(notification_message(draft.action, draft.body, draft.session)) >= 500:
+    if len(phone_message(draft.action, draft.body, draft.session)) >= 500:
         failures.append("push-body-under-500")
     return failures
 
@@ -651,7 +656,7 @@ CODE_RULES = ("push-title-under-45", "push-body-under-500", ONE_ACTION_RULE)
 
 def code_failures(draft: Draft) -> list[RuleFailure]:
     """The length failures, and push-one-action when the body gives a second action."""
-    message = notification_message(draft.action, draft.body, draft.session)
+    message = phone_message(draft.action, draft.body, draft.session)
     failures = [RuleFailure(rule, draft.title if rule == "push-title-under-45" else message)
                 for rule in length_failures(draft)]
     conflicts = action_conflicts(draft.action, draft.body)
@@ -739,7 +744,7 @@ def validate(value: object, draft: Draft, revision: bool,
                 body = remaining_body.removeprefix("\n")
         if not content_only and len(title) > 250:
             raise ValueError("title exceeds 250")
-        if not content_only and len(notification_message(action, body, session)) > 1024:
+        if not content_only and len(phone_message(action, body, session)) > 1024:
             raise ValueError("message exceeds 1024")
         questions = _strings(record.get("questions"), "questions")
         if not console:
@@ -1670,7 +1675,7 @@ def _read_hold(path: Path) -> HoldLookup:
                 != isinstance(held.best_version.action, ActionRequired)):
             raise ValueError("hold action form changed")
         version = held.best_version
-        if len(version.title) > 250 or len(notification_message(version.action, version.body, version.session)) > 1024:
+        if len(version.title) > 250 or len(phone_message(version.action, version.body, version.session)) > 1024:
             raise ValueError("hold transport limits")
         if not 1 <= len(held.questions) <= 3 or any(not question.strip() for question in held.questions):
             raise ValueError("hold questions")

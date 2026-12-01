@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 from scripts.production.change_review_test_support import registered_fixture_image
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -14,7 +16,7 @@ from scripts.production.fake_unit_host import labeled as labeled_host
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lint.memory_test_support import config_environment
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import fcntl
 import json
 import os
@@ -468,7 +470,6 @@ class MergeCheckpointFixture(unittest.TestCase):
             "- **Merge branch:** `production`",
             *([f"- **Change review:** `{change_review}`"] if change_review else []),
             "- **Showrunner session:** test-showrunner",
-            "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
         ]
         if merge_tests_line is not None:
@@ -622,24 +623,23 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = path.write_text(json.dumps(row))
         _ = timer.write_text(timer_text)
 
-    def launch_competing_bump_gate(self, tip: str) -> subprocess.Popen[bytes]:
+    def launch_competing_bump_gate(self, tip: str) -> ManagedProcess[bytes]:
         path = merge_checkpoint.checkpoint_step_record(self.checkout, tip, "bump-gate")
         output = self.enterContext((self.state / "competing-gate.log").open("wb"))
-        process = subprocess.Popen(
+        process = self.enterContext(launch_process(
             [sys.executable, str(SCRIPT.with_name("bump_gate.py")), "--record", str(path)],
             cwd=self.checkout, env=self.env, stdin=subprocess.DEVNULL,
-            stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
-        )
+            stdout=output, stderr=subprocess.STDOUT,
+        ))
 
         def cleanup() -> None:
-            if process.poll() is None:
-                process_group.send_process_group(process.pid, signal.SIGKILL)
+            process.send_group_signal(signal.SIGKILL)
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
 
         self.addCleanup(cleanup)
         return process
 
-    def wait_competing_bump_gate(self, process: subprocess.Popen[bytes]) -> None:
+    def wait_competing_bump_gate(self, process: ManagedProcess[bytes]) -> None:
         wait_until(lambda: process.poll() is not None or len(self.bump_gate_runs()) > 1,
                    self.state / "gate-runs", processes=(process,))
 
@@ -709,8 +709,10 @@ class MergeCheckpointFixture(unittest.TestCase):
         if run.checkout == self.checkout:
             return
         if isinstance(sessions.process_liveness(run.gate_pid, run.gate_start), sessions.LiveSessionProcess):
-            self.assertEqual(os.getsid(run.gate_pid), run.gate_pid, "fixture gate must own its session")
-            process_group.send_process_group(run.gate_pid, signal.SIGKILL)
+            # The gate is not a child of this test; its reaper can remove it after the liveness check.
+            with suppress(ProcessLookupError):
+                self.assertEqual(os.getsid(run.gate_pid), run.gate_pid, "fixture gate must own its session")
+                process_group.send_process_group(run.gate_pid, signal.SIGKILL)
             try:
                 _ = os.waitpid(run.gate_pid, 0)
             except ChildProcessError:
@@ -815,7 +817,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = doc.write_text("\n".join([
             "# Style production", "- **Kind:** style", "- **Branch point:** production",
             "- **Merge branch:** alpha-branch",
-            "- **Log:** style.log", "",
+            "",
         ]))
         _ = (self.state / "child-parent").write_text(parent)
         registry = self.bin / "showrunners.py"

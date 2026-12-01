@@ -25,6 +25,11 @@ class TargetedTestTests(MergeGateFixture):
     suite_mode: ClassVar[gate.SuiteMode] = gate.SuiteMode.TARGETED
 
     @override
+    def install_tool_runtime(self) -> None:
+        # These cases use the checkout runner and the tool fakes in tools/bin.
+        self.bin.parent.mkdir()
+
+    @override
     def setUp(self) -> None:
         super().setUp()
         self.environment["BUILDLOG_PREPARED_COPY"] = str(self.checkout)

@@ -915,10 +915,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         executable = self.root / "failed-reader"
         read_tip = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_tip"])
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
-            _ = settings.write_text("reader=python\n")
+            _ = settings.write_text("reader=python\nselection=python\nmembership=python\n")
             cache = style_ledger.GitReadCache(self.repo)
             _ = cache.tip(self.initial_tip)
-            _ = settings.write_text("reader=rust\n")
+            _ = settings.write_text("reader=rust\nselection=python\nmembership=python\n")
             for failure, command in (("exit", "exit 7"), ("reply", "printf 'invalid JSON\\n'")):
                 _ = executable.write_text(f"#!/bin/sh\n{command}\n")
                 executable.chmod(0o700)

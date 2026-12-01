@@ -82,6 +82,8 @@ HOLD_TIME = re.compile(r"\b(?:(?:(?P<year>\d{4})-)?(?P<month>\d{2})-(?P<day>\d{2
                        + r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\b(?:\s+(?P<utc>UTC|GMT)\b)?")
 WORK = {"zsh", "bash", "sh", "review.sh", "verify.sh"}
 BLOCKED = herdr.AgentStatus.BLOCKED
+# herdr states of a session that is not in a turn.
+AT_REST = (herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 PROMPT_TEXT_ID = "stall_watch.permission_prompt"
 # The prompt alert's sender, which its retire names too.
 SENDER = "stall-watch"
@@ -565,6 +567,18 @@ def pending_tool(session_id: str) -> PendingTool | None:
         return None
     calls = [call for path in ([main] if main else []) + paths if (call := transcript_pending(path)) is not None]
     return max(calls, key=lambda call: call.started, default=None)
+
+
+def own_call_waits(session_id: str) -> bool:
+    """Whether the session's own transcript ends with a tool call that has no result.
+
+    A helper's call is left out: a helper in the background runs its tools while the session is idle.
+    """
+    try:
+        main = sessions.latest_transcript(session_id, PROJECTS_DIR)
+    except OSError:
+        return False
+    return main is not None and transcript_pending(main) is not None
 
 
 def transcript_pending(transcript: Path) -> PendingTool | None:
@@ -1483,6 +1497,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
             blocked: bool | None
             if not pane_budget_left(name, inspection_deadline):
                 continue
+            state = herdr.AgentStatus.UNKNOWN
             try:
                 state = agent_status(unit.place, deadline=inspection_deadline)
                 blocked = None if state == herdr.AgentStatus.UNKNOWN else state == BLOCKED
@@ -1493,6 +1508,10 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 blocked = None
             # herdr's state can miss a prompt for hours while the pane shows it: the screen decides too.
             if prompt_on_screen(pane):
+                blocked = True
+            # A full-screen view that is scrolled up hides the dialog from the screen, and herdr reads
+            # the pane idle. An idle session whose own last tool call has no result waits at the dialog.
+            elif state in AT_REST and own_call_waits(session_id):
                 blocked = True
             if not pane_budget_left(name, inspection_deadline):
                 continue

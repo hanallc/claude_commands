@@ -45,12 +45,15 @@ from scripts.lib.transcripts import open_transcript, transcript_paths, transcrip
 from scripts.message import sessions
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
-    CLAUDE_VALUE_FLAGS as CLAUDE_VALUE_FLAGS,
     KEPT_NAMES as KEPT_NAMES,
     MODEL_FLAGS as MODEL_FLAGS,
     NAME_FLAGS as NAME_FLAGS,
+)
+from scripts.lib.claude_flags import (
+    CLAUDE_VALUE_FLAGS as CLAUDE_VALUE_FLAGS,
     RESUME_FLAGS as RESUME_FLAGS,
     ClaudeArguments as ClaudeArguments,
+    LaunchArguments,
     parse_claude_arguments as parse_claude_arguments,
     parse_claude_flags as parse_claude_flags,
 )
@@ -110,7 +113,7 @@ def resume_launch(entry: PaneLaunch) -> pane_launch.CurrentLaunch:
 
 
 def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, str],
-           arguments: pane_launch.LaunchArguments, *, kind: Literal["claude", "codex"] = "claude") -> pane_launch.CurrentLaunch:
+           arguments: LaunchArguments, *, kind: Literal["claude", "codex"] = "claude") -> pane_launch.CurrentLaunch:
     """Retain plugin paths only in the shutdown restore record."""
     entry = pane_launch.launch(pane_id, session_id, cwd, legacy_identity.without_legacy_identity(environment), arguments, kind=kind)
     if kind == "claude":
@@ -387,7 +390,11 @@ def _set_ended(session: str, pane_id: str, session_id: str, ended: bool,
             return
         if entry.get("ended", False) != ended:
             entry["ended"] = ended
-            save(session, entries)
+            if ended:
+                with pane_launch.stop_publication_edit(pane_id, pane_launch.StopPublicationAction.END):
+                    save(session, entries)
+            else:
+                save(session, entries)
 
 
 def forget_unit(unit_id: str) -> list[str]:
@@ -563,7 +570,8 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
         cwd = owner.cwd if isinstance(owner.cwd, str) else ""
         entry = launch(pane_id, session_id, cwd, environment, owner.arguments, kind=owner.kind)
         entry.update(pid=owner.pid, proc_start=started)
-        write(session, entry)
+        with pane_launch.stop_publication_edit(pane_id, pane_launch.StopPublicationAction.SEED):
+            write(session, entry)
         print(f"{pane_id}: {pane.get('label') or ''} {session_id}")
     return 0
 

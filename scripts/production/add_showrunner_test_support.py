@@ -24,6 +24,7 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production.add_unit_test_support import fixture_claude_name_lookup, fixture_claude_pane_launch
 from scripts.accounts import accounts
 from scripts.whoami.account_test_support import create_claude_account, write_claude_account
 from scripts.production import add_showrunner, production_doc
@@ -231,7 +232,7 @@ class AddShowrunnerFixture(unittest.TestCase):
         _ = (self.root / "sessions.py").write_text(SESSIONS, encoding="utf-8")
         _ = (self.root / "send.py").write_text(SEND, encoding="utf-8")
         fake = bin_path / "submitting-herdr"
-        source = (SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text()
+        source = fixture_claude_name_lookup((SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text())
         source = source.replace('responses.get("default", {"stdout": "", "code": 0})',
             'responses.get(" ".join(argv[2:4]), responses.get("default", {"stdout": "", "code": 0}))')
         source = source.replace('raise SystemExit(main(sys.argv[1:]))', 'raise SystemExit(submitting_main(sys.argv[1:]))')
@@ -261,23 +262,35 @@ class AddShowrunnerFixture(unittest.TestCase):
         shell = max(int(item.name) for item in root.iterdir() if item.name.isdecimal()) + 1
         process(os.environ, shell, 1, ["zsh"], {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": "w1:p1"})
         write_text_atomic(Path(os.environ["STUB_STATE"]) / "pane-shell", str(shell))
-    if result == 0 and argv[2:4] == ["agent", "start"]:
+    if result == 0 and argv[2:4] == ["pane", "run"] and " exec-claude --prepared " in argv[5]:
         with open(Path(os.environ["FIXTURE_CHECKOUT"]) / "scripts/lib/package_root.py") as package_root:
             exec(package_root.read(), {"__file__": package_root.name})
         from scripts.production.staff_test_support import record_fixture_claude_start
+        from scripts.production.add_unit_test_support import fixture_claude_ready, record_fixture_claude_arguments
         from scripts.production.fake_unit_host import private_process_registry, process
+        from scripts.lib.atomic_file import write_text_atomic
         from scripts.message import sessions
+        arguments = record_fixture_claude_arguments(argv)
+        if "--session-id" in arguments:
+            os.environ.setdefault("FAKE_CLAUDE_SESSION_ID", arguments[arguments.index("--session-id") + 1])
         pid = int(os.environ["FAKE_CLAUDE_PID"])
-        shell = int((Path(os.environ["STUB_STATE"]) / "pane-shell").read_text())
-        process(os.environ, pid, shell, ["claude"],
-                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": argv[argv.index("--pane") + 1]},
+        pane_shell = Path(os.environ["STUB_STATE"]) / "pane-shell"
+        shell = int(pane_shell.read_text()) if pane_shell.exists() else 998040
+        pane = argv[4]
+        process(os.environ, pid, shell, ["claude", *arguments],
+                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": pane},
                 started=sessions.process_start(pid) or "1")
         with private_process_registry():
-            record_fixture_claude_start(argv)
+            record_fixture_claude_start(arguments)
+        registry = Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / f"{pid}.json"
+        identity = json.loads(registry.read_text())["sessionId"]
+        response_path = Path(os.environ["FAKE_HERDR_RESPONSES"])
+        responses = json.loads(response_path.read_text())
+        fixture_claude_ready(responses, argv[1], pane, identity)
+        write_text_atomic(response_path, json.dumps(responses))
     if result == 0 and argv[2:4] == ["agent", "prompt"]:
         from datetime import datetime, timezone
         calls = [json.loads(line) for line in Path(os.environ["FAKE_HERDR_LOG"]).read_text().splitlines()]
-        start = next(row for row in reversed(calls) if row[:2] == argv[:2] and row[2:4] == ["agent", "start"])
         session_id = json.loads((Path(os.environ["NOTIFIER_SESSIONS_DIR"]) /
                                 (os.environ["FAKE_CLAUDE_PID"] + ".json")).read_text())["sessionId"]
         config = next(value.split("=", 1)[1] for row in reversed(calls) for value in row
@@ -349,7 +362,7 @@ class AddShowrunnerFixture(unittest.TestCase):
         if not path.exists():
             main.mkdir(exist_ok=True)
             _ = subprocess.run(["git", "-C", str(main), "init", "-qb", production_name if legacy else "main"], check=True, capture_output=True)
-            log = f"docs/plans/{production_name}-log.md"
+            log = f"{production_name}-log.md"
             fields: list[str] = []
             if not legacy:
                 checkout = self.root / f"{production_name}-integration"
@@ -366,7 +379,7 @@ class AddShowrunnerFixture(unittest.TestCase):
             _ = path.write_text("\n".join([
                 f"# {production_name}", "",
                 *fields,
-                f"- **Log:** `{log}`", "- **User zone:** America/Los_Angeles",
+                "- **User zone:** America/Los_Angeles",
                 "- **Updates:** every 15 minutes", ""]),
                 encoding="utf-8")
         return path
@@ -496,8 +509,8 @@ class AddShowrunnerFixture(unittest.TestCase):
         children = ForkChildren()
 
         def popen(command: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | ForkedTool:
-            # herdr starts agent start and agent prompt with Popen. A forked fixture tool has
-            # its own pid and runs beside the caller, and needs no new Python with its imports.
+            # A forked fixture tool runs beside the caller in its own process.
+            # It can use the Python modules that the caller already loaded.
             tool = fixture_tool(command, cast(Mapping[str, str] | None, options.get("env")),
                                 cast(Path | str | None, options.get("cwd")))
             if tool is None:
@@ -579,7 +592,11 @@ class AddShowrunnerFixture(unittest.TestCase):
         return [cast(list[str], json.loads(line)) for line in path.read_text().splitlines()] if path.exists() else []
 
     def started(self) -> list[str]:
-        return next(row for row in self.herdr_calls() if row[2:4] == ["agent", "start"])
+        return next(row for row in self.herdr_calls() if fixture_claude_pane_launch(row))
+
+    def claude_arguments(self) -> list[list[str]]:
+        return [cast(list[str], json.loads(line)) for line in
+                (self.state / "claude-arguments.jsonl").read_text().splitlines()]
 
     def opened(self) -> list[str]:
         return next(row for row in self.herdr_calls() if row[2:4] == ["workspace", "create"])

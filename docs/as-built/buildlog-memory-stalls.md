@@ -108,6 +108,38 @@ The file is `{"version":1,"written":<epoch>,"machines":{"natedev"|"mac"|"aws":{"
 `state` is `read`, `load_unreadable`, `unreachable`, `no_box`, `box_running` or `failed`; `battery` is `{"percent","mains"}`, `"unreadable"` or `"no_battery"`. A probe that reads no battery (`unreachable`, `no_box`, `box_running`, `failed`) also records `"no_battery"`.
 `failed` means the probe could not start: the `mac_test.conf` or `ssh -G` read failed, the cost ledger is unavailable, or a probe raised another exception.
 A failed write prints `buildlog sample: machine facts not saved: <error>` and the sample still exits 0.
+
+### Memory stop notices
+
+The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
+Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, or a kernel OOM at the `builds.slice` limit.
+The kernel limit must give the full path of the queue slice in `oom_memcg`.
+The watch gets the queue slice path from `cgroup_capture.builds_path()`.
+The watch skips journal records that have no boot ID.
+
+The journal read uses `size.fast.seconds` in `waits.conf`. The current limit is 8 seconds.
+If the read reaches the limit or the setting is unusable, the sample reports the reason and keeps the cursor.
+The next sample reads again. Reports and `loan_starts.py` use their existing result for an unavailable journal.
+
+Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.
+The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
+The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.
+
+On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
+`loan_starts.queue_starts` reads these steps from the queue lifecycle log, `admission/queue_times.jsonl`, over `DEFAULT_LOOKBACK_HOURS`.
+The sample comes up to a minute after the stop, so a step that ended in that time is still named (List 889).
+Each line gives the step, folder, PID, need and peak. The peak comes from the memory trace, else from the end record.
+Both recipients get the same message in each send attempt. A retry names the same steps.
+The message still goes when no step ran at the stop or the log is not readable.
+
+An ended queue step with outcome `killed` adds context to the closest journal stop in the same sample window.
+Only minute samples set the window boundaries. The watch sorts them by time.
+If the watch cannot read the queue history, it sends the stop notice without queue steps and reports the read failure.
+If the watch cannot read the sample history, it reports the read failure and omits the killed steps.
+The watch uses the existing sample times for those windows, including on retry. A queue outcome alone sends no notice and gives no cause.
+
+A sample adds one journal command and decodes the records since its cursor. A stop adds a queue snapshot read and a read of the queue history tail.
+The watch scans the monthly sample files in the window only when it has queue ends to join. The cursor file is the only new saved state.
 The slowest probe sets the pass time. For the Mac it is at most three times `connect_timeout_s` (`ssh -G`, the name lookup, the connect) plus `probe_timeout_s`: 33 s with today's `mac_test.conf`, under the 60 s timer period.
 
 ### Hourly Rust cache readings
@@ -195,7 +227,9 @@ user's next rebuild. No code change is needed when scopes expose `io.stat`.
 
 The index stores `steps.scope_resources` and the `samples` columns `slices`, `filesystem`, `jobserver` and `zram` as JSON text.
 A schema change rebuilds the derived index from immutable source logs; old rows have no
-current-use reading. Worktree verification uses a scratch `BUILDLOG_DIR`,
+current-use reading. The rebuild writes `<index name>.building` under its own lock,
+`<index name>.build-lock`, and commits each JSON lines file alone. It holds no `index.lock`,
+so updates of the older schema do not wait. It moves the file to the index name only when it is complete. Worktree verification uses a scratch `BUILDLOG_DIR`,
 never the live index that the installed copy uses: `index.open_for_update`
 deletes an index of another schema version.
 

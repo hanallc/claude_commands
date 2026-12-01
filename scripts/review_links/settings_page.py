@@ -1,10 +1,11 @@
-"""Render Settings and store the console's Undo time."""
+"""Render Settings and store the console's Undo time and theme."""
 from __future__ import annotations
 
 import html
 import json
 import time
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -13,6 +14,8 @@ from scripts.review_links import console_theme, page_frame, record_table, send_h
 
 PAGE_PATH = "/console/settings.html"
 SETTINGS_FILE = ".review-link-settings.json"
+THEME_FILE = ".review-link-theme.json"
+STUDIO_CLOSED_FILE = ".review-link-studio-closed.json"
 
 
 @dataclass(frozen=True)
@@ -219,6 +222,115 @@ def undo(root: Path, undo_id: str) -> send_hold.UndoResult:
     return send_hold.UndoResult.UNDONE
 
 
+class Theme(StrEnum):
+    """A console theme that the user selected on Settings."""
+
+    DARK = "dark"
+    LIGHT = "light"
+    CONTRAST = "contrast"
+
+
+THEME_LABELS = {Theme.DARK: "Dark", Theme.LIGHT: "Light", Theme.CONTRAST: "High contrast"}
+
+
+@dataclass(frozen=True)
+class SystemTheme:
+    """No theme is saved: each page follows the light or dark mode of the system."""
+
+
+type ThemeChoice = Theme | SystemTheme
+
+
+def theme(root: Path) -> ThemeChoice:
+    """Read the saved theme."""
+    try:
+        value = cast(object, json.loads((root / THEME_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
+        return SystemTheme()
+    name = cast(dict[str, object], value).get("theme") if isinstance(value, dict) else None
+    return Theme(name) if isinstance(name, str) and name in Theme else SystemTheme()
+
+
+def save_theme(root: Path, value: str) -> Theme:
+    """Save the theme that every console page uses."""
+    if value not in Theme:
+        raise ValueError("Choose a theme shown on the Settings page.")
+    choice = Theme(value)
+    try:
+        atomic_file.write_text_atomic(root / THEME_FILE, json.dumps({"theme": choice.value}) + "\n", new_file_mode=0o600)
+    except atomic_file.AtomicDurabilityUnconfirmed:
+        # The new theme is in use; a lost folder sync costs only the choice after a power loss.
+        if theme(root) != choice:
+            raise
+    return choice
+
+
+def with_theme(content: bytes, choice: ThemeChoice) -> bytes:
+    """Mark an HTML document with the saved theme, so its theme rules apply."""
+    if isinstance(choice, SystemTheme):
+        return content
+    return content.replace(b"<html", f'<html data-theme="{choice.value}"'.encode(), 1)
+
+
+class StudioClosed(StrEnum):
+    """Item 1009: the Settings switch that shows closed items in the Studio."""
+
+    ON = "on"
+    OFF = "off"
+
+
+def studio_shows_closed(root: Path) -> bool:
+    """Read the switch. It is off until the user turns it on."""
+    try:
+        value = cast(object, json.loads((root / STUDIO_CLOSED_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(value, dict) and cast(dict[str, object], value).get("show_closed") is True
+
+
+def save_studio_closed(root: Path, value: str) -> bool:
+    """Save the switch and give the saved state."""
+    if value not in StudioClosed:
+        raise ValueError("Turn the switch on or off.")
+    shown = StudioClosed(value) is StudioClosed.ON
+    try:
+        atomic_file.write_text_atomic(root / STUDIO_CLOSED_FILE, json.dumps({"show_closed": shown}) + "\n",
+                                      new_file_mode=0o600)
+    except atomic_file.AtomicDurabilityUnconfirmed:
+        # The Studio uses the new state; a lost folder sync costs only the state after a power loss.
+        if studio_shows_closed(root) != shown:
+            raise
+    return shown
+
+
+def _studio_closed_form(shown: bool, token: str) -> str:
+    # The button submits the next state, so the form also works without its script.
+    following = StudioClosed.OFF if shown else StudioClosed.ON
+    switch = (f'<button type="submit" name="studio-closed" value="{following.value}" class="mac-switch" role="switch" '
+              + f'aria-checked="{str(shown).lower()}" aria-label="Show closed items in The Studio" '
+              + 'aria-describedby="studio-closed-help"><i></i></button>')
+    control = record_table.labelled_chip_row(
+        "Show closed items in The Studio", switch, filter_key="studio-closed",
+        label_html='<strong>Show closed items in The Studio</strong><span id="studio-closed-help">'
+        + 'When off, the Studio hides closed items. A link to a closed item in an open item still opens it.</span>')
+    return (f'<form method="post" action="{PAGE_PATH}" class="card" id="studio-closed">'
+            + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
+            + control + page_frame.action_failure("studio-closed-error") + '</form>')
+
+
+def _theme_form(choice: ThemeChoice, token: str) -> str:
+    buttons = "".join(f'<button type="submit" name="theme" value="{option.value}" '
+                      + f'aria-pressed="{str(option == choice).lower()}">{THEME_LABELS[option]}</button>'
+                      for option in Theme)
+    control = record_table.labelled_chip_row(
+        "Theme", buttons, filter_key="theme",
+        label_html='<strong>Theme</strong><span id="theme-help">Colors for every console page.</span>')
+    control = control.replace('role="group"', 'role="group" aria-describedby="theme-help"', 1)
+    return (f'<form method="post" action="{PAGE_PATH}" class="card" id="theme">'
+            + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
+            + control + page_frame.action_failure("theme-error") + '</form>')
+
+
 def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     """Render the Settings page in the shared frame."""
     try:
@@ -237,7 +349,9 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     form = (f'<form method="post" action="{PAGE_PATH}" class="card" id="undo-time">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("settings-error") + '</form>')
-    return _document(form, page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + SCRIPT)
+    return _document(_theme_form(theme(root), token) + form + _studio_closed_form(studio_shows_closed(root), token),
+                     page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT + SCRIPT
+                     + STUDIO_CLOSED_SCRIPT)
 
 
 def _document(content: str, script: str = "") -> bytes:
@@ -258,10 +372,86 @@ main{max-width:1124px}
 .card .record-filter-row>span{font-size:15px}
 .card .record-filter-row strong{display:block;color:var(--ink);font-size:16px;margin-bottom:4px}
 .card .record-filter-row>div{padding:4px;border:1px solid var(--line);border-radius:9px;background:var(--bg);gap:3px}
-[data-filter-row=undo-time] button{justify-content:center;min-width:56px;border:0;border-radius:5px;background:none}
-[data-filter-row=undo-time] button[aria-pressed=true]{background:var(--filter-selected-bg)}
+:is([data-filter-row=undo-time],[data-filter-row=theme]) button{justify-content:center;min-width:56px;border:0;border-radius:5px;
+background:none}
+[data-filter-row=theme] button{padding:0 12px}
+:is([data-filter-row=undo-time],[data-filter-row=theme]) button[aria-pressed=true]{background:var(--filter-selected-bg)}
 @media(max-width:650px){.card .record-filter-row{grid-template-columns:minmax(0,1fr)}
 .card .record-filter-row>div{width:fit-content}}
+.card [data-filter-row=studio-closed]>div{padding:0;border:0;background:none}
+/* The macOS switch: a capsule track with a round white knob; off is gray with the knob left, on is blue. */
+.card [data-filter-row=studio-closed] button.mac-switch{all:unset;position:relative;display:inline-block;flex:none;
+width:38px;height:22px;border-radius:11px;background:rgba(120,120,128,.36);cursor:pointer;transition:background-color .15s}
+.card [data-filter-row=studio-closed] button.mac-switch i{position:absolute;top:2px;left:2px;width:18px;height:18px;
+border-radius:50%;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.18),0 1.5px 4px rgba(0,0,0,.32);transition:left .15s}
+.card [data-filter-row=studio-closed] button.mac-switch[aria-checked=true]{background:#0a84ff}
+.card [data-filter-row=studio-closed] button.mac-switch[aria-checked=true] i{left:18px}
+.card [data-filter-row=studio-closed] button.mac-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(prefers-reduced-motion:reduce){.card [data-filter-row=studio-closed] button.mac-switch,
+.card [data-filter-row=studio-closed] button.mac-switch i{transition:none}}
+'''
+
+STUDIO_CLOSED_SCRIPT = r'''
+(() => {
+ const form=document.getElementById('studio-closed'), error=document.getElementById('studio-closed-error');
+ const button=form.querySelector('button.mac-switch');
+ const select=shown=>{button.setAttribute('aria-checked',String(shown));button.value=shown ? 'off' : 'on';};
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(form.dataset.saving) return;
+  const before=button.getAttribute('aria-checked')==='true';
+  const body=new URLSearchParams(new FormData(form,button));
+  // The switch moves at once; a refused save moves it back.
+  select(!before);
+  form.dataset.saving='true';
+  showActionFailure(error);
+  try{
+   const response=await fetch(form.action,{method:'POST',body});
+   const result=await response.json();
+   if(!response.ok){select(before);showActionFailure(error,result.reason || 'The switch could not be saved.');return;}
+   select(result.show_closed===true);
+  }catch(failure){
+   select(before);
+   showActionFailure(error,'The switch could not be saved. '+(failure.message || ''));
+  }finally{delete form.dataset.saving;}
+ });
+})();
+'''
+
+THEME_SCRIPT = r'''
+(() => {
+ const form=document.getElementById('theme'), error=document.getElementById('theme-error');
+ const choices=[...form.querySelectorAll('button')];
+ const select=theme=>choices.forEach(button=>button.setAttribute('aria-pressed',String(button.value===theme)));
+ if(!choices.some(button=>button.getAttribute('aria-pressed')==='true'))
+  select(matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+ // Every open console document takes the new theme: the shell, each page frame and this page.
+ const documents=()=>{
+  const found=[];
+  const add=view=>{
+   try{if(view.document.documentElement && !found.includes(view.document)) found.push(view.document);}catch{return;}
+   for(const frame of view.document.querySelectorAll('iframe')) if(frame.contentWindow) add(frame.contentWindow);
+  };
+  add(window.top);
+  return found;
+ };
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(!event.submitter || form.dataset.saving) return;
+  const body=new URLSearchParams(new FormData(form,event.submitter));
+  form.dataset.saving='true';
+  showActionFailure(error);
+  try{
+   const response=await fetch(form.action,{method:'POST',body});
+   const result=await response.json();
+   if(!response.ok){showActionFailure(error,result.reason || 'The theme could not be saved.');return;}
+   select(result.theme);
+   for(const page of documents()) page.documentElement.dataset.theme=result.theme;
+  }catch(failure){
+   showActionFailure(error,'The theme could not be saved. '+(failure.message || ''));
+  }finally{delete form.dataset.saving;}
+ });
+})();
 '''
 
 SCRIPT = r'''

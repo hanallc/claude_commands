@@ -283,9 +283,41 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
     return Path.cwd()
 
 
-def showrunner_folder(document: Path) -> Path:
-    """Find the Git top level that contains the production document."""
+def showrunner_folder(document: Path, *, machine: str = "") -> Path:
+    """Find the Git top level on the machine that holds the document."""
     from scripts.production.production_doc import Refusal
+
+    target: remote.MachineAlias | None = None
+    location = str(document)
+    if machine and machine.casefold() != remote.local_machine().casefold():
+        location = f"{machine} {document}"
+        try:
+            route = remote.machine_alias(machine)
+            current = remote.machine_alias(remote.local_machine())
+        except (OSError, ValueError) as error:
+            raise Refusal(f"{location}: cannot route the Git checkout lookup: {error}") from error
+        if isinstance(route, remote.MachineNameRefused):
+            raise Refusal(f"{location}: {route.reason}")
+        if route != current:
+            target = route
+
+    if target:
+        command = ["git", "--no-optional-locks", "-C", str(document.parent), "rev-parse", "--show-toplevel"]
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", target.alias, shlex.join(command)],
+                capture_output=True, text=True, check=False,
+                stdin=subprocess.DEVNULL, timeout=remote.STANDARD_TIME_LIMIT["seconds"],
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
+        if result.returncode:
+            detail = result.stderr.strip() or f"SSH exited {result.returncode}"
+            raise Refusal(f"{location}: cannot read the Git checkout: {detail}")
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or not Path(lines[0]).is_absolute():
+            raise Refusal(f"{location}: Git did not report exactly one absolute checkout path")
+        return Path(lines[0])
 
     parent = document.parent.resolve()
     try:
@@ -304,6 +336,33 @@ def showrunner_folder(document: Path) -> Path:
 def showrunner_git(document: Path) -> CheckoutGit:
     """Read the main checkout and current branch from the showrunner folder."""
     return _checkout_git(showrunner_folder(document))
+
+
+def showrunner_log_binding(
+        document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, *,
+        default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
+) -> staff.ShowrunnerLog:
+    """Read the log path from the staff row, or use the default for a new row. The document is never read."""
+    from scripts.production.production_doc import Refusal
+
+    if isinstance(binding, staff.ShowrunnerLog):
+        return binding
+    if isinstance(default, staff.ShowrunnerLog):
+        return default
+    raise Refusal(f"{document}: the staff row has no showrunner_log")
+
+
+def showrunner_log(document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled,
+                   folder: Path,
+                   default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED) -> Path:
+    """Resolve the log in the Git checkout that contains the document."""
+    from scripts.production.production_doc import Refusal
+
+    binding = showrunner_log_binding(document, binding, default=default)
+    log = (folder / binding.path).resolve()
+    if not log.is_relative_to(folder) or log in (folder, document.resolve()) or log.is_dir():
+        raise Refusal(f"{document}: showrunner_log must name a separate file below {folder}")
+    return log
 
 
 def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
@@ -959,6 +1018,12 @@ def process_pid(unit: LabeledSession) -> int:
     return unit.claude.pid if isinstance(unit.claude, LiveClaude) else 0
 
 
+def thread_anomaly(unit: LabeledSession) -> str:
+    """Name the read that failed, so the next report shows the cause."""
+    reason = f" ({unit.claude.reason})" if isinstance(unit.claude, ClaudeUnknown) and unit.claude.reason else ""
+    return f"{holder_text(unit)}: cannot read its thread{reason}; staff status may be incomplete"
+
+
 def holder_text(unit: LabeledSession) -> str:
     """Identify the observed process, including uncertain holders."""
     if isinstance(unit.process, ObservedProcess):
@@ -1189,8 +1254,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
             if not unproved:
                 stopped = isinstance(unit.claude, ClaudeNotRunning)
                 if candidates and not stopped:
-                    report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                                   pid=process_pid(unit))
+                    report_anomaly(thread_anomaly(unit), pid=process_pid(unit))
                 if len(candidates) != 1:
                     continue
                 if not stopped:
@@ -1229,8 +1293,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
                                pid=process_pid(unit), check_identity=False,
                                exited_pid=herdr.exited_process_pid(unit.claude.reason) or 0)
             elif process_pid(unit):
-                report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                               pid=process_pid(unit), check_identity=False)
+                report_anomaly(thread_anomaly(unit), pid=process_pid(unit), check_identity=False)
     units: dict[str, dict[str, LabeledSession]] = {}
     for production_name, production in found.items():
         units[production_name] = {}

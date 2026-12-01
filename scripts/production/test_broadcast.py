@@ -93,11 +93,11 @@ class BroadcastTests(unittest.TestCase):
         peer_driver = binaries / "ssh"
         _ = peer_driver.write_text(
             f"#!/usr/bin/env {Path(__file__).resolve().parents[1] / 'lib/py'}\n"
-            + "import json, os, shlex, sys\n"
+            + "import base64, gzip, json, os, shlex, sys\n"
             + "from pathlib import Path\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             + "if os.environ.get('SSH_FAIL'): print('ssh: connection refused', file=sys.stderr); raise SystemExit(255)\n"
-            + "if 'roster.py' in sys.argv[-1]: print(os.environ['SSH_SNAPSHOT']); raise SystemExit(0)\n"
+            + "if 'roster.py' in sys.argv[-1]: print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT']); raise SystemExit(0)\n"
             + "arguments = shlex.split(sys.argv[-1])\n"
             + "index = next(i for i, item in enumerate(arguments) if item.endswith('/broadcast.py'))\n"
             + "for item in arguments[:index]:\n"

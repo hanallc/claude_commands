@@ -130,7 +130,7 @@ def check_comment_limits(root: Path, files: Sequence[Path]) -> list[Violation]:
                 block_has_comment = line.lstrip().startswith("#")
             else:
                 if not block_has_comment or (
-                    not previous.startswith(("# whole:", "# range:")) and _is_number(row.value)
+                    not previous.startswith(("# whole:", "# range:", "# text:")) and _is_number(row.value)
                 ):
                     violations.append(Violation(path, number, "comment and limit", line))
             previous = line.strip()
@@ -930,7 +930,7 @@ class ConfigFormTests(unittest.TestCase):
             ("format", row_violations, exceptions.FORMAT_FILES),
             ("key form", key_violations, exceptions.KEY_FORM_FILES),
             ("sections", check_sections(root, files), exceptions.SECTION_FILES),
-            ("comment and limit", check_comment_limits(root, files), exceptions.COMMENT_LIMIT_FILES),
+            ("comment and limit", check_comment_limits(root, files), ()),
             ("blank line", check_blank_lines(root, files), exceptions.BLANK_LINE_FILES),
         )
         covered: set[Violation] = set()
@@ -1007,6 +1007,9 @@ class ConfigFormTests(unittest.TestCase):
              "comment and limit", "second=-2.5e0 # Value"),
             (check_comment_limits, "example.conf", f"# Amount\n{large_number_row}\n", 2,
              "comment and limit", large_number_row),
+            (check_comment_limits, "example.conf",
+             "# Color\n# text: six hexadecimal digits\nfirst=123456\nsecond=654321\n", 4,
+             "comment and limit", "second=654321"),
             (check_blank_lines, "example.conf", "first=text # Value\n# Next setting\nsecond=text\n", 2,
              "blank line", "# Next setting"),
             (check_blank_lines, "example.conf", "first=text\n\n# Setting\nsecond=text\n[feature]\n", 5,

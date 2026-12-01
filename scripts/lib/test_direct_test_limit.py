@@ -503,3 +503,37 @@ unittest.TextTestRunner().run(Example("test_long"))
         settle.assert_called_once_with(FIXTURE_SCOPE)
         self.assertEqual(output.getvalue(), FIXTURE_SCOPE + "\n")
         self.assertEqual(errors.getvalue(), LIMIT_LINE + "\n")
+
+    def test_observer_keeps_the_lowest_memory_limits_below_the_slice(self) -> None:
+        cgroup = "/user.slice/fixture.slice/outer.scope/inner"
+        limits = {
+            "user.slice/fixture.slice": {"memory.max": "1000"},
+            "user.slice/fixture.slice/outer.scope": {"memory.max": "2147483648", "memory.high": "max",
+                                                     "memory.swap.max": "0"},
+            "user.slice/fixture.slice/outer.scope/inner": {"memory.max": "3000000000", "memory.swap.max": "max"},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            for folder, files in limits.items():
+                (Path(root) / folder).mkdir(parents=True, exist_ok=True)
+                for name, value in files.items():
+                    _ = (Path(root) / folder / name).write_text(value + "\n")
+            with (mock.patch.object(startup, "_CGROUP_ROOT", root),
+                  mock.patch.object(startup, "_cgroup", return_value=cgroup),
+                  mock.patch.object(startup, "_start_transient_unit") as start,
+                  mock.patch.object(subprocess, "run"),
+                  mock.patch("secrets.token_hex", return_value="0" * 32),
+                  mock.patch("select.select", return_value=([], [], [])),
+                  mock.patch.object(startup, "_settle_direct_test_scope", return_value=False),
+                  mock.patch.object(os, "dup", return_value=12),
+                  mock.patch.object(os, "close"),
+                  contextlib.redirect_stdout(io.StringIO())):
+                startup._observe_direct_test(os.getpid(), CASE_LIMIT)  # pyright: ignore[reportPrivateUsage]
+        # The slice stays above the scope, so its limit is not copied; "max" sets no property.
+        start.assert_called_once_with(FIXTURE_SCOPE, (
+            ("PIDFDs", "ah", "1", "12"),
+            ("Slice", "s", "fixture.slice"),
+            ("RuntimeMaxUSec", "t", str(CASE_LIMIT * 1_000_000)),
+            ("KillSignal", "i", str(signal.SIGKILL.value)),
+            ("MemoryMax", "t", "2147483648"),
+            ("MemorySwapMax", "t", "0"),
+        ), (12,))

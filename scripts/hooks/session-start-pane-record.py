@@ -20,6 +20,7 @@ from collections.abc import Mapping
 
 from scripts.agents import pane_record  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.lib import claude_flags
 from scripts.production import session_staff, staff  # noqa: E402
 from scripts.hooks import staff_session_identity  # noqa: E402
 
@@ -76,7 +77,7 @@ def main() -> None:
         return
     fork_name = environment.get(pane_launch.CLAUDE_FORK_NAME_ENV)
     if fork_name and "--fork-session" in arguments and payload.get("source") != "clear":
-        launch_arguments = pane_launch.parse_claude_arguments(arguments)
+        launch_arguments = claude_flags.parse_claude_arguments(arguments)
         if launch_arguments.value(pane_launch.NAME_FLAGS) == fork_name:
             return
     identity = staff_session_identity.handle(cast(Mapping[str, object], payload), environment)
