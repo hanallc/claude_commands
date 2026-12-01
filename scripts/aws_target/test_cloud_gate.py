@@ -36,7 +36,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_dispatch, gate_source, ledger, s3_presign
+from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import read_settings
@@ -1385,14 +1385,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertGreater(timeouts[0], 0)
         self.assertLessEqual(timeouts[0], read_limit_s)
 
-    def test_equal_run_cost_across_vcpu_counts_keeps_the_configured_type_order(self) -> None:
-        worker, variants = self.live_price_fixture()
-        south = next(row for row in variants if row.region == 'eu-south-2' and row.instance_type == 'm7a.4xlarge')
-        east = next(row for row in variants if row.region == 'us-east-2' and row.instance_type == 'm7a.8xlarge')
-        live = ledger.RegionalSpotPrice(south.region, south.zone, south.instance_type, Decimal('.05'), int(self.now))
-
-        self.assertEqual(worker.rank_variants([south, east], 'gate', [live]), [east, south])
-
     def test_all_live_price_failures_keep_the_hourly_order(self) -> None:
         worker, variants = self.live_price_fixture()
         expected = worker.rank_variants(variants, 'gate')
@@ -1422,44 +1414,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(current['spot_price_reads'], saved['spot_price_reads'])
         self.assertEqual(self.book.launches()[0]['spot_price_reads'], saved['spot_price_reads'])
 
-    def test_regional_wait_cost_changes_the_order_only_when_enabled(self) -> None:
-        worker, variants = self.live_price_fixture()
-        self.variant_prices(variants, {(row.region, row.instance_type, row.zone):
-            '.49' if row.region == 'eu-south-2' else '.5' for row in variants})
-        text_setting(self.root / 'cloud_gate.conf', 'region_extra_gate_seconds', '{"eu-south-2": 60}')
-        numeric_settings(self.root / 'cloud_gate.conf', {'gate_wait_usd_per_minute': '.01'})
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0].region, 'us-east-2')
-        numeric_settings(self.root / 'cloud_gate.conf', {'gate_wait_usd_per_minute': '0'})
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0].region, 'eu-south-2')
-
-    def test_a_far_region_pays_its_own_transfer(self) -> None:
-        worker, variants = self.steering_fixture()
-        self.variant_prices(variants, {('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.48'})
-        text_setting(self.root / 'cloud_gate.conf', 'region_transfer_usd', '{}')
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[7])
-        # The 0.02 USD/h saving over the 20 minute lifetime is 0.0067 USD, below the 0.01 USD transfer.
-        text_setting(self.root / 'cloud_gate.conf', 'region_transfer_usd', '{"us-west-2": 0.01}')
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0].region, 'us-east-2')
-
-    def test_a_region_without_runs_adds_its_unmeasured_seconds(self) -> None:
-        worker, variants = self.steering_fixture()
-        self.variant_prices(variants, {('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.48'})
-        self.gate_history([('m7a.8xlarge', 'us-east-2', 300)])
-        text_setting(self.root / 'cloud_gate.conf', 'unmeasured_region_extra_seconds', '{}')
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[7])
-        # us-west-2 borrows the 300 s run: 0.48 USD/h for 360 s costs more than 0.5 USD/h for 300 s.
-        text_setting(self.root / 'cloud_gate.conf', 'unmeasured_region_extra_seconds', '{"us-west-2": 60, "us-east-2": 600}')
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0].region, 'us-east-2')
-
     def test_region_maps_refuse_a_negative_number(self) -> None:
-        worker, variants = self.steering_fixture()
-        self.variant_prices(variants, {})
+        path = self.root / 'cloud_gate.conf'
         for key in ('region_transfer_usd', 'unmeasured_region_extra_seconds', 'region_extra_gate_seconds'):
             with self.subTest(key=key):
-                text_setting(self.root / 'cloud_gate.conf', key, '{"us-west-2": -1}')
+                text_setting(path, key, '{"us-west-2": -1}')
                 with self.assertRaisesRegex(ValueError, key):
-                    _ = worker.rank_variants(variants, 'gate')
-                text_setting(self.root / 'cloud_gate.conf', key, '{}')
+                    _ = run_cost.region_numbers(conf.read(path), key)
+                text_setting(path, key, '{}')
 
     def wait_for_price_reads(self, futures: Iterable[Future[cloud_gate.RegionalLiveSpotRead]], **_options: float):
         reads = wait(futures, timeout=TEST_HANG_GUARD_SECS)
@@ -1576,35 +1538,32 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.fake.launches, [])
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
 
-    def test_lowest_expected_cost_per_run_comes_before_hourly_price_and_type_order(self) -> None:
+    def test_the_lowest_spot_price_per_hour_wins_over_a_lower_cost_per_run(self) -> None:
         worker, variants = self.steering_fixture()
         first, _second, third = conf.read(self.root / 'cloud_gate.conf').words('instance_types')
         # The third type costs less per hour but runs twice as long, so it costs more per run.
         self.variant_prices(variants, {(row.region, row.instance_type, row.zone): '.3' if row.instance_type == third else '.5'
                                        for row in variants})
-        self.gate_history([(first, 'us-east-2', 300), (third, 'us-east-2', 600)])
-        ranked = worker.rank_variants(variants, 'gate')
-        self.assertEqual([row.instance_type for row in ranked[:2]], [first, first])
-        # The region uses its own box time; us-west-2 has none, so it uses us-east-2's time.
-        self.assertEqual({row.region for row in ranked[:4]}, {'us-east-2', 'us-west-2'})
-        self.gate_history([(first, 'us-east-2', 900), (third, 'us-east-2', 600)])
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0].instance_type, third)
+        for runs in ([(first, 'us-east-2', 300), (third, 'us-east-2', 600)],
+                     [(first, 'us-east-2', 900), (third, 'us-east-2', 600)]):
+            with self.subTest(runs=runs):
+                self.gate_history(runs)
+                ranked = worker.rank_variants(variants, 'gate')
+                self.assertEqual([row.instance_type for row in ranked[:4]], [third] * 4)
 
-    def test_expected_refusals_count_only_when_wait_time_has_a_cost(self) -> None:
+    def test_a_full_cheapest_region_falls_to_the_next_cheapest(self) -> None:
         worker, variants = self.steering_fixture()
         first, second, _third = conf.read(self.root / 'cloud_gate.conf').words('instance_types')
-        self.variant_prices(variants, {(row.region, row.instance_type, row.zone): '.5' if row.instance_type == first else '.51'
-                                       for row in variants})
-        self.gate_history([(first, 'us-east-2', 600), (second, 'us-east-2', 600)], [(first, 'us-east-2', 100)])
-        def home_types() -> list[str]:
-            return [row.instance_type for row in worker.rank_variants(variants, 'gate') if row.region == 'us-east-2']
-        self.assertEqual(home_types()[:2], [first, first])
-        # 50 refusals per launch, 6 s apart, at .01 USD a minute is 0.05 USD: more than the price gap.
-        numeric_settings(self.root / 'cloud_gate.conf', {'gate_wait_usd_per_minute': '.01'})
-        self.assertEqual(home_types()[:2], [second, second])
-        # A region without refusals keeps the type first.
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0], cloud_gate.GateLaunchVariant(
-            'us-west-2', first, 'us-west-2a', 'us-west-2a'))
+        self.variant_prices(variants, {(row.region, row.instance_type, row.zone):
+            '.1' if row.region == 'us-west-2' else '.2' if row.instance_type == second else '.3' for row in variants})
+        self.west_quota(64)
+        self.assertEqual({row.region for row in worker.rank_variants(variants, 'gate')[:6]}, {'us-west-2'})
+        # With no room for one box in us-west-2, the cheapest region with room comes first.
+        self.west_quota(8)
+        ranked = worker.rank_variants(variants, 'gate')
+        self.assertEqual([(row.region, row.instance_type) for row in ranked[:4]],
+                         [('us-east-2', second)] * 2 + [('us-east-2', first)] * 2)
+        self.assertEqual({row.region for row in ranked[-6:]}, {'us-west-2'})
 
     def test_equal_cost_per_run_keeps_the_configured_type_order(self) -> None:
         worker, variants = self.steering_fixture()
@@ -1850,14 +1809,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             'Groups': ['fixture-group'], 'AssociatePublicIpAddress': True}])
         self.assertNotIn('variants', cloud_gate.read(self.folder / 'launch.json'))
 
-    def test_remote_transfer_uses_the_recent_mode_median_or_the_lifetime(self) -> None:
+    def test_remote_transfer_does_not_change_the_per_hour_order(self) -> None:
         worker, variants = self.steering_fixture()
         numeric_settings(self.root / 'cloud_gate.conf', {'remote_region_transfer_usd': '.005'})
         self.variant_prices(variants, {('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.46'})
         self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[7])
-        # Box times of another type give the mode's median when the ranked types have no runs.
+        # Short box times make the transfer cost larger than the price gap; the lowest USD per hour still wins.
         self.gate_history([('other.8xlarge', 'us-east-2', duration) for duration in (240, 300, 360)])
-        self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[0])
+        self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[7])
 
     def test_regions_try_home_types_and_zones_before_west_and_keep_home_transfers(self) -> None:
         self.deployment['regions'] = [{**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'ami-' + suffix,
@@ -3121,11 +3080,19 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = worker.charges()
         self.assertLess(min(row.usd for row in self.book.read_snapshot().reconciliations), Decimal(0))
         self.fake.billing_pages = [{'ResultsByTime': []}]
+        numeric_settings(self.settings, {'cost_explorer_read_usd': '.01'})
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
                                       self.book, self.settings, self.folder / 'reservation.cgroup',
                                       clock=lambda: self.now + 172800)
-        with self.assertRaisesRegex(ValueError, 'daily reply is unavailable'):
+        # List 947: a failed read keeps the last good bill, saves its fee, and the next start makes no paid read.
+        with redirect_stderr(StringIO()):
             worker.charges()
+            reads = len([row for row in self.fake.commands if 'get-cost-and-usage' in row])
+            worker.charges()
+        self.assertEqual(len([row for row in self.fake.commands if 'get-cost-and-usage' in row]), reads)
+        failures = self.book.read_snapshot().charge_read_failures
+        self.assertEqual([(row.reason, row.query_usd) for row in failures],
+                         [('Cost Explorer daily reply is unavailable', Decimal('0.01'))])
 
     def test_remote_failure_remains_red_without_fallback(self) -> None:
         self.fake.result = self.result(1)
@@ -5633,6 +5600,14 @@ print('200', end='')
                 self.assertLessEqual(ledger.instant(lost[0], 'launched_at'), ledger.instant(lost[0], 'ended_at'))
                 self.assertEqual(lost[0]['kept'], [{'module': one, 'seconds': 3.5}] if expected == [two] else [])
                 self.assertEqual(cloud_gate.read(folders[1].parent / 'current.json')[cloud_gate.LOST_BOXES], lost)
+                # The user, 11-30 (List 875): the Builds page shows the run time on each machine.
+                self.assertEqual(cloud_gate.request_spot_retry(cloud_gate.read(folders[0] / 'request.json')),
+                                 remote_use.NoSpotRetry())
+                spot = cloud_gate.request_spot_retry(request)
+                assert isinstance(spot, remote_use.SpotRetry), spot
+                self.assertEqual(spot.lost, (remote_use.LostMachine(float(ledger.instant(lost[0], 'launched_at')),
+                                                                    float(ledger.instant(lost[0], 'ended_at')), True),))
+                self.assertGreaterEqual(spot.started_at, spot.lost[0].ended_at)
                 self.assertEqual(sorted((job.module, job.returncode) for job in outcome.run.jobs),
                                  [('test_one.py', 0), ('test_two.py', 0)])
                 self.assertTrue(outcome.run.passed)

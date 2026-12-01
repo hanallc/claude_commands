@@ -145,6 +145,14 @@ class UndoResult(Enum):
     MISSING = "missing"
 
 
+def result_wait(page_limit_seconds: float) -> float:
+    """Return how long a result read waits for a pending send.
+
+    The answer comes before the page time limit ends, so the page knows that the send is still running.
+    """
+    return min(RESULT_WAIT_SECONDS, page_limit_seconds / 2)
+
+
 def new_hold_id() -> str:
     return secrets.token_hex(12)
 

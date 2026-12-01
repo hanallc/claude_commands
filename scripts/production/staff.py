@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
 from uuid import UUID, uuid4
 
-from scripts.lib import git_files
+from scripts.lib import git_files, ssh_text
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 # The status line imports this module on each refresh. Defer imports for other paths.
@@ -2114,8 +2114,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         arguments = [*arguments, "--worker-row"]
     timeout = _wait_seconds("remote_seconds")
     removes_retired_unit = arguments[0] == "remove-retired-unit"
-    # A snapshot reply is about 300 KB of JSON; compression sends about one sixth.
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", machine,
+    command = ["ssh", "-o", "BatchMode=yes", machine,
                "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
                + shlex.join([*arguments, "--json"])]
     try:
@@ -2152,8 +2151,14 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         raise StaffUnreadable(f"{machine} not reached" if done.returncode == 255 or not reason else reason)
     if done.stderr:
         print(done.stderr, end="", file=sys.stderr)
+    reply = done.stdout
+    if "--gzip" in arguments:
+        try:
+            reply = ssh_text.unpack(reply)
+        except ValueError as error:
+            raise StaffUnreadable(f"{machine}: {error}") from error
     try:
-        return _decode(done.stdout)
+        return _decode(reply)
     except StaffUnreadable as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -2269,7 +2274,7 @@ def mirror_authority_snapshot() -> StaffSnapshot:
 
 
 def _authority_snapshot_over_ssh() -> StaffSnapshot:
-    value = _remote(["show", "--snapshot"])
+    value = _remote(["show", "--snapshot", "--gzip"])
     if not isinstance(value, dict):
         raise StaffUnreadable("staff snapshot must be an object")
     return replace(_snapshot_value(cast(dict[str, object], value)), production=True)
@@ -2633,20 +2638,6 @@ def _record_transaction(
 
 def _transaction(edit: Callable[[list[StaffRow]], _Result]) -> _Result:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows))
-
-
-def migrate_showrunner_logs() -> int:
-    """Copy legacy log paths into the staff record on its owner machine."""
-    if not is_owner():
-        raise StaffRefused(f"run migrate-showrunner-logs on {OWNER_MACHINE}")
-    edit = cast(Callable[[list[StaffRow]], tuple[list[str], list[str]]],
-                import_module("scripts.production.session_staff").fill_legacy_showrunner_logs)
-    filled, failed = _transaction(edit)
-    for message in filled:
-        print(message)
-    for message in failed:
-        print(message, file=sys.stderr)
-    return int(bool(failed))
 
 
 def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
@@ -4258,6 +4249,7 @@ class _Arguments:
     parent: str | None = None
     json: bool = False
     snapshot: bool = False
+    gzip: bool = False
     live: bool = False
     row_write: bool = False
     worker_row: bool = False
@@ -4284,7 +4276,6 @@ def _parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    _ = verbs.add_parser("migrate-showrunner-logs", help="copy legacy production log paths into staff")
     seal_design_start = verbs.add_parser("seal-design-start", help=argparse.SUPPRESS)
     _ = seal_design_start.add_argument("target")
     _ = seal_design_start.add_argument("--json", action="store_true")
@@ -4324,6 +4315,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = show.add_argument("--live", action="store_true", help="show live member identities")
     _ = show.add_argument("--under", help="parent staff id or path")
     _ = show.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    _ = show.add_argument("--gzip", action="store_true", help=argparse.SUPPRESS)
     get = verbs.add_parser("get", help="find a member by id, names path or worktree path")
     _ = get.add_argument("target")
     add = verbs.add_parser("ensure", help=argparse.SUPPRESS)
@@ -4595,8 +4587,6 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
 
 
 def _main(arguments: _Arguments) -> int:
-    if arguments.verb == "migrate-showrunner-logs":
-        return migrate_showrunner_logs()
     if arguments.verb == "retirement-cleanup":
         if not is_owner():
             raise StaffRefused("the staff owner must write the retirement cleanup receipt")
@@ -4691,8 +4681,8 @@ def _main(arguments: _Arguments) -> int:
             live_command = cast(Callable[[], int], import_module("scripts.production.staff_sources").cli_live)
             return live_command()
         if arguments.snapshot:
-            record = snapshot()
-            print(record.encode())
+            record = snapshot().encode()
+            print(ssh_text.pack(record) if arguments.gzip else record)
             return 0
         rows = _all_rows()
         paths = _paths(rows)

@@ -8,7 +8,7 @@
 - **Repository:** `/home/natepiano/.claude`
 - **Merge branch:** `sdlc` — every unit merges here; only the showrunner pushes it
 - **Showrunner session:** sdlc
-- **Log:** `docs/plans/sdlc-log.md` — untracked: never added or committed (never `git add -A` or `-a`); one line per event
+- The showrunner log is untracked: never added or committed (never `git add -A` or `-a`). Write one line per event. The staff row names its path.
 - **Updates:** on demand (user, 2026-10-13: no timer unless asked); each update reports every unit in full
 - **Merge tests:** `env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ./scripts/production/gate.py --checkout . --tests-only`. Run it in the showrunner checkout. The nightly run checks types.
 - **Push:** git

@@ -264,6 +264,7 @@ def mac_reading_status(reading: MacBuildReading, now: float) -> str:
     elapsed = max(0, now - reading.read_at)
     if not reading.error and elapsed <= 2 * mac_activity_refresh_seconds():
         return ""
+    # bob, 11-30 (List 913): the Mac reading row keeps this text; no approved image shows another one.
     age_text = duration_text(elapsed) if reading.read_at else "unavailable"
     return f"Mac reading is old · age {age_text}"
 
