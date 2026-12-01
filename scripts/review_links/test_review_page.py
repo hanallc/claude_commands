@@ -7300,7 +7300,9 @@ window.fetch=async(url,options)=>{
   form.querySelector('[data-later-preset="soon"]').click();
   if(!form.dataset.sending) throw new Error('Later did not start.');
   await saved;
-  check(rows().length===0 && !review.querySelector('[data-empty]').hidden,'Later empties the selected Question view.');
+  const emptyResult=review.querySelector('[data-empty-result]:not([hidden]) [role="status"]');
+  check(rows().length===0 && review.querySelector('[data-empty]').hidden && emptyResult?.textContent.startsWith('No item matches '),
+   'Later empties the selected Question view and the empty row names the filter: '+emptyResult?.textContent);
   for(const button of [chip('type','question'),chip('show','all'),chip('owner',owner)]){
    check(button.getAttribute('aria-pressed')==='true' && button.querySelector('b').textContent==='0',
     'The selected chip displays zero in the empty view.');
