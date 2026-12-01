@@ -256,7 +256,12 @@ def read(config: Path | None = None, *,
 
     try:
         store = ActionStore()
-        for record in store.list(watch=watch.watch if watch is not None else None, skipped=skip_action):
+        if skipped_action is None:
+            # A caller without a skip hook needs every action: one damaged file makes the store unavailable.
+            listed = store.list() if watch is None else store.list(watch=watch.watch)
+        else:
+            listed = store.list(watch=watch.watch if watch is not None else None, skipped=skip_action)
+        for record in listed:
             rows.append(action_row(record, names.get(record.requested_by, record.requested_by)))
     except (OSError, ValueError, RecursionError) as error:
         unavailable.append(UnavailableSource("actions", str(error)))

@@ -2768,9 +2768,11 @@ function installCardTransport(view){
             (Path(proposal.removeprefix('proposal/')), proposal, question),
         ):
             with self.subTest(path=target), patch.object(Path, 'open', unreadable):
-                if target == review_later.path():
-                    with self.assertRaises(PermissionError):
-                        _ = review_page.build_snapshot(self.root)
+                if target == review_later.path() or target.parent == urgency.state_dir():
+                    # A shared source serves many rows: the rows stay and the notice names the source (L592).
+                    fresh = review_page.build_snapshot(self.root)
+                    self.assertIn(key, fresh.records)
+                    self.assertTrue(any(str(target) in notice for notice in fresh.notices), fresh.notices)
                 else:
                     fresh = review_page.build_snapshot(self.root)
                     self.assertNotIn(key, fresh.records)
@@ -2939,11 +2941,20 @@ function installCardTransport(view){
             ('read_text', read, 'The shared Later file is unreadable.'),
             ('iterdir', list_folder, 'The shared Change folder is unreadable.'),
         ):
+            before = cache.get()
             with self.subTest(method=method), patch.object(Path, method, failure), self.assertLogs(level='WARNING') as notices:
                 for _ in range(2):
                     cache.invalidate()
                     cache.synchronize()
-                    self.assertTrue(cache.get() is original, 'The snapshot changed.')
+                    fresh = cache.get()
+                    assert isinstance(fresh, review_page.ReviewSnapshot)
+                    if method == 'read_text':
+                        # One unreadable file: every row stays and the page names the file beside Retry (L595).
+                        self.assertLessEqual(set(original.records), set(fresh.records))
+                        self.assertTrue(any(str(review_later.path()) in notice for notice in fresh.notices), fresh.notices)
+                    else:
+                        # An unreadable store folder keeps the last snapshot.
+                        self.assertTrue(fresh is before, 'The snapshot changed.')
             self.assertEqual(len(notices.output), 1)
             self.assertIn(message, notices.output[0])
 
@@ -3065,7 +3076,9 @@ function installCardTransport(view){
         good = self.question()
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(good, snapshot.records)
-        self.assertNotIn('page-owner/C2', snapshot.records)
+        # One bad row hides only that row; the rest of its list stays (L592).
+        self.assertNotIn('page-owner/C1', snapshot.records)
+        self.assertIn('page-owner/C2', snapshot.records)
         self.assertEqual(snapshot.page.count(str(path).encode()), 1)
 
     def test_snapshot_serves_the_shell_index_and_one_body_without_store_reads(self) -> None:
@@ -5638,7 +5651,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_browser_owner_chip_groups_a_withdrawn_action_after_refresh(self) -> None:
+    def test_browser_owner_chip_leaves_out_a_withdrawn_action_after_refresh(self) -> None:
         question_key = self.question()
         question = next(item for item in review_items.read(self.root) if item.key == question_key)
         owner = staff.snapshot().by_id(question.owner)
@@ -5661,19 +5674,20 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
   const checkChip=stage=>{
    const chips=[...ownerRow.querySelectorAll('[data-owner-name]')].filter(chip=>chip.dataset.ownerName===name);
    check(chips.length===1 && chips[0]===ownerChip(),stage+': one chip uses the staff ID.');
-   check(ownerChip()?.querySelector('b')?.textContent==='2',stage+': the chip counts both rows.');
+   check(ownerChip()?.querySelector('b')?.textContent==='1',stage+': the chip counts only the question.');
   };
   document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
   checkChip('Initial page');
   ownerChip().click();
-  check(visibleKeys()===keys.join(),'The selected Owner chip shows both rows.');
+  check(visibleKeys()===keys.join(),'The selected Owner chip shows the question and no withdrawn action.');
   refresh();
   await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the fresh index');
   checkChip('After refresh');
   check(ownerChip()?.getAttribute('aria-pressed')==='true','Refresh keeps the Owner selection.');
-  check(visibleKeys()===keys.join(),'Refresh keeps both rows in the filter.');
+  check(visibleKeys()===keys.join(),'Refresh keeps the withdrawn action off the page.');
 """
-        fixture = json.dumps({'id': owner.id, 'name': owner.name, 'keys': sorted((question.key, action.key))})
+        # No done or withdrawn action shows on the Review page (nate, Nov 28).
+        fixture = json.dumps({'id': owner.id, 'name': owner.name, 'keys': [question.key]})
         self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'fresh': fresh}, steps.replace('OWNER_FIXTURE', fixture))), [[]])
 
@@ -5681,7 +5695,9 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         same_name = replace(owner, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
         service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
                                current_session=staff.StaffId(str(uuid4())))
-        action_item = review_items.for_you_item(for_you.action_row(store.get(action.key), owner.name), members)
+        # An open copy of the old action keeps its stored name; a withdrawn one never shows (nate, Nov 28).
+        action_item = review_items.for_you_item(
+            replace(for_you.action_row(store.get(action.key), owner.name), status='open'), members)
         other_id = self.fixture.unit.id
         keys = (question.key, action.key)
         for selected, first, second, expected, case in (
@@ -5855,7 +5871,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(()=>detail(KEY)?.querySelector('[value=done]'),'the action after changing filters');
   detail(KEY).querySelector('[value=done]').click();
   const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
-  await until(()=>!row(KEY) && count('Done')===2,'the saved Done');
+  await until(()=>!row(KEY) && count('Done')===0,'the saved Done');
   check(!notice(),'Done shows no second message beside the fading Undo message.');
   check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
   chip('all').click();
@@ -7087,7 +7103,7 @@ window.fetch=async(url,options)=>{
   check(review.dataset.show==='open' && rows().length===1 && rows()[0].dataset.state==='Open',
    'For you opens the single Open action from All.');
   clickAndCheck(chip('show','all'));
-  check(rows().length===2,'For you in All shows both actions.');
+  check(rows().length===1,'For you in All leaves out the Done action (nate, Nov 28).');
   clickAndCheck(chip('type','for-you'));
   check(review.dataset.show==='all','The selected For you chip keeps All.');
   place('response','Validating');
@@ -7425,8 +7441,13 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(investigation.load(native.owner, native.id), state)
 
         _ = path.write_bytes(contents)
-        self.assertEqual(the_list.move_review_bugs(members), [destination])
-        self.assertEqual(the_list.records(keeper.id), [row])
+        moved = the_list.move_review_bugs(members)
+        self.assertIn(destination, moved)
+        # The unreadable row filed one Review source Bug, which the same move puts on the List (L592).
+        extra, = (found for found in moved if found != destination)
+        rows = the_list.records(keeper.id)
+        self.assertEqual([found.title for found in rows if found.number == extra.number], ["Review save failed"])
+        self.assertEqual([found for found in rows if found.number != extra.number], [row])
         closed = investigation.load(native.owner, native.id)
         self.assertIs(closed.list_move, investigation.NoListMove.ABSENT)
         self.assertIs(closed.state, investigation.InvestigationState.READ)

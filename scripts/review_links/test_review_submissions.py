@@ -1289,7 +1289,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         invalid, count = re.subn(rb'"since": "[^"]*"', b'"since": "invalid"', saved.path.read_bytes(), count=1)
         self.assertEqual(count, 1)
         _ = saved.path.write_bytes(invalid)
-        with self.assertRaises(update_registration.InputError):
+        # The question reader names a bad since as an invalid registration.
+        with self.assertRaises(update_registration.RegistrationFailure):
             _ = update_registration.read_review_question(saved.path)
         second = self.issues / "invalid-proposal.md"
         invalid_proof = b'---\nrecord_type: proposal\nreview_submission: {"reply_token_sha256":"invalid"}\n---\n'

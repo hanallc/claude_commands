@@ -3258,14 +3258,19 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                 print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
-def change_counts(sources: review_items.ReviewSourceStamps) -> dict[str, int]:
+def change_counts(sources: review_items.ReviewSourceStamps | None = None) -> dict[str, int]:
     """Count each Changes page tab from one read of the global lists."""
     folder = change_review.lists_directory()
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
-    with review_items.guard_source(folder, sources):
-        for path in sorted(folder.glob(change_review.PREFIX + "*.md")):
-            with review_items.guard_source(path, sources):
-                snapshots[path] = review_items.read_change_list(path, sources, include_reviewed=False)
+    if sources is None:
+        # A caller without stamps needs every list: one damaged list fails the count.
+        snapshots = {path: change_review.review_snapshot(path, include_reviewed=False)
+                     for path in sorted(folder.glob(change_review.PREFIX + "*.md"))}
+    else:
+        with review_items.guard_source(folder, sources):
+            for path in sorted(folder.glob(change_review.PREFIX + "*.md")):
+                with review_items.guard_source(path, sources):
+                    snapshots[path] = review_items.read_change_list(path, sources, include_reviewed=False)
     prepared = change_review.PreparedChangeLists(snapshots, change_page.list_routing(snapshots))
     totals: dict[str, int] = {}
     for _, owner, _ in prepared.routed:

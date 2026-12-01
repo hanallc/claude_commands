@@ -1,7 +1,7 @@
 """Read the five review stores through one model of whose turn it is."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -754,8 +754,10 @@ def read_change_list(path: Path, sources: list[Path] | None, *, include_reviewed
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped(path, row, error)
 
+    if not selected_row and not isinstance(sources, ReviewSourceStamps):
+        return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners)
     return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
-                                        skipped_row=skipped if selected_row or isinstance(sources, ReviewSourceStamps) else None)
+                                        skipped_row=skipped)
 
 
 def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, document: Path | None = None,
@@ -998,7 +1000,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    owner_options: dict[staff.StaffId, str] | None = None,
                    selection: ReviewSelection = ALL_RECORDS, retain_moved_questions: bool = False,
                    count_shared_legacy: bool = False,
-                   history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
+                   history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
+                   document_lines: Mapping[Path, list[str]] | None = None) -> list[ReviewItem]:
     selected = owners or tuple(member for member in members.rows if member.kind == 'producer' or
         member.kind == 'showrunner' and (include_unowned or
             isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path in documents))
@@ -1029,7 +1032,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
         current: tuple[Path, ...] = ()
         if document is not None:
             with guard_source(document, sources, skip=(FileNotFoundError,)):
-                folder = update_registration.question_folder(document, members)
+                lines = document_lines.get(document) if document_lines is not None else None
+                folder = update_registration.question_folder(document, members, lines=lines)
                 if isinstance(folder, update_registration.QuestionFolder):
                     current = (folder.path,)
         with guard_source(location, sources, skip=(FileNotFoundError,)):
@@ -1841,29 +1845,14 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
         except ReviewRecordMissing:
             return []
     zone = zone or user_zone()
-    with track_review_sources(sources) as tracked:
-        items = project(root, members, kinds, selected_states(show), owner_options, tracked, ALL_RECORDS, zone,
-                        retain_moved_questions=retain_moved_questions, history_scope=history_scope)
-        if not include_filed:
-            items = apply_list_handoffs(items, zone, sources=tracked, members=members)
+    items = project(root, members, kinds, selected_states(show), owner_options, sources, ALL_RECORDS, zone,
+                    retain_moved_questions=retain_moved_questions, history_scope=history_scope)
+    if not include_filed:
+        items = apply_list_handoffs(items, zone, sources=sources, members=members)
     if open_view(show):
         now = datetime.now(zone)
         return [item for item in items if item.for_you(now)]
     return items
-
-
-@contextmanager
-def track_review_sources(sources: list[Path] | None) -> Generator[ReviewSourceStamps]:
-    if isinstance(sources, ReviewSourceStamps):
-        yield sources
-        return
-    # A caller without source stamps shows no source notice, so it files no Bug.
-    tracked = ReviewSourceStamps(None)
-    try:
-        yield tracked
-    finally:
-        if sources is not None:
-            sources.extend(tracked)
 
 
 def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, ...], states: tuple[ReviewState, ...],
@@ -1923,11 +1912,10 @@ def read_kind(kind: ReviewType, scope: Path | staff.StaffRow, members: staff.Sta
               below: bool = False, sources: list[Path] | None = None,
               own: list[Issue] | None = None, show: str = 'all', zone: ZoneInfo | None = None) -> list[ReviewItem]:
     zone = zone or user_zone()
-    with track_review_sources(sources) as tracked:
-        items = _read_kind(kind, scope, members, below=below, sources=tracked, own=own,
-                           states=selected_states(show), zone=zone)
-        normalized = with_later([normalize_times(item, zone) for item in items], tracked, zone=zone)
-        return apply_list_handoffs(normalized, zone, sources=tracked, members=members)
+    items = _read_kind(kind, scope, members, below=below, sources=sources, own=own,
+                       states=selected_states(show), zone=zone)
+    return apply_list_handoffs(with_later([normalize_times(item, zone) for item in items], sources, zone=zone),
+                                 zone, sources=sources, members=members)
 
 
 def _read_kind(kind: ReviewType, scope: Path | staff.StaffRow, members: staff.StaffSnapshot, *,

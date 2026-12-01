@@ -1147,7 +1147,8 @@ def legacy_url(path: str, query: str) -> str:
                        'question' if path.endswith('questions.html') or filters.get('type') == 'questions' else 'change')
     if filters['type'] == 'investigation':
         filters['legacy'] = 'investigation'
-    elif filters['type'] == 'change':
+    elif filters['type'] == 'change' and any(filters.get(name) for name in ('item', 'row', 'jump')):
+        # An older Change link that names an item keeps its kind for the card read.
         filters['legacy'] = 'change'
     return PAGE_PATH + '?' + urlencode(filters)
 
