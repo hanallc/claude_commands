@@ -5,7 +5,7 @@ import ast
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import fcntl
 from functools import partial
 import json
@@ -1939,8 +1939,11 @@ def shadow(root):
             "scripts/checks/test_file.py": module_read_record([], [], ["assets/file.txt"]),
             "scripts/checks/test_config.py": module_read_record(["limits"], [], []),
             "scripts/checks/test_missing.py": module_read_record([], [], None),
+            "scripts/checks/test_unknown.py": module_read_record([], [], None),
         })
-        with mock.patch.object(affected, "latest_module_reads", return_value=reads):
+        fresh = affected.RecordsFresh(datetime.now(UTC), 48)
+        with (mock.patch.object(affected, "latest_module_reads", return_value=reads),
+              mock.patch.object(affected, "record_age", return_value=fresh)):
             with mock.patch.object(affected, "SelectionMatch", side_effect=AssertionError("Live reason")):
                 plain = self.selection()
             result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
@@ -1969,8 +1972,8 @@ def shadow(root):
             with self.subTest(module=module):
                 self.assertIn(affected.SelectionMatch(expected, changed, source, detail), by_module[module])
 
-    def walker_selection(self, records: affected.RecordAge, content_reads: list[str] | None,
-                         ) -> affected.AffectedSelection:
+    def walker_result(self, records: affected.RecordAge, content_reads: list[str] | None,
+                      ) -> affected.AffectedSelection | affected.FullSuite:
         walker = "scripts/checks/test_walker.py"
         self.add_test("checks/test_walker.py", "import os\nROOT = get_root()\nFILES = list(os.walk(ROOT))\n")
         self.certify()
@@ -1980,7 +1983,11 @@ def shadow(root):
         reads[walker] = module_read_record([], [], content_reads)
         with (mock.patch.object(affected, "latest_module_reads", return_value=reads),
               mock.patch.object(affected, "record_age", return_value=records)):
-            result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+            return affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+
+    def walker_selection(self, records: affected.RecordAge, content_reads: list[str] | None,
+                         ) -> affected.AffectedSelection:
+        result = self.walker_result(records, content_reads)
         assert isinstance(result, affected.AffectedSelection)
         self.assertEqual(result.records, records)
         return result
@@ -1996,19 +2003,27 @@ def shadow(root):
         self.assertIn(affected.SelectionMatch(affected.EvidenceKind.RECORDED_FILE, "assets/data.txt",
                                               "scripts/checks/test_walker.py", ""), result.evidence[0].matches)
 
-    def assert_unresolved_scan_selects(self, records: affected.RecordAge, content_reads: list[str] | None) -> None:
-        result = self.walker_selection(records, content_reads)
-        self.assertEqual([row.module.name for row in result.evidence], ["test_walker.py"])
-        self.assertIn(affected.EvidenceKind.UNRESOLVED_SCAN, {match.kind for match in result.evidence[0].matches})
+    def test_old_read_records_run_the_full_suite_for_an_unresolved_folder_scan(self) -> None:
+        newest = datetime.now(UTC) - timedelta(hours=50, minutes=30)
+        result = self.walker_result(affected.RecordsTooOld(newest, 48), [])
+        self.assertEqual(result, affected.FullSuite("read records are 50 h old; limit 48 h"))
 
-    def test_old_read_records_keep_the_unresolved_folder_scan(self) -> None:
-        self.assert_unresolved_scan_selects(affected.RecordsTooOld(datetime(2026, 1, 1, tzinfo=UTC), 48), [])
+    def test_no_full_run_runs_the_full_suite_for_an_unresolved_folder_scan(self) -> None:
+        result = self.walker_result(affected.NoFullRunRecord(48), [])
+        self.assertEqual(result, affected.FullSuite("no full run has read records"))
 
-    def test_no_full_run_keeps_the_unresolved_folder_scan(self) -> None:
-        self.assert_unresolved_scan_selects(affected.NoFullRunRecord(48), [])
+    def test_old_read_records_keep_the_selection_without_an_unresolved_folder_scan(self) -> None:
+        self.add_test("checks/test_reader.py", "FILE = 'assets/data.txt'\n")
+        self.certify()
+        self.write("assets/data.txt", "new\n")
+        _ = self.commit()
+        with mock.patch.object(affected, "record_age", return_value=affected.NoFullRunRecord(48)):
+            self.assertEqual([module.name for module in self.selection().modules], ["test_reader.py"])
 
     def test_missing_file_read_record_keeps_the_unresolved_folder_scan(self) -> None:
-        self.assert_unresolved_scan_selects(affected.RecordsFresh(datetime.now(UTC), 48), None)
+        result = self.walker_selection(affected.RecordsFresh(datetime.now(UTC), 48), None)
+        self.assertEqual([row.module.name for row in result.evidence], ["test_walker.py"])
+        self.assertIn(affected.EvidenceKind.UNRESOLVED_SCAN, {match.kind for match in result.evidence[0].matches})
 
     def test_record_age_reads_the_newest_full_run_with_file_reads(self) -> None:
         now = datetime(2026, 12, 1, 12, tzinfo=UTC)

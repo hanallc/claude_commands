@@ -745,8 +745,9 @@ The selection skips records from `mac-linux`.
 A changed config file selects each module that reads it in its source or in its config read record. A module with no record is selected.
 A folder scan that the source facts cannot resolve, such as an `os.walk` over a computed folder, matches every changed file.
 A module with both a folder scan record and a content read record uses those records in place of its unresolved scans.
-This applies only while the newest full run with records is inside `affected.record_max_age_hours` (`config/gate.conf`, 48 hours).
-With older records or no full run, unresolved scans match every changed file as before.
+The newest full run with records must be inside `affected.record_max_age_hours` (`config/gate.conf`, 48 hours).
+With older records or no such full run, a tree with an unresolved scan runs the full suite.
+The reason is `read records are <h> h old; limit 48 h` or `no full run has read records`.
 A replay supplies its own records and always uses them.
 The targeted gate keeps the caller's build log, and it writes its own gate record there. Each test module has its own private build log.
 Only a direct test run (`start_test_run`) moves an unset `BUILDLOG_DIR` into its run folder.
