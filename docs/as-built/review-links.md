@@ -1774,6 +1774,9 @@ The Producer cell shows the name of the record's producer.
 A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.
+The ETA cell shows a time only for a Working item or a scheduled run; other rows show —, and — sorts last.
+A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
+A Closed row shows — as its next step.
 On desktop, the ETA cell stays on one line and shows an ellipsis if the text is too long.
 Hover or focus on the ETA to see the full text.
 On a phone, the ETA wraps to show the full text in the row.

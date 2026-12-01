@@ -666,6 +666,30 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
+def state_note_html(item: the_list.ListItem) -> str:
+    """Say under the state pill what a Blocked item waits for."""
+    if item.state != the_list.ItemState.BLOCKED or not item.blocked_by:
+        return ""
+    numbers = [str(dependency.number) for dependency in item.blocked_by]
+    words = ("item " + numbers[0] if len(numbers) == 1
+             else "items " + ", ".join(numbers[:-1]) + " and " + numbers[-1])
+    return (f'<small class="list-state-note {STATE_TONES[item.state]}" data-state-note="{item.state.value}">'
+            f'Waits for {words}</small>')
+
+
+def shows_eta(item: the_list.ListItem, eta: the_list.Eta, *, scheduled: bool) -> bool:
+    """Show a time only for Working or scheduled work; the model gives other states no ETA."""
+    return not isinstance(eta, the_list.EtaStatus) and (scheduled or item.state == the_list.ItemState.WORKING)
+
+
+def eta_sort_value(eta: the_list.Eta, today: datetime, *, timed: bool) -> tuple[int, float | str]:
+    """Sort times first, then other ETA words, then the dashes."""
+    if not timed:
+        return (2, "")
+    due = the_list.eta_due(eta)
+    return (0, due.timestamp()) if due is not None else (1, eta_text(eta, today).casefold())
+
+
 def titled_item_link(entry: ListRecord, *, overlay: bool = False) -> str:
     item = entry.item
     link = item_link(entry.keeper, item.number)
@@ -2017,7 +2041,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     scheduled = not isinstance(schedule, the_list.NoSchedule)
     eta, _ = displayed_work(item, schedule)
     due = the_list.eta_due(eta)
-    eta_sort: tuple[int, float | str] = (0, due.timestamp()) if due is not None else (1, eta_text(eta, today).casefold())
+    timed = shows_eta(item, eta, scheduled=scheduled)
+    eta_sort = eta_sort_value(eta, today, timed=timed)
     values = (item.number, owner_sort, producer.casefold(), item.title.casefold(), item.state.value.casefold(),
               progress.next_step.casefold(), eta_sort,
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
@@ -2068,7 +2093,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attrs += f' data-tags="{tags}"'
         title += '<div class="list-row-tags" data-row-tags>' + ''.join(
             tag_chip(tag.text, "row", pressed=tag.text in selected_tags) for tag in item.tags) + '</div>'
-    state = state_badge(item.state)
+    state = state_badge(item.state) + state_note_html(item)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
     if open_question:
@@ -2099,15 +2124,15 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             alert = names.html(feedback.alerted_to) + " told" if feedback.alerted_to else "no showrunner for alert"
             notice = f"not sent to {recipient}; {alert}"
             update += '<small>' + notice + ", " + html.escape(list_time(sent, today)) + '</small>'
-    overdue = not scheduled and due is not None and due < today and item.state != the_list.ItemState.CLOSED
+    overdue = timed and not scheduled and due is not None and due < today
     eta_class = "list-eta warning" if overdue else "list-eta"
-    full_eta = html.escape(eta_text(eta, today))
-    short_eta = html.escape(eta_cell_text(eta, today))
+    full_eta = html.escape(eta_text(eta, today)) if timed else "—"
+    short_eta = html.escape(eta_cell_text(eta, today)) if timed else "—"
     eta_cell = (f'<span class="{eta_class}" id="list-eta-{row_id}" tabindex="0" title="{full_eta}">'
                 + f'<span class="list-eta-text">{short_eta}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names),
-             title, state, progress.next_step_html(), eta_cell, update)
+             title, state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html(), eta_cell, update)
     row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
     hidden_attr = ' hidden' if hidden else ''
@@ -2332,10 +2357,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if include_detail:
         eta, _ = displayed_work(item, schedule)
-        due = the_list.eta_due(eta)
-        saved.update(eta_short=eta_cell_text(eta, local_today),
-                     eta_full=eta_text(eta, local_today),
-                     eta_sort=(0, due.timestamp()) if due is not None else (1, eta_text(eta, local_today).casefold()))
+        timed = shows_eta(item, eta, scheduled=scheduled)
+        saved.update(eta_short=eta_cell_text(eta, local_today) if timed else "—",
+                     eta_full=eta_text(eta, local_today) if timed else "—",
+                     eta_sort=eta_sort_value(eta, local_today, timed=timed))
     if park_request:
         try:
             park_prefix, retry = ListFormRequestPrefix.parse(park_request)
@@ -4043,6 +4068,10 @@ font-weight:600;cursor:pointer}
 .list-state.state-new{color:light-dark(#4f4f4f,#d2d2d2);background:light-dark(#f0f0f0,rgb(255 255 255/.06))}
 .list-state.state-working{color:light-dark(#1f5fae,#5aa8ff);background:light-dark(#e8f1fd,rgb(90 168 255/.13))}
 .list-state.state-needs-me{color:light-dark(#835600,#edc46d);background:light-dark(#fdf3dc,rgb(237 196 109/.15))}
+.list-state-note{display:block;font-weight:600}
+.list-state-note[hidden]{display:none}
+.list-state-note.state-blocked{color:light-dark(#b42323,#ff7070)}
+.list-state-note.state-needs-me{color:light-dark(#835600,#edc46d)}
 .list-state.state-blocked{color:light-dark(#b42323,#ff7070);background:light-dark(#fde8e8,rgb(255 112 112/.13))}
 .list-state.state-paused{color:light-dark(#5b3fb0,#b49cff);background:light-dark(#efeafd,rgb(180 156 255/.13))}
 .list-state.state-delivered{color:light-dark(#1d7a3c,#6fd08c);background:light-dark(#e5f6ea,rgb(111 208 140/.13))}
@@ -5267,6 +5296,8 @@ function showListState(item,value){
  const badge=item.querySelector('.list-row .list-state');
  badge.textContent=value;
  badge.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[value] || 'muted');
+ const note=item.querySelector('.list-row [data-state-note]');
+ if(note) note.hidden=note.dataset.stateNote!==value;
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[4]=value.toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);

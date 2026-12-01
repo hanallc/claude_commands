@@ -414,7 +414,7 @@ check(checkLine(2).textContent==='Check overdue Nov 16 12:00 EST' && checkLine(2
 check(row(8).querySelector('[data-parked-note]').textContent==='Parked until Nov 20 09:00 EST',
  'The parked time uses the ETA date form.');
 check(!checkLine(8),'A date park omits the overdue check.');
-check(etaLine(9).textContent==='Paused','The cell shows the status as stored.');
+check(etaLine(9).textContent==='—','A stored ETA status shows a dash.');
 check(etaLine(10).textContent==='Dec 3 03:30 EST','The cell omits the leading zero from the day.');
 check(etaLine(11).textContent==='Nov 20' && eta(11).title==='2026-11-20',
  'The cell shows the date without a time or zone.');
@@ -8995,6 +8995,33 @@ document.body.append(result);
             "evidence": evidence,
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))})
 
+    def test_row_state_notes_and_eta_follow_the_item_model(self) -> None:
+        working = self.add("Working with a time", number=1)
+        _ = self.add("Waits for one item", the_list.ItemState.NEW, number=2)
+        blocked = self.add("Waits for two items", the_list.ItemState.BLOCKED, number=3)
+        _ = the_list.update(MORTY.id, blocked.id, {"blocked_by": (
+            the_list.ItemDependency(1, "Item 1 is delivered."),
+            the_list.ItemDependency(2, "Item 2 is delivered."))}, source="morty")
+        closed = self.add("Closed with a next step", number=4)
+        _ = the_list.close(MORTY.id, closed.id, "The work is complete.", source="morty")
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
+
+        def row(markup: str, number: int) -> str:
+            return markup.split(f'data-number="{number}"', 1)[1].split('<tr data-detail', 1)[0]
+
+        def cell(markup: str, label: str) -> str:
+            return markup.split(f'data-label="{label}">', 1)[1].split('</td>', 1)[0]
+
+        self.assertIn('<span class="list-eta-text">', cell(row(page, working.number), "ETA"))
+        self.assertNotIn('>—</span>', cell(row(page, working.number), "ETA"))
+        self.assertIn('<span class="list-eta-text">—</span>', cell(row(page, 2), "ETA"))
+        note = '<small class="list-state-note state-blocked" data-state-note="Blocked">Waits for items 1 and 2</small>'
+        self.assertIn(note, cell(row(page, 3), "State"))
+        self.assertNotIn('data-state-note', cell(row(page, 2), "State"))
+        self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
+        self.assertEqual(cell(row(closed_rows, 4), "ETA").count(">—<"), 2)
+
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
                    " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each")
@@ -9233,17 +9260,17 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', shows),
                          [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"),
                           ("blocked", "Blocked"), ("paused", "Paused"), ("delivered", "Delivered"),
-                          ("parked", "Parked")])
+                          ("closed", "Closed"), ("parked", "Parked")])
         self.assertNotIn('list-unread', body)
         self.assertNotIn('Unread only', body)
         owners = controls.split('data-filter-row="owner"', 1)[1].split('</div>', 1)[0]
         producers = body.split('data-filter-row="producer"', 1)[1].split('</div>', 1)[0]
         chip = r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>(\d+)</b>'
         self.assertEqual(re.findall(chip, owners),
-                         [('all', 'All', '5'), (f'staff:{OTHER.id}', 'builds', '1'), (f'staff:{OWNER.id}', 'sdlc', '4')])
+                         [('all', 'All', '6'), (f'staff:{OTHER.id}', 'builds', '1'), (f'staff:{OWNER.id}', 'sdlc', '5')])
         tab = r'data-filter-value="([^"]+)"[^>]*>.*?<span class="studio-name">([^<]+)</span> <b>(\d+)</b>'
         self.assertEqual(re.findall(tab, producers),
-                         [('all', 'All', '5'), (f'staff:{DWIGHT.id}', 'dwight', '2'), (f'staff:{MORTY.id}', 'morty', '3')])
+                         [('all', 'All', '6'), (f'staff:{DWIGHT.id}', 'dwight', '2'), (f'staff:{MORTY.id}', 'morty', '4')])
         self.assertEqual(body.count('<td data-label="Producer">dwight</td>'), 2)
         self.assertEqual(body.count('<td data-label="Producer">morty</td>'), 3)
         self.assertIn(f'data-producer="{DWIGHT.id}"', body)
@@ -9277,8 +9304,9 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         day = date(2026, 11, 20)
         midnight = datetime(2026, 11, 20, tzinfo=user_zone())
         timed_eta = midnight.replace(hour=15)
-        dated = the_list.add(MORTY.id, "Date ETA", owner=OWNER.id, source="nate", changes={"eta": midnight})
-        timed = the_list.add(MORTY.id, "Time ETA", owner=OWNER.id, source="nate", changes={"eta": timed_eta})
+        working = the_list.ItemState.WORKING
+        dated = the_list.add(MORTY.id, "Date ETA", owner=OWNER.id, source="nate", changes={"eta": midnight, "state": working})
+        timed = the_list.add(MORTY.id, "Time ETA", owner=OWNER.id, source="nate", changes={"eta": timed_eta, "state": working})
         path = the_list.folder(MORTY.id) / f"{dated.id}.md"
         _ = path.write_text(path.read_text().replace(midnight.isoformat(), day.isoformat()))
         page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
@@ -11182,7 +11210,7 @@ window.fetch=async(_path,options={})=>{
         )
         for today, short_eta, note in (
             (NOW, "Nov 30 09:00 EST", " · next Nov 30 09:00 EST"),
-            (first + timedelta(days=1), "No time yet", " · No next run"),
+            (first + timedelta(days=1), "—", " · No next run"),
         ):
             with self.subTest(today=today), patch.object(the_list, "now", return_value=today):
                 if today > first:
