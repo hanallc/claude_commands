@@ -771,7 +771,8 @@ class MemoryHoverTests(unittest.TestCase):
         forms = {
             "natedev": ("#machine-linux", None, None),
             "mac": ("#machine-apple", None, None),
-            "mac-linux": ("#machine-linux", "#machine-apple", None),
+            # nate, 12-01 (List 1038): a big Apple with a small Linux badge.
+            "mac-linux": ("#machine-apple", "#machine-linux", None),
             "aws": ("#machine-cloud", "#machine-linux", None),
             "claude-aws": ("#machine-cloud", "#machine-linux", None),
             "hana-aws": ("#machine-cloud", None, "🌸"),

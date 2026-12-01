@@ -331,8 +331,7 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
-The Machine cell shows one bright Tux icon with a small Apple badge.
-The Apple badge has a white fill and a black outline in light and dark modes.
+The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
@@ -2827,7 +2826,7 @@ On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): 
 
 - `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
-- `mac-linux` uses Tux with a small Apple badge.
+- `mac-linux` uses the Apple silhouette with a small Tux badge (List 1038).
 - `aws` and `claude-aws` use the cloud with a small Tux badge.
 - `hana-aws` uses the cloud with a 🌸 badge.
 - `hana-gpu` uses the cloud with a ⚡ badge.

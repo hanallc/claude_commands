@@ -2108,3 +2108,10 @@ As built:
 - The Memory head no longer shows "Queue cap N GiB", and the Running head no longer shows "X of Y GiB taken". The cap shows once, on the cap brace.
 - The tooltip key is `taken`; its rows are the same as before.
 - Tests: `test_memory_hover` (the taken bar elements are present and the old head texts are absent; the bar numbers and the over-cap class match the tooltip in the seeded readings), `memory_page_proof.mjs` (the over-cap part starts at the cap line and is in the cap color, the bar passes the cap line only when over the cap, no cap brace or cap line without a cap).
+
+### L1038 — The mac-linux icon is a big Apple with a small Linux badge · status: in progress
+
+From nate (List 1038, I259), via builds 12-01 09:59 EST: "for mac linux maek the mac icon big and the linux icon be the attachment - basically the oppolsite of what it is right now". He approved mockup 442629504510 at 10:06 EST.
+
+- `MACHINE_ICONS` gives `mac-linux` the Apple symbol with a Tux badge. The Machine cells and the Legend use it.
+- Tests: `test_memory_hover` (each machine icon in both states), `test_memory_feed` (the guest row Machine cell), `memory_page_proof.mjs` (row and legend icons).

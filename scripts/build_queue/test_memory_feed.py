@@ -2195,8 +2195,9 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(counts, {"guest": 1, "waiting": 0, "host": 0, "mac": 1})
         # The Machine cell shows the bright guest icon and the confirmation status.
         self.assertIn('class="machine machine-icon run" data-machine="mac-linux"', table)
-        self.assertIn('<use href="#machine-linux"></use></svg>'
-                      + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-apple"></use></svg>'
+        # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
+        self.assertIn('<use href="#machine-apple"></use></svg>'
+                      + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
                       + '</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
