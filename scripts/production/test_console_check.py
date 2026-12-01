@@ -1211,6 +1211,8 @@ class _PersistentModelScans:
             self.assertFalse((library / "conf.py").is_symlink())
 
     def test_missing_live_root_uses_installed_recovery_in_both_scans(self) -> None:
+        # The recovery from Git history is the installed rule; a gate shift log reads fixture rules.
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(""))
         home = self.candidate.with_name("home")
         installed = home / ".claude"
         config = installed / "config"

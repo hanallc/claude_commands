@@ -27,8 +27,9 @@ def install_barrier(workspace: Path, process: str) -> None:
     """Deny writes by this Python process outside its workspace."""
     workspace = workspace.resolve()
     log = workspace / BARRIER_LOG
-    read_log_setting = os.environ.get("CONF_READ_LOG", "")
-    read_log = Path(read_log_setting).resolve() if read_log_setting else None
+    # The config read logs of a test run are the only appends allowed outside the workspace.
+    read_logs = {Path(setting).resolve() for name in ("CONF_READ_LOG", "CONF_SHIFT_READ_LOG")
+                 if (setting := os.environ.get(name, ""))}
     record = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     open_file = os.open
     opening = local()
@@ -55,11 +56,15 @@ def install_barrier(workspace: Path, process: str) -> None:
                 raise ValueError("The operation has no path.")
             target = path.resolve()
             location = target if path.name in ("", ".", "..") else path.parent.resolve() / path.name
-            if read_log in (location, target):
-                if (event == "open" and location == target == read_log and target != log
+            if location in read_logs or target in read_logs:
+                if (event == "open" and location == target and target != log
                         and flags & os.O_ACCMODE == os.O_WRONLY
                         and flags & os.O_APPEND and not flags & os.O_TRUNC):
-                    inode = target.lstat()
+                    try:
+                        inode = target.lstat()
+                    except FileNotFoundError:
+                        # The first record of a log makes the file.
+                        return
                     if stat.S_ISREG(inode.st_mode) and inode.st_nlink == 1:
                         return
             elif event == "open" and target == Path("/dev/null"):
