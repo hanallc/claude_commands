@@ -311,7 +311,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertEqual(lines[peak_line + 1],
                          f"Most CPU: {expected}; total {sum(job.cpu_seconds for job in run.jobs):.2f} s")
 
-    def test_cpu_report_counts_both_attempts_but_the_record_keeps_the_rerun(self) -> None:
+    def test_cpu_report_counts_both_attempts_but_the_record_keeps_the_whole_first_run(self) -> None:
         path = self.checkout / "scripts" / "hooks" / "test_first.py"
         self.write(path, path.read_text() + CPU_WORKLOAD)
         self.write(self.state / "cpu-work.json", json.dumps({
@@ -333,8 +333,9 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertTrue(run.passed, output.getvalue())
         self.assertEqual([job.returncode for job in attempts], [1, 0])
         self.assertEqual(run.jobs, (attempts[-1],))
+        # The rerun runs only the failed test, so it does not measure the whole module.
         self.assertEqual(gate.read_measures(self.state / "runner" / "module_cpu_seconds.json"),
-                         {"hooks/test_first.py": attempts[-1].cpu_seconds})
+                         {"hooks/test_first.py": attempts[0].cpu_seconds})
         total = sum(job.cpu_seconds for job in attempts)
         self.assertGreater(total, attempts[-1].cpu_seconds)
         self.assertIn(f"Most CPU: {total:.2f} s hooks/test_first.py; total {total:.2f} s", output.getvalue())
