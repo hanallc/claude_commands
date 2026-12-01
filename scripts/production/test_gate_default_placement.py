@@ -1006,17 +1006,23 @@ class GateDefaultPlacementTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             tools = Path(directory)
-            for present in (False, True):
-                if present:
-                    for name in ('basedpyright', 'uv'):
-                        _ = (tools / name).write_text('#!/bin/sh\n')
-                        (tools / name).chmod(0o755)
+            launcher = tools / 'basedpyright'
+            # The guest installs basedpyright for each run, so only uv is needed; a set GATE_BASEDPYRIGHT must exist.
+            for name, given, present in (('none', {}, False), ('uv', {}, True),
+                                         ('uv, missing tool named', {'GATE_BASEDPYRIGHT': str(launcher)}, False),
+                                         ('uv, tool named', {'GATE_BASEDPYRIGHT': str(launcher)}, True)):
+                if name == 'uv':
+                    _ = (tools / 'uv').write_text('#!/bin/sh\n')
+                    (tools / 'uv').chmod(0o755)
+                if name == 'uv, tool named':
+                    _ = launcher.write_text('#!/bin/sh\n')
+                    launcher.chmod(0o755)
                 environment = {key: value for key, value in os.environ.items()
                                if key not in ('GATE_BASEDPYRIGHT', 'GATE_UV')}
-                with (self.subTest(present=present),
-                      mock.patch.dict(os.environ, {**environment, 'PATH': str(tools)}, clear=True)):
+                with (self.subTest(name),
+                      mock.patch.dict(os.environ, {**environment, **given, 'PATH': str(tools)}, clear=True)):
                     found = gate.guest_has_type_tools(cast(gate.MacLinuxGateRoute, cast(object, FakeGuest())))
-                self.assertEqual(found, present)
+                self.assertEqual(found, present, name)
 
     def test_types_only_runs_no_test_module_on_each_target(self) -> None:
         box_types = gate.GateJobResult('types', 'basedpyright', 0, 0, '', kind=gate.GateJobKind.TYPE_CHECK)
