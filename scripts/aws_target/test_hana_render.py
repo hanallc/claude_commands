@@ -39,7 +39,7 @@ UNSHIPPED_IMPORTS = {
     'buildlog/record.py': {'aws_target/config.py', 'direct/step_record.py'},
     'buildlog/step_context.py': {'lib/cargo_target_config.py'},
     'copies/copies.py': {'lint/tmp_sweep.py', 'agents/remote.py', 'accounts/__init__.py', 'accounts/accounts.py',
-        'herdr/herdr.py'},
+        'herdr/herdr.py', 'production/gate_modules.py', 'production/nightly_run.py'},
     'direct/local_release_wait.py': {'build_targets/build_targets.py', 'build_targets/targets.py', 'build_hold/build_hold.py'},
     'lib/build_folders.py': {'lib/descendants.py'},
     'lib/conf.py': {'lib/models_registry.py'},

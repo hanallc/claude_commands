@@ -1213,10 +1213,44 @@ def typecheck_venv_path() -> Path:
     return gate_state_dir() / "typecheck-venv"
 
 
-def box_type_dirs(requested: Sequence[str]) -> tuple[str, ...]:
-    """Keep the requested type dirs when the AWS box has the type tools; else natedev runs the type check."""
-    tools = (os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), os.environ.get("GATE_UV", "uv"))
-    return tuple(requested) if all(shutil.which(tool) for tool in tools) else ()
+def type_checker_requirement() -> str | None:
+    """natedev's basedpyright as a pip requirement, so an AWS box type checks with the same version."""
+    try:
+        shown = subprocess.run([os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "--version"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    version = re.match(r"basedpyright (\S+)\n", shown)
+    return f"basedpyright=={version.group(1)}" if version else None
+
+
+def install_type_checker(requirement: str) -> Path | str:
+    """Install the requirement with uv on this AWS box and return its basedpyright; a failure is its reason."""
+    folder = gate_state_dir() / "type-checker"
+    uv = os.environ.get("GATE_UV", "uv")
+    started = time.monotonic()
+    for argv in ([uv, "venv", "--clear", str(folder)],
+                 [uv, "pip", "install", "--python", str(folder / "bin" / "python"), requirement]):
+        try:
+            built = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return str(error)
+        if built.returncode:
+            return failure_detail(built)
+    print(f"Type checker installed: {requirement} in {time.monotonic() - started:.1f} s", flush=True)
+    return folder / "bin" / "basedpyright"
+
+
+def box_type_dirs(requested: Sequence[str], checker: str) -> tuple[str, ...]:
+    """Install the requested type checker on the AWS box and keep the type dirs; on a failure natedev runs the check."""
+    if not requested or not checker:
+        return ()
+    installed = install_type_checker(checker)
+    if isinstance(installed, str):
+        print(f"Type checker not installed: {installed}. natedev runs the type check.", flush=True)
+        return ()
+    os.environ["GATE_BASEDPYRIGHT"] = str(installed)
+    return tuple(requested)
 
 
 def typecheck_python() -> Path | str:
@@ -4561,8 +4595,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
 
     def run_cloud(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection) -> GateRun:
         try:
+            # Only a type check run has the box install the type checker; other runs check types on natedev.
             outcome = cloud.route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                                  selected=selection, gate_job=gate_job, type_dirs=type_dirs, assignment=assignment)
+                                  selected=selection, gate_job=gate_job, type_dirs=type_dirs if types_only else (),
+                                  assignment=assignment)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
             try:

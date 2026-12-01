@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Sequence
-from contextlib import chdir, contextmanager, nullcontext, redirect_stderr
+from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
 import os
@@ -1022,16 +1022,62 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 if target == 'aws':
                     self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',))
 
-    def test_box_keeps_type_dirs_only_with_both_type_tools(self) -> None:
-        environment = {'GATE_BASEDPYRIGHT': 'fixture-basedpyright', 'GATE_UV': 'fixture-uv'}
-        for tools, expected in (({'fixture-basedpyright', 'fixture-uv'}, ('scripts',)),
-                                ({'fixture-uv'}, ()), ({'fixture-basedpyright'}, ()), (set[str](), ())):
-            def which(name: str, tools: set[str] = tools) -> str | None:
-                return f'/fixture/bin/{name}' if name in tools else None
+    def test_only_a_type_check_run_asks_the_aws_box_for_the_type_check(self) -> None:
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / 'scripts').mkdir()
+            for types_only in (True, False):
+                with (self.subTest(types_only=types_only),
+                      mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
+                      mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
+                      mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
+                      mock.patch.object(cloud_gate, 'route',
+                                        return_value=gate.GateRun((), 1, 0, selection_certified=True)) as aws,
+                      mock.patch.object(gate, 'run_suites',
+                                        return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
+                    _ = gate.run_gate_suites(repo, ('scripts',), full=True, types_only=types_only,
+                                             target=gate.placement_target(placed('aws')))
+                self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',) if types_only else ())
+                # A box result with no type check leaves the check to natedev.
+                self.assertEqual(local.call_args.args[1], ('scripts',))
 
-            with (self.subTest(tools=sorted(tools)), mock.patch.dict(os.environ, environment),
-                  mock.patch('shutil.which', side_effect=which)):
-                self.assertEqual(gate.box_type_dirs(['scripts']), expected)
+    def test_box_installs_the_requested_type_checker_with_uv(self) -> None:
+        for returncode, expected in ((0, ('scripts',)), (1, ())):
+            with (self.subTest(returncode=returncode), TemporaryDirectory() as directory,
+                  mock.patch.dict(os.environ, {'GATE_UV': 'fixture-uv'}),
+                  mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory)),
+                  mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                      [], returncode, '', 'fixture uv failure')) as run, redirect_stdout(io.StringIO()) as output):
+                folder = Path(directory) / 'type-checker'
+                self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), expected)
+                calls = [cast(tuple[list[str]], call.args)[0] for call in run.call_args_list]
+                installed = os.environ.get('GATE_BASEDPYRIGHT')
+            if returncode:
+                self.assertEqual(calls, [['fixture-uv', 'venv', '--clear', str(folder)]])
+                self.assertIsNone(installed)
+                self.assertIn('Type checker not installed: stderr: fixture uv failure. natedev runs the type check.',
+                              output.getvalue())
+            else:
+                self.assertEqual(calls, [['fixture-uv', 'venv', '--clear', str(folder)],
+                                         ['fixture-uv', 'pip', 'install', '--python', str(folder / 'bin' / 'python'),
+                                          'basedpyright==1.39.10']])
+                self.assertEqual(installed, str(folder / 'bin' / 'basedpyright'))
+                self.assertIn('Type checker installed: basedpyright==1.39.10 in ', output.getvalue())
+
+    def test_box_installs_nothing_without_type_dirs_or_a_type_checker(self) -> None:
+        with mock.patch.object(gate, 'install_type_checker') as install:
+            self.assertEqual(gate.box_type_dirs([], 'basedpyright==1.39.10'), ())
+            self.assertEqual(gate.box_type_dirs(['scripts'], ''), ())
+        install.assert_not_called()
+
+    def test_type_checker_requirement_names_the_natedev_version(self) -> None:
+        shown = subprocess.CompletedProcess([], 0, 'basedpyright 1.39.10\nbased on pyright 1.1.412\n', '')
+        for result, expected in ((shown, 'basedpyright==1.39.10'), (OSError('no basedpyright'), None),
+                                 (subprocess.CompletedProcess([], 0, 'pyright 1.1.412\n', ''), None)):
+            with (self.subTest(result=result),
+                  mock.patch.object(subprocess, 'run', side_effect=[result]) as run):
+                self.assertEqual(gate.type_checker_requirement(), expected)
+            self.assertEqual(cast(tuple[list[str]], run.call_args.args)[0][1:], ['--version'])
 
     def test_nightly_places_the_fetched_checkout_before_running_suites(self) -> None:
         with TemporaryDirectory() as directory:

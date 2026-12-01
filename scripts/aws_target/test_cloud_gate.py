@@ -6005,13 +6005,20 @@ print('200', end='')
         self.assertEqual((self.repo / '.git/index').read_bytes(), index)
 
     def test_request_names_type_dirs_only_when_the_gate_asks_for_a_type_check(self) -> None:
-        plain = cloud_gate.prepare_request(self.repo, self.root / 'plain', gate.SuiteMode.GATE, 1800)
-        typed = cloud_gate.prepare_request(self.repo, self.root / 'typed', gate.SuiteMode.GATE, 1800,
-                                           type_dirs=('scripts',))
+        with mock.patch.object(gate, 'type_checker_requirement', return_value='basedpyright==1.39.10'):
+            plain = cloud_gate.prepare_request(self.repo, self.root / 'plain', gate.SuiteMode.GATE, 1800)
+            typed = cloud_gate.prepare_request(self.repo, self.root / 'typed', gate.SuiteMode.GATE, 1800,
+                                               type_dirs=('scripts',))
+        with mock.patch.object(gate, 'type_checker_requirement', return_value=None):
+            unread = cloud_gate.prepare_request(self.repo, self.root / 'unread', gate.SuiteMode.GATE, 1800,
+                                                type_dirs=('scripts',))
 
         self.assertNotIn('type_dirs', plain)
         self.assertEqual(typed['type_dirs'], ['scripts'])
-        self.assertEqual({key: value for key, value in typed.items() if key != 'type_dirs'}.keys(), plain.keys())
+        self.assertEqual(typed['type_checker'], 'basedpyright==1.39.10')
+        self.assertEqual(typed.keys() - {'type_dirs', 'type_checker'}, plain.keys())
+        # Without natedev's type checker version, the box gets no type check and natedev runs it.
+        self.assertEqual(unread.keys(), plain.keys())
 
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:
         _ = gate.checked_git(self.repo, 'config', 'core.trustctime', 'false')

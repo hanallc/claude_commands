@@ -1996,9 +1996,10 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         'mode': mode.wire, 'modules': modules, 'source_key': '',
         'expires': int(time.time()) + settings().whole('lifetime_minutes') * 60,
         'module_time_limit_s': min(limit, settings().number('module_time_limit_s'))}
-    if type_dirs:
-        # A box with the type tools runs the type check; natedev runs it when the result has none.
+    if type_dirs and (checker := gate.type_checker_requirement()):
+        # The box installs natedev's type checker and runs the check; natedev runs it when the result has none.
         request['type_dirs'] = list(type_dirs)
+        request['type_checker'] = checker
     return request
 
 

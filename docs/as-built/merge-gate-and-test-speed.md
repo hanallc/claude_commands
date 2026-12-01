@@ -806,9 +806,11 @@ The copy's own gate script lets the queue place the run on AWS.
 The copy owner is the configured `owner.nightly`.
 `gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
 The job name is the test nightly job.
-A target with `basedpyright` and `uv` runs the type check itself: the Mac Linux guest, or an AWS box.
-Otherwise natedev runs the type check after the target's empty result.
-The AWS request names `type_dirs`. The box keeps them only when it finds both tools.
+The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.
+On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
+The box installs that version with `uv` into `type-checker` under the gate state folder, logs the install seconds, and runs the check.
+Other AWS gate runs check types on natedev, as before.
+When a target returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the target's result.
 A green run sends `nightly.result`, with the tests shown as `did not run`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
