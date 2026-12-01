@@ -331,6 +331,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/fake_unit_host.py` | read | by_path |
 | `scripts/production/footer_counts.py` | read | snapshot |
 | `scripts/production/investigation.py` | read | snapshot, by_current_session and by_id find the caller and the owner of an investigation |
+| `scripts/production/investigation_items.py` | read | snapshot routes each moved investigation to the owner of its List item |
 | `scripts/production/list_exchange.py` | read | StaffId and StaffSnapshot identify the participants in a List exchange. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
@@ -401,6 +402,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/change_browser.py` | read | QuestionStaff.read resolves question answer recipients; the shared routing record supplies question owners |
 | `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
 | `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
+| `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
 | `scripts/review_links/go_check.py` | read | snapshot, by_current_session and caller_identity find the caller's staff id, which the Go check sends to the server |
 | `scripts/review_links/go_ledger.py` | read | StaffId (type) names the List keeper and each Go recipient in the ledger record |

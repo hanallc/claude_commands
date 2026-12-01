@@ -1353,7 +1353,11 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         selected: list[int] = []
         for index, change in enumerate(changes):
             if isinstance(change, PublicationChange):
-                if change in covered or (not merge_changes and _covered(existing, change, repo)):
+                if (change in covered or (not merge_changes and _covered(existing, change, repo))
+                        or _brought_by_another_row(existing, change, repo, merged)):
+                    continue
+                if (approved := image_store.approved_at(change.item.image)) is not None:
+                    print(f"covered: image {change.item.image} approved {approved.astimezone(user_zone()):%Y-%m-%d}")
                     continue
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
@@ -1528,6 +1532,26 @@ def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) 
         if ancestor.returncode == 0:
             return True
     return False
+
+
+def _brought_by_another_row(rows: list[dict[str, str]], change: PublicationChange, repo: Path, merged: str) -> bool:
+    """A row of another merge covers a checkpoint that its merge brought to main, whatever its words.
+
+    A merge brought the checkpoint when its first parent lacked it and the merge has it.
+    """
+    hashes = {found[0] for row in rows if (found := _HASH.search(row.get("Merged", ""))) is not None
+              and not (merged and (found[0].startswith(merged) or merged.startswith(found[0])))}
+    if not hashes:
+        return False
+    listed = subprocess.run(["git", "-C", str(repo), "rev-list", "--parents", "--ancestry-path",
+                             f"{change.checkpoint}..origin/main", "--"], capture_output=True, text=True, check=False)
+    if listed.returncode:
+        return False
+    lines = [line.split() for line in listed.stdout.splitlines()]
+    descendants = {line[0] for line in lines} | {change.checkpoint}
+    lengths = {len(short) for short in hashes}
+    brought = {line[0][:length] for line in lines if len(line) > 2 and line[1] not in descendants for length in lengths}
+    return not hashes.isdisjoint(brought)
 
 
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],

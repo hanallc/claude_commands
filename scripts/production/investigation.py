@@ -99,6 +99,7 @@ class ListFilingMode(Enum):
     NEW_REPORT = "new report"
     MOVE_BUG = "move and close the old Bug"
     MOVE_WAIT = "move and keep the native reply open"
+    MOVE_INVESTIGATION = "move and keep the investigation state"
 
 
 class NoListMove(Enum):
@@ -110,7 +111,7 @@ LIST_MOVE_PENDING = "A move to the List is pending."
 
 @dataclass(frozen=True)
 class PendingListMove:
-    mode: Literal[ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT]
+    mode: Literal[ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT, ListFilingMode.MOVE_INVESTIGATION]
     destination: ListDestination | NoListDestination = NoListDestination.ABSENT
 
 
@@ -710,8 +711,8 @@ def file_on_list(path: Path, write_list_item: Callable[[Investigation], ListDest
             if not resume_move or mode is not pending.mode:
                 raise InvestigationError(LIST_MOVE_PENDING)
         else:
-            if isinstance(item.list_destination, ListDestination) or (mode is not ListFilingMode.NEW_REPORT and
-                                                                      item.state == InvestigationState.READ):
+            if isinstance(item.list_destination, ListDestination) or (
+                    mode in (ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT) and item.state == InvestigationState.READ):
                 return item
             if mode is ListFilingMode.MOVE_WAIT and item.state != InvestigationState.OPEN:
                 return item
