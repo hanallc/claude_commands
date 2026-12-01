@@ -630,7 +630,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 - `eligibility.ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
   It sets `ServerAliveCountMax` from `unreachable_wait_seconds` divided by 15, rounded up.
   `offload.ssh_options` is the same function. `eligibility.mac_ssh_options()` reads the Mac settings for it.
-  The SSH and scp calls to the Mac in `mac_gate.py`, `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
+  The SSH and scp calls to the Mac in `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
   A long call (a clone, a removal, a copy) has no time limit; the keepalive ends it when the Mac stops answering.
   A short call (a probe, a folder create, a commit check, a stop) also has the probe time limit.
 - Each offload `rsync` call gets `--timeout=<stall_timeout_seconds>` from `config/build_targets.conf` (120 s).
@@ -716,26 +716,10 @@ An interrupted run stops and reaps both log readers after recording its result. 
 
 - Routing reads configured targets through `targets.py`. `verify.sh` waits on held natedev, or tries the Mac while natedev is held; it never falls back to a held target. While both are unavailable it prints `verify.sh: natedev is held by <holder> for <reason>.` and `verify.sh: waiting for the Mac (<reason>) or natedev's release.`, once and again only on change. A local run prints `verify.sh: running on natedev`. Calls carry `mac`, `mac_reason`, `local_reason`, `mac_s`, `mac_holder`, `target` and `hold_wait_s`; `BUILDLOG_MAC_HOLDER` carries the busy holder, is never exported, and is cleared when a later answer is no longer busy. An interrupted retry keeps the earlier decline and holder.
 
-### Mac gate cleanup
+### Ended run callbacks
 
-An active Mac gate uses the lifecycle script that started the run.
-Preparation prints `mac_gate_started=<attempt>` when the queue places the run.
-The gate time limit (`MAC_TIME_LIMIT_S`, 3600 s) starts at that line, so the queue wait does not count.
-At the limit, the gate sends SIGINT to the queue call, as a cancel does.
-The queue call then runs its cleanup, returns its place and removes its receipts.
-SIGKILL follows only if the queue call does not end within the same limit.
-A failed, stopped or lost Mac run writes its full queue output to stderr after `Mac queue output:`.
-The caller's run log keeps it under the detached run log rule; the returned reason keeps only the last line.
-Its close hook stops the attempt with the script uploaded to the Mac during preparation.
-Each preparation records its own Mac attempt directory.
-A retry uses a fresh directory even if cleanup retains the previous checkout.
-When a later queue run finds an ended gate, it calls the installed natedev lifecycle script.
+When a later queue run finds an ended run, it calls the installed natedev lifecycle script.
 The saved script name identifies the callback.
-The current callback invokes the installed Mac gate script to stop the attempt.
-It checks the saved checkout path even if the attempt folder is absent.
-For older inline checkouts without a journal, it checks for test processes before removal.
-Cleanup checks the disk device and mount before it makes one detach attempt per gate image.
-A failed detach reports the error and keeps the gate folder.
 Custom callbacks use their saved path.
 The queue removes its run record and receipt after the callback confirms cleanup.
 
