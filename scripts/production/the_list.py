@@ -5639,15 +5639,25 @@ def before_done(item: ListItem) -> bool:
     return item.state in _BEFORE_DONE_STATES
 
 
+def _done_before(keeper: staff.StaffId, number: int) -> bool:
+    """Tell if the item before is done. A missing item is not done."""
+    try:
+        return before_done(load(keeper, f"L{number}"))
+    except (OSError, ListError):
+        return False
+
+
 def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
-    """Move each Blocked item that follows only done items to Working."""
-    items = {item.number: item for item in records(keeper, include_closed=True)}
-    for follower in items.values():
-        befores = after_numbers(follower)
-        if (follower.state is not ItemState.BLOCKED or done.number not in befores
-                or len(befores) != len(follower.blocked_by)):
+    """Move each Blocked item that follows only done items to Working. The After index names the followers."""
+    for number, befores in after_links(keeper).items():
+        if done.number not in befores:
             continue
-        if all(number in items and before_done(items[number]) for number in befores):
+        try:
+            follower = load(keeper, f"L{number}")
+        except (OSError, ListError):
+            continue
+        if (follower.state is ItemState.BLOCKED and len(befores) == len(follower.blocked_by)
+                and all(_done_before(keeper, before) for before in befores)):
             _ = _change(keeper, follower.id, _start_follower, FieldChange("Updated", {"state": ItemState.WORKING}),
                         FOLLOW_SOURCE)
 
@@ -5743,9 +5753,9 @@ def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
 def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     """Remove an After link. An item that waited on it starts when nothing else holds it."""
     blocked = tuple(link for link in item.blocked_by if (link.number, link.condition) != (number, AFTER_CONDITION))
-    held = item.state is ItemState.BLOCKED and not before_done(load(keeper, f"L{number}"))
+    held = item.state is ItemState.BLOCKED and not _done_before(keeper, number)
     befores = tuple(link.number for link in blocked if link.condition == AFTER_CONDITION)
-    starts = held and len(befores) == len(blocked) and all(before_done(load(keeper, f"L{link}")) for link in befores)
+    starts = held and len(befores) == len(blocked) and all(_done_before(keeper, link) for link in befores)
     return replace(item, blocked_by=blocked, state=ItemState.WORKING if starts else item.state)
 
 

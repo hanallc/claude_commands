@@ -291,6 +291,14 @@ class TheListTests(unittest.TestCase):
         _ = the_list.update(MORTY.id, before.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
         self.assertIs(the_list.load(MORTY.id, item.id).state, working)
 
+        gone = self.add("Gone", changes={"state": the_list.ItemState.WORKING})
+        late = self.add("Late", changes={"state": the_list.ItemState.WORKING, "related_to": (gone.number,)})
+        self.assertIs(order(late.id, gone.number, "after").state, blocked)
+        (the_list.folder(MORTY.id) / f"{gone.id}.md").unlink()
+        unlink = the_list.PageRequest(uuid4().hex, "unlink-item", json.dumps([gone.number, [], "after"]))
+        unlinked = the_list.save_related_item_action(MORTY.id, late.id, unlink)
+        self.assertEqual((unlinked.state, unlinked.blocked_by), (working, ()))
+
     def test_description_defaults_to_the_report_words_until_nate_saves_one(self) -> None:
         report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.\nKeep the rows.")
         destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
