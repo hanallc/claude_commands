@@ -909,33 +909,38 @@ The first-wave wait (item 3) is box time, not CPU. It goes to the owner of the A
 
 **7. Order.** D1 first, then D2. Each is about one day of work by testcut with subagents. D3 waits for bob's order.
 
-### Phase 30 — List 643: lighter imports in the shared test support (lever D1)  · status: todo
+### Phase 30 — List 643: lighter imports in the shared test support (lever D1)  · status: done
 
-#### Work Order
+#### As-built
+The shared test support, `copies.py` and `admission_service.py` load a module only in the function or fixture that uses it. Names only for types are under `TYPE_CHECKING`. Tip c34b82d28, sent to builds Dec 1.
 
-**Goal:** the shared test support and the most-imported modules load fewer modules at import, so each test file that imports them starts with less CPU.
+**Module counts (`-X importtime` repo modules, before → after):**
+- `verify_mac_offload_test_support.py` 137 → 11. The admission, copies, memory, checkout and hold helpers load in the fixture `setUp` or in the helper that uses them.
+- `admission_test_support.py` 107 → 94. `mac_test`, `build_hold` and `build_targets` load in `private_provider_evidence`; the two local ones load only for a local provider.
+- `admission_service.py` 88 → 84. `SuiteMode` loads in `_read_target_evidence`.
+- `copies.py` 64 → 51; `copies_test_support.py` 82 → 62.
+- `staff_test_support.py`: `fake_ssh`, `launch`, `process_group` and three test helpers load where they are used.
+- All test files: repo module loads 120,494 → 110,887. 590 files load fewer modules. No file loads more.
 
-**Spec:**
-1. In each module below, a module loads in the function or fixture that uses it. Names only for types go under `TYPE_CHECKING`.
-   - `scripts/production/staff_test_support.py`, `scripts/production/session_staff.py`, `scripts/agents/pane_record.py`, `scripts/herdr/herdr.py`
-   - `scripts/build_queue/admission_test_support.py`, `scripts/build_queue/queue_fixture.py`, `scripts/build_queue/admission_service.py`
-   - `scripts/copies/copies.py`, `scripts/copies/copies_test_support.py`
-   - `scripts/direct/verify_mac_offload_test_support.py`, `scripts/lint/memory_admit.py`
-2. A name that a test patches through the module, or that other code reads through the module, stays a top-level import.
-3. The stored snapshot form stays the same: a class keeps its module.
-4. Each test and assert stays. No config value changes.
-5. Proof: module counts at import of each module, before → after. builds runs one AWS pair of the test files that import the changed modules, with clean controls.
+**Gain:** about 14 s of natedev import CPU in each full run, priced by the baseline self times. About 5 s of it loads again in the `setUp` of 36 fixture test files, so the net is about 9 s. This is below the noise of an AWS pair, so the proof is the module count; builds decides on a pair.
 
 **Files:**
-- the eleven modules above (`queue_fixture.py` added at the start: it brings 129 ms of the 206 ms import of `admission_test_support`)
-- `docs/plans/builds-testcut.md` — this phase
+- `scripts/direct/verify_mac_offload_test_support.py`
+- `scripts/build_queue/admission_test_support.py`, `scripts/build_queue/admission_service.py`
+- `scripts/copies/copies.py`, `scripts/copies/copies_test_support.py`
+- `scripts/production/staff_test_support.py`
 
-**Workers:** Claude subagents, each in its own worktree from `worktrees.py make`, under nate's Dec 1 go.
+**Gotchas:**
+- `pane_record` and `models_registry` read `HOME` at import. `StaffTestCase.setUp` patches `HOME`, so a first import inside a test binds a fixture path. `pane_launch` and `pane_record` stay at the top of `staff_test_support`, and `session_staff.py` stays as it was (finding F001).
+- `TEST_HANG_GUARD_SECS` stays at the top of `verify_mac_offload_test_support.py`: a test patches it.
+- `snapshot_codec` reads field annotations with `get_type_hints`, so the annotation names of codec classes stay at the top.
+- `copies.py` is in `scripts/aws_target/hana_runtime.files`, so an import change needs `test_hana_render.py`.
 
-**Baseline (natedev, warm bytecode, Dec 1):** the 967 test files spend 328 s in imports; a median test file loads 117 repo modules (p90 245). Repo module bodies take 236 s of it. Dataclass creation is most of a large module's own time (for example `admission_records`: 115 dataclasses, 18 ms).
+**Ruled out:**
+- `pane_record.py`, `herdr.py`, `memory_admit.py` and `queue_fixture.py`: each top-level import is used at module level, patched, or re-exported.
+- The hub modules `admission_records`, `step_estimator` and `staff` are used at module level (base classes, constants, defaults), so they stay loaded. The phase 29 estimate of 100 to 200 s assumed that they could move.
 
-**Constraints from prior phases:**
-- builds 12:54 EST Dec 1: each lever is its own tip with its own AWS pair. A patched name stays at the top.
+**Next lever found:** dataclass creation is about half of the import time of the heavy modules (`admission_test_support`: 135 of 275 ms profiled; `admission_records`: 115 dataclasses). Sent to builds as an add-on.
 
 ### Phase 31 — List 643: each git fixture repository is built once (lever D2)  · status: todo
 
