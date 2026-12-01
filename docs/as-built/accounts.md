@@ -152,6 +152,7 @@ It also holds the last observed end for each machine and account, plus the key a
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
+Each attempt is `renewed`, `failed` or `refused`. `refused` means the launch check refused the probe: credit use is off and no weekly usage is left. Only `failed` gives the /login step and the blocked-move "Log in by hand" line.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
 Cached peer dates remain current evidence until the next successful peer read replaces them.

@@ -2014,13 +2014,12 @@ def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.C
             continue
         result = accounts.renew_login(named.label, account_config=account_config)
         attempts[named.label] = accounts.LoginRenewalAttempt(now, result)
-        _atomic_json(accounts.login_renewals_file(), {
-            label: {"at": attempt.at.isoformat(),
-                    "outcome": "renewed" if isinstance(attempt.result, accounts.LoginRenewed) else "failed",
-                    "detail": attempt.result.detail if isinstance(attempt.result, accounts.LoginRenewalFailed) else ""}
-            for label, attempt in attempts.items()})
+        _atomic_json(accounts.login_renewals_file(),
+                     {label: accounts.login_renewal_record(attempt) for label, attempt in attempts.items()})
         lines.append(f"{named.label} login renewed" if isinstance(result, accounts.LoginRenewed)
-                     else f"{named.label} login renewal failed: {result.detail}")
+                     else f"{named.label} login renewal failed: {result.detail}"
+                     if isinstance(result, accounts.LoginRenewalFailed)
+                     else f"{named.label} login probe refused: {result.detail}")
     return lines
 
 

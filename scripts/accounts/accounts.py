@@ -1675,9 +1675,28 @@ class LoginRenewalFailed:
 
 
 @dataclass(frozen=True)
+class LoginProbeRefused:
+    """The launch check refused the probe: credit use is off and no weekly usage is left. The login did not end."""
+    detail: str
+
+
+LoginRenewalResult = LoginRenewed | LoginRenewalFailed | LoginProbeRefused
+_RENEWAL_OUTCOMES: dict[str, type[LoginRenewalFailed] | type[LoginProbeRefused]] = {
+    "failed": LoginRenewalFailed, "refused": LoginProbeRefused}
+
+
+@dataclass(frozen=True)
 class LoginRenewalAttempt:
     at: datetime
-    result: LoginRenewed | LoginRenewalFailed
+    result: LoginRenewalResult
+
+
+def login_renewal_record(attempt: LoginRenewalAttempt) -> dict[str, str]:
+    """Encode one probe result for login_renewals.json."""
+    if isinstance(attempt.result, LoginRenewed):
+        return {"at": attempt.at.isoformat(), "outcome": "renewed", "detail": ""}
+    outcome = "failed" if isinstance(attempt.result, LoginRenewalFailed) else "refused"
+    return {"at": attempt.at.isoformat(), "outcome": outcome, "detail": attempt.result.detail}
 
 
 def login_renewals_file() -> Path:
@@ -1696,19 +1715,21 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
                 return {}
             item = cast(dict[str, object], value)
             at, outcome, detail = item.get("at"), item.get("outcome"), item.get("detail")
-            if not isinstance(at, str) or outcome not in ("renewed", "failed") or not isinstance(detail, str):
+            if not isinstance(at, str) or not isinstance(outcome, str) or not isinstance(detail, str):
+                return {}
+            if outcome != "renewed" and outcome not in _RENEWAL_OUTCOMES:
                 return {}
             stamp = datetime.fromisoformat(at)
             if stamp.tzinfo is None:
                 return {}
             attempts[label] = LoginRenewalAttempt(stamp,
-                LoginRenewed() if outcome == "renewed" else LoginRenewalFailed(detail))
+                LoginRenewed() if outcome == "renewed" else _RENEWAL_OUTCOMES[outcome](detail))
         return attempts
     except (OSError, ValueError):
         return {}
 
 
-def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginRenewed | LoginRenewalFailed:
+def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginRenewalResult:
     """Run a quiet probe, then keep its new usage reading. Never expose probe output."""
     account_config = read_account_settings(account_config)
     directory = claude_account_dir(label)
@@ -1726,7 +1747,7 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
         if probe.returncode == 2:
             line = (probe.stderr or b"").rstrip(b"\r\n").rsplit(b"\n", 1)[-1].rstrip(b"\r")
             if _CLAUDE_WEEKLY_CREDIT_LINE.fullmatch(line):
-                return LoginRenewalFailed(line.decode("ascii"))
+                return LoginProbeRefused(line.decode("ascii"))
             try:
                 _ = resolve_program("claude")
             except FileNotFoundError as error:
@@ -6091,16 +6112,19 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
     last_attempt = (f"last read attempted at {stamp(row.attempted_at)}"
                     if isinstance(row.attempted_at, datetime) else "the attempt time is not recorded")
     kind: ProblemKind = "usage"
+    waits_for_reset = False
     match row.read_outcome:
         case agent_accounts.UsageReadOutcome.STALE_TOKEN | agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
             attempt = login_renewal_attempts().get(row.label)
-            failed = attempt is not None and isinstance(attempt.result, LoginRenewalFailed)
             cause = ("no login token" if row.read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
                      else "login token expired")
-            if failed and attempt is not None:
+            if attempt is not None and isinstance(attempt.result, LoginRenewalFailed):
                 cause += f"; a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
                 # Only nate can repair an ended login: a hand step with its command, not a fault.
                 kind, step = "signed out", f"run {row.label} in a terminal, then /login as {row.label}"
+            elif attempt is not None and isinstance(attempt.result, LoginProbeRefused):
+                # The login did not end and nate has nothing to do: the first probe after the weekly reset renews it.
+                waits_for_reset, step = True, ""
             else:
                 step = "start a session on it"
         case agent_accounts.UsageReadOutcome.REFUSED_401:
@@ -6126,6 +6150,8 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
         if row.read_outcome in (agent_accounts.UsageReadOutcome.ERROR, agent_accounts.UsageReadOutcome.OK,
                               agent_accounts.UsageReadOutcome.HELD):
             return reading_problems
+    if waits_for_reset:
+        return reading_problems
     if row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD):
         if isinstance(row.read_at, datetime) and _reading_is_old(row.read_at, now, account_config=account_config):
             reading_problems.append(StatusProblem(subject, "usage reading is old",

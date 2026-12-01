@@ -7593,12 +7593,12 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             self.assertEqual(accounts.renew_login("claude2"),
                              accounts.LoginRenewalFailed("usage still shows no login token"))
 
-    def test_login_renewal_reports_the_probes_weekly_credit_refusal(self) -> None:
+    def test_a_probe_refused_by_the_weekly_credit_check_is_not_a_failed_renewal(self) -> None:
         _ = self.seed_claude_credit_check()
         code, _, reason = self.run_cli("exec", "--probe", "claude3", "-p", "hello")
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], code, b"private output", b"private detail\n" + reason.encode())) as probe:
-            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginRenewalFailed(reason.rstrip("\n")))
+            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginProbeRefused(reason.rstrip("\n")))
         probe.assert_called_once()
         self.live_reads.assert_not_called()
 
@@ -7664,6 +7664,32 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         code, output, error = self.run_cli("status", "--stored", "--json")
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_an_expired_token_whose_probe_the_credit_check_refused_shows_no_problem_or_step(self) -> None:
+        self.login_directory("claude2", "idle@example.invalid")
+        at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
+        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], at)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
+                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
+        attempt = accounts.LoginRenewalAttempt(at, accounts.LoginProbeRefused(detail))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        self.assertEqual(accounts.login_renewal_attempts(), {"claude2": attempt})
+        code, output, error = self.run_cli("status", "--stored")
+        self.assertEqual((code, error), (0, ""))
+        self.assertNotIn("claude2: usage unavailable", output)
+        self.assertNotIn("/login", output)
+        self.assertNotIn("start a session", output)
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("claude2" in step for step in reading.hand_steps))
+        code, output, error = self.run_cli("status", "--stored", "--json")
+        self.assertEqual((code, error), (0, ""))
+        problems = cast(list[str], cast(dict[str, object], json.loads(output))["problems"])
+        self.assertFalse(any(problem.startswith("claude2:") for problem in problems), problems)
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)

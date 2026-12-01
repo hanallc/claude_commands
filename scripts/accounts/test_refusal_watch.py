@@ -503,6 +503,21 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(accounts.login_renewal_attempts()["claude2"].result,
                          accounts.LoginRenewalFailed("probe exited with status 7"))
 
+    def test_a_probe_refused_by_the_credit_check_does_not_ask_for_a_login(self) -> None:
+        _ = self.groups()
+        self.next_entries(self.low_rule())
+        self.reading("main@example.invalid", 80, at=NOW - timedelta(hours=3, minutes=55))
+        self.expired_login()
+        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
+                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
+        with patch.object(accounts, "renew_login", return_value=accounts.LoginProbeRefused(detail)) as probe:
+            lines = refusal_watch.run(NOW)
+        probe.assert_called_once_with("claude2", account_config=ANY)
+        self.assertIn(f"claude2 login probe refused: {detail}", lines)
+        self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 04:05", lines)
+        self.assertNotIn("by hand", "\n".join(lines))
+        self.assertEqual(accounts.login_renewal_attempts()["claude2"].result, accounts.LoginProbeRefused(detail))
+
     def test_expired_login_dry_run_and_fresh_account_do_not_probe(self) -> None:
         self.expired_login()
         before = self.snapshot()
