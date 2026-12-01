@@ -371,6 +371,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
 
+   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
+
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends
    by the fresh Claude helper, taken from a build of `<hash>`. A verdict on
