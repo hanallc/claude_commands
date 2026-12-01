@@ -768,7 +768,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch("scripts.copies.copies._command_copy",
                              return_value=nullcontext(copies.DirectCommandCopy(tree))),
-                  mock.patch.object(subprocess, "run", side_effect=launch),
+                  mock.patch.object(copies, "launch_command", side_effect=launch),
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                   mock.patch.object(first_step, "admitted_run") as admit,
                   redirect_stderr(io.StringIO()) as errors):

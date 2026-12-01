@@ -522,6 +522,31 @@ class FailedFirstStepTests(unittest.TestCase):
             wait_in_line(fixture, later)
             self.assertEqual(run_since(fixture, new_run), later.since)
 
+    def test_a_kill_ends_the_kept_place_and_records_who_ended_it(self) -> None:
+        with AdmissionFixture() as fixture:
+            place_rules(fixture)
+            _ = failed_run(fixture)
+            kept, = held(fixture)
+            no_words = wire.KeptPlaceEndRequest("kill-0", records.kept_id(kept), "nate", " ")
+            self.assertEqual(fixture.server.handle_request(no_words),
+                             [wire.Refused("an actor and words are required; the kept place stays")])
+            self.assertEqual(held(fixture), (kept,))
+            kill = wire.KeptPlaceEndRequest("kill-1", records.kept_id(kept), "nate", "Kill on the Builds page")
+            self.assertEqual(fixture.server.handle_request(kill), [wire.Ok()])
+            self.assertFalse(held(fixture))
+            self.assertEqual(service.read_state(fixture.state_dir).held_places, ())
+            with (fixture.state_dir / "queue_times.jsonl").open("rb") as stream:
+                ended = [row for row in gate.queue_times_backward(stream) if row.get("kind") == "held_place_ended"]
+            self.assertEqual([(row["unit"], row["killed_by"], row["words"]) for row in ended],
+                             [(UNIT, "nate", "Kill on the Builds page")])
+            self.assertEqual(fixture.server.handle_request(kill), [wire.Ok()])
+            self.assertEqual(fixture.server.handle_request(replace(kill, request_id="kill-2")),
+                             [wire.Refused("the kept place is gone")])
+            new_run = fixture.run_owner()
+            later = unit_request(fixture, new_run)
+            wait_in_line(fixture, later)
+            self.assertEqual(run_since(fixture, new_run), later.since)
+
     def test_a_hold_tool_that_ends_a_first_step_keeps_the_place(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)

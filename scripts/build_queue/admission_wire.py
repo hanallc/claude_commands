@@ -405,6 +405,15 @@ class QueueUndoRequest(CallerCode):
 
 
 @dataclass(frozen=True)
+class KeptPlaceEndRequest(CallerCode):
+    """End one kept place from the Builds page and record who ended it, with the words (List 1010)."""
+    request_id: str
+    kept_id: str
+    actor: str
+    words: str
+
+
+@dataclass(frozen=True)
 class QueueMoved:
     row_id: str
     line: records.QueueMoveLine
@@ -780,7 +789,7 @@ class DispatchStatus:
 Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | LaunchRequest
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
-           | QueueMoveRequest | QueueUndoRequest | TokenWaitRequest
+           | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | TokenWaitRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
@@ -796,7 +805,7 @@ _REQUESTS: dict[str, type] = {
     "service_estimate": ServiceEstimateRequest, "admit": AdmitRequest, "launch": LaunchRequest, "release": ReleaseRequest,
     "width": WidthRequest, "parent_gate_targets": ParentGateTargets, "view": ViewRequest, "explain": ExplainRequest,
     "build_history": BuildHistoryRequest, "mine": MineRequest,
-    "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest,
+    "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
     "consume_permission": ConsumePermission, "execution_report": ExecutionReport, "settlement": SettlementRequest,
