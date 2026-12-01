@@ -1145,13 +1145,14 @@ try {
             .filter(row => ['Uses','Reading age','In queue cap'].includes(row.label))
             .map(({label,value}) => [label,value]))`);
           assert.deepEqual(tooltipMemory[0].map(([label]) => label), tooltipMemory[1].map(([label]) => label));
-          assert.deepEqual(tooltipMemory[0][0], ['Uses','1.5 GiB']);
-          assert.deepEqual(tooltipMemory[0][2], ['In queue cap','no']);
+          // List 1086: the row memory bar shows the use; the tooltip keeps the reading age and the cap note.
+          assert.deepEqual(tooltipMemory[0].map(([label]) => label), ['Reading age','In queue cap']);
+          assert.deepEqual(tooltipMemory[0][1], ['In queue cap','no']);
           const awsMemory = await evaluate(`(${rowCells})('row',3)`);
           assert.deepEqual([awsMemory.memory, awsMemory.text], ['seg-remote', '2.5 GiB']);
           assert.deepEqual(await evaluate(`tooltipRows(proofTip('row',3), latest)
             .filter(row => ['Uses','Reading age','In queue cap','Started by'].includes(row.label))
-            .map(({label,value}) => [label,value])`), [['Uses','2.5 GiB'], tooltipMemory[0][1], ['In queue cap','no']]);
+            .map(({label,value}) => [label,value])`), [tooltipMemory[0][0], ['In queue cap','no']]);
           assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr.wait td.machine .machine-icon.dim')]
             .map(icon => [icon.dataset.machine, ...[...icon.querySelectorAll('use')].map(use => use.getAttribute('href'))])`),
           [['aws','#machine-cloud','#machine-linux']]);
@@ -1987,16 +1988,16 @@ try {
               assert.equal(result.waitingAbout, 'Checks the workspace targets and runs the selected tests');
               assert.equal(result.macAbout, 'Runs the selected tests');
               assert.equal(result.rowCaption, result.waitingAbout);
-              assert.deepEqual(result.macFields.slice(1), [
-                ['',result.macAbout],['Step','nextest'],['Call','verify test sample --no-cache']]);
+              // List 1086: the call is only in the Step cell tooltip.
+              assert.deepEqual(result.macFields.slice(1), [['',result.macAbout],['Caller','unregistered session'],
+                ['Step','nextest'],['Folder','/Mac/hana']]);
               const {row, facts, staff} = result;
               assert.deepEqual([staff.title, staff.unit, staff.visible], ['builder', 'builder', true]);
               assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev only');
               assert.equal(row.find(field => field.label === 'Because').value, 'creates a Linux install');
               assert.equal(row.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
               assert.equal(facts.call, "verify final sample --local 'creates a Linux install'");
-              const last = row.at(-1);
-              assert.deepEqual([last.label,last.value,last.group], ['Call',facts.call,true]);
+              assert.ok(!row.some(field => field.label === 'Call'), JSON.stringify(row));
               assert.ok(result.rowVisible && row.every(field => field.align === 'right'
                 && Math.abs(field.right-row[0].right) < 1), JSON.stringify({theme,width,result}));
               assert.equal(result.stepTip, 'call:wait:' + readings.verify_calls.waiters.find(row => row.verify).key);
@@ -2323,9 +2324,15 @@ try {
                 const right = Math.min(bounds.right, tip.right);
                 const top = Math.max(bounds.top, tip.top);
                 const bottom = Math.min(bounds.bottom, tip.bottom);
-                const point = {x:(left+right)/2, y:(top+bottom)/2};
+                // The Step cell has its own call tooltip, so the click point is on a part of the row with the row tooltip.
+                const y = (top+bottom)/2;
+                const rowOnly = x => document.elementsFromPoint(x, y).find(element => !element.closest('#tip'))
+                  ?.closest('[data-tip]') === row;
+                const xs = Array.from({length:Math.max(0, Math.floor(right-left))}, (_, step) => left+step+0.5);
+                const x = xs.find(rowOnly);
+                const point = {x:x ?? (left+right)/2, y};
                 row.addEventListener('click', () => { row.dataset.proofClicked = 'yes'; }, {once:true});
-                return {point, overlap:right>left && bottom>top};
+                return {point, overlap:right>left && bottom>top && x !== undefined};
               })()`);
               assert.ok(clickTarget.overlap, 'The guest row does not overlap the current tooltip.');
               const rowPoint = clickTarget.point;
@@ -2336,7 +2343,7 @@ try {
               await click(rowPoint);
               assert.equal(await evaluate(`document.querySelector('tr[data-tip="row:shot-guest"]').dataset.proofClicked`),
                 'yes', 'The tooltip blocks the guest row click.');
-              assert.equal(await evaluate('Boolean(tips.key())'), false, 'The trigger click did not close the tooltip.');
+              assert.equal(await evaluate('tips.key() ?? null'), null, 'The trigger click did not close the tooltip.');
 
               await click(rowPoint);
               assert.deepEqual(await evaluate("[tips.key(), getComputedStyle(document.querySelector('#tip')).pointerEvents]"),
@@ -2576,6 +2583,7 @@ try {
         assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('unit-board · test affected moved from 1 to 3');
+        await sent();
         unnamedPlace = -1;
         queueFixture.move_revision += 'named';
         await evaluate('pageRefresh.refresh(true)');
@@ -2895,6 +2903,8 @@ try {
               const chartRow = document.querySelector('.wrow[data-tip="${key}"]');
               document.querySelector('.legend-box').open = false;
               fitLabels();
+              // Room below the page lets the row scroll to 120 px, so the tooltip opens below it.
+              document.body.style.paddingBottom = '100vh';
               scrollBy(0, bounds(row).top - 120);
               const rowBox = bounds(row), chartBox = bounds(chartRow);
               showTip('${key}', chartBox.left + 200, rowBox.bottom + 8);
@@ -2929,8 +2939,18 @@ try {
                 belowRow:tipBox.top >= Math.max(rowBox.bottom,chartBox.bottom),
                 fits:tipBox.left >= 0 && tipBox.right <= document.documentElement.clientWidth &&
                   tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
-                  fitsValue('dd.folder') && fitsValue('dd.call'),
+                  fitsValue('dd.folder'),
                 charts:card.querySelectorAll('.program-memory svg').length,
+                fields:labels.map(label => [label.textContent, label.nextElementSibling?.textContent ?? '']),
+                // nate, 12-01 (List 1086): the tooltip is as wide as its longest text line; the charts add no width.
+                textWidth:(() => {
+                  const charts = [...card.querySelectorAll(':scope > dd.program-memory')];
+                  const full = bounds(card).width;
+                  charts.forEach(chart => { chart.style.display = 'none'; });
+                  const text = bounds(card).width;
+                  charts.forEach(chart => { chart.style.display = ''; });
+                  return [full, text];
+                })(),
                 cpu:labels.find(label => label.textContent === 'CPU used')?.nextElementSibling?.textContent,
                 chartEdges:(() => {
                   const right = bounds(card).right - parseFloat(getComputedStyle(card).paddingRight);
@@ -2947,8 +2967,16 @@ try {
             assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
             assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
+            // nate, 12-01 (List 1086): the row memory bar shows Uses, Build reserved and In queue cap, and the Step cell shows the call.
+            const shownLabels = layout.fields.map(([label]) => label);
+            for (const gone of ['Uses','+ Build reserved','= In queue cap','Call','Program memory','Done'])
+              assert.ok(!shownLabels.includes(gone), `The running tooltip still shows ${gone}. ` + JSON.stringify(layout.fields));
+            assert.deepEqual(layout.fields.find(([label]) => label === 'Building'), ['Building','830 of 843 units · 98.5%']);
+            assert.ok(Math.abs(layout.textWidth[0] - layout.textWidth[1]) <= 1,
+              'The charts must not make the running tooltip wider than its text. ' + JSON.stringify(layout.textWidth));
             if (width === 1440) {
               assert.deepEqual(layout.wrapped, [], 'The desktop tooltip must use one line for each label and the title.');
+              assert.ok(layout.textWidth[0] <= 576.5, 'The desktop tooltip must be at most 36rem wide. ' + JSON.stringify(layout.textWidth));
               assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
             }
             if (capture) {
@@ -2958,7 +2986,8 @@ try {
               await writeFile(comparison ? resolve(comparison) : join(folder,'after-dark.png'),Buffer.from(shot.data,'base64'));
             }
           }
-          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:720,deviceScaleFactor:1,mobile:false});
+          // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:540,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const short = await evaluate(`(() => {
             const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
@@ -2991,7 +3020,9 @@ try {
           running:document.querySelector('[data-tip="walkhead"]').textContent,
           queued:document.querySelector('#walk .queue-title')?.textContent ?? '',
           tools:document.querySelector('#walk .wrow.tools .name')?.textContent ?? '',
-          free:document.querySelector('#walk .wrow.room .name')?.textContent
+          // List 1092: Free moved from its own row to the Waiting title, where its amount reads "Free <amount>".
+          free:(document.querySelector('#walk .wrow.room .name')
+            ?? document.querySelector('#walk .queue-head .free-amount'))?.textContent.split(' ')[0]
         })`;
         const captureHeadings = async name => {
           await evaluate("document.querySelector('[data-tip=walkhead]').scrollIntoView({block:'center'})");
@@ -3874,7 +3905,7 @@ try {
               assert.equal(detailProof.text,'1 failed module · no update for 2m','The AWS detail text differs.');
               assert.equal(detailProof.fields.Where,location || undefined,'The AWS tooltip location differs.');
               const stageLabel=stage[0].toUpperCase()+stage.slice(1);
-              assert.equal(detailProof.fields[stageLabel],'7 of 12 modules','The AWS tooltip module count differs.');
+              assert.equal(detailProof.fields[stageLabel],'7 of 12 modules · 58.3%','The AWS tooltip module count differs.');
               assert.equal(detailProof.font,detailProof.ownerFont,'The AWS detail font differs from the owner font.');
               assert.equal(parseFloat(detailProof.font),parseFloat(detailProof.rootFont)*0.75);
               assert.ok(Math.abs(detailProof.chartHeight-detailProof.rowHeight)<1,'The AWS row heights differ.');
@@ -3895,9 +3926,10 @@ try {
               }
             }
 
+            // nate, 12-01 (List 1086): the tooltip stage line ends with the share done.
             for(const [name,lateAge,modules,failed] of [
-              ['cloud','2m','7 of 12 modules','1 failed module'],
-              ['cloud_zero','2d 7h','123456 of 999999 modules','123456 failed modules']]) {
+              ['cloud','2m','7 of 12 modules · 58.3%','1 failed module'],
+              ['cloud_zero','2d 7h','123456 of 999999 modules · 12.3%','123456 failed modules']]) {
             await show(readings[name]);
             const cloudRow=readings[name].walk.find(row=>row.kind==='cloud');
             assert.equal(cloudRow.late_age,lateAge);
@@ -4046,7 +4078,8 @@ try {
             const capLine=await evaluate(`(() => {
               const line=document.querySelector('#walk .walk-bud');
               const track=document.querySelector('#walk .wrow[data-run] .track').getBoundingClientRect();
-              const room=document.querySelector('#walk .wrow.room .roomb')?.getBoundingClientRect();
+              // List 1092: the room bar is in the Waiting title row.
+              const room=document.querySelector('#walk .walk-chart .queue-head .roomb')?.getBoundingClientRect();
               const memoryTools=document.querySelector('#s-tools').getBoundingClientRect();
               const memoryBar=document.querySelector('#barwrap .bar').getBoundingClientRect();
               const memoryCap=document.querySelector('#b-cap').getBoundingClientRect();
@@ -5717,7 +5750,8 @@ try {
             Math.max(0,tenths(amounts.Needs)-tenths(amounts.Free||amounts['= Free'])));
           if(name==='first-in-line') assert.ok(['Queue cap','− Builds','− Build reserved','= Free','Short by']
             .every(label=>!(label in amounts)) && /^<?\d+\.\d GiB$/.test(amounts.Needs),name);
-          if(name==='running') assert.equal(tenths(amounts['= In queue cap']),tenths(amounts.Uses)+tenths(amounts['+ Build reserved']));
+          // List 1086: the row memory bar shows the run's use and reserve; the running tooltip does not repeat them.
+          if(name==='running') assert.ok(['Uses','+ Build reserved','= In queue cap'].every(label=>!(label in amounts)),name);
           if(name==='queue-cap') assert.equal(tenths(amounts['Queue cap']),
             tenths(amounts.Builds)+tenths(amounts['+ Build reserved'])+tenths(amounts['+ Free']));
           if(name==='build-reserved') assert.equal(tenths(amounts['= Target']),
@@ -5767,7 +5801,9 @@ try {
         assert.ok(gateTip[0].startsWith('natemerge · integrate'),'The gate tooltip title: '+gateTip[0]);
         assert.ok(gateTip.includes(gateAbout),'The gate tooltip omits its description.');
         assert.equal(gateTip[gateTip.indexOf('Changes')+1],'sdlc branch');
-        assert.equal(gateTip[gateTip.indexOf('Uses')+1],'6.2 GiB');
+        // List 1086: the row memory bar shows the use, so the tooltip has no Uses line.
+        assert.ok(!gateTip.includes('Uses'),'The gate tooltip still shows Uses.');
+        assert.equal(await evaluate(`document.querySelector('.wrow[data-tip="' + proofTip('row', ${gateIndex}) + '"] .used-amount')?.textContent`),'6.2 GiB');
         await capture('gate-tooltip-dark-desktop','#tip');
         const rowAskWidth = rowAskComparison ? 1440 : 1400;
         const dataColumns = () => evaluate(`[...document.querySelectorAll('.walk-table th[scope="col"]:not(.row-action, .kill)')].map(cell => {

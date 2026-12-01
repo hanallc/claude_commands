@@ -337,7 +337,10 @@ The cell shows the unconfirmed state next to the icon. A confirmed row shows the
 The tooltip shows `Runs on` and `Targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
+A step tooltip with program memory charts is as wide as its longest text line, up to 36rem (List 1086).
+The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
+The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
+The tooltip has no `Program memory` line; `Past run` starts the chart group.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
 The guest reads the gate process tree's RSS every five seconds.
@@ -348,7 +351,7 @@ The service publishes confirmed guest memory only for the current attempt and on
 The feed also checks the sample age on natedev before it writes a new or retained reading.
 The page displays the memory reading from the feed.
 The Builds page shows the guest's measured memory in the same bar as a Mac run.
-The guest tooltip shows Uses, Reading age, and In queue cap.
+The guest tooltip shows Reading age and In queue cap `no`. The row memory bar shows the use (List 1086).
 When the guest has no fresh sample, the memory column shows the row's Stage word, such as `testing`, or nothing when the stage is unknown (List 913).
 Every row with no memory sample follows the same rule, and its tooltip title shows the run state. No Builds page row cell says unavailable. The Mac reading row with no reading yet keeps its tooltip status `Mac reading is old · age unavailable`.
 The guest uses the same progress bar as other runs when it has a counter.
@@ -377,7 +380,7 @@ The AWS gate writes the newest box `memory_used_bytes` from each pushed log into
 The feed puts that value in `used` and its time in `read_at`.
 The record also keeps the box CPU: the newest `cpu_busy_percent` and the mean of all samples. The feed puts them in `cpu_share` (List 1024).
 The memory column shows the used bar in the same form as a Mac or guest row. Before the first log push, it shows the row's Stage word, or nothing when the stage is unknown.
-The tooltip shows `Runs on`, `Targets`, and Uses, Reading age and In queue cap `no`.
+The tooltip shows `Runs on`, `Targets`, Reading age and In queue cap `no`. The row memory bar shows the use (List 1086).
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
@@ -2898,6 +2901,10 @@ A repeated flag with no value shows once as `<flag> ×<count>`. After `--`, list
 `callTooltipHtml` shows the step and its state, then a `Command` section with `Program`, `Verb`, `Package` and `Current step`.
 Then it shows each option: a flag with no value is a `Flag` line, and a word with no flag is an `Argument` line.
 Each list shows as its own section, such as `Filters 5 tests`. Names with a shared start show under that start, and the other names follow.
+The Step cell tooltip is the one place that shows the call; the row tooltip has no `Call` line (List 1086).
+A recorded Verify call that `shlex` cannot split splits at spaces, so its Step cell still has the tooltip.
+The running row tooltip has no `Uses`, `+ Build reserved` or `= In queue cap` lines. The row memory bar shows the use and the reserve (List 1086).
+The stage line of a row tooltip ends with the share done, such as `Building 830 of 843 units · 98.5%`. There is no separate `Done` line.
 `Step` shows the feed's `title.step`, which uses the build step names from `config/build_steps.conf`.
 The hover shows the starting session under `Caller` and the running row's detail under `Detail`.
 The first line of the name, the progress bar, and the first line of each column share one center line.

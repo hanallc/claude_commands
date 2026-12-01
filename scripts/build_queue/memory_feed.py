@@ -614,10 +614,12 @@ def call_notes(verify: admission_records.VerifyStep, step: str, words: Sequence[
     if isinstance(verify, admission_records.VerifyCall):
         notes: CallNotes = {"verify": {"verb": verify.verb, "call": short_call(verify.call),
                                        "position": verify.position, "total": verify.total, "step": step}}
+        # The Step cell tooltip is the one place that shows the call, so a call that shlex cannot split splits at spaces.
         try:
-            notes["command"] = command_parts(shlex.split(verify.call))
+            words = shlex.split(verify.call)
         except ValueError:
-            pass
+            words = verify.call.split()
+        notes["command"] = command_parts(words)
         return notes
     return {"call": short_call_arguments(words), "command": command_parts(words)} if words else {}
 

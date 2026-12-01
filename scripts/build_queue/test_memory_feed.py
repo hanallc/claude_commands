@@ -2094,8 +2094,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Folder  ~/build/claude/guest/8", text)
-        self.assertIn("Testing  7 of 12 modules", text)
-        self.assertIn("Done  58.3%", text)
+        self.assertIn("Testing  7 of 12 modules · 58.3%", text)
         self.assertIn("Targets  natedev or mac-linux or hana-aws", text)
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("guest-attempt", text)
@@ -2203,8 +2202,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                       + '</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
-        self.assertIn("Testing  2 of 5 modules", text)
-        self.assertIn("Done  40.0%", text)
+        self.assertIn("Testing  2 of 5 modules · 40.0%", text)
         self.assertIn("Targets  natedev or mac-linux or hana-aws", text)
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
@@ -5089,6 +5087,12 @@ const refresh = createPageRefresh(tick);
                 assert verify is not None
                 self.assertEqual(verify["call"], expected)
                 self.assertEqual(saved.call, original)
+
+    def test_a_call_that_shlex_cannot_split_still_has_command_parts(self) -> None:
+        # The Step cell tooltip is the one place that shows the call.
+        notes = memory_feed.call_notes(admission_records.VerifyCall("test", "verify test hana --local 'open", 1, 1), "nextest")
+        self.assertEqual(notes.get("command"), {"program": "verify", "verb": "test", "packages": ["hana"],
+                                                "options": [("--local", "'open")], "lists": []})
 
     def test_cargo_and_gate_commands_use_the_call_formatter(self) -> None:
         cases = (

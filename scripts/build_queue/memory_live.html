@@ -175,10 +175,6 @@ __PAGE_FRAME_STYLE__
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-.tip dd.call > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
-  overflow: hidden; white-space: normal; }
-.tip dd.call span { display: inline-block; width: max-content; max-width: 100%;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 #tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
 .tip dd.folder { white-space: normal; overflow-wrap: normal; }
 .tip dd.folder span { display: inline-block; white-space: pre; }
@@ -243,10 +239,10 @@ __PAGE_FRAME_STYLE__
 .program-axis { stroke: var(--program-rule); }
 .program-reserve { stroke: var(--program-muted); stroke-dasharray: 4 3; }
 .program-marker { stroke: var(--program-muted); opacity: .65; }
-@media (min-width: 900px) {
-  #tip > .tip:has(.program-memory) { width: min(36rem, var(--tip-width, 36rem)); max-width: min(36rem, var(--tip-width, 36rem)); }
-  .tip .program-memory { min-width: 0; }
-}
+/* nate, 12-01 (List 1086): a tooltip with program memory is as wide as its text, up to 36rem, and the charts fill that width.
+   contain: inline-size keeps the charts, the caption and long lines out of the width. */
+#tip > .tip:has(dd.program-memory) { width: max-content; min-width: min-content; max-width: min(36rem, var(--tip-width, 36rem)); }
+.tip:has(dd.program-memory) :is(.program-memory, .caption, .long) { min-width: 0; contain: inline-size; }
 .program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
@@ -1417,9 +1413,7 @@ function runningReadings(data, add) {
     const bytes = gibBytes(row.reserved);
     const reserve = reserved.length === 1 && reserved[0] === row && Math.abs(bytes - target.bytes) < 1
       ? target : add(memoryBreakdown(bytes));
-    const counted = row.queued && row.reserved > 0 && recorded(used.bytes)
-      ? add(memoryBreakdown(used.bytes + reserve.bytes, [['Uses', used], ['+ Build reserved', reserve]])) : null;
-    return [row, {used, reserve, counted}];
+    return [row, {used, reserve}];
   }));
   const parts = reserved.map(row => amounts.get(row).reserve);
   if (parts.length && !parts.includes(target)) addMemorySum(target, ...parts);
@@ -2163,8 +2157,9 @@ function progressRows(row, data) {
   if (!progress || progress.kind !== 'RowProgress')
     return row.kind === 'cloud' && row.stage ? [field('Stage', row.stage)] : [];
   const stage = row.kind === 'cloud' && row.stage ? row.stage : progress.phase ?? stageText(row);
-  return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit}`),
-    field('Done', formatPercent(progress.percent ?? 100 * progress.done / progress.total, progress.done === progress.total)),
+  // nate, 12-01 (List 1086): the stage line ends with the share done.
+  const done = formatPercent(progress.percent ?? 100 * progress.done / progress.total, progress.done === progress.total);
+  return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit} · ${done}`),
     ...(progress.unit === 'modules' ? [field('Order', 'slowest first')] : [])]);
 }
 function stepTooltip(key, data) {
@@ -2176,8 +2171,6 @@ function stepTooltip(key, data) {
   const verify = row.verify;
   const stepFields = verify ? [field('Step', verify.total > 1
     ? `${verify.step} (${verify.position} of ${verify.total})` : verify.step)] : [];
-  const call = verify?.call || row.call;
-  const callFields = call ? [field('Call', call, 'call', true)] : [];
   const unavailable = row.kind === 'mac-unavailable' || (!waiting && !recorded(row.used) && (row.used || row.program_memory))
     || (waiting && row.kind !== 'cloud' && row.head_room?.unavailable);
   const placed = placedRow(row);
@@ -2211,7 +2204,7 @@ function stepTooltip(key, data) {
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
     ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
-    ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : []), ...callFields];
+    ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : [])];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
       const suffix = [recorded(part.pid) ? part.pid : '', part.started_at > 0 ? ago(part.started_at, data.read_at) : '']
@@ -2240,22 +2233,16 @@ function stepTooltip(key, data) {
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
       if (row.failed_modules) rows.push(field('Failed modules', row.failed_modules));
     } else if (macRow(row) || placedRow(row) && recorded(row.used)) {
-      rows.push(...groupRows([field('Uses', data.stepReadings.get(row).used.text),
-        ...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
+      // nate, 12-01 (List 1086): the row memory bar shows the use; the tooltip keeps only its age and the cap note.
+      rows.push(...groupRows([...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
         field('In queue cap', 'no')]));
-    } else {
-      if (!row.queued && !row.ci) rows.push(field('Started by', 'not the queue'));
-      const {used, counted} = data.stepReadings.get(row);
-      if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
-      else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
-    }
+    } else if (!row.queued && !row.ci) rows.push(field('Started by', 'not the queue'));
     // List 661: the exact CPU seconds of a running item. The feed leaves cpu out when no exact number exists.
     if (row.cpu) rows.push(...groupRows([field('CPU used', `${Math.round(row.cpu.seconds).toLocaleString('en-US')} s`)]));
     // The user, 11-30 (List 875): show the run time on each machine and the total.
     if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));
   }
-  rows.push(...callFields);
   return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.value || rows[index+1]?.kind === 'long');
 }
 function stepRow(key, data) {
@@ -2322,8 +2309,7 @@ function tipCellsHtml(rows) {
   return rows.map(row => {
     const classes=[row.kind === 'field' ? '' : row.kind, row.group ? 'group' : ''].filter(Boolean).join(' ');
     const attr=classes ? ` class="${classes}"` : '';
-    const value = row.kind === 'call' ? `<div>${esc(row.value).replace(/\S+/g, '<span>$&</span>')}</div>`
-      : row.kind === 'folder' ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
+    const value = row.kind === 'folder' ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
       : row.valueParts ? nameParts(row.valueParts) : row.valueStaffNames ? row.valueStaffNames.map(name => staffName(name)).join(', ') : esc(row.value);
     const cell = `<dd${attr}>${value}</dd>`;
     if (['caption','long'].includes(row.kind)) return cell;
@@ -2577,8 +2563,9 @@ function hoverTips(tip, content, fit, getAnchor) {
 }
 // shared:step-tip:end
 const programMemoryMarkup = new WeakMap();
-// A step tooltip with program memory is 36rem wide on a 900 px viewport; its charts fill the 552 px content width.
-const programChartWidth = () => globalThis.matchMedia?.('(min-width: 900px)')?.matches === true ? 552 : 344;
+// nate, 12-01 (List 1086): the charts fill the width of the tooltip text. fitProgramCharts draws them at that width,
+// so their text keeps its size; the first draw of a tooltip uses the last width.
+let programChartWidth = 344;
 // The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
 const programPlotRight = width => width - 106;
 function programSeconds(ms) { return durationMinutes(ms / 60000); }
@@ -2660,15 +2647,13 @@ function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memo
   </section></dd>` + tipCellsHtml(rows);
 }
 function programMemoryHtml(memory, amounts) {
-  const width = programChartWidth();
+  const width = programChartWidth;
   const cached = programMemoryMarkup.get(memory);
   if (cached?.width === width) return cached.html;
   const {live, past, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
   const memoryMax = Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
     live.compile.peak?.[1] ?? 0, live.test.peak?.[1] ?? 0, past?.compile.peak?.[1] ?? 0, past?.test.peak?.[1] ?? 0);
-  const html = tipCellsHtml(groupRows([
-    field('Program memory', 'file cache excluded'), field('Past run', past ? '' : 'none recorded'),
-  ])) + `<dd class="program-memory">
+  const html = tipCellsHtml(groupRows([field('Past run', past ? '' : 'none recorded')])) + `<dd class="program-memory">
     <div class="program-key"><span>${programSwatch('live')}This run (live)</span><span>${programSwatch('past')}Past run</span></div>
   </dd>` +
     programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile, width) +
@@ -2703,12 +2688,23 @@ function buildsTooltipHtml(key, data) {
 const currentBuildsTooltip = key => latest ? buildsTooltipHtml(key, latest) : "";
 const tip = document.getElementById("tip");
 // A modal dialog covers the page, so the tooltip shows from inside the open dialog.
+// The charts take no part in the tooltip width, so one more draw at the measured width is the last one.
+function fitProgramCharts(box) {
+  const card = box.firstElementChild;
+  const chart = card?.querySelector(':scope > dd.program-memory');
+  if (!chart) return;
+  card.style.zoom = "";
+  const width = Math.floor(chart.clientWidth);
+  if (width <= 0 || width === programChartWidth) return;
+  programChartWidth = width;
+  box.innerHTML = currentBuildsTooltip(tips.key());
+}
 const tips = hoverTips(tip, key => {
   if (key === "pill" && document.getElementById("builds-swap-dialog").open) return "";
   const host = document.querySelector("dialog[open]") ?? document.body;
   if (tip.parentElement !== host) host.append(tip);
   return currentBuildsTooltip(key);
-});
+}, fitProgramCharts);
 const showTip = tips.show, hideTip = tips.hide;
 document.getElementById("pill").addEventListener("click", hideTip);
 function placeTip(x, y) { placeTipAt(tip, x, y); }
@@ -4356,7 +4352,11 @@ function fitWalkDetails() {
   // A title never wraps; in a pane too narrow for it, it ends in an ellipsis and the row hover gives the full text.
   const labels = [...walk.querySelectorAll(".wrow:not(.held) .row-label :is(.name, .owner, .wait-note)")].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
-  const textWidth = Math.ceil(Math.max(...labels.map(([label, text, handle]) => {
+  // The label column keeps the width of the Free label it held before List 1092.
+  // Without this floor, a change to the waiting rows moves the table columns when no step runs.
+  context.font = canvasFont(walk.querySelector(".amounts"));
+  const roomWidth = context.measureText(`Free ${room.text}`).width + 8;
+  const textWidth = Math.ceil(Math.max(roomWidth, ...labels.map(([label, text, handle]) => {
     context.font = canvasFont(label);
     return context.measureText(text).width + handle;
   }))) + 1;
