@@ -150,11 +150,11 @@ Review files a Change on the List when you send feedback or return the change to
 **Ask showrunner to check** files a Validation on the List for the showrunner.
 These paths save the List number, owner, and producer in one row write.
 The List keeps the report type and shows the original words and picture.
-The state shows when the item entered New, Working, Repaired, or Delivered.
-The producer uses `the_list.py update --state Repaired --next-step "How to try the repair"` after testing.
-Needs me shows the repair instructions and the Works and Not fixed buttons on a Repaired item.
+The state shows when the item entered New, Working, or Delivered.
+The producer uses `the_list.py update --state Delivered --next-step "How to try the repair"` after testing.
+Needs me shows the repair instructions and the Works and Not fixed buttons on a Delivered report.
 An unread answer moves the item to Answers. Mark read returns the item to Needs me for a verdict.
-Works records Delivered after the Undo timer expires.
+Works closes the item after the Undo timer expires.
 Not fixed sends a notice to the owner and producer through the same Undo control.
 The notice includes any words the user enters.
 An empty or blank box sends the notice with no words.
@@ -162,7 +162,7 @@ The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
 The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
-So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Repaired.
+So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Delivered.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
@@ -1806,6 +1806,11 @@ The Producer cell shows the name of the record's producer.
 A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.
+The ETA cell shows a time only for a Working item or a scheduled run; other rows show —, and — sorts last.
+A Needs me row shows **You:** and the item's Needs me sentence below its state, in the Needs me color.
+The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
+A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
+A Closed row shows — as its next step.
 On desktop, the ETA cell stays on one line and shows an ellipsis if the text is too long.
 Hover or focus on the ETA to see the full text.
 On a phone, the ETA wraps to show the full text in the row.
@@ -1813,6 +1818,7 @@ Past times and past range end times use the same warning color as Check overdue.
 The ETA, next check, and parking time use the local date and time in the form Nov 20 09:00 EST.
 The Park picker uses this date form for the selected time.
 Active parking hides the next check.
+A Closed item shows no next check.
 When parking ends, the row shows the current check.
 The server puts parked items after other items in the default order.
 Within each group, the List uses `the_list.order`.
@@ -1821,7 +1827,12 @@ The page uses the order from the latest server response.
 A column button sorts all matching items by its values.
 A second click reverses that order.
 
-By default, the List starts with All selected in the Owner, Producer, Tag, and Show rows.
+By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
+The rows go in this order: Tag, Owner, Type, Show.
+The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+A type and a Show chip together show only the items that match both.
+Each Type chip counts the items that match the other filters.
+The address stores the type as `type`, and the server applies it before the first paint.
 Owner and Producer list staff in name order after All and omit every trailing `-unit` from names.
 If the resulting name is empty, the chip shows the original staff ID.
 The address keeps the original staff IDs, including `all` when it identifies a staff member.
@@ -1833,7 +1844,7 @@ The other filters stay selected.
 The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
-The chip order is All, Needs me, Questions, Answers, Producer answering, Working, Blocked, Parked, and Scheduled.
+The chip order is All, New, Working, Needs me, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
 Tags appear as chips under each item title.
@@ -1864,27 +1875,28 @@ Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
-Answers includes an ordinary unparked item with an unread answer to Nate's question in any open state.
+Each item shows under one Show chip, which follows its state (item 941).
+New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
+New also holds Scheduled items, because no one works on them before their start time.
+The scheduler sets Working at the start time.
+Needs me also holds Answered items, because they wait for Nate to read the answer.
+An unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
+A question item with an open follow-up shows under Working, because the producer has the next move.
 Mark read clears the unread mark and applies the chip for the saved state.
-Parked includes items with an active park, no unread answer, and no open Go request.
-An unread answer on an ordinary parked item shows under Needs me until Mark read returns it to Parked.
+Parked holds items with an active park, no unread answer, and no open Go request.
+An unread answer on a parked item shows under Needs me until Mark read returns it to Parked.
 A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
-It shows under Producer answering, then under Answers, and Mark read returns it to Parked.
+It shows under the chip for its state, then under Needs me, and Mark read returns it to Parked.
 The log order decides which came first.
-Needs me includes items with an open Go request.
-It also includes each unparked item with an unread delivery release.
-Producer answering includes each unparked item with an open question that waits for the producer.
-This applies in every state except Closed, including Repaired and Scheduled.
-It also applies to unparked question items with an open follow-up.
-A question item in Working whose filed question still waits for a staff answer also shows there.
-The Producer selection limits which items the chip shows and counts.
-Producer answering uses the Show value `producer-answering`.
-Saved links with `waiting-answer` or `morty-answering` select Producer answering.
-Needs me also includes unparked items in Waiting for nate or Delivered with no open question.
-Working includes other unparked items in New or Working.
-Blocked includes other unparked items in Blocked or Paused.
-Scheduled includes the other items in the Scheduled state.
-All includes every open item, including parked items and Done items.
+A question that Nate asks does not change the chip.
+Saved links with the retired Show values still open: `questions` and `answers` select Needs me.
+`producer-answering`, `waiting-answer`, and `morty-answering` select Working.
+`scheduled` selects New.
+`done` selects Closed.
+All includes every item, including parked and Closed items.
+The Closed rows load after the first paint (`?closed-rows=1`), so they do not slow the first paint.
+Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
+A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
 An unread item shows a dot. The total does not count unread items.
 Each chip count reflects the words box and the filters in the other rows.
@@ -1924,7 +1936,7 @@ The table clears each filter that excludes the target and keeps each filter that
 The table scrolls to the target and highlights it briefly.
 The table leaves a gap below the frozen top.
 A missing target shows “Item #N is not on the List”.
-A closed target shows “Item #N is closed”.
+A closed target opens when the Closed rows load. If they cannot load, it shows “Item #N is closed”.
 The source row keeps its form and draft while it shows the target notice.
 Changing a filter or the sort order clears this notice.
 Back restores the previous filters, open item, and table scroll position.
@@ -2061,8 +2073,7 @@ The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
 The State column shows the saved state of each item.
 Closing an item clears its unread mark.
-An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
-A link to a Closed item shows “Item #N is closed.”
+An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
 The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts. A bare path with plain spaces, such as a macOS `Application Support` screenshot path, ends at its file name (List 908).
@@ -2151,7 +2162,7 @@ Mark read appears only when the item has an unread update.
 Mark read clears the dot and adds a log entry.
 If the item has an unread answer, Mark read acknowledges all shown updates.
 The item keeps its state, and Mark read saves no automatic next-step notice.
-Without an unread answer, Mark read sets an unparked Waiting for nate item to Working if it has no open question or ask.
+Without an unread answer, Mark read sets an unparked Needs me item to Working if it has no open question or ask.
 An open ask whose target has no staff row does not count here, because the page shows no box for it.
 A Go that leaves no ask with a box moves the item to Working by the same rule; see [Asks for nate's Go](#asks-for-nates-go).
 The same write logs the state change and saves a notice for the item's producer.
@@ -2192,7 +2203,7 @@ The server replies to the browser before it sends the item number, title, questi
 Reassignment keeps the saved recipient. A question without a saved recipient belongs to the record keeper.
 Equal words select the open question. Different words create a new question.
 An exact request retry uses the same question ID after an answer.
-The row moves to Producer answering when the question saves.
+The row keeps its Show chip when the question saves.
 The row shows a waiting note when each unanswered question has a live sender or confirmed acceptance.
 Acceptance includes a confirmed place in the transport queue.
 The List changes the search results, chip counts, and totals as soon as the browser receives the save result.
@@ -2260,9 +2271,9 @@ An Ask with a saved request ID can resume its existing attempt.
 A replay after a confirmed failure returns the saved result without sending again.
 After a confirmed failure, Ask requires a new request ID to start a new attempt for the same question.
 An item parked after its question stays in Parked while it waits for its first answer.
-An item asked after its park shows under Producer answering while it waits.
+An item asked after its park shows under the chip for its state while it waits.
 A signed Unpark request from an earlier page can clear parking while the item waits for an answer.
-That request moves the item to Producer answering and shows its confirmation next to Show.
+That request moves the item to the chip for its state and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
 The Studio shows **Linked items** in the detail of an open item with Related or After links.
@@ -2292,8 +2303,8 @@ A full snapshot replaces the links that an action response kept, even when the l
 A missing record shows `#N not found`.
 The number link opens the item.
 A Closed item opens outside the results with its linked items and no actions.
-The snapshot keeps the Closed row summary. The page requests its detail when the row opens.
-A Closed item does not affect filter counts.
+The snapshot keeps the Closed row summary of a linked item, so its link opens before the Closed rows load.
+The page requests the detail when the row opens.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
@@ -2442,8 +2453,8 @@ The List ends this park automatically when the producer sets the item state to D
 The same write clears the park, marks the item unread, and records an Unparked event.
 Linked changes supply review information on the List.
 The List shows historical Unparked events that name a linked change.
-The unread delivery release returns to Needs me with its review links.
-After Mark read, an open question returns the item to Producer answering.
+The unread delivery release returns to Delivered with its review links.
+After Mark read, the item returns to the chip for its state.
 A dated park stays active until its time, Unpark, or Close.
 The shared item writer saves the action and its pending notice in one locked write.
 The notice tells its recipient which action nate completed.
@@ -2458,7 +2469,7 @@ A Change verdict send that stays unconfirmed after the last try is a failure tha
 A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
-Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
+Tell moves a Needs me or Delivered item to Working in the same write that saves the feedback.
 Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
@@ -2619,7 +2630,7 @@ An accepted click does these steps in this order:
    The server holds it from this record to the end of the List save in step 2.
 2. The List closes the ask with the go id and logs “**Go** — nate: <what> → <agent>” (or **Approved**).
    When no ask that shows a box stays open, the item leaves Needs me.
-   When the Go leaves no ask that shows a box on an unparked Waiting for nate item with no open question, the item becomes Working.
+   When the Go leaves no ask that shows a box on an unparked Needs me item with no open question, the item becomes Working.
    The same write logs the state change and saves a next-step notice for the item's producer, as Mark read does.
    When the Go makes the item read, it also logs “Marked read” after the state change, as Mark read does.
    A later unread walk stops there, so a later Go on the same item can make it read again.
@@ -2695,6 +2706,13 @@ Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
+
+Each row shows the item type as one icon before the title (item 941).
+`the_list.item_type` reads the type: the report kind, a question, or else a Task.
+A failed change is a Bug and a validation is a Task.
+`page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
+Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
+Delivered green and Closed dim gray.
 
 An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.
@@ -2894,7 +2912,7 @@ The Studio displays a keyless row as an ordinary item and logs that it needs a s
 The loader preserves the saved row and assigns no source.
 Apply reports unresolved keyless rows and continues with other rows.
 Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
-A question to Nate starts in **Waiting for nate** and appears under **Questions**.
+A question to Nate starts in **Needs me** and appears under **Questions**.
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until the asker closes it.
 The asker can use `the_list close` while that question is **Working**.
@@ -2931,14 +2949,14 @@ The item becomes an ordinary item in **Working**, and its unread mark clears.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
 The save sends no message. `the_list.make_work_item` refuses a closed item and an item that is not a question.
-An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
-A sent question that waits for its first reply also stays under **Producer answering**.
+An open follow-up keeps an unparked question item under **Working** until it gets a reply.
+A question item in **Working** that waits for its first reply also stays under **Working**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item with no open follow-up under **Answers**.
-This includes question items in **Closed** or **Waiting for nate**.
+An unread reply puts a question item with no open follow-up under **Needs me**.
+This includes question items in **Closed** or **Needs me**.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
-The **Answers** filter includes parked question items with an unread reply.
+The **Needs me** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
@@ -3029,7 +3047,7 @@ Publishing a row clears the marker so an initialized folder cannot accept a seco
 Source recovery checks the complete List before it writes the reserved row.
 The writer saves pending exchanges before it writes the List item.
 A new unread Review answer adds one log entry with its words, time, and author in the same save.
-The Studio shows **New answer** under **Answers** while the reply mark remains.
+The Studio shows **New answer** under **Needs me** while the reply mark remains.
 An ordinary item uses **Needs me**.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.
@@ -3180,7 +3198,7 @@ For a linked picture, the server saves the verdict and the user's words in the L
 The same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
 It marks the item read and keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.
-An answer changes Waiting for nate to Working.
+An answer changes Needs me to Working.
 Feedback changes Delivered to Working. Approval leaves Delivered for the producer to close.
 The answer clears a Waiting for nate ETA unless it approves a Delivered item.
 The server sends the answer to the item's saved producer and the picture owner.
