@@ -36,7 +36,7 @@ from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -10481,6 +10481,87 @@ addEventListener('DOMContentLoaded', async () => {
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
         bug, = investigation.records(morty.id)
         self.assertEqual((report['outcome'], report['bug']), ('refused', self.review_bug_link(bug)))
+
+    def check_attempt_follows_a_good_hold_retry(self, refusal: AbstractContextManager[object]) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')
+        first, second = secrets.token_hex(16), secrets.token_hex(16)
+        hold_id = send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+                   send_hold.REQUEST_HEADER: hold_id, review_page.SAVE_ATTEMPT_HEADER: first}
+        with refusal:
+            status, marker, refused = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+        self.assertEqual((status, marker, refused['failure_attempt']), (503, 'refused', first))
+        lost = 'The admission reply was lost.'
+        status, report = self.review_save_report(form, first, lost)
+        bug, = investigation.records(morty.id)
+        self.assertEqual((status, report['outcome'], report['bug']), (200, 'refused', self.review_bug_link(bug)))
+        self.assertTrue(self.review_posts.wait_until_none_run())
+        # The same attempt gets its own refusal again.
+        self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[:2],
+                         (503, 'refused'))
+        headers[review_page.SAVE_ATTEMPT_HEADER] = second
+        self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
+                         (202, 'held', {'hold': hold_id, 'seconds': 30}))
+        for attempt in (first, second):
+            self.assertEqual(self.review_save_report(form, attempt, lost), (202, {'outcome': 'pending'}))
+        with patch.object(change_page, 'send_to_staff'):
+            self.assertTrue(self.server.send_holds.send_now(hold_id))
+            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.assertTrue(self.review_posts.wait_until_none_run())
+        restarted = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        for attempts in (self.server.review_attempts, restarted):
+            with patch.object(self.server, 'review_attempts', attempts):
+                for attempt in (first, second):
+                    self.assertEqual(self.review_save_report(form, attempt, lost),
+                                     (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
+        self.assertEqual(investigation.records(morty.id), [bug])
+
+    def fail_hold_receipts(self, kind: type[object]) -> AbstractContextManager[object]:
+        """Fail each write of this receipt kind at a hold admission."""
+        attempts = self.server.review_attempts
+        persist = attempts._persist_pending  # pyright: ignore[reportPrivateUsage]
+
+        def fail(attempt: str, receipt: object) -> None:
+            if isinstance(receipt, kind):
+                raise OSError('Receipt write failed.')
+            persist(attempt, cast(serve.HeldReviewSave, receipt))
+
+        return patch.object(attempts, '_persist_pending', side_effect=fail)
+
+    def test_review_hold_retry_clears_a_lost_hold_reference(self) -> None:
+        self.check_attempt_follows_a_good_hold_retry(self.fail_hold_receipts(serve.ReviewAttemptHoldReference))
+
+    def test_review_hold_retry_clears_a_lost_hold_receipt(self) -> None:
+        self.check_attempt_follows_a_good_hold_retry(self.fail_hold_receipts(serve.HeldReviewSave))
+
+    def test_review_hold_retry_clears_a_refusal_before_the_hold(self) -> None:
+        self.check_attempt_follows_a_good_hold_retry(
+            patch.object(self.server.send_holds, 'answering', side_effect=send_hold.HoldsStopped))
+
+    def test_review_refused_retry_follows_the_hold_of_the_first_attempt(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')
+        first, second = secrets.token_hex(16), secrets.token_hex(16)
+        hold_id = send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+                   send_hold.REQUEST_HEADER: hold_id, review_page.SAVE_ATTEMPT_HEADER: first}
+        self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[:2], (202, 'held'))
+        headers[review_page.SAVE_ATTEMPT_HEADER] = second
+        with patch.object(self.server.send_holds, 'answering', side_effect=send_hold.HoldsStopped):
+            self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[:2],
+                             (503, 'refused'))
+        self.assertTrue(self.review_posts.wait_until_none_run())
+        with patch.object(change_page, 'send_to_staff'):
+            self.assertTrue(self.server.send_holds.send_now(hold_id))
+            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.assertTrue(self.review_posts.wait_until_none_run())
+        for attempt in (first, second):
+            self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
+                             (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
+        self.assertEqual(len(investigation.records(morty.id)), 1)
 
     def test_review_hold_release_write_failure_records_a_refusal_before_replay(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()

@@ -1034,6 +1034,9 @@ class RefusedReviewSave:
     reason: str
     attempt: str
 
+    def receipt_fields(self) -> dict[str, object]:
+        return {'refused': self.status, 'reason': self.reason, 'attempt': self.attempt}
+
 
 @dataclass(frozen=True)
 class ReservedResponseSave:
@@ -1058,6 +1061,11 @@ class ReviewSaveStart(Enum):
 
 class NoInterruptedReviewSave(Enum):
     ABSENT = "absent"
+
+
+class ReviewSaveAdmission(Enum):
+    ACCEPTED = "accepted"
+    UNRECORDED = "unrecorded"
 
 
 @dataclass(frozen=True)
@@ -1085,16 +1093,13 @@ class HeldReviewSave:
 
 @dataclass(frozen=True)
 class ReviewAttemptHoldReference:
+    """An attempt that shares the record of its hold. Until the hold has a record, the attempt has its own receipt."""
     hold_id: str
+    own: RefusedReviewSave | Literal[ReviewSaveAdmission.UNRECORDED] = ReviewSaveAdmission.UNRECORDED
 
 
 class ReviewHoldReceiptFailed(OSError):
     """The receipt could not reserve a hold before admission."""
-
-
-class ReviewSaveAdmission(Enum):
-    ACCEPTED = "accepted"
-    UNRECORDED = "unrecorded"
 
 
 type ReviewSaveOutcome = ReviewSaveAttemptState | SavedReviewAttempt | RefusedReviewSave
@@ -1109,7 +1114,7 @@ class ReviewSaveAttempts:
         self.folder: Path = folder
         self._lock: threading.Lock = threading.Lock()
         self._active: dict[str, object] = {}
-        self._unwritten: dict[str, ReviewSaveReceipt] = {}
+        self._unwritten: dict[str, ReviewSaveReceipt | ReviewAttemptHoldReference] = {}
 
     def _read(self, attempt: str) -> ReviewAttemptEntry:
         if attempt in self._unwritten:
@@ -1147,7 +1152,10 @@ class ReviewSaveAttempts:
                                           delivery_id if isinstance(delivery_id, str) else ReviewDeliveryIdAbsent.NO_MESSAGE,
                                           target, delivery_outcome)
             case {"refused": int(status), "reason": str(reason), "attempt": str(refused_attempt)}:
-                return RefusedReviewSave(status, reason, refused_attempt)
+                refused = RefusedReviewSave(status, reason, refused_attempt)
+                hold_id = cast(dict[str, object], fields).get('hold_reference')
+                return (ReviewAttemptHoldReference(hold_id, refused)
+                        if isinstance(hold_id, str) and send_hold.valid_hold_id(hold_id) else refused)
             case {"hold": str(hold_id), "replay_started": bool(started)} if send_hold.valid_hold_id(hold_id):
                 held = cast(dict[str, object], fields)
                 origin = held.get('origin_attempt')
@@ -1186,13 +1194,15 @@ class ReviewSaveAttempts:
         record = self._read(entry.hold_id)
         if isinstance(record, ReviewAttemptHoldReference):
             raise ValueError('A Review hold cannot refer to another hold.')
-        return entry.hold_id, record
+        return (attempt, entry.own) if record is ReviewSaveAdmission.UNRECORDED else (entry.hold_id, record)
 
     def _write(self, attempt: str, receipt: ReviewSaveReceipt | ReviewAttemptHoldReference) -> None:
         fields: dict[str, object] | str
         match receipt:
-            case ReviewAttemptHoldReference(hold_id):
+            case ReviewAttemptHoldReference(hold_id, own):
                 fields = {'hold_reference': hold_id}
+                if isinstance(own, RefusedReviewSave):
+                    fields.update(own.receipt_fields())
             case StartedReviewSave(save):
                 fields = {'outcome': 'started', 'save': asdict(save)}
             case HeldReviewSave(hold_id, origin_attempt, replay, replay_state):
@@ -1223,15 +1233,15 @@ class ReviewSaveAttempts:
                     fields['delivery_running'] = receipt.delivery_outcome.failure_attempt
                 if isinstance(failure := receipt.last_failure(), ReviewDeliveryFailure):
                     fields['delivery_failure'] = {'reason': failure.message, 'attempt': failure.failure_attempt}
-            case RefusedReviewSave(status, reason, refused_attempt):
-                fields = {'refused': status, 'reason': reason, 'attempt': refused_attempt}
+            case RefusedReviewSave():
+                fields = receipt.receipt_fields()
             case ReviewSaveAttemptState():
                 fields = receipt.value
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_file.write_text_atomic(self._path(attempt), json.dumps(fields), new_file_mode=0o600)
         _ = self._unwritten.pop(attempt, None)
 
-    def _remember(self, attempt: str, receipt: ReviewSaveReceipt) -> None:
+    def _remember(self, attempt: str, receipt: ReviewSaveReceipt | ReviewAttemptHoldReference) -> None:
         try:
             self._write(attempt, receipt)
         except OSError as error:
@@ -1310,6 +1320,15 @@ class ReviewSaveAttempts:
                         or isinstance(receipt, (StartedReviewSave, HeldReviewSave, ReservedResponseSave))):
                     self._remember(record, outcome)
 
+    def refuse_hold(self, attempt: str, request_id: str, refused: RefusedReviewSave) -> None:
+        """Record a refused admission. If a different attempt gets this hold, the refused attempt follows the hold."""
+        if attempt and request_id:
+            with self._lock:
+                if self._record(attempt)[1] is ReviewSaveAdmission.UNRECORDED:
+                    self._remember(attempt, ReviewAttemptHoldReference(request_id, refused))
+                    return
+        self.finish(attempt, refused)
+
     def reserve_response(self, attempt: str, reservation: ReservedResponseSave) -> None:
         with self._lock:
             record, _ = self._record(attempt)
@@ -1356,10 +1375,11 @@ class ReviewSaveAttempts:
             try:
                 if record == attempt and receipt is ReviewSaveAdmission.UNRECORDED:
                     _, receipt = self._record(hold_id)
+                    # The hold has a record only after its first attempt refers to it.
+                    self._persist_pending(attempt, ReviewAttemptHoldReference(hold_id))
                     if receipt is ReviewSaveAdmission.UNRECORDED:
                         receipt = HeldReviewSave(hold_id, attempt)
                         self._persist_pending(hold_id, receipt)
-                    self._persist_pending(attempt, ReviewAttemptHoldReference(hold_id))
             except OSError as error:
                 raise ReviewHoldReceiptFailed(str(error)) from error
             if isinstance(receipt, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
@@ -3510,12 +3530,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def review_refusal(self, status: int, reason: str, error: Exception, fields: dict[str, list[str]],
                        attempt: str, hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE, *,
-                       hold_admission: bool = False) -> None:
+                       hold_admission: bool = False, request_id: str = '') -> None:
         server = cast(ReviewLinksServer, self.server)
         attempt = attempt or secrets.token_hex(16)
         refused = RefusedReviewSave(status, reason, attempt)
         try:
-            server.review_attempts.finish(attempt, refused)
+            server.review_attempts.refuse_hold(attempt, request_id, refused)
         except (OSError, ValueError) as receipt_error:
             print(f"review-links Review save refusal receipt: {receipt_error}", file=sys.stderr)
         try:
@@ -4606,12 +4626,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.review_attempts.undo(hold_id)
         self.json_response(status, {"outcome": outcome.value})
 
-    def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
+    def hold_admission_refusal(self, path: str, status: int, reason: str, request_id: str = '') -> None:
         """Keep the attempt ID so the page can report an Undo refusal."""
         fields = {"reason": reason}
         if (path == review_page.PAGE_PATH or path in LIST_ACTION_PATHS) and (attempt := self.review_save_attempt()):
             server = cast(ReviewLinksServer, self.server)
-            server.review_attempts.finish(attempt, RefusedReviewSave(status, reason, attempt))
+            server.review_attempts.refuse_hold(attempt, request_id, RefusedReviewSave(status, reason, attempt))
             fields['failure_attempt'] = attempt
         marker = send_hold.HoldHeader.REFUSED if path in LIST_ACTION_PATHS else None
         self.json_response(status, fields, hold=marker)
@@ -4620,11 +4640,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Hold a marked send for Undo."""
         server = cast(ReviewLinksServer, self.server)
         if not self.same_origin(required=True) or route.query:
-            self.hold_admission_refusal(route.path, 403, "Send from the console page.")
+            self.hold_admission_refusal(route.path, 403, "Send from the console page.", request_id)
             return
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
-            self.hold_admission_refusal(route.path, 400, "The send has no valid size.")
+            self.hold_admission_refusal(route.path, 400, "The send has no valid size.", request_id)
             return
         size = int(lengths[0])
         try:
@@ -4632,15 +4652,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except conf.Unusable as error:
             print(f"review-links send hold limits: {error}", file=sys.stderr)
             self.close_connection = True
-            self.hold_admission_refusal(route.path, 503, "Send limits are unavailable. Send again.")
+            self.hold_admission_refusal(route.path, 503, "Send limits are unavailable. Send again.", request_id)
             return
         capture_budget = limits.capture_read_chars if route.path == review_page.NEW_ITEM_PATH else 0
         if not 0 < size <= limits.body_read_bytes + capture_budget:
-            self.hold_admission_refusal(route.path, 400, "The send is empty or too large.")
+            self.hold_admission_refusal(route.path, 400, "The send is empty or too large.", request_id)
             return
         body = self.rfile.read(size)
         if len(body) != size:
-            self.hold_admission_refusal(route.path, 400, "The send is incomplete.")
+            self.hold_admission_refusal(route.path, 400, "The send is incomplete.", request_id)
             return
         original = body
 
@@ -4674,13 +4694,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     pass
                 else:
                     self._write_post(lambda: self.review_refusal(503, reason, error, fields, review_attempt,
-                                                                  hold_admission=True))
+                                                                  hold_admission=True, request_id=request_id))
                     return
-            self.hold_admission_refusal(route.path, 503, reason)
+            self.hold_admission_refusal(route.path, 503, reason, request_id)
         except ValueError as error:
-            self.hold_admission_refusal(route.path, 400, str(error))
+            self.hold_admission_refusal(route.path, 400, str(error), request_id)
         except OSError:
-            self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
+            self.hold_admission_refusal(route.path, 503, "The server could not record the hold.", request_id)
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
