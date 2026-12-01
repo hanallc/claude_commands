@@ -1090,7 +1090,8 @@ class ChangePageTests(unittest.TestCase):
             runner_id = staff.StaffId(fixture_runtime_id("showrunner::page-owner"))
             unit_id = staff.StaffId(fixture_runtime_id(f"unit:{runner_id}:builder-unit"))
             runner = staff.StaffRow(runner_id, "showrunner", "page-owner", staff.StaffRoot(),
-                                    doc=document, current_session=runner_id)
+                                    doc=document, showrunner_log=staff.ShowrunnerLog(Path("progress.log")),
+                                    current_session=runner_id)
             self.unit = staff.StaffRow(unit_id, "unit", "builder-unit", staff.ReportsTo(runner_id),
                                        worktree=worktree, current_session=unit_id, unit_type=staff.UnitDetails("direct"))
             _ = staff.record_path().write_text(staff.StaffSnapshot((runner, self.unit)).encode())
@@ -2230,7 +2231,7 @@ class ChangePageTests(unittest.TestCase):
         """Write a legacy Question fixture without allocating an ID."""
         document = self.production.read_text()
         if "- **Merge branch:**" not in document:
-            _ = self.production.write_text(document + "- **Merge branch:** main\n- **Log:** progress.log\n")
+            _ = self.production.write_text(document + "- **Merge branch:** main\n")
         record = staff.snapshot()
         identities = update_registration.QuestionStaff.for_record(record)
         owner = next(row for row in record.rows if row.name == "page-owner")

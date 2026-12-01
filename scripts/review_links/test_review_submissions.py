@@ -104,12 +104,12 @@ class ReviewSubmissionTests(unittest.TestCase):
 > **Status: PRODUCTION — running.**
 
 - **Merge branch:** main
-- **Log:** log.md
 - **Proposals:** `{self.issues}`
 """)
         members = staff.StaffSnapshot((
             staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(),
-                           current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc)),
+                           current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("log.md"))),
             staff.StaffRow(PRODUCER, "producer", "producer", staff.StaffRoot(), current_session=PRODUCER)))
         self.members = members
         _ = self.enterContext(patch.object(submissions, "_identify_image", autospec=True,
@@ -1825,7 +1825,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         child_doc = self.checkout / 'child.md'
         _ = child_doc.write_text(self.doc.read_text().replace(str(self.issues), str(self.root / 'child-issues')))
         child = staff.StaffRow(child_id, 'showrunner', 'child', staff.ReportsTo(OWNER),
-                               current_session=child_id, doc=staff.LiveDoc(local_machine(), child_doc))
+                               current_session=child_id, doc=staff.LiveDoc(local_machine(), child_doc),
+                               showrunner_log=staff.ShowrunnerLog(Path('child.log')))
         members = staff.StaffSnapshot((*self.members.rows, child))
         identities = update_registration.QuestionStaff.for_record(members)
         with patch.object(staff, 'snapshot', return_value=members):
@@ -2830,7 +2831,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         parent_doc = self.checkout / 'active-parent.md'
         _ = parent_doc.write_text('> **Status: PRODUCTION — running.**\n')
         parent = staff.StaffRow(PRODUCER, 'showrunner', 'parent', staff.StaffRoot(), current_session=PRODUCER,
-                                doc=staff.LiveDoc(local_machine(), parent_doc))
+                                doc=staff.LiveDoc(local_machine(), parent_doc),
+                                showrunner_log=staff.ShowrunnerLog(Path('parent.log')))
         _ = self.doc.write_text(self.doc.read_text().replace('— running.**', '— wrapped.**'))
         wrapped = staff.StaffSnapshot((replace(row, doc=staff.WrappedDoc(local_machine(), self.doc),
                                                parent=staff.ReportsTo(parent.id)), parent))

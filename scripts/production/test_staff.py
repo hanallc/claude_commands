@@ -681,54 +681,6 @@ class RecordedWorkerRoleTests(StaffCommandTestCase):
 
 
 
-class ShowrunnerLogMigrationTests(StaffCommandTestCase):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        # The staff owner child names its machine natedev; the test process must use the same name.
-        _ = self.enterContext(mock.patch.object(remote, "local_machine", return_value="natedev"))
-
-    def legacy_row(self, name: str, path: Path) -> staff.StaffRow:
-        _ = self.fixture_git(self.root, "init", "-qb", "main")
-        document = self.root / f"{name}-production.md"
-        _ = document.write_text(f"# Production\n- **Log:** `{path}` — Keep this path.\n")
-        row = fixture_member("showrunner", name=name)
-        return staff.set_doc(row.id, staff.LiveDoc(remote.local_machine(), document))
-
-    def test_migration_copies_each_missing_path_and_keeps_existing_paths(self) -> None:
-        from scripts.production.production_doc import read_production
-
-        paths = (Path("docs/handoff/tool_based_ui_team_review_handoff.md"), Path("docs/plans/natedev-log.md"))
-        hana = self.legacy_row("hana", paths[0])
-        linus = self.legacy_row("linus", paths[1])
-        existing = self.legacy_row("existing", Path("legacy.md"))
-        existing = staff.ensure("showrunner", name=existing.name, showrunner_log=staff.ShowrunnerLog(Path("recorded.md")))
-        self.assertEqual(read_production(hana).log, self.root / paths[0])
-        self.assertEqual(read_production(existing).log, self.root / "recorded.md")
-
-        result = self.cli("migrate-showrunner-logs")
-
-        self.assertCountEqual(result.stdout.splitlines(), [f"{row.name} {row.id}: {path}"
-                                                           for row, path in zip((hana, linus), paths, strict=True)])
-        record = staff.local_snapshot()
-        for row, path in zip((hana, linus), paths, strict=True):
-            self.assertEqual(record.by_id(row.id), replace(row, showrunner_log=staff.ShowrunnerLog(path)))
-        self.assertEqual(record.by_id(existing.id), existing)
-
-    def test_second_migration_keeps_the_staff_record_bytes_and_time(self) -> None:
-        row = self.legacy_row("legacy", Path("custom.log"))
-        _ = self.cli("migrate-showrunner-logs")
-        path = Path(os.environ["STAFF_FILE"])
-        before = path.read_bytes(), path.stat().st_mtime_ns
-        assert isinstance(row.doc, staff.LiveDoc)
-        _ = row.doc.path.write_text("# Production\n")
-
-        result = self.cli("migrate-showrunner-logs")
-
-        self.assertEqual(result.stdout, "")
-        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
-
-
 class DocumentLookupTests(StaffCommandTestCase):
     def git(self, checkout: Path, *arguments: str) -> None:
         result = subprocess.run(["git", *arguments], cwd=checkout, capture_output=True,
@@ -879,9 +831,10 @@ class StaffTests(StaffCommandTestCase):
         repository = ImmutableGitSeed.create(self.root / "retirement", "main", "Staff Test",
                                              "staff@example.invalid", {
                                                  "file": "merged\n",
-                                                 filename: "# Production\n- **Merge branch:** main\n- **Log:** log.md\n",
+                                                 filename: "# Production\n- **Merge branch:** main\n",
                                              })
-        return staff.set_doc(runner.id, staff.LiveDoc("natedev", repository.checkout / filename))
+        runner = staff.set_doc(runner.id, staff.LiveDoc("natedev", repository.checkout / filename))
+        return staff.rename(runner.id, runner.name, showrunner_log=staff.ShowrunnerLog(Path("log.md")))
 
     def save_retirement_branch(self, unit: staff.StaffRow, branch: str = "models") -> None:
         path = production_lifecycle.wrap_branch_path(unit)

@@ -404,7 +404,7 @@ class ReviewPageTests(unittest.TestCase):
         _ = change_page.console_folder(self.root)
         self.status = change_page.DeliveryStatus(self.root)
         document = self.fixture.production.read_text()
-        _ = self.fixture.production.write_text(document+'- **Merge branch:** main\n- **Log:** progress.log\n')
+        _ = self.fixture.production.write_text(document+'- **Merge branch:** main\n')
 
     def question(self, title: str = 'Which layout should the page use?') -> str:
         return self.fixture.file_user_question(title)

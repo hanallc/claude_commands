@@ -2640,20 +2640,6 @@ def _transaction(edit: Callable[[list[StaffRow]], _Result]) -> _Result:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows))
 
 
-def migrate_showrunner_logs() -> int:
-    """Copy legacy log paths into the staff record on its owner machine."""
-    if not is_owner():
-        raise StaffRefused(f"run migrate-showrunner-logs on {OWNER_MACHINE}")
-    edit = cast(Callable[[list[StaffRow]], tuple[list[str], list[str]]],
-                import_module("scripts.production.session_staff").fill_legacy_showrunner_logs)
-    filled, failed = _transaction(edit)
-    for message in filled:
-        print(message)
-    for message in failed:
-        print(message, file=sys.stderr)
-    return int(bool(failed))
-
-
 def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
     row = _row_by_id(rows, staff_id)
     if row is None:
@@ -4290,7 +4276,6 @@ def _parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    _ = verbs.add_parser("migrate-showrunner-logs", help="copy legacy production log paths into staff")
     seal_design_start = verbs.add_parser("seal-design-start", help=argparse.SUPPRESS)
     _ = seal_design_start.add_argument("target")
     _ = seal_design_start.add_argument("--json", action="store_true")
@@ -4602,8 +4587,6 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
 
 
 def _main(arguments: _Arguments) -> int:
-    if arguments.verb == "migrate-showrunner-logs":
-        return migrate_showrunner_logs()
     if arguments.verb == "retirement-cleanup":
         if not is_owner():
             raise StaffRefused("the staff owner must write the retirement cleanup receipt")
