@@ -366,7 +366,9 @@ Its row has `scaler_run` with the target name and the state `running`.
 While the scaler assignment is current, the queue keeps the natedev fallback place of the run until the remote start hold ends.
 That place keeps the run's own need in the natedev room.
 It is not a head hold: rows behind it start in the room that is left (List 705).
-The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
+The first box log that the AWS gate pushes moves the run's cloud progress past `requesting`.
+That progress, written after the launch permission, proves the start and ends the hold and the place (List 1027).
+Without it, the hold ends when the run ends or `remote_start_hold_seconds` passes.
 The view leaves that place out of Waiting, so the run shows one time, in Running.
 The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).

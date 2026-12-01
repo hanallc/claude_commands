@@ -1989,7 +1989,8 @@ class RefusalWatchTests(unittest.TestCase):
             _ = self.cli()
             _ = self.cli()
         delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-refused-unit-refusal-one")
+            key="quota-continue-refused-unit-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         self.assertEqual([row["kind"] for row in moves.read_moves()], ["waited", "wait ended"])
         self.assertEqual(stored_group_labels(path)["units"], "claude1")
         self.assertEqual(next_moves.read_next_moves(), (entry,))
@@ -2017,7 +2018,35 @@ class RefusalWatchTests(unittest.TestCase):
             code, _, error = self.cli()
             self.assertEqual((code, error), (0, ""))
         delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-refused-unit-refusal-one")
+            key="quota-continue-refused-unit-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
+
+    def test_a_held_or_already_sent_continuation_counts_as_sent_and_is_not_sent_again(self) -> None:
+        _ = self.groups()
+        _ = self.owner("refused-unit", host="unit")
+        _ = self.transcript("refused-unit", "You've hit your session limit")
+        reset = NOW + timedelta(minutes=19)
+        self.reading(SOURCE_LOGIN, 80, five=0, five_reset=reset)
+        _ = self.cli()
+        waited, = moves.read_moves()
+        self.next_entries(self.hold_rule())
+        WatchTime.at = reset
+        earlier = message_send.key_window_skip_reason("quota-continue-refused-unit-refusal-one", "session:refused-unit",
+                                                      NOW.isoformat(), refusal_watch.CONTINUATION_REPEAT_MINUTES)
+        for kind, reason in (("kept", "saved for the next batch"), ("queued", "socket closed"),
+                             ("replaced", "replaced the held copy"), ("window skipped", earlier)):
+            with self.subTest(kind=kind):
+                state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
+                refusal_watch._set_transition(state, "refused-unit", "refusal-one", "waited", waited["move_id"])  # pyright: ignore[reportPrivateUsage]
+                refusal_watch._save_state(state)  # pyright: ignore[reportPrivateUsage]
+                held = {"kind": kind, "reason": reason}
+                with patch.object(restart_support, "send_message", return_value=held) as delivery:
+                    self.assertEqual(self.cli()[0], 0)
+                    self.assertEqual(self.cli()[0], 0)
+                delivery.assert_called_once_with("session:refused-unit", "Quota wait ended", "Continue where you stopped.",
+                    key="quota-continue-refused-unit-refusal-one",
+                    repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
+                self.assertEqual(refusal_watch._load_state()["sessions"]["refused-unit"]["state"], "continued")  # pyright: ignore[reportPrivateUsage]
 
     def test_pending_head_waits_for_a_known_refusal_reset_and_continues_without_choosing_an_account(self) -> None:
         for window in ("five_hour", "weekly"):
@@ -2046,7 +2075,8 @@ class RefusalWatchTests(unittest.TestCase):
                     _ = self.cli()
                     _ = self.cli()
                     delivery.assert_called_once_with("session:" + identity, "Quota wait ended", "Continue where you stopped.",
-                        key="quota-continue-" + identity + "-refusal-one")
+                        key="quota-continue-" + identity + "-refusal-one",
+                        repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
                 self.assertEqual(stored_group_labels(path)["units"], "claude1")
                 self.assertEqual(next_moves.read_next_moves(), (entry,))
                 self.assertEqual(self.moves.calls, [])
@@ -4673,7 +4703,8 @@ class RefusalWatchTests(unittest.TestCase):
             _ = self.cli()
         self.assertIn("continued on its current account", output)
         delivery.assert_called_once_with("session:interrupted-wait", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-interrupted-wait-refusal-one")
+            key="quota-continue-interrupted-wait-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["waited", "wait ended"])
         self.assertEqual(entries[1]["move_id"], waited["move_id"])
@@ -4715,7 +4746,8 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(output.splitlines(), ["owner interrupted-unit-wait: continued on its current account"])
         delivery.assert_called_once_with("session:interrupted-unit-wait", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-interrupted-unit-wait-refusal-one")
+            key="quota-continue-interrupted-unit-wait-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         prepared.assert_not_called()
         placement.assert_not_called()
         pick.assert_not_called()
@@ -4787,7 +4819,8 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(output.splitlines(), ["owner no-room-wait: continued on its current account"])
         delivery.assert_called_once_with("session:no-room-wait", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-no-room-wait-refusal-one")
+            key="quota-continue-no-room-wait-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         prepared.assert_not_called()
         placement.assert_not_called()
         pick.assert_not_called()
@@ -4812,7 +4845,8 @@ class RefusalWatchTests(unittest.TestCase):
         with patch.object(restart_support, "send_message", return_value=restart_support.MessageSent(kind="sent")) as first_delivery:
             _ = self.cli()
         first_delivery.assert_called_once_with("session:same-reset", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-same-reset-refusal-one")
+            key="quota-continue-same-reset-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
 
         WatchTime.at = reset + timedelta(seconds=1)
         self.reading(SOURCE_LOGIN, 80, five=0, at=WatchTime.at, five_reset=reset)
@@ -4851,7 +4885,8 @@ class RefusalWatchTests(unittest.TestCase):
             _ = self.cli()
             _ = self.cli()
         delivery.assert_called_once_with("session:refused", "Quota wait ended", "Continue where you stopped.",
-            key="quota-continue-refused-refusal-one")
+            key="quota-continue-refused-refusal-one",
+            repeat_minutes=refusal_watch.CONTINUATION_REPEAT_MINUTES)
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["waited", "wait ended"])
         self.assertEqual(entries[0]["move_id"], entries[1]["move_id"])
@@ -4898,15 +4933,19 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.cli()
         WatchTime.at = reset
         with patch.object(restart_support, "send_message", side_effect=[
-            RuntimeError("socket unavailable\nextra detail"), restart_support.MessageQueued(kind="queued", reason="socket still closed"),
+            RuntimeError("socket unavailable\nextra detail"),
+            restart_support.MessageRejected(kind="rejected", reason="session refused"),
+            restart_support.MessageUnconfirmed(kind="unconfirmed", reason="socket still closed"),
             restart_support.MessageSent(kind="sent")]) as delivery:
             _, output, _ = self.cli()
             self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: socket unavailable"])
             _, output, _ = self.cli()
+            self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: session refused"])
+            _, output, _ = self.cli()
             self.assertEqual(output.splitlines(), ["owner refused: continuation not delivered: socket still closed"])
             _ = self.cli()
             _ = self.cli()
-        self.assertEqual(delivery.call_count, 3)
+        self.assertEqual(delivery.call_count, 4)
         self.assertEqual(self.moves.calls, [])
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited", "wait ended"])
 

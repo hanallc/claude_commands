@@ -3247,9 +3247,9 @@ try {
             totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay};
         })()`);
         assert.equal(result.sameContent,true);
-        assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],['New work stops at','$32.00'],
+        assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],
           ['Starts again','Thu Nov 19, 7:00 PM EST']]);
-        assert.deepEqual(result.monthLimit, [['Monthly limit',''],['Limit','$400.00'],['New work stops at','$397.00'],
+        assert.deepEqual(result.monthLimit, [['Monthly limit',''],['Limit','$400.00'],
           ['Starts again','Mon Nov 30, 7:00 PM EST']]);
         assert.deepEqual(result.dayTip, [['Thu Nov 19 (UTC)',''],['Starts','Wed Nov 18, 7:00 PM EST'],
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
