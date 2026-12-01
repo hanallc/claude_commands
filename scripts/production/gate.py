@@ -1410,6 +1410,19 @@ def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
         return gate_record.history_time_limit(connection, vcpus, modules, jobs, targeted)
 
 
+def used_reads_due() -> bool:
+    """Read the report index: an AWS merge gate records used reads until the first green one of the day."""
+    from scripts.buildlog import index
+
+    path = index.index_path()
+    if not path.exists() and not any(store.root().glob("*/*.jsonl")):
+        return True
+    _ = index.update()
+    day_start = datetime.now(user_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+    with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
+        return gate_record.used_reads_due(connection, day_start)
+
+
 def failure_log_tail(output: str) -> str:
     """Keep the same output limit as the saved failure log."""
     limit = conf.read("test_times").whole("gate_failure_log_kib") * 1024

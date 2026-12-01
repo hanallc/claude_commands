@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import sys
 import time
 from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
 
+from scripts.buildlog.store import CLOUD_GATE_SOURCE
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.boot_identity import boot_identity
@@ -828,6 +830,18 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     if medians:
         return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs))
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
+
+
+def used_reads_due(connection: sqlite3.Connection, day_start: datetime) -> bool:
+    """Tell whether an AWS merge gate records used reads: no green one started since the day start.
+
+    Each merge gate before the first green one of the day records, so that green run holds the record of the day.
+    """
+    return connection.execute(
+        """SELECT 1 FROM gate_runs
+           WHERE source = ? AND step = 'gate' AND selection = 'full' AND status = 0 AND aborted = 0
+             AND modules_run > 0 AND started_at >= ? LIMIT 1""",
+        (CLOUD_GATE_SOURCE, day_start.astimezone(UTC).isoformat())).fetchone() is None
 
 
 _MODULE_SECONDS_SQL = """SELECT requested.suite || '/' || requested.module, (
