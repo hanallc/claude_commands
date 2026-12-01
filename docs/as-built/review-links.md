@@ -585,7 +585,8 @@ A page includes `__PAGE_SETTING_CONTROLS__` once in its head.
 `page_frame.template` replaces that slot with the style and script from `setting_controls.py`.
 The page renders these controls with the following functions.
 
-1. `slider` takes the label, bounds, step, chosen value, live value, decimal places and an optional live note.
+1. `slider` takes the label, bounds, step, chosen value, live value, decimal places, an optional unit and an optional live note.
+   A unit such as `s` or `days` follows each shown value after a space, also in `format(value)`.
    `pageSettingControls.connectSlider(root)` connects the native range input to the display.
    Read `value` for the choice or `live` for the saved value.
    Use `setValue(value)`, `setLive(value, note)` and `format(value)` to update or display a value.
