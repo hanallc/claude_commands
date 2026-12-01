@@ -87,7 +87,7 @@ Use one short evidence line for each fact. Keep designs, detailed reasons, and n
 
 An ETA gives the estimated time for the whole item.
 Use `Mon D HH:MM ZONE` or a date. Estimate the time for each working item. Update the estimate when facts change.
-Use `Waiting for nate`, `Paused`, or `Delivered` only when that is the state.
+Only a Working item shows its ETA. Other states show a dash, so their ETA needs no update.
 
 Move an item to Delivered only with this command:
 `the_list.py deliver --id L<n> --how "<what nate can now do>" --where "<page, command or machine>" --proof "<the one real use>"`.
