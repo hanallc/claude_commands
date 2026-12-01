@@ -5187,9 +5187,21 @@ function showQuestionChips(type){
  for(const button of filterControl.buttons(row)){
   const value=filterControl.value(button);
   if(value==='all' || button.getAttribute('aria-pressed')==='true'){button.hidden=false;continue;}
-  button.hidden=type===questionType ? !questionTypeChips.has(value)
-   : questionChips.has(value) && button.dataset.filterCount==='0';
+  button.hidden=questionRuleHides(button,type);
  }
+}
+/** Hide a chip by the question rule of show_chips: by Type Question, or a question chip at zero. */
+function questionRuleHides(button,type){
+ const value=filterControl.value(button);
+ return type===questionType ? !questionTypeChips.has(value)
+  : questionChips.has(value) && button.dataset.filterCount==='0';
+}
+/** Keep a selected Show chip that the question rule hides; another hidden chip falls back to All. */
+function questionChipKept(show,type){
+ // A refresh renders the Show row with no selection, so a chip at zero arrives hidden.
+ // showQuestionChips shows the kept chip again.
+ const button=filterControl.buttons(filterControl.row(content,'show')).find(button=>filterControl.value(button)===show);
+ return Boolean(button) && questionRuleHides(button,type);
 }
 let content=document.querySelector('[data-list]');
 function hiddenListControl(control){
@@ -6234,9 +6246,7 @@ function presentListDetail(item,result,view=tableView){
 const tableView=createRecordTable({content:()=>content,
  shows,
  defaultShow:'all',
- // A refresh renders the Show row with no selection, so a chip at zero arrives hidden.
- // Keep the selected chip; showQuestionChips shows it again.
- selectShow:show=>show,
+ keepHiddenShow:questionChipKept,
  normalizeWords,
  expandFilters:params=>{
   expandStateAlias(params,(show,state)=>{

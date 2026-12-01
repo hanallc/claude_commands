@@ -3794,7 +3794,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_saved_followup_moves_the_row_to_working(self) -> None:
+    def test_browser_saved_followup_moves_the_row_to_answering(self) -> None:
         self.file_answered_studio_question()
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               self.studio_review_server() as origin):
@@ -3803,7 +3803,7 @@ window.fetch=()=>new Promise(resolve=>{
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
  const count=value=>show(value).dataset.filterCount;
  const item=row(1);
- check(count('answered')==='1' && count('working')==='0','Start with one answer.');
+ check(count('answered')==='1' && count('answering')==='0','Start with one answer.');
  const form=(await openRow(item)).querySelector('[data-question-read]');
  const fetchPage=window.fetch.bind(window);
  window.fetch=(url,options)=>{
@@ -3818,12 +3818,12 @@ window.fetch=()=>new Promise(resolve=>{
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
  check(count('answered')==='0','Remove the row from the Answered count.');
- check(count('working')==='1','Count the row under Working.');
+ check(count('answering')==='1','Count the row under Answering.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
   'Show the Producer answering note after the save.');
- show('working').click();
+ show('answering').click();
  await paint();
- check(!item.hidden,'Show the row under Working.');
+ check(!item.hidden,'Show the row under Answering.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

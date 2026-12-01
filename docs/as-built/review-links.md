@@ -1999,6 +1999,7 @@ A zero-count chip stays visible and dimmed, except the Question and Answering ch
 They show only when they hold an item, so the Show row of a List without question items does not change.
 With Type Question, the Show row has only All, Question, Answering, Answered, Closed, and Parked, with each count. Closed shows only when the Settings switch shows closed items.
 The selected Show chip always shows, also after a refresh brings its count to zero.
+A selected Show chip that the question rule does not hide falls back to All when it hides, as on the other pages.
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
 
