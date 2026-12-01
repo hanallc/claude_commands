@@ -786,3 +786,56 @@ The List 780 used-read hook runs only in AWS merge gate runs before the first gr
 
 **Ruled out:**
 - A switch that turns the hook off until a new yes from nate: the List 780 log holds nate's yes to the measurement.
+
+### Phase 25 — List 643: one shared test helper runs a tool's main in the test process (lever C)  · status: done
+
+#### Work Order
+
+**Goal:** a test can call a tool's `main` in its own process and get the same result as a child start, at no start cost. verify and resources start their List 643 parts from this helper.
+
+**Spec:**
+1. `scripts/lib/in_process_test_support.py` has `call_main(main, command, *, env, cwd=None, input=None) -> subprocess.CompletedProcess[str]`. The call has the form of `subprocess.run(command, env=env, cwd=cwd, input=input, capture_output=True, text=True)`.
+2. During the call: `os.environ` is `env` only; `sys.argv` is `command`; the working folder is `cwd`; `input` is on descriptor 0 and `sys.stdin`; descriptors 1 and 2 and `sys.stdout` and `sys.stderr` go to private files, so the output of the tool's own children is kept too. All of these are restored after the call.
+3. The exit code: the int that `main` returns, or 0 for `None`. A `SystemExit` gives its code; a text code goes to the error output with exit 1. Any other exception prints its traceback to the error output, with exit 1.
+4. The signal handlers, `sys.path` and the umask are restored after the call.
+5. The helper refuses a call while another thread runs, or while a module of `scripts` holds a mock object in place of one of its names. Such a test keeps its real start.
+6. `mac_test/test_mac_queue_run.py` uses the helper in place of its own `run_in_process`.
+7. Each test and assert stays.
+
+**Files:**
+- `scripts/lib/in_process_test_support.py` — `call_main`
+- `scripts/lib/test_in_process_test_support.py` — its tests
+- `scripts/mac_test/test_mac_queue_run.py` — uses `call_main`
+- `docs/plans/builds-testcut.md` — this phase
+
+**Workers:** none (Codex workers have no capacity).
+
+**Constraints from prior phases:**
+- builds 10:23 EST Dec 1: push the helper as soon as it is ready and send its sha. verify (part 1) and resources (part 2) start from it.
+- The phase 23 design, lever C: one test in each file keeps the real start of each tool.
+
+### Phase 26 — List 643: lighter tool imports (lever B) and part 3 of the in-process tool calls  · status: todo
+
+#### Work Order
+
+**Goal:** the most-started tools import less at start, and the part 3 test files start each tool for real once per file.
+
+**Spec:**
+1. Lever B: the tools import a module only on the command path that uses it, and type-only names under `TYPE_CHECKING`. What each tool does stays the same.
+2. Part 3: in each file, one test keeps the real start of each tool; the other tests use `call_main`. A file edits no shared test helper or fixture.
+3. Each test and assert stays. No config value changes.
+4. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
+
+**Part 3 files (Python start CPU, AWS-scaled, Nov 29 and Nov 30 `module_cost` tables; 13 files, 313 s):** `hooks/test_codex_hooks.py` 56, `direct/test_review_launcher.py` 31, `hooks/test_hook_dispatch.py` 26, `agents/test_agent_exec.py` 26, `agents/test_detached_runs.py` 23, `style/test_style_sync.py` 22, `production/test_staff.py` 21, `message/test_send.py` 21, `direct/test_review_launcher_trees.py` 18, `direct/test_review_launcher_records.py` 18, `direct/test_end_session.py` 18, `production/test_add_unit.py` 17, `direct/test_review_launcher_delivery.py` 16.
+
+**Files:**
+- the lever B tools, in this order: `scripts/direct/verify_helper.py`, `scripts/build_queue/admission_client.py`, `scripts/mac_test/mac_test.py`, `scripts/copies/copies.py`, `scripts/buildlog/record.py` (these five come first: verify.sh, mac_test.sh and the gate start them, so lever C cannot reach them; verify, Dec 1 10:24 EST), then `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py`, `scripts/production/gate.py`
+- the part 3 test files
+- `docs/plans/builds-testcut.md` — this phase
+
+**Workers:** none while Codex workers have no capacity.
+
+**Constraints from prior phases:**
+- builds 10:23 EST Dec 1: part 1 (verify and Mac offload, 16 files) goes to verify; part 2 (gate, Mac route, worktrees and lint, 11 files) goes to resources. testcut keeps the helper, lever B and part 3.
+- builds 10:14 EST Dec 1: direct test runs name single test functions only. A whole module run goes through the queue. No AWS route; builds runs the pairs.
+- A gain counts only with its AWS pair.
