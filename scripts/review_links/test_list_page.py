@@ -23,7 +23,6 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
-from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
@@ -34,7 +33,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
-                                session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration)
+                                session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, settings_page,
@@ -43,7 +42,6 @@ from scripts.review_links import answer_sources, change_browser, change_page, im
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts, FIXTURE_ETA,
@@ -5943,18 +5941,6 @@ document.body.append(result);
             'PARK_CHOICES', json.dumps(choices)).replace('ANSWERED_PAGE', json.dumps(answered).replace('<', r'\u003c'))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
 
-    def test_count_strip_colors_its_showrunner_with_the_page_name_reading(self) -> None:
-        members = staff.StaffSnapshot((replace(OWNER, doc=staff.LiveDoc(local_machine(), self.root / "sdlc.md")),))
-        with (patch.object(staff, "snapshot", return_value=members),
-              patch.object(list_page, "change_counts", return_value={"sdlc": 1}),
-              patch.object(accounts, "role_colors",
-                           wraps=accounts.role_colors) as colors,
-              patch.object(review_items, "question_counts_by_owner", return_value={})):
-            body = self.render_card_fixture(self.root / "reviews").decode()
-        colors.assert_called_once()
-        chip = body.split('<span class="list-count-chip">', 1)[1].split('<a ', 1)[0]
-        self.assertRegex(chip, r'data-color-text="role.showrunner"[^>]*>sdlc</span> · ')
-
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_loads_deferred_counts_after_the_list(self) -> None:
         item = self.add("Show this row first")
@@ -6190,77 +6176,28 @@ window.fetch=(url,options)=>{
             "CURRENT_UPDATES", json.dumps(current_updates).replace("</", "<\\/"))
         self.browser_actions(markup, setup, probe)
 
-    def test_counts_use_status_line_readers(self) -> None:
-        owners: list[staff.StaffRow] = []
-        listings: list[Path] = []
-        for owner, count in ((OWNER, 3), (OTHER, 1)):
-            doc = self.root / f"{owner.name}.md"
-            listing = self.root / f"{change_review.PREFIX}{owner.name}.md"
-            _ = doc.write_text(f'# Production\n- **Change review:** `{listing}`\n')
-            _ = listing.write_text('## To review\n\n| # | Change | How to check | Producer |\n'
-                + '| --- | --- | --- | --- |\n'
-                + ''.join(f'| C{number} | Work | Read it | {owner.id} |\n' for number in range(1, count + 1)))
-            owners.append(replace(owner, doc=staff.LiveDoc(local_machine(), doc)))
-            listings.append(listing)
-        members = staff.StaffSnapshot(tuple(owners))
-        with listings[0].open('a') as output:
-            _ = output.write(f'| C4 | A change for builds | Read it | {OTHER.id} |\n')
+    def test_counts_show_only_rebuilds(self) -> None:
+        """List 1096 (nate, 2026-12-01): the line under the List keeps only the rebuild notices."""
         _ = self.add("A valid List row")
-        with (patch.object(review_items, "question_counts_by_owner",
-                           return_value={owner.id: 2 for owner in owners}) as questions,
-              patch.object(staff, "snapshot", return_value=members),
-              patch.object(showrunners, "timer_docs", return_value={owner.name: owner.doc.path
-                  for owner in owners if isinstance(owner.doc, staff.LiveDoc)}),
-              patch.object(change_review, "lists_directory", return_value=self.root),
-              patch.object(change_review, "review_snapshot", wraps=change_review.review_snapshot) as read,
-              patch.object(change_routing, "StaffRouting", wraps=change_routing.StaffRouting) as routing,
-              patch.object(session_staff, "member_sources", side_effect=ValueError("Invalid pane record")) as panes,
-              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer(("mac",), False)) as rebuilds):
-            body = list_page.counts_strip(members, staff_names.StaffNames(members))
-            questions.assert_called_once_with((owners[1], owners[0]), members)
-            self.assertCountEqual([call.args[0] for call in read.call_args_list], listings)
-            routing.assert_called_once()
-            panes.assert_not_called()
-            rebuilds.assert_called_once_with(conf.path("statusline"))
-            root = self.root / "reviews"
-            root.mkdir(exist_ok=True)
-            status = change_page.DeliveryStatus(root)
-            with patch.object(QuestionStaff, "for_record", return_value=QuestionStaff(members, session_staff.MemberSources(()))):
-                for validation in (False, True):
-                    with self.subTest(validation=validation):
-                        if validation:
-                            page = change_page.ReviewPage(listings[0], listings[0], ("C1",), "")
-                            _ = status.path(page, "C1").write_text(json.dumps({"validation": {
-                                "attempt": "recorded", "state": "pending", "feedback": "Check it"}}))
-                        forms = BrowserForms()
-                        forms.feed(change_browser.render(change_page.ReviewBrowser("fixture"), status).decode())
-                        totals = list_page.change_counts()
-                        self.assertEqual(totals, forms.counts)
-                        self.assertEqual(totals, {"sdlc": 2 if validation else 3, "builds": 2})
-                        chips = list_page.counts_strip(members, staff_names.StaffNames(members))
-                        for name, count in totals.items():
-                            chip = without_role_colors(chips).split(name + ' · ', 1)[1].split('</span>', 1)[0]
-                            self.assertIn(f'<b>{count}</b> changes', chip)
-            for reader, label in (("questions", "questions"), ("changes", "changes"), ("rebuilds", "rebuild")):
-                target = (review_items if reader == "questions" else list_page if reader == "changes" else rebuild_row)
-                function = {"questions": "question_counts_by_owner", "changes": "change_counts", "rebuilds": "read"}[reader]
-                with (self.subTest(failed_count=reader), patch.object(target, function, side_effect=OSError("Unavailable")),
-                      patch.object(counts_row, "question_counts", side_effect=OSError("Unavailable")),
-                      patch.object(staff, "snapshot", return_value=members)):
-                    available = self.render_card_fixture(self.root / "reviews").decode()
-                    self.assertIn('<strong>A valid List row</strong>', available)
-                    self.assertNotIn(f'</b> {label}<', available)
-                    self.assertNotIn(f'</b> {label}s<', available)
-                    self.assertIn('</b> changes<' if reader == "questions" else '</b> questions<', available)
-        for page, place in (("questions", '/console/changes.html?type=questions#showrunner=sdlc'),
-                            ("changes", '/console/changes.html#showrunner=sdlc'),
-                            ("rebuilds", '/console/rebuilds.html')):
-            link = '/console/' + console.place_query(page, place)
-            self.assertIn(f'href="{html.escape(link, quote=True)}" target="_top"', body)
-        for text in ('<b>2</b> questions', '<b>3</b> changes', '<b>1</b> rebuild'):
-            self.assertIn(text, body)
-        self.assertNotIn("proposals", body)
-        self.assertNotIn("efficiencies", body)
+        for machines, expected in (((), ""), (("mac",), "<b>1</b> rebuild"), (("mac", "natedev"), "<b>2</b> rebuilds")):
+            with (self.subTest(machines=machines),
+                  patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer(machines, False)) as rebuilds):
+                body = list_page.counts_strip()
+                rebuilds.assert_called_once_with(conf.path("statusline"))
+                if not expected:
+                    self.assertEqual(body, "")
+                    continue
+                self.assertIn(expected + "</a>", body)
+                link = '/console/' + console.place_query("rebuilds", "/console/rebuilds.html")
+                self.assertIn(f'href="{html.escape(link, quote=True)}" target="_top"', body)
+                page = self.render_card_fixture(self.root / "reviews").decode()
+                self.assertIn('<strong>A valid List row</strong>', page)
+                self.assertIn(expected + "</a>", page)
+                for removed in ("change", "question", "proposal", "efficiency", "unrouted"):
+                    self.assertNotIn(f"</b> {removed}", page)
+        with patch.object(rebuild_row, "read", side_effect=OSError("Unavailable")):
+            self.assertEqual(list_page.counts_strip(), "")
+            self.assertIn('<strong>A valid List row</strong>', self.render_card_fixture(self.root / "reviews").decode())
 
     def test_studio_question_counts_match_a_cold_read_of_each_owner(self) -> None:
         folder = self.root / "shared-questions"

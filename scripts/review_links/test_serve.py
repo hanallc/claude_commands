@@ -13707,18 +13707,6 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(damaged.title.encode(), repaired.body)
         self.assertNotIn(b'<p data-list-source-failure', repaired.body)
 
-    def test_list_counts_keep_a_good_owner_when_another_change_list_is_bad(self) -> None:
-        case = self.review_fixture(changes=1)
-        bad = case.fixture.review_list.with_name('change-review - unreadable.md')
-        _ = bad.write_text('# Missing review table\n')
-        with patch.object(self.server, 'root', case.root):
-            response = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_QUERY}')
-        self.assertEqual(response.status, 200)
-        self.assertIn(b'<b>1</b> change', response.body)
-        self.assertIn(b'page-owner', response.body)
-        self.assertIn(bad.name.encode(), response.body)
-        self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
-
     def test_studio_top_priority_post_names_the_item_and_refuses_other_requests(self) -> None:
         morty, item = self.list_keeper_item("Make this the top item")
         _, closed = self.list_keeper_item("A closed item")

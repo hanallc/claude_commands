@@ -1139,25 +1139,8 @@ Pane labels do not identify a consultation.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
 
-- **For you.** A unit director sees waiting questions, changes, proposals, and efficiency items from that unit.
-  The payload's current session selects the unit staff row.
-  The unit's parent supplies the production document.
-  Counts match the unit's fixed staff id against `asked_by`, `Producer`, `proposed_by`, and `[by: <staff id>]`.
-  Items without a recorded source count for no unit.
-  Unit counts omit unrouted changes.
-  Showrunner sessions retain the full production counts.
-  `counts_row.py --unit <staff id>` writes `<showrunner state>/counts/<unit staff id>`.
-  Each cache retains the counts line, deadline, and watched paths.
-  Successful reads add the `review-cache=1` format tag.
-  The status line refreshes a nonempty counts line without the current format tag.
-  A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
-  A status line refresh keeps decoded proposal and question headers in `<showrunner state>/counts/record-headers.json`.
-  Each saved header holds the file stamp; a header is read again when the stamp changes.
-  Only the status line refresh uses this file; other readers read each header from its file.
-  A unit cache ends with `source=unit:<staff id>`.
-  A source marker mismatch forces a refresh, even when the cache is newer than staff.
-  The status line refreshes only that unit's cache when a watched path changes or the deadline passes.
-  Failed reads save a blank counts line and use the existing retry deadline.
+- **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
+  It shows no production counts in any role, and the status line does not run `counts_row.py`.
 
 - **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `USER_ZONE_CONF` or `config/user_zone.conf`.
   `send_later.py --at` reads the user's zone and sends UTC to systemd.

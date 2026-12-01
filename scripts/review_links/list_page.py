@@ -18,7 +18,7 @@ from enum import Enum, StrEnum
 from functools import cache, partial
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
-from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, quote, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts
@@ -26,16 +26,16 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
+from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
 from scripts.production.the_list import list_time
-from scripts.production.update_registration import QuestionStaff, RegistrationFailure
+from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
-from scripts.statusline import counts_row, rebuild_row
+from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
 COUNTS_QUERY = "counts=1"
@@ -3685,26 +3685,6 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                 print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
-def change_counts(sources: review_items.ReviewSourceStamps | None = None) -> dict[str, int]:
-    """Count each Changes page tab from one read of the global lists."""
-    folder = change_review.lists_directory()
-    snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
-    if sources is None:
-        # A caller without stamps needs every list: one damaged list fails the count.
-        snapshots = {path: change_review.review_snapshot(path, include_reviewed=False)
-                     for path in sorted(folder.glob(change_review.PREFIX + "*.md"))}
-    else:
-        with review_items.guard_source(folder, sources):
-            for path in sorted(folder.glob(change_review.PREFIX + "*.md")):
-                with review_items.guard_source(path, sources):
-                    snapshots[path] = review_items.read_change_list(path, sources, include_reviewed=False)
-    prepared = change_review.PreparedChangeLists(snapshots, change_page.list_routing(snapshots))
-    totals: dict[str, int] = {}
-    for _, owner, _ in prepared.routed:
-        totals[owner.tab] = totals.get(owner.tab, 0) + 1
-    return totals
-
-
 def count_link(page: str, place: str, text: str) -> str:
     """Open the count's page through the console navigation."""
     path = f"/{change_page.CONSOLE_FOLDER}/" + console.place_query(page, place)
@@ -3718,53 +3698,19 @@ def list_read_notice(labels: Iterable[str]) -> str:
             + '<button type="button" data-retry-list-read>Retry</button></p>') if unavailable else ''
 
 
-def counts_strip(members: staff.StaffSnapshot, names: staff_names.StaffNames) -> str:
-    """Use the status line readers for the counts beside their existing pages."""
-    chips: list[str] = []
-    owners = tuple(sorted((owner for owner in staff.active(members, "showrunner") if isinstance(owner.doc, staff.LiveDoc)),
-                          key=lambda member: member.name.casefold()))
-    errors = (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure)
-    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
-    changes: dict[str, int] = {}
-    if owners:
-        try:
-            changes = change_counts(sources)
-        except errors:
-            pass
-    try:
-        question_counts = review_items.question_counts_by_owner(owners, members)
-    except errors:
-        # Keep counts from other owners when one question store fails.
-        question_counts: dict[staff.StaffId, int] = {}
-        identities = QuestionStaff(members, session_staff.MemberSources(()))
-        for owner in owners:
-            try:
-                question_counts[owner.id], _ = counts_row.question_counts(owner, user_zone(), identities, None)
-            except errors:
-                pass
-    for owner in owners:
-        parts: list[str] = []
-        for count, label, path in ((question_counts.get(owner.id, 0), "question", "/console/changes.html?type=questions"),
-                                   (changes.get(owner.name, 0), "change", "/console/changes.html")):
-            if not count:
-                continue
-            text = f'<b>{count}</b> {label}' + ('s' if count != 1 else '')
-            path += '#' + urlencode({"showrunner": owner.name})
-            parts.append(count_link("questions" if label == "question" else "changes", path, text))
-        if parts:
-            chips.append('<span class="list-count-chip">' + names.html(owner.id, owner.name) + ' · ' + ' · '.join(parts) + '</span>')
+def counts_strip() -> str:
+    """List 1096 (nate, 2026-12-01): the line under the List shows only the rebuild notices."""
     try:
         machines = rebuild_row.read(conf.path("statusline")).machines
-    except errors:
+    except console.ITEM_ERRORS:
         machines = ()
-    if machines:
-        label = "rebuild" if len(machines) == 1 else "rebuilds"
-        chips.append('<span class="list-count-chip">'
-                     + count_link("rebuilds", "/console/rebuilds.html", f'<b>{len(machines)}</b> {label}')
-                     + '</span>')
-    counts = ('<aside class="list-counts" aria-label="Waiting on other pages"><span>Waiting on other pages:</span>'
-              + ''.join(chips) + '</aside>') if chips else ''
-    return list_read_notice(str(path) for path in dict.fromkeys(path for path, _ in sources.notices)) + counts
+    if not machines:
+        return ''
+    label = "rebuild" if len(machines) == 1 else "rebuilds"
+    return ('<aside class="list-counts" aria-label="Waiting on other pages"><span>Waiting on other pages:</span>'
+            + '<span class="list-count-chip">'
+            + count_link("rebuilds", "/console/rebuilds.html", f'<b>{len(machines)}</b> {label}')
+            + '</span></aside>')
 
 
 def staff_chips(members: staff.StaffSnapshot, identities: Iterable[the_list.ItemOwner],
@@ -4191,7 +4137,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             counts_query = COUNTS_AND_LINKS_QUERY if deferred_links else COUNTS_QUERY
             counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
         else:
-            counts = counts_strip(members, names)
+            counts = counts_strip()
     unavailable = [f'List record {path.name}' for path in sorted(failures.unavailable)]
     if review_links_unavailable or review_sources.notices:
         unavailable.append('linked Review records')
