@@ -50,4 +50,5 @@ The answer arrives as a message that starts `From the user (via the Images page)
 For a linked item, the server saves the answer in the List log and sends it to the producer too.
 Act on it as on the user's words. Then delete the image with the command in the message.
 Answer **Ask question** with `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py answer --id <image> --question Q<n> --text "<answer>"`; keep the image for the user.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 To remove your own image, run `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id <id>`.
