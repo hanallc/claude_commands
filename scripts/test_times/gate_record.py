@@ -26,6 +26,8 @@ from scripts.lib.process_start import Started, process_start
 
 TestStatus = Literal["pass", "fail", "error", "skip", "expected_failure", "unexpected_success"]
 _TEST_STATUSES = frozenset(cast(tuple[str, ...], get_args(TestStatus)))
+# A test with one of these statuses fails its module.
+FAILED_STATUSES: Final[frozenset[TestStatus]] = frozenset(("fail", "error", "unexpected_success"))
 
 
 class TestTime(TypedDict):
@@ -435,7 +437,7 @@ def kept_tests(times: ModuleTimes, slow_test_s: float) -> list[TestTime]:
     """Keep failures and tests that meet the time threshold."""
     return sorted(
         (test for test in times["tests"]
-         if test["status"] in {"fail", "error", "unexpected_success"} or test["s"] >= slow_test_s),
+         if test["status"] in FAILED_STATUSES or test["s"] >= slow_test_s),
         key=lambda test: test["s"], reverse=True,
     )
 

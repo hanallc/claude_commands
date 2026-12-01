@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""zone.py: resolve a place to a zone, write it live on both machines, tell every session, then publish it."""
+"""zone.py: resolve a place to a zone, write it live on both machines, tell every session, and wait for main."""
 from __future__ import annotations
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -162,22 +162,28 @@ class SetTests(unittest.TestCase):
     def queued(self) -> Path:
         return self.root / "state/mac.json"
 
-    def test_set_writes_the_zone_live_on_both_machines_tells_them_then_publishes(self) -> None:
+    def test_set_writes_the_zone_live_on_both_machines_tells_them_and_waits_for_main(self) -> None:
+        remote = self.git(self.checkout, "rev-parse", "origin/main")
         result = self.run_zone("set", "Curacao")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("zone: America/Curacao (AST, UTC-04:00); now ", result.stdout)
         self.assertIn(f"was: {INITIAL_ZONE}", result.stdout)
         self.assertIn("live now: zone=America/Curacao", result.stdout)
         self.assertIn("mac: live now: zone=America/Curacao", result.stdout)
-        self.assertIn("mac: pulled", result.stdout)
+        self.assertIn("main: waiting; the next merge or the notes timer adds this row", result.stdout)
+        self.assertNotIn("mac: pulled", result.stdout)
         self.assertIn("broadcast: 2 sent", result.stdout)
         conf = (self.checkout / "config/user_zone.conf").read_text(encoding="utf-8")
         self.assertEqual(conf, CONF_TEXT.replace(INITIAL_ZONE, "America/Curacao"))
+        self.assertEqual(self.git(self.checkout, "rev-parse", "origin/main"), remote)
+        (write,) = self.log("ssh.log")
+        self.assertIn("live_settings.py\" user_zone zone America/Curacao", write[-1])
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(live_settings.publish(self.checkout, wait=True), ["main: pushed", "mac: pulled"])
         self.assertEqual(self.git(self.checkout, "log", "-1", "--format=%s", "origin/main").strip(),
                          "zone(America/Curacao): set with /zone (AST)")
         self.assertEqual(self.git(self.checkout, "status", "--short").strip(), "?? other.txt")
-        (write, pull) = self.log("ssh.log")
-        self.assertIn("live_settings.py\" user_zone zone America/Curacao", write[-1])
+        pull = self.log("ssh.log")[-1]
         self.assertIn(f"git fetch -q --no-write-fetch-head natedev:{self.checkout} main", pull[-1])
         (sent,) = self.log("broadcast.log")
         self.assertEqual(sent[:4], ["--from", "zone", "--all", sent[3]])
@@ -223,7 +229,7 @@ class SetTests(unittest.TestCase):
         _ = (self.fakes / "OFFLINE").write_text("", encoding="utf-8")
         result = self.run_zone("set", "America/Curacao")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("mac: queued (ssh: connect to host mac port 22: No route to host)", result.stdout)
+        self.assertIn("mac: not live yet (ssh: connect to host mac port 22: No route to host)", result.stdout)
         (sent,) = self.log("broadcast.log")
         self.assertEqual(sent[:3], ["--here", "--from", "zone"])
         self.assertTrue(self.queued().exists())
@@ -294,21 +300,22 @@ class SetTests(unittest.TestCase):
         self.assertEqual((self.checkout / "config/user_zone.conf").read_text(encoding="utf-8"), CONF_TEXT)
         self.assertEqual(self.log("ssh.log") + self.log("broadcast.log"), [])
 
-    def test_set_retries_a_zone_written_before_its_commit(self) -> None:
+    def test_a_waiting_zone_set_again_adds_one_row_to_main(self) -> None:
         conf = self.checkout / "config/user_zone.conf"
         head = self.git(self.checkout, "rev-parse", "HEAD")
-        with mock.patch.dict(os.environ, self.env, clear=True), \
-                mock.patch.object(live_settings, "publish", side_effect=RuntimeError("stopped before commit")), \
-                self.assertRaises(RuntimeError):
-            _ = zone.set_zone("Curacao")
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(zone.set_zone("Curacao"), 0)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), head)
         self.assertIn("zone=America/Curacao", conf.read_text())
         retried = self.run_zone("set", "Curacao")
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
         self.assertIn("was: the same; nothing to change", retried.stdout)
-        self.assertIn("mac: pulled", retried.stdout)
+        self.assertNotIn("main: waiting", retried.stdout)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(live_settings.publish(self.checkout, wait=True), ["main: pushed", "mac: pulled"])
         self.assertEqual(self.git(self.checkout, "show", "origin/main:config/user_zone.conf"),
                          CONF_TEXT.replace(INITIAL_ZONE, "America/Curacao"))
+        self.assertEqual(self.git(self.checkout, "rev-list", "--count", f"{head.strip()}..origin/main").strip(), "1")
         self.assertEqual(self.git(self.checkout, "log", "-1", "--format=%s").strip(),
                          "zone(America/Curacao): set with /zone (AST)")
         self.assertNotIn("config/user_zone.conf", self.git(self.checkout, "status", "--short"))
@@ -321,13 +328,15 @@ class SetTests(unittest.TestCase):
         self.assertIn("was: the same; nothing to change", result.stdout)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), head)
 
-    def test_zone_publishes_a_previous_tune_commit_before_pulling_the_mac(self) -> None:
+    def test_the_zone_publication_carries_a_previous_tune_commit_before_pulling_the_mac(self) -> None:
         other = self.checkout / "config/example.conf"
         _ = other.write_text("# range: 1..10\namount=3\n")
         _ = self.git(self.checkout, "add", str(other))
         _ = self.git(self.checkout, "commit", "-qm", "tune(example): amount 2 -> 3")
         result = self.run_zone("set", "Curacao")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _ = live_settings.publish(self.checkout, wait=True)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"),
                          self.git(self.checkout, "rev-parse", "origin/main"))
         self.assertEqual(self.git(self.checkout, "show", "origin/main:config/example.conf"),
@@ -340,9 +349,8 @@ class SetTests(unittest.TestCase):
         remote = self.git(self.checkout, "rev-parse", "origin/main")
         head = self.git(self.checkout, "rev-parse", "HEAD")
         result = self.run_zone("set", "Curacao")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("other commit", result.stderr)
-        self.assertIn("America/Curacao stays live; main does not have it", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("main: waiting; the next merge or the notes timer adds this row", result.stdout)
         self.assertIn("zone=America/Curacao", (self.checkout / "config/user_zone.conf").read_text())
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), head)
         self.assertEqual(self.git(self.checkout, "rev-parse", "origin/main"), remote)
@@ -378,18 +386,21 @@ class SetTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env, clear=True), \
                 mock.patch.object(subprocess, "run", side_effect=run):
             status = zone.set_zone("Curacao")
+            _ = live_settings.publish(self.checkout, wait=True)
         self.assertEqual(status, 0)
         self.assertEqual(len(missing_tip), 1)
         self.assertEqual(observed, {"fetch": [10, 10], "ls-remote": [10], "push": [10], "ssh": [10, 20]})
         self.assertIn("LIVE_SETTINGS_SAVE_ORDER=1 ", self.log("ssh.log")[0][-1])
 
-    def test_a_checkout_off_main_is_refused(self) -> None:
+    def test_a_checkout_off_main_keeps_the_zone_live_and_its_publication_is_refused(self) -> None:
         _ = self.git(self.checkout, "switch", "-q", "-c", "work")
         result = self.run_zone("set", "Curacao")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("is on work, not main", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         (write,) = self.log("ssh.log")
         self.assertIn("live_settings.py", write[-1])
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                self.assertRaisesRegex(main_publish.Refusal, "is on work, not main"):
+            _ = live_settings.publish(self.checkout, wait=True)
 
 
 if __name__ == "__main__":

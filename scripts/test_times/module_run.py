@@ -1164,7 +1164,7 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
 
 
 def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log: Path) -> None:
-    start_dir, pattern = sys.argv[1:]
+    start_dir, pattern, *tests = sys.argv[1:]
     output = os.environ.pop("TEST_TIMES_OUT", None)
     TimedRunner.destination = NoTimesOutput() if output is None else TimesOutput(Path(output), config_log)
     try:
@@ -1178,6 +1178,9 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
                     if all(part.isidentifier() for part in parts):
                         candidates.append(parts)
             names.append(".".join(max(candidates, key=len, default=(path.stem,))))
+        if tests:
+            # A gate rerun names the failed tests of its module.
+            names = [f"{module}.{test}" for module in names for test in tests]
         # The guard reads this file, so the read audit starts after it.
         with guard_live_config(Path.home() / ".claude" / "config", run_root, violation_log):
             if isinstance(TimedRunner.destination, TimesOutput):
@@ -1339,8 +1342,8 @@ def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) ->
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print("usage: module_run.py <start_dir> <pattern>", file=sys.stderr)
+    if len(sys.argv) < 3:
+        print("usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]", file=sys.stderr)
         sys.exit(2)
     folder_owner = runner_folder_owner(Path(sys.argv[1]).resolve())
     with ExitStack() as runner_cleanup:

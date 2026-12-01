@@ -88,6 +88,12 @@ Use one short evidence line for each fact. Keep designs, detailed reasons, and n
 An ETA gives the estimated time for the whole item.
 Use `Mon D HH:MM ZONE` or a date. Estimate the time for each working item. Update the estimate when facts change.
 Use `Waiting for nate`, `Paused`, or `Delivered` only when that is the state.
+
+Move an item to Delivered only with this command:
+`the_list.py deliver --id L<n> --how "<what nate can now do>" --where "<page, command or machine>" --proof "<the one real use>"`.
+Write one short sentence for each fact.
+The script adds the time and writes the status and the next step. You cannot change them after Delivered.
+Without a real use, leave out `--proof`. The item stays Working with "Live, not proved yet".
 Use `No time yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
@@ -115,6 +121,7 @@ Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own item
 Ask morty only to assign an item to a different producer.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
 Correct an item when morty says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.
