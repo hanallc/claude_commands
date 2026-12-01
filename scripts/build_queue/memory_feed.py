@@ -3836,6 +3836,20 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return ""
         return target.candidate.reference if isinstance(target, kill_action.KillTarget) else ""
 
+    def gate_kill_reference(step: admission_records.RunningStep) -> str:
+        """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
+        nonlocal processes
+        run = kill_action.gate_candidate(step, machine, names)
+        if not isinstance(run, kill_action.GateRunCandidate):
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.gate_target(run, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return target.candidate.reference if isinstance(target, kill_action.GateKillTarget) else ""
+
     def local_call_notes(step: admission_records.RunningStep | admission_records.WaitingStep) -> CallNotes:
         nonlocal processes
         if isinstance(step.verify, admission_records.VerifyCall):
@@ -4069,6 +4083,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
+            if reference := gate_kill_reference(step):
+                remote_row["kill_ref"] = reference
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):

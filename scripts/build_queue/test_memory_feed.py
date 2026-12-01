@@ -1597,6 +1597,37 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual((row.get("caller"), row.get("machine"), row["state"]),
                          ("phases", "mac-linux", "running"))
 
+    def test_a_test_run_row_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010: the service names the copies.py run of a test run; Kill stops that run.
+        now = 200_000.0
+        step = GatePlacementStep("gate-session", "phases", "gate", "/fixture/claude_commands", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, unit="phases",
+            assignment_host="guest", assignment_target="mac-linux", job=StepJob("test-affected"),
+            placement_candidates=gate_candidates(placement.AllowedHost()),
+            owner_run=LiveBuildRun(4242, "77", 0.0))
+        run = kill_action.GateRunCandidate(4242, "77", "gate-session", "test affected")
+
+        def target(candidate: kill_action.GateRunCandidate, *_: object) -> kill_action.GateKillTarget:
+            self.assertEqual(candidate, run)
+            return kill_action.GateKillTarget(candidate, kill_action.GateChild(4243, "78"), staff.StaffId("phases-id"),
+                                              "phases, a unit director", "phases", "unit director")
+
+        def no_route(*_: object) -> kill_action.NoStopRoute:
+            return kill_action.NoStopRoute()
+
+        routes: tuple[tuple[Callable[..., object], str | None], ...] = ((target, run.reference), (no_route, None))
+        for route, expected in routes:
+            with (self.subTest(expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                    return_value=fixture_published_view(captured_reading(running=(step,)))),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(gate, "process_table", return_value={}),
+                  mock.patch.object(kill_action, "gate_target", side_effect=route)):
+                page = memory_feed.reading()
+            (row,) = (cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("guest_unconfirmed"))
+            self.assertEqual(row.get("kill_ref"), expected)
+
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
@@ -7307,6 +7338,12 @@ class BuildsPageProofTests(unittest.TestCase):
         directory, verdict = self.run_page_proof(gate=True, mode="--kill-control")
         self.assertEqual(verdict.get("proof"), "Kill control")
         self.assertEqual(list(directory.glob("*.png")), [])
+
+    def test_every_running_test_run_row_with_a_stop_route_shows_kill(self) -> None:
+        # List 1010: nate wants Kill on every run. The proof names the Mac row as the one gap left.
+        _, verdict = self.run_page_proof(gate=True, mode="--kill-every-row")
+        self.assertEqual(verdict.get("rows"), [["row:every-verify", "Kill this run"], ["row:every-aws", "Kill this run"],
+                                               ["row:every-guest", "Kill this run"], ["row:every-mac", None]])
 
     def check_kill_cell(self, cell: str) -> None:
         # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.

@@ -30,7 +30,8 @@ from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import store
 from scripts.buildlog.parse import CARGO_BUILD_VERBS
 from scripts.lib import atomic_file, boot_identity, conf, process_start, process_stop
-from scripts.lib.build_steps import GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, command_program, live_process_arguments
+from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, StepNames, command_program,
+                                     live_process_arguments, read_step_names)
 from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.message import send_budget, session_send
@@ -123,6 +124,32 @@ def candidate(step: admission_records.RunningStep, reservation: admission_record
 
 
 @dataclass(frozen=True)
+class GateRunCandidate:
+    """A copies.py run whose gate.py child runs a test run (List 1010)."""
+
+    row_pid: int
+    row_start: str
+    session: str
+    step: str
+
+    @property
+    def reference(self) -> str:
+        return sha256(json.dumps(("gate-run", self.row_pid, self.row_start, self.session)).encode()).hexdigest()
+
+
+def gate_candidate(step: admission_records.RunningStep, machine: str,
+                   names: StepNames) -> GateRunCandidate | NoKillCandidate:
+    """Use the copies.py run that owns a test run row; the row has no local process of its own."""
+    run = step.owner_run if isinstance(step.owner_run, LiveBuildRun) else step.run
+    if (machine != "natedev" or step.ci_runner or not step.session_id or step.step not in GATE_STEPS
+            or not isinstance(run, LiveBuildRun) or run.pid <= 1 or not run.start_time.isdecimal()):
+        return NoKillCandidate()
+    # Name the job, such as "test all", and never the gate program (List 834).
+    shown = names.shown(step.job.step if isinstance(step.job, StepJob) else step.step)
+    return GateRunCandidate(run.pid, run.start_time, step.session_id, shown)
+
+
+@dataclass(frozen=True)
 class DetachedCommand:
     """A supervised command that owns the verified run slice."""
 
@@ -147,6 +174,24 @@ _QueuedKill = TypeVar("_QueuedKill", bound=KillCandidate | VerifiedVerifyCall,
 class KillTarget(Generic[_QueuedKill]):
     candidate: _QueuedKill
     route: DetachedCommand
+    recipient: staff.StaffId
+    starter: str
+    recipient_name: str
+    recipient_role: str
+
+
+@dataclass(frozen=True)
+class GateChild:
+    """TERM goes to the checked gate.py child. gate.py settles its claim, and copies.py removes its copy and ends."""
+
+    pid: int
+    start: str
+
+
+@dataclass(frozen=True)
+class GateKillTarget:
+    candidate: GateRunCandidate
+    route: GateChild
     recipient: staff.StaffId
     starter: str
     recipient_name: str
@@ -665,6 +710,53 @@ def resolved_target(run: KillCandidate | VerifiedVerifyCall, members: staff.Staf
     return KillTarget(run, route, *notice_recipient(members, caller))
 
 
+def gate_child_route(run: GateRunCandidate,
+                     processes: dict[int, memory_admit.ProcessIdentity]) -> GateChild | NoStopRoute:
+    """Require the live copies.py run with exactly one child, and that child is gate.py."""
+    if not process_stop.supported() or not live(run.row_pid, run.row_start):
+        return NoStopRoute()
+    if program(run.row_pid, processes) != "copies.py":
+        return NoStopRoute()
+    children = [pid for pid, process in processes.items()
+                if process.parent == run.row_pid and int(process.start) >= int(run.row_start)]
+    if len(children) != 1 or program(children[0], processes) != "gate.py":
+        return NoStopRoute()
+    return GateChild(children[0], processes[children[0]].start)
+
+
+def gate_target(run: GateRunCandidate, members: staff.StaffSnapshot,
+                processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
+    caller = members.by_current_session(run.session)
+    if caller is None or sum(row.current_session == run.session for row in members.rows) != 1:
+        return NoStopRoute()
+    route = gate_child_route(run, processes)
+    if isinstance(route, NoStopRoute):
+        return route
+    return GateKillTarget(run, route, *notice_recipient(members, caller))
+
+
+def live_gate_targets() -> dict[str, GateKillTarget]:
+    machine = store.host_name()
+    if machine != "natedev":
+        return {}
+    names = read_step_names()
+    candidates: dict[str, GateRunCandidate] = {}
+    for entry in admission_client.view().explanation.running:
+        run = gate_candidate(entry.step, machine, names)
+        if isinstance(run, GateRunCandidate):
+            _ = candidates.setdefault(run.reference, run)
+    if not candidates:
+        return {}
+    members = staff.snapshot()
+    processes = memory_admit.process_table(PROC)
+    result: dict[str, GateKillTarget] = {}
+    for reference, run in candidates.items():
+        target = gate_target(run, members, processes)
+        if isinstance(target, GateKillTarget):
+            result[reference] = target
+    return result
+
+
 def live_targets() -> dict[str, KillTarget]:
     machine = store.host_name()
     if machine != "natedev":
@@ -740,6 +832,11 @@ class OutsidePausePending:
 
 
 @dataclass(frozen=True)
+class GateStopSent:
+    """TERM went to the gate.py child. The stop ends when the copies.py run ends."""
+
+
+@dataclass(frozen=True)
 class SendingNotice:
     """The run ended after acceptance. The notice is pending."""
 
@@ -754,15 +851,16 @@ class FinishedStop:
 @dataclass(frozen=True)
 class SavedKillAction:
     id: str
-    run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate
+    run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate
     result: KillResult
     recipient: staff.StaffId
     message: str
-    stage: StopRequested | OutsidePausePending | SendingNotice | FinishedStop
-    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree
+    stage: StopRequested | OutsidePausePending | GateStopSent | SendingNotice | FinishedStop
+    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild
 
 
-def notification(run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate, at: datetime) -> str:
+def notification(run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate,
+                 at: datetime) -> str:
     return f'{detached_runs.BUILDS_STOP_REASON_PREFIX}{run.step}" (pid {run.row_pid}) from the Builds page at {at:%H:%M %Z}.'
 
 
@@ -828,6 +926,8 @@ def request_stop(action: SavedKillAction) -> bool:
             return False
         if state.stop_committed:
             return True
+        if isinstance(run, GateRunCandidate):
+            return False
         if isinstance(run, OutsideKillCandidate):
             return outside_stop_route(run, action.recipient) == route
         if isinstance(run, VerifiedVerifyCall):
@@ -868,7 +968,7 @@ def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
 
 @dataclass(frozen=True)
 class CachedKillOffer:
-    target: KillTarget | OutsideKillTarget
+    target: KillTarget | OutsideKillTarget | GateKillTarget
     expires_at: float
 
 
@@ -886,7 +986,7 @@ class KillActions:
         self._retry: set[str] = set()
         self._worker: threading.Thread | None = None
 
-    def handle(self, target: KillTarget | OutsideKillTarget, kill_number: int = 0) -> str:
+    def handle(self, target: KillTarget | OutsideKillTarget | GateKillTarget, kill_number: int = 0) -> str:
         data = repr((target.candidate.reference, target.route, target.recipient, kill_number)).encode()
         return hmac.new(self._key, data, sha256).hexdigest()
 
@@ -958,12 +1058,14 @@ class KillActions:
         finally:
             os.close(descriptor)
 
-    def _can_offer_retry(self, action: SavedKillAction, target: KillTarget | OutsideKillTarget) -> bool:
+    def _can_offer_retry(self, action: SavedKillAction,
+                         target: KillTarget | OutsideKillTarget | GateKillTarget) -> bool:
         if not isinstance(action.stage, FinishedStop) or action.result["stop"] != StopState.UNCONFIRMED:
             return False
         if isinstance(action.route, DetachedCommand) and self._notice_path(action.run.reference, action.id).exists():
             return False
-        return isinstance(target, OutsideKillTarget) or action.result.get("reason") == detached_runs.BUILDS_SLICE_STOP_REFUSAL
+        return (isinstance(target, (OutsideKillTarget, GateKillTarget))
+                or action.result.get("reason") == detached_runs.BUILDS_SLICE_STOP_REFUSAL)
 
     def options(self, refresh_seconds: float,
                 listed: frozenset[str] | None = None) -> tuple[dict[str, KillOffer], list[KillResult]]:
@@ -980,9 +1082,10 @@ class KillActions:
                 actions[reference] = self._read(reference)
             except FileNotFoundError:
                 _ = actions.pop(reference, None)
-        targets: dict[str, KillTarget | OutsideKillTarget] = {}
+        targets: dict[str, KillTarget | OutsideKillTarget | GateKillTarget] = {}
         try:
             targets.update(live_targets())
+            targets.update(live_gate_targets())
             if self._outside_targets is not None:
                 targets.update(self._outside_targets())
         except (OSError, ValueError, admission_wire.AdmissionUnavailable):
@@ -1016,14 +1119,16 @@ class KillActions:
     def _advance(self, action: SavedKillAction, *, recover_orphan: bool = False) -> SavedKillAction:
         if isinstance(action.stage, OutsidePausePending):
             return self._recover_outside_pause(action, action.stage)
-        if isinstance(action.stage, StopRequested):
+        if isinstance(action.stage, (StopRequested, GateStopSent)) and isinstance(action.route, GateChild):
+            action = self._advance_gate_run(action, action.route)
+        elif isinstance(action.stage, StopRequested):
             route = action.route
             if isinstance(route, OutsideProcessTree):
                 return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
                                              "reason": "The saved stop uses an older process list."})
             elif isinstance(route, OutsideCommandTree):
                 action = self._advance_outside_tree(action, recover_orphan=recover_orphan)
-            else:
+            elif isinstance(route, DetachedCommand):
                 action = self._advance_detached(action, route, recover_orphan=recover_orphan)
         if isinstance(action.stage, SendingNotice):
             if isinstance(action.route, DetachedCommand):
@@ -1040,6 +1145,31 @@ class KillActions:
     def _stopped(self, action: SavedKillAction) -> SavedKillAction:
         action = replace(action, stage=SendingNotice(), result={**action.result, "stop": StopState.STOPPED})
         self._save(action)
+        return action
+
+    def _advance_gate_run(self, action: SavedKillAction, route: GateChild) -> SavedKillAction:
+        """Send TERM once to the gate.py child; the stop is done only when the copies.py run ends."""
+        run = action.run
+        if not isinstance(run, GateRunCandidate):
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
+                                         "reason": "The saved stop names a different run."})
+        if not live(run.row_pid, run.row_start):
+            if isinstance(action.stage, GateStopSent):
+                return self._stopped(action)
+            return self._finish(action, {**action.result, "stop": StopState.ALREADY_ENDED})
+        if isinstance(action.stage, StopRequested):
+            try:
+                with process_stop.pin_process(process_stop.ProcessLifetime(route.pid, route.start)) as descriptor:
+                    signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            except ProcessLookupError:
+                # The gate already ended. copies.py removes its copy and ends after it.
+                pass
+            except OSError as error:
+                print(f"review-links build kill {run.reference}: {error}", file=sys.stderr)
+                return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
+                                             "reason": "The server could not signal the test run."})
+            action = replace(action, stage=GateStopSent())
+            self._save(action)
         return action
 
     def _advance_outside_tree(self, action: SavedKillAction, *, recover_orphan: bool) -> SavedKillAction:
@@ -1224,6 +1354,10 @@ class KillActions:
             if isinstance(target, OutsideKillTarget):
                 current = self._outside_targets().get(reference) if self._outside_targets is not None else None
                 if current is None or self.handle(current, kill_number) != handle:
+                    return NoStopRoute()
+            if isinstance(target, GateKillTarget):
+                current_gate = live_gate_targets().get(reference)
+                if current_gate is None or self.handle(current_gate, kill_number) != handle:
                     return NoStopRoute()
             route = target.route
             state = detached_run_state(route, target.recipient) if isinstance(route, DetachedCommand) else None
