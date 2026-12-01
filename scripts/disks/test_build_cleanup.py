@@ -77,7 +77,8 @@ class CleanupTests(unittest.TestCase):
         self.worktrees = base / "worktrees"
         environment = config_environment(base / "config")
         _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
-                                 f"roots.workspace={self.worktrees}\ncleanup.state_dir={base / 'state'}\n")
+                                 f"roots.workspace={self.worktrees}\ncleanup.enabled=report\n"
+                                 + f"cleanup.state_dir={base / 'state'}\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
         self.build = build_folders.build_root()
         self.git = fixture_git_environment(base)
