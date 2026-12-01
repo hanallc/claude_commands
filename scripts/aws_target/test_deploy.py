@@ -2606,7 +2606,7 @@ sys.exit(7)
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
         self.set_clock(self.now + 1)
-        self.configure_gate('instance_types=m7a.8xlarge m7a.4xlarge\n'
+        self.configure_gate('instance_types.default=m7a.8xlarge m7a.4xlarge\n'
             + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
             + 'spot_candidate_regions=us-east-2\n'
             + 'gpu_setup_dry_run_retry_timeout_s=1\ngpu_setup_dry_run_retry_interval_s=1')
@@ -3147,7 +3147,7 @@ sys.exit(7)
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-west-2 us-east-1 us-east-2 us-west-2')
         gpu_types = ('g6.xlarge', 'g4dn.xlarge', 'g4ad.xlarge', 'g5.xlarge')
         # The fixture names its own types, so a tuned live value never changes this test.
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types', 'm7a.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
         text_setting(self.root / 'cloud_gate.conf', 'gpu_instance_types', ' '.join(gpu_types))
         price_regions: list[str] = []
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -3205,7 +3205,7 @@ sys.exit(7)
                     gates = self.root / 'cloud_gate.conf'
                     text_setting(gates, 'regions', ' '.join(quotas))
                     text_setting(gates, 'spot_candidate_regions', ' '.join(quotas))
-                    text_setting(gates, 'instance_types', instance_types)
+                    text_setting(gates, 'instance_types.default', instance_types)
                     subject = self.deployment()
                     subject.admin.credentials = subject.admin.get()
                     calls: list[tuple[str, str]] = []
@@ -4233,7 +4233,7 @@ sys.exit(7)
         values: dict[str, object] = {
             'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
             'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
-            'GateInstanceTypes': gates.words('instance_types'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
+            'GateInstanceTypes': gates.words('instance_types.default'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
         names = {'AWS::Partition': partition, 'AWS::AccountId': account, 'AWS::Region': regions[0]}
         def render(value: object) -> object:
             if isinstance(value, str):
@@ -4374,6 +4374,19 @@ sys.exit(7)
                     self.assertEqual(len(progress), 2)
                     self.assertEqual(progress[0], f'{command}: {title} (can take several minutes)')
                     self.assertRegex(progress[1], '^' + re.escape(f'{command}: {title}') + r' done in \d+ s$')
+
+    def test_gate_up_allows_each_default_and_testing_type(self) -> None:
+        # List 1051: a --box-type run can launch a type allowed for testing, so the stack allows both lists.
+        subject, commands = self.gate_fixture()
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.allowed_for_testing', 'c7a.4xlarge m7a.8xlarge')
+        self.assertTrue(subject.gate_up(approve_resources=True))
+        arguments = next(args for args in commands if 'create-change-set' in args)
+        parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
+        by_name = {ledger.text(row, 'ParameterKey'): row for row in parameters}
+        self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,c7a.4xlarge')
+        self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
+                         ['m7a.8xlarge', 'c7a.4xlarge'])
 
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()

@@ -1534,14 +1534,20 @@ It returns 1 when a gate reservation is open and 0 when none is open.
 Missing or unreadable evidence returns 2.
 
 A new gate ranks only variants from its deployment.
-`deploy.py up` saves the deployed `instance_types` in `gate-deployment.json`.
+`cloud_gate.conf` has two type lists (List 1051).
+A run with no `--box-type` takes only a type of `instance_types.default`.
+A `--box-type` run can also name a type of `instance_types.allowed_for_testing`.
+The queue refuses a `--box-type` on neither list before the run waits (`read_pin_refusal()` in `gate_pin.py`).
+The reason names both lists.
+The user, 2026-12-01: "we should be able to set defaults but they should never limit testing".
+`deploy.py up` saves both lists, default types first, as `instance_types` in `gate-deployment.json`, and the stack allows each type.
 A gate skips a configured type that this list does not name, and prints `Run deploy.py up`.
 When the list names no configured type, the gate refuses before launch.
 A manifest without the list keeps every configured type.
 An `UnauthorizedOperation` refusal skips that type for the rest of the launch while another type remains.
 `launch.json` saves the skipped types in `unauthorized_types`.
 Before its first ranking, it reads live Spot prices in parallel from each deployed region.
-Each region receives one Linux/UNIX request for all configured `instance_types`.
+Each region receives one Linux/UNIX request for the types of the run's deployed variants.
 `spot_price_live_read_timeout_s=3` bounds the whole parallel read in seconds.
 The reader selects the latest price for each deployed zone and type.
 Live rows replace matching hourly rows for this ranking only.
@@ -1592,7 +1598,7 @@ A full or refused region goes to its capacity group, so the next cheapest region
 The user, 2026-11-30: "we need to be choosing the cheapest boxes in the world to run on".
 This rule replaces the 2026-11-14 rule to rank by the lowest price per run.
 The user, 2026-11-30: "let's use per hour until this becomes an optimization problem in the future".
-If any variant has a current price, equal prices and unpriced variants follow the `instance_types` order, then input order.
+If any variant has a current price, equal prices and unpriced variants follow the order of `instance_types.default`, then `instance_types.allowed_for_testing`, then input order.
 If every variant lacks a current price, the worker preserves input order within each capacity group.
 The AWS page shows the expected USD per run for each variant; the rank does not use it.
 That cost includes the hourly Spot price times the expected box hours and the remote region transfer charge.
@@ -1611,7 +1617,7 @@ A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".
 Without runs of that vCPU count, it uses all runs of the mode.
-Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types`.
+Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types.default`.
 A type with more vCPUs gets that time divided by its share, so twice the vCPUs gives half the time.
 The AWS page shows the same expected cost and refusals per launch, without the remote transfer and regional delay.
 Its expected cost includes the unmeasured seconds.
