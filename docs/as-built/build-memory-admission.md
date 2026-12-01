@@ -712,6 +712,9 @@ The service retries a failed history write before it applies another change.
 
 `/build:bump` resolves the waiting step's recorded unit before it checks roster labels.
 The no-unit display placeholder supplies no unit.
+A step with no unit gets a bump record with an empty unit (List 949).
+The service applies it as the head move of that row, with the same pin as a drag to place 1 on the Builds page.
+It adds no unit priority.
 Unknown units keep the saved priority and return exit 3 with a refusal on stdout.
 Each pass applies bump records in file order before it ranks the waiters.
 The service saves the byte offset with the priority change in `admission/state.json`.

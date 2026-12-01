@@ -63,6 +63,7 @@ from scripts.build_targets.execution_transport import ExecutionTransport, HanaGp
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
 from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
+from scripts.message import unit_labels
 from scripts.build_hold import override_guard
 from scripts.production import staff
 from scripts.production.gate_routes import SuiteMode
@@ -8995,6 +8996,8 @@ done
             session = identity["session_id"]
             if not recorded_unit and session:
                 recorded_unit = gate.queue_unit(recorded_unit, session, gate.priority_labels([session]))
+            if recorded_unit in (unit_labels.OWNER_NOT_RECORDED, "—"):
+                recorded_unit = ""
             return place if recorded_unit == unit else "the step no longer belongs to this unit"
         return "the step left the queue"
 
@@ -9006,7 +9009,20 @@ done
             place = self._bump_place(action.step_key, bump.unit) if isinstance(action, person_actions.SetBump) else None
             refusal = place if isinstance(place, str) else ""
             moves = self.bumps.moves
-            if not refusal:
+            if isinstance(action, person_actions.SetBump) and not bump.unit:
+                # A bump of a run with no unit is the head move of that row (List 949).
+                full_order = self._full_queue_ids()
+                if not refusal and action.step_key not in full_order:
+                    refusal = "the step left the queue"
+                if not refusal:
+                    full_index = full_order.index(action.step_key)
+                    self._move_pin(action.step_key, QueueHeadAnchor(), full_order, full_index,
+                                   queue_anchor_at(full_order, full_index), after_lost_runs=True)
+                    self.pass_stale = True
+                    if isinstance(place, WaiterPlace):
+                        moves = {**moves, place.episode: person_actions.AppliedBump(place.move_id, place.owner,
+                            place.since, bump.actor, action.from_place or full_index + 1, 1, bump.written_at)}
+            elif not refusal:
                 previous = self.priority
                 from_place = action.from_place if isinstance(action, person_actions.SetBump) else 0
                 if isinstance(place, WaiterPlace) and not from_place:
