@@ -448,11 +448,22 @@ class AdoptedProviderClaim:
     generation: str
 
 
+class CleanupOwner(Enum):
+    """The saved owner of a retained cleanup claim runs or has ended."""
+
+    LIVE = auto()
+    ENDED = auto()
+
+
 @dataclass(frozen=True)
 class RetainedCleanupClaim:
-    """The claim remains retained for cleanup for this reason."""
+    """The claim remains retained for cleanup for this reason.
+
+    An owner that ended lets one step through to take over the cleanup.
+    """
     reference: ProviderClaimReference
     reason: str
+    owner: CleanupOwner = CleanupOwner.LIVE
 
 
 @dataclass(frozen=True)
@@ -595,6 +606,7 @@ PLACEMENT_REASON_TEXT = {
     "mac_linux_backoff": "the guest is in retry backoff",
     "mac_linux_reading_required": "the queue needs a newer guest reading",
     MAC_LINUX_NO_ANSWER: "the Mac does not answer",
+    MAC_LINUX_START_UNCONFIRMED: "the Mac Linux guest did not confirm a start",
     "busy": "the target is busy",
     "off": "the target is off",
     "disk": "the target needs more disk space",
@@ -603,6 +615,7 @@ PLACEMENT_REASON_TEXT = {
     "linux_only": "this step runs only on Linux",
     "offload_exclude": "the target excludes this step",
 }
+
 
 def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused, now: float) -> RetryDecision:
     """Keep the existing remote decline delays separate from evidence age."""

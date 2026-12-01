@@ -11,7 +11,6 @@ html { overflow-anchor: none; }
   --used: var(--accent); --cap: var(--error); --block: var(--warning);
   --res-a: #427caf; --res-b: #6b91b7;
   --building: #007e78; --testing: #b00079;
-  --bump: #9c381d; --bump-bg: rgba(156, 56, 29, .09); --bump-ring: rgba(156, 56, 29, .30);
   --remote-memory: var(--remote-memory-light); --machine-natedev: var(--machine-natedev-light);
   --machine-mac: var(--machine-mac-light); --machine-aws: var(--machine-aws-light);
   --machine-icon-width: 28px; --machine-badge-outset: 7px;
@@ -23,7 +22,6 @@ html { overflow-anchor: none; }
   :root:not([data-theme="light"]) {
     --res-a: #719fd8; --res-b: #567ca8;
     --building: #27c6b8; --testing: #ca458f;
-    --bump: #f08a6b; --bump-bg: rgba(240, 138, 107, .12); --bump-ring: rgba(240, 138, 107, .35);
     --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
     --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
     --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -34,7 +32,6 @@ html { overflow-anchor: none; }
 :root[data-theme="dark"] {
   --res-a: #719fd8; --res-b: #567ca8;
   --building: #27c6b8; --testing: #ca458f;
-  --bump: #f08a6b; --bump-bg: rgba(240, 138, 107, .12); --bump-ring: rgba(240, 138, 107, .35);
   --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
   --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
   --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -54,14 +51,13 @@ __PAGE_FRAME_STYLE__
 .answer .big { font-size: 2.6rem; font-weight: 700; line-height: 1; letter-spacing: -0.02em; }
 .answer .big small { font-size: 1.1rem; font-weight: 600; color: var(--ink-2); }
 .answer .sub { color: var(--ink-2); }
-.answer .cap-value { color: var(--cap); font-weight: 600; font-variant-numeric: tabular-nums; cursor: help; }
 .answer .room-why { flex-basis: 100%; font-weight: 600; }
 .answer .last-reading { flex-basis: 100%; color: var(--ink-2); font-weight: 600; }
 .ram-disagree, .ram-missing { margin: 10px 0 0; font-weight: 600; }
 .swap-reserve { margin: 10px 0 0; font-weight: 600; cursor: help; }
 .hatch { background: repeating-linear-gradient(135deg, var(--res-a) 0 3px, var(--res-b) 3px 6px); }
 :root { --amt: 7rem; --gap: 10px; --details: 0px; --bar-details: 0px; }
-.bar-wrap { position: relative; padding: 52px 0 26px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
+.bar-wrap { position: relative; padding: 52px 0 54px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
 .bar { display: flex; gap: 0; height: 44px; }
 .bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis 0.6s ease; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .lbl { flex: none; font-size: 0.85rem; font-weight: 700; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--card) 82%, transparent); color: var(--ink); white-space: nowrap; pointer-events: none; transition: opacity 0.2s ease; }
@@ -133,6 +129,15 @@ __PAGE_FRAME_STYLE__
 .brace.l1 { top: 0; height: 50px; }
 .brace.l2 { top: 26px; height: 24px; }
 .brace.cap { top: auto; bottom: 0; height: 24px; border: 2px solid var(--cap); border-top: none; border-radius: 0 0 6px 6px; color: var(--cap); line-height: 18px; }
+/* The user, 11-30 (List 891): the taken part of the queue cap shows under the bar. Taken past the cap runs over the dashed cap line, and the part over the cap has its own callout. */
+.taken { position: absolute; left: 0; bottom: 28px; height: 22px; display: flex; font-size: 0.8rem; line-height: 20px; cursor: help; }
+.taken > div { position: relative; box-sizing: border-box; height: 100%; text-align: center; white-space: nowrap; color: var(--ink); }
+.taken-in { background: color-mix(in srgb, var(--cap) 30%, transparent); border: 1px solid var(--cap); border-radius: 0 0 0 6px; }
+.taken-over { flex: 1; border: 2px solid var(--cap); border-left: none; border-radius: 0 0 6px 0; font-weight: 700;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--cap) 75%, transparent) 0 5px, color-mix(in srgb, var(--cap) 25%, transparent) 5px 10px); }
+.taken-over .taken-label { padding: 0 6px; border-radius: 4px; background: var(--card); }
+.taken-label.outside { position: absolute; left: calc(100% + 6px); top: 0; }
+.cap-line { position: absolute; top: 52px; bottom: 0; width: 0; margin-left: -1px; border-left: 2px dashed var(--cap); pointer-events: none; }
 .brace.free { border-color: var(--room); color: var(--room); }
 /* A reserve that free RAM does not fill. A reserve that holds 0 still shows as a thin block. */
 .bar > .short-reserve { box-shadow: inset 0 0 0 2px var(--error); min-width: 8px; }
@@ -163,30 +168,37 @@ __PAGE_FRAME_STYLE__
   padding: 10px 12px; border-radius: 8px;
   background: var(--ink); color: var(--bg); font-size: 0.85rem; line-height: 1.45; }
 .tip :is(dt, dd) { overflow-wrap: anywhere; }
-.tip dt { text-align: left; }
+.tip dt { text-align: left; overflow-wrap: break-word; }
 .tip dd { margin: 0; padding-left: 24px; text-align: right; font-variant-numeric: tabular-nums; }
 .tip .title { font-weight: 700; padding-bottom: 4px; }
 .tip .caption { grid-column: 1 / -1; margin-top: -4px; padding: 0 0 4px; text-align: left; white-space: normal; opacity: 0.7; }
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-.tip:has(dd.call) :is(dt, dd):not(.call, .folder) { white-space: normal; overflow-wrap: anywhere; }
 .tip dd.call > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden; white-space: normal; }
 .tip dd.call span { display: inline-block; width: max-content; max-width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 #tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
-.tip:has(dd.folder) :is(dt, dd):not(.call, .folder) { white-space: normal; overflow-wrap: anywhere; }
 .tip dd.folder { white-space: normal; overflow-wrap: normal; }
 .tip dd.folder span { display: inline-block; white-space: pre; }
+@media (min-width: 900px) {
+  #tip > .tip:has(dd.folder) { max-width: min(36rem, var(--tip-width, 36rem)); }
+}
 /* shared:step-tip:end */
 #tip > .tip { max-height: var(--tip-height); overflow: hidden; }
 #tip:has(.program-memory) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
 #tip.on.scrollable:has(.program-memory) { pointer-events: auto; }
 #tip > .tip:has(.program-memory) { max-height: none; }
-.tip dt, .tip dd { white-space: normal; overflow-wrap: anywhere; }
+.tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
+/* The user, 11-30 (List 875): a tooltip with machine run times keeps each line on one line. */
+#tip > .tip:has(dd.machine-run) { max-width: min(40rem, var(--tip-width, 40rem)); }
+.tip:has(dd.machine-run) :is(dt, dd) { max-width: none; white-space: nowrap; overflow-wrap: normal; }
+/* Targets show the Machine column icons, with a gap that leaves room for each badge. */
+.tip dt.target-icons { align-self: center; }
+.tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
 @media (min-width: 20rem) {
   .tip[data-build-tools-tip] dt { min-width: max-content; }
 }
@@ -195,7 +207,7 @@ __PAGE_FRAME_STYLE__
   --program-past: color-mix(in srgb, var(--agents) 72%, var(--bg));
   --program-muted: color-mix(in srgb, var(--bg) 68%, var(--ink));
   --program-rule: color-mix(in srgb, var(--bg) 22%, var(--ink));
-  grid-column: 1 / -1; width: min(344px, calc(100vw - 40px)); padding-left: 0;
+  grid-column: 1 / -1; min-width: min(344px, calc(100vw - 40px)); padding-left: 0;
   text-align: left; white-space: normal; font-size: .75rem;
 }
 .program-memory .program-key { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 4px 0 6px; font-weight: 600; }
@@ -216,20 +228,25 @@ __PAGE_FRAME_STYLE__
 .program-axis { stroke: var(--program-rule); }
 .program-reserve { stroke: var(--program-muted); stroke-dasharray: 4 3; }
 .program-marker { stroke: var(--program-muted); opacity: .65; }
-.program-times { display: flex; justify-content: space-between; width: 69%; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
-.seg-remote { background: var(--remote-memory); }
+@media (min-width: 900px) {
+  #tip > .tip:has(.program-memory) { width: min(36rem, var(--tip-width, 36rem)); max-width: min(36rem, var(--tip-width, 36rem)); }
+  .tip .program-memory { min-width: 0; }
+}
+.program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
+/* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
+.seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
 /* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
    mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
 .machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
-/* The icon fits the 20px text line. CSS draws its badge. */
+/* The icon fits the 20 px text line. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
   margin-block: -2px; vertical-align: top; border-radius: 6px; }
 .machine-icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.machine-icon .machine-emoji { font: 20px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
-.machine-icon[data-badge]::after { content: attr(data-badge); position: absolute; right: calc(-1 * var(--machine-badge-outset)); bottom: -5px;
-  font: 14px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
+.machine-icon > .machine-badge, .machine-icon[data-badge]::after { position: absolute; right: calc(-1 * var(--machine-badge-outset)); bottom: -5px; }
+.machine-icon > .machine-badge { width: 14px; height: 14px; }
+.machine-icon[data-badge]::after { content: attr(data-badge); font: 14px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
 .machine-icon.run { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
 .machine-icon.dim { opacity: 0.5; }
 .scale { margin-right: var(--bar-details); margin-left: calc(var(--amt) + var(--gap)); font-size: 0.75rem; color: var(--ink-2); margin-top: 6px; }
@@ -324,8 +341,7 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
 .bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
 .walk-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
-.walk-sum { margin-left: auto; color: var(--ink-2); font-size: 0.86rem; }
-.walk-tokens { display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
+.walk-tokens { margin-left: auto; display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
 .walk-tokens dl { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 6px; margin: 0; }
 .walk-tokens dt { text-align: left; }
 .walk-tokens dd { margin: 0; text-align: right; }
@@ -345,6 +361,9 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
+   fitWaitNotes sets the room. */
+.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -361,7 +380,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-emphasis.lift { outline: 1px solid #4f8ff0; box-shadow: 0 6px 18px #0005; transform: translateY(-2px); }
 .queue-feedback { display: inline-flex; align-items: baseline; gap: 12px; margin: 8px 0 0; padding: 6px 12px;
   border-radius: 7px; background: var(--ink); color: var(--card); font-size: 0.88rem; }
-.queue-feedback.cancelled { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
+.queue-feedback:is(.cancelled, .conflict) { position: fixed; inset: auto var(--gap) var(--gap); width: fit-content;
   z-index: 9; pointer-events: none; }
 .queue-feedback[hidden] { display: none; }
 .queue-feedback button { color: inherit; font: inherit; font-weight: 650; text-decoration: underline;
@@ -387,6 +406,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-title > :last-child { flex: none; white-space: pre; }
 .wrow.room::before { content: ""; position: absolute; top: var(--divider-top, 0px); left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .walk-table tr:is(.wait, .held) { color: var(--ink-2); }
+/* A row that keeps the place of a failed run is dim. */
+.wrow.held, .walk-table tr.held { opacity: 0.45; }
 .walk-table { --column-gap: 12px; --machine-icon-gap: 10px; min-width: 0; width: max-content; max-width: 100%; }
 .walk-table table, :root.layout-measuring .walk-table table { width: max-content; max-width: 100%; margin: 0; table-layout: auto; font-size: 0.88rem; }
 .walk-table thead tr, .walk-table tbody tr.queue-head { height: 30px; }
@@ -403,15 +424,11 @@ body:has(.queue-lift) #tip { visibility: hidden; }
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
-.walk-table .duration, .walk-table .pid, .walk-table .vcpus, .walk-table .tokens { font-variant-numeric: tabular-nums; }
-.walk-table .duration, .walk-table .pid, .walk-table .vcpus, .walk-table .tokens { text-align: right; }
-.move-mark { display: inline-flex; align-items: center; gap: 5px; border-radius: 6px;
-  padding: 0 7px 0 5px; font-size: 12px; line-height: 18px; white-space: nowrap;
-  color: var(--bump); background: var(--bump-bg); box-shadow: 0 0 0 1px var(--bump-ring); }
-.move-mark svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor;
-  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.move-mark[data-tip] { cursor: help; }
-.walk-table .move-mark { vertical-align: middle; }
+.walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
+.walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+/* Keep the shared cell in the table grid. Show only its vCPU part. */
+.walk-table .vcpus[colspan="2"] { position: relative; right: var(--tokens-width, 0px);
+  clip-path: inset(0 0 0 var(--tokens-width, 0px)); }
 .kill-run { position: relative; display: inline-flex; vertical-align: middle; align-items: center; justify-content: center;
   width: 26px; height: 26px; margin-left: 4px; padding: 0; border: 0; border-radius: 6px;
   color: var(--ink-3); background: transparent; cursor: pointer; }
@@ -448,7 +465,6 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .kill-buttons button { padding: 7px 14px; border: 1px solid #9c9a92; border-radius: 8px;
   background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
 .kill-buttons [type=submit] { background: #b83126; border-color: #b83126; color: white; }
-.walk-table .done { text-align: right; font-variant-numeric: tabular-nums; }
 .row-add { display: grid; place-items: center; width: 22px; height: 22px;
   padding: 0; border: 1px solid var(--line); border-radius: 5px; background: var(--card); color: var(--ink-2); cursor: pointer; }
 .row-add:is(:hover, :focus-visible) { color: var(--accent); border-color: currentColor; }
@@ -459,7 +475,6 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 #review-new-item .tip { width: 100%; min-width: 0; max-width: none; grid-template-columns: minmax(0, auto) minmax(0, 1fr);
   font-size: 0.75rem; }
 #review-new-item .tip :is(dt, dd) { white-space: pre-wrap; overflow-wrap: anywhere; }
-.walk-table th.duration, .walk-table th.done, .walk-table th.pid, .walk-table th.vcpus, .walk-table th.tokens { text-align: left; }
 .walk-table .cell-text { display: block; overflow: hidden; text-overflow: ellipsis; }
 /* A waiting name wraps inside Step. A hyphenated word uses an ellipsis when it is too wide. */
 .walk-table tr.wait .step .cell-text { width: 0; min-width: 100%; white-space: normal; overflow-wrap: anywhere; }
@@ -482,9 +497,9 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 /* Narrow the column gaps to keep the chart beside the table. */
 .walk.tight .walk-table { --column-gap: 4px; --machine-icon-width: 24px; --machine-icon-gap: 7px; }
 /* The last machine badge extends 7 px past its icon. */
-.walk.tight .walk-table td.machine:has(> .machine-icon[data-badge]:last-child) { padding-right: var(--machine-badge-outset); }
-.walk.has-cap.tight .walk-table :is(th, td):not(:last-child, .machine, .moved) { padding-right: 3px; }
-.walk.has-cap.tight .walk-table .moved { padding-right: 0; }
+.walk.tight .walk-table td.machine:has(> .machine-icon[data-badge]:last-child,
+  > .machine-icon:last-child > .machine-badge) { padding-right: var(--machine-badge-outset); }
+.walk.has-cap.tight .walk-table :is(th, td):not(:last-child, .machine) { padding-right: 3px; }
 .walk.tight .walk-table .row-action { padding-left: 4px; }
 .queue-error { display: none; min-height: 60vh; align-items: center; justify-content: center; text-align: center; font-size: 1.1rem; }
 body.queue-unavailable .queue-error { display: flex; }
@@ -507,7 +522,6 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .track .b.waitb { background: transparent; border: 2px dashed var(--ink-3); }
 .walk.has-cap .track .b.waitb { border-right: 0; border-radius: 3px 0 0 3px; }
 .track .b.over-cap { border-radius: 3px 0 0 3px; box-shadow: inset -3px 0 0 var(--cap); }
-.walk-sum.over-cap { color: var(--cap); font-weight: 600; }
 .track:hover .b { filter: brightness(1.12); }
 .walk-axis { font-size: 0.75rem; color: var(--ink-2); margin-top: 4px; }
 /* The labels are absolute; the line height keeps them inside the 16px row. */
@@ -516,7 +530,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .card { padding: 14px 12px; }
   .walk-head { flex-wrap: wrap; gap: 4px; }
-  .walk-sum { margin-left: 0; }
+  .walk-tokens { margin-left: 0; }
   .gauge { grid-template-columns: minmax(0, 1fr); row-gap: 6px; font-size: 0.75rem; }
   .gauge .gt { grid-column: 1 / -1; grid-row: 2; }
   .swaprows .row { flex-wrap: wrap; }
@@ -527,7 +541,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .answer .big { font-size: 2.2rem; }
 }
-.brace[hidden], .cap-value[hidden], .bar-wrap[hidden], .scale[hidden], .bar > div[hidden] { display: none; }
+.brace[hidden], .taken[hidden], .taken-over[hidden], .cap-line[hidden], .bar-wrap[hidden], .scale[hidden], .bar > div[hidden] { display: none; }
 .reserved-amount { color: var(--ink-2); }
 .room-value { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pressure-reason { color: var(--ink-2); overflow-wrap: anywhere; }
@@ -643,6 +657,21 @@ small .aws-point { cursor: help; }
 </head>
 <body>
 <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+  <!-- Tux design by Larry Ewing (lewing@isc.tamu.edu), drawn with The GIMP. -->
+  <symbol id="machine-linux" viewBox="0 0 24 24">
+    <path fill="#17171a" stroke="#fff" stroke-width="1.2" d="M12 1.4c-4 0-5.4 3-5.4 6.5 0 2.4-1.6 3.9-2.9 6.2-2 3.6-1.5 5.3 1.2 5.2 1.4 1.8 4 3.1 7.1 3.1s5.7-1.3 7.1-3.1c2.7.1 3.2-1.6 1.2-5.2-1.3-2.3-2.9-3.8-2.9-6.2 0-3.5-1.4-6.5-5.4-6.5Z"/>
+    <path fill="#fff" stroke="none" d="M12 9.5c3.1 0 5.6 4.5 5.6 8.1 0 2.4-2.5 3.6-5.6 3.6s-5.6-1.2-5.6-3.6c0-3.6 2.5-8.1 5.6-8.1Z"/>
+    <g fill="#ffc449" stroke="#17171a" stroke-width=".75">
+      <path d="M6.5 17.9c-1.7-.9-2.7 1-4.2 2.1-1.9 1.5-.1 2.9 2.2 2.8l4.7-.4c1.8-.2 1.8-1.5.3-2.5l-3-2Zm11 0c1.7-.9 2.7 1 4.2 2.1 1.9 1.5.1 2.9-2.2 2.8l-4.7-.4c-1.8-.2-1.8-1.5-.3-2.5l3-2Z"/>
+    </g>
+    <g fill="#fff" stroke="none">
+      <ellipse cx="9.9" cy="7" rx="1.7" ry="2.3"/><ellipse cx="14.1" cy="7" rx="1.7" ry="2.3"/>
+    </g>
+    <g fill="#17171a" stroke="none">
+      <ellipse cx="10.4" cy="7.4" rx=".7" ry="1.1"/><ellipse cx="13.6" cy="7.4" rx=".7" ry="1.1"/>
+    </g>
+    <path fill="#ffc449" stroke="#17171a" stroke-width=".75" d="M8.3 9.5c.9-.7 2.2-1.3 3.7-1.3s2.8.6 3.7 1.3c-.1 1-1.7 2.3-3.7 2.3s-3.6-1.3-3.7-2.3Z"/>
+  </symbol>
   <symbol id="machine-apple" viewBox="0 0 24 24">
     <path fill="#fff" stroke="#000" stroke-width="1.2" stroke-linejoin="round" d="M12.1 6.2c-.2-2.9 2-5 4.5-5.4.1 2.8-1.9 5.2-4.5 5.4ZM12 7.7c1.2 0 2.4-1.4 4.6-1.4 1.7 0 3.2.8 4.1 2.1a4.8 4.8 0 0 0 .7 8.3c-1.3 3.3-3.2 6.2-5.2 6.2-1.5 0-2.1-1-4-1-1.8 0-2.6 1-4 1-2.7 0-5.8-5.4-5.8-10.1 0-4 2.4-6.5 5.6-6.5 1.9 0 3.1 1.4 4 1.4Z"/>
   </symbol>
@@ -684,7 +713,6 @@ small .aws-point { cursor: help; }
     <div class="answer">
       <div class="big num" data-tip="room"><span id="room">–</span> <small id="room-unit"></small></div>
       <div class="sub" id="answer" data-tip="room">Free for the next step</div>
-      <span class="cap-value" id="cap-value" data-tip="cap"></span>
       <div class="room-why" id="room-why" hidden></div>
       <div class="last-reading" id="last-reading" hidden></div>
     </div>
@@ -712,7 +740,12 @@ small .aws-point { cursor: help; }
         <div class="seg-cache" id="s-cache" data-tip="cache"><span class="lbl" id="l-cache"></span></div>
         <div class="seg-unattributed" id="s-unattributed" data-tip="unattributed"><span class="lbl" id="l-unattributed"></span></div>
       </div>
-      <div class="brace cap" id="b-cap" data-tip="cap"><span class="brace-label"><span class="bn">queue cap </span><b id="bv-cap"></b></span></div>
+      <div class="taken" id="taken" data-tip="taken" hidden>
+        <div class="taken-in" id="taken-in"><span class="taken-label"><b id="tv-taken"></b> taken</span></div>
+        <div class="taken-over" id="taken-over" hidden><span class="taken-label"><b id="tv-over"></b> over cap</span></div>
+      </div>
+      <div class="brace cap" id="b-cap" data-tip="cap"><span class="brace-label"><span class="bn">queue cap </span><b id="bv-cap"></b><span class="bn"> GiB</span></span></div>
+      <div class="cap-line" id="cap-line" hidden></div>
     </div>
     <div class="scale num" id="scale"><div class="ticks" id="ticks-top" data-tip="budget"></div></div>
 
@@ -756,7 +789,7 @@ small .aws-point { cursor: help; }
 
   <section class="card">
     <div id="kill-results" role="status" aria-live="polite"></div>
-    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><span class="walk-sum num" id="walk-sum" data-tip="walksum"></span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
+    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
     <div class="walk-scroll"><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
@@ -766,7 +799,6 @@ small .aws-point { cursor: help; }
     <div class="walk-key">
       <span class="key" data-tip="waiting"><span class="sw waiting"></span>Waiting step, memory it needs</span>
       <span class="key" data-tip="progress">Progress: <span class="sw progress building"></span>building, <span class="sw progress testing"></span>testing</span>
-      <span class="key"><span id="bump-key"></span>someone moved the run to the top of the line</span>
     </div>
     <div class="machine-key" id="machine-key" aria-hidden="true"></div>
   </section>
@@ -836,27 +868,28 @@ function roleLabel(role, text) {
 }
 function nameParts(parts) {
   return parts.map(part => part.kind === 'staff' ? staffName(part.text, part.reference)
-    : part.kind === 'machine' ? machineName(part.text) : esc(part.text)).join('');
+    : part.kind === 'machine' ? machineName(part.text)
+    : part.kind === 'machine-icon' ? machineIcon(part.text) : esc(part.text)).join('');
 }
 // A machine name shows in its machine color (the .machine rules).
 function machineName(name) {
   return `<span class="machine" data-machine="${esc(name)}">${esc(name)}</span>`;
 }
-const MACHINE_ICONS = new Map([["natedev", {emoji: "🐧"}], ["mac", {symbol: "apple"}],
-  ["mac-linux", {symbol: "apple", badge: "🐧"}], ["aws", {symbol: "cloud", badge: "🐧"}],
-  ["claude-aws", {symbol: "cloud", badge: "🐧"}],
+const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
+  ["mac-linux", {symbol: "linux", badgeSymbol: "apple"}], ["aws", {symbol: "cloud", badgeSymbol: "linux"}],
+  ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
   ["hana-aws", {symbol: "cloud", badge: "🌸"}], ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
 // An unknown machine shows its name. The state is "run", "dim" or "".
 function machineIcon(name, state = "") {
   const icon = MACHINE_ICONS.get(name.toLowerCase());
   if (!icon) return machineName(name);
-  const mark = icon.emoji
-    ? `<span class="machine-emoji" aria-hidden="true">${icon.emoji}</span>`
-    : `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
+  const mark = `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
+  const badge = icon.badgeSymbol
+    ? `<svg class="machine-badge" aria-hidden="true"><use href="#machine-${icon.badgeSymbol}"></use></svg>` : "";
   return `<span class="machine machine-icon${state && " " + state}" data-machine="${esc(name)}"` +
     `${icon.badge ? ` data-badge="${icon.badge}"` : ""} role="img" aria-label="${esc(name)}">` +
-    `${mark}</span>`;
+    `${mark}${badge}</span>`;
 }
 // "natedev or Mac" and "natedev only" give each machine name its color.
 function machineParts(text) {
@@ -865,6 +898,12 @@ function machineParts(text) {
 }
 function machineField(label, text) {
   return {...field(label, text), valueParts: machineParts(text)};
+}
+// The user, 11-30 (List 875): Targets show the Machine column icons. The text form keeps "a or b".
+function targetsField(text) {
+  const parts = machineParts(text).filter(part => part.text !== ' or ')
+    .map(part => part.kind === 'machine' ? {...part, kind: 'machine-icon'} : {...part, text: part.text.trim()});
+  return {...field('Targets', text, 'target-icons'), valueParts: parts};
 }
 function partsText(parts) { return parts.map(part => part.text).join(''); }
 function groupRows(rows) {
@@ -1546,9 +1585,8 @@ const awsLimitTips = new Map(), awsPeriodTips = new Map();
 function awsCostTip(id) {
   return awsLimitTips.get(id) ?? awsPeriodTips.get(id) ?? [];
 }
-function awsLimitTip(title, limit, reserve, end) {
-  return [field(title, "", "title"), field("Limit", awsMoney(limit)),
-    field("New work stops at", awsMoney(limit - reserve)), field("Starts again", awsDateTime(end))];
+function awsLimitTip(title, limit, end) {
+  return [field(title, "", "title"), field("Limit", awsMoney(limit)), field("Starts again", awsDateTime(end))];
 }
 function awsTile(label, amount, note, state, limit) {
   return `<div class="aws-total"><div class="aws-total-label"><span>${label}</span>${state ? awsState(state) : ""}</div>
@@ -1586,7 +1624,7 @@ function awsCostTiles(costs, monthTotal, tips) {
   const tileAmount = row => awsMoney(row?.amount_usd == null ? null : awsCents(row.amount_usd), row?.state === "estimate");
   const limit = (id, title, amount, used, reset) => {
     const cents = awsCents(amount);
-    tips.set(id, awsLimitTip(title, cents, awsCents(costs.limits.reserve_usd), reset));
+    tips.set(id, awsLimitTip(title, cents, reset));
     return {id, cents, used};
   };
   const monthNote = Object.keys(AWS_STATES).filter(state => monthTotal.states.has(state)).map(state =>
@@ -1629,7 +1667,7 @@ function awsUnitNote(day, unitStart) {
 
 function awsRunTime(seconds) {
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
-  return [hours && `${hours} h`, minutes && `${minutes} min`, `${seconds % 60} s`].filter(Boolean).join(" ");
+  return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(" ");
 }
 
 function awsTable(headers, rows, numeric) {
@@ -1804,7 +1842,7 @@ const TIPS = {
   queuehead: d => [field('Queued', d.waiters.length, 'title'),
     ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
     field('Order', 'submission order')],
-  walksum: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
+  taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
     ...breakdownRows(d.memory.taken),
     ...(d.overCapBytes > 0 ? [field('Queue cap', d.memory.cap.text), field('Over cap', d.memory.overCap.text)] : [])],
     hasCap(d) ? d.memory.taken.text : 'unavailable'),
@@ -1996,6 +2034,11 @@ function stageText(row) {
   return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
+// bob, 11-30 (List 913): a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
+function unsampledState(row) {
+  const stage = stageText(row);
+  return stage === "—" ? "" : stage;
+}
 function doneText(row) {
   const progress = row.progress;
   if (!progress || progress.kind !== "RowProgress") return "—";
@@ -2004,7 +2047,8 @@ function doneText(row) {
   return recorded(percent) ? formatPercent(percent, progress.done === progress.total) : "—";
 }
 function ownerFields(row) {
-  const showrunner = ownerText(row.showrunner);
+  const override = row.tooltip_owner_override;
+  const showrunner = override?.showrunner || ownerText(row.showrunner);
   const fields = [staffField('Showrunner', [showrunner], 'showrunner')];
   if (row.runner === 'worker') fields.push(staffField('Worker', [ownerText(row.worker)], 'worker'));
   if (row.caller) fields.push(field('Caller', row.caller));
@@ -2019,6 +2063,11 @@ function olderStepTitle(row) {
 }
 function stepTitle(row, value) {
   const {unit, step} = row.title ?? olderStepTitle(row);
+  const override = row.tooltip_owner_override;
+  if (override) {
+    const shownStep = unit ? step : row.row_step || step;
+    return staffTitle(override.unit, value, override.step_is_unit ? '' : ' · ' + shownStep);
+  }
   return unit ? staffTitle(unit, value, ' · ' + step) : field(step, value, 'title');
 }
 function detailRows(label, value, parts) {
@@ -2074,19 +2123,23 @@ function stepTooltip(key, data) {
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
-  const runningLocation = [machineField('Runs on', machine), ...folderFields];
+  // A run on an AWS machine names its region below Runs on.
+  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
+  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
   const unavailableLocation = placed ? placedFields : folderFields;
   const namesGuest = row.targets?.includes('mac-linux');
   const namedTargets = !waiting && (placed || namesGuest)
-    ? [machineField('Named targets', row.runs_on || row.targets?.join(' or ') || '')] : [];
+    ? [targetsField(row.runs_on || row.targets?.join(' or ') || '')] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
     ? detailRows('Because', row.because, row.because_parts) : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
-    : stepTitle(row, unavailable && !placedRow(row) ? 'unavailable' : [state, duration].filter(Boolean).join(' '));
+    : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
-  if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
+  // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
+  const gateJob = typeof row.changes === 'string';
+  if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
   const detail = waiting ? '' : visibleDetail(row);
@@ -2097,7 +2150,8 @@ function stepTooltip(key, data) {
   if (unavailable) return [...rows, ...ownerFields(row), ...detailFields, ...stepFields, ...unavailableLocation,
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
-    ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []), ...callFields];
+    ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
+    ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : []), ...callFields];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
       const suffix = [recorded(part.pid) ? part.pid : '', part.started_at > 0 ? ago(part.started_at, data.read_at) : '']
@@ -2106,6 +2160,7 @@ function stepTooltip(key, data) {
       return {...field(partsText(parts), group.parts[index][1].text), labelParts:parts};
     }))];
   rows.push(...ownerFields(row), ...detailFields, ...stepFields);
+  if (row.outside_daily_limit) rows.push(field('Outside the daily limit', row.outside_daily_limit));
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
@@ -2113,42 +2168,29 @@ function stepTooltip(key, data) {
     if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
-    if (row.kind !== 'cloud' && row.why !== 'target') {
-      const reading = data.waitReadings.get(row);
-      const {head, earlier} = reading;
-      if (head) {
-        const {cap, builds} = data.memory;
-        rows.push(...groupRows([field('Queue cap', cap.text), field('− Builds', builds.text),
-          field('− Build reserved', data.reserves.build.covered.text),
-          ...earlier.map(([label, amount]) => field(label, amount.text)), field(head.label, reading.free.text, 'sum')]));
-      }
-      const need = [field('Needs', reading.need.text)];
-      // Only the next step shows the memory it can use.
-      if (row.first_in_line) {
-        if (!head) {
-          need.push(field('Free', data.memory.room.text));
-          if (reading.difference > 0) need.push(field('− Held elsewhere', reading.adjustment.text));
-          if (reading.difference < 0) need.push(field('+ Released', reading.adjustment.text));
-        }
-        if (reading.shortage.bytes > 0) need.push(field('Short by', reading.shortage.text));
-      }
-      rows.push(...groupRows(need));
-    }
+    // The user, 11-30 (List 880): a waiting row keeps only Needs, a reminder to look for the memory detail.
+    if (row.kind !== 'cloud' && row.why !== 'target')
+      rows.push(...groupRows([field('Needs', data.waitReadings.get(row).need.text)]));
   } else {
     rows.push(...(placed ? placedFields : runningLocation), ...namedTargets, ...runningReasons);
     if (row.kind === 'cloud') {
       if (row.location) rows.push(field('Where', row.location));
       if (row.stage === undefined && row.activity) rows.push(field('Status', row.activity));
       if (row.failed_modules) rows.push(field('Failed modules', row.failed_modules));
-    } else if (macRow(row)) {
+    } else if (macRow(row) || placedRow(row) && recorded(row.used)) {
       rows.push(...groupRows([field('Uses', data.stepReadings.get(row).used.text),
-        ...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []), field('In queue cap', 'no')]));
+        ...(row.read_at ? [field('Reading age', ago(row.read_at, data.read_at))] : []),
+        field('In queue cap', 'no')]));
     } else {
       if (!row.queued && !row.ci) rows.push(field('Started by', 'not the queue'));
       const {used, counted} = data.stepReadings.get(row);
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
+    // List 661: the exact CPU seconds of a running item. The feed leaves cpu out when no exact number exists.
+    if (row.cpu) rows.push(...groupRows([field('CPU used', `${Math.round(row.cpu.seconds).toLocaleString('en-US')} s`)]));
+    // The user, 11-30 (List 875): show the run time on each machine and the total.
+    if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));
   }
   rows.push(...callFields);
@@ -2159,6 +2201,21 @@ function stepRow(key, data) {
   const identity = key.slice(kind.length + 1);
   return (kind === 'row' ? data.walk : kind === 'wait' ? data.waiters : [])?.find(row => row.key === identity);
 }
+// Each machine's run time, the time spent waiting for machines, and the total: the parts add to the Dur column.
+function machineRunRows(row, data) {
+  const runs = row.machine_runs, last = runs.length - 1;
+  const seconds = runs.map((machine, index) => index === last ? data.read_at - machine.started_at
+    : machine.ended_at ? machine.ended_at - machine.started_at : null);
+  const known = seconds.every(value => value !== null);
+  const waiting = known ? data.read_at - row.started_at - seconds.reduce((sum, value) => sum + value, 0) : 0;
+  return [
+    ...runs.map((machine, index) => field(`Machine ${index + 1}`, index === last ? `${durationMinutes(seconds[index] / 60)}, running`
+      : `${seconds[index] === null ? 'time unknown' : durationMinutes(seconds[index] / 60)}, `
+        + `${machine.aws_ended ? 'ended by AWS' : 'failed'}${machine.ended_text ? ` at ${machine.ended_text}` : ''}`, 'machine-run')),
+    ...(waiting >= 60 ? [field('Waiting for machines', durationMinutes(waiting / 60))] : []),
+    field('Total', ago(row.started_at, data.read_at), known ? 'sum' : undefined),
+    field('', 'The run continued with the tests that had not passed', 'long')];
+}
 function tipDuration(key, row, data) {
   const since = key.startsWith('wait:') ? row.since : row.started_at;
   return recorded(since) ? ago(since, data.read_at) : '';
@@ -2168,16 +2225,6 @@ function tooltipRows(key, rawData) {
   const [kind, index] = key.split(':');
   if (kind === 'aws-cost') return awsCostTip(index);
   if (kind === 'row' || kind === 'wait') return stepTooltip(key, data);
-  if (kind === 'moved') {
-    const row = stepRow(key.slice("moved:".length), data);
-    const move = row?.last_move;
-    if (move?.kind !== "bump") return [];
-    const place = row.place ?? move.to_place;
-    const actor = {kind:"staff", text:move.who, reference:move.who_id};
-    return [field("Bump", `place ${place}`, "title"), {...field("Moved by", move.who), valueParts:[actor]},
-      field("From", move.from_place > 0 ? `place ${move.from_place}` : "place not recorded"),
-      field("To", "the top"), field("At", move.at)];
-  }
   if (kind === 'held') {
     const row = data.held_places?.find(place => place.key === index);
     if (!row) return [];
@@ -2205,11 +2252,6 @@ function tooltipRows(key, rawData) {
 function tooltipHtml(key, data) {
   const rows = tooltipRows(key, data);
   return rows.length ? tipRowsHtml(rows, key === 'tools' && data.ram?.ci_services?.length > 0) : '';
-}
-function bumpMark(who, tip = "", whoId = who) {
-  return `<span class="move-mark"${tip ? ` data-tip="${esc(tip)}" tabindex="0"` : ""}>` +
-    '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14M18 13l-6-6-6 6M12 7v14"/></svg>' +
-    `<span>${tip ? staffName(who, whoId) : esc(who)}</span></span>`;
 }
 function tipRowsHtml(rows, withCIServices = false) {
   return `<dl class="tip"${withCIServices ? ' data-build-tools-tip=""' : ''}>${tipCellsHtml(rows)}</dl>`;
@@ -2283,9 +2325,15 @@ function publicParts(parts) {
 }
 // Use the same owner and step layout for all Running rows.
 function queueRowLabels(row) {
-  const unit = ciRow(row) ? "" : ownerText(row.unit);
+  const ci = ciRow(row);
+  const unit = ci ? "" : ownerText(row.unit);
   const verify = row.verify?.verb || "";
-  const showrunner = unit ? ownerText(row.showrunner) : "";
+  const showrunner = ci || unit ? ownerText(row.showrunner) : "";
+  if (ci && showrunner) {
+    const split = row.name.indexOf(": ");
+    const step = row.row_step ?? (split < 0 ? "" : row.name.slice(split + 2));
+    return {name: step ? "CI " + step : row.name, unit, owner: showrunner, step: "", verify};
+  }
   const owner = showrunner === unit ? "" : showrunner;
   if (row.kind === "mac-build" && row.row_owner !== undefined) {
     return {name: row.row_owner, unit, owner, step: row.row_step, verify};
@@ -2314,7 +2362,9 @@ function rowMemory(tip, note = "") {
     `<div class="amounts">${esc(note)}</div></div>`;
 }
 function cloudStatus(row, tip) {
-  const status = row.chart_status ?? row.status;
+  // nate, List 930: a run outside the daily limit says so on its row; the tooltip gives his words.
+  const status = [row.chart_status ?? row.status, row.outside_daily_limit ? 'outside the daily limit' : '']
+    .filter(Boolean).join(' · ');
   return `<div class="row-memory cloud-status" data-tip="${tip}"><div class="track" data-tip="${tip}"></div><div class="amounts">${esc(status)}` +
     (row.stale ? `${status ? " · " : ""}<span class="cap">no update for ${esc(row.late_age)}</span>` : "") + `</div></div>`;
 }
@@ -2324,12 +2374,15 @@ function reserveDescription(description, reserve) {
 function ago(then, now) {
   return durationMinutes((now - then) / 60);
 }
+// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
 function durationMinutes(minutes) {
-  const m = Math.max(0, Math.round(minutes));
-  if (m < 1) return "<1 min";
-  if (m < 60) return `${m} min`;
+  const seconds = Math.max(0, Math.round(minutes * 60));
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.round(seconds / 60);
+  if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);
-  return h < 24 ? `${h} h ${m % 60} min` : `${Math.floor(h / 24)} d ${h % 24} h`;
+  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
+  return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
 function placeTipAt(tip, x, y, fit, anchor) {
@@ -2339,15 +2392,17 @@ function placeTipAt(tip, x, y, fit, anchor) {
   tip.style.setProperty("--tip-width", `${Math.max(0, clientWidth - 2 * inset)}px`);
   tip.style.setProperty("--tip-height", `${maxHeight}px`);
   fit?.(tip, maxHeight);
-  const folderTip = tip.querySelector(':scope > .tip:has(dd.folder)');
-  if (folderTip) {
+  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, .program-memory)');
+  if (wideTip) {
     tip.style.left = "0px";
-    folderTip.style.zoom = "";
-    const scale = Math.min(1, Math.max(1, clientWidth - 2 * inset) / folderTip.getBoundingClientRect().width);
-    if (scale < 1) folderTip.style.zoom = scale;
-    folderTip.style.maxHeight = `${Math.floor(maxHeight / scale)}px`;
+    wideTip.style.zoom = "";
+    const widthLimit = parseFloat(getComputedStyle(wideTip).maxWidth);
+    const scale = Math.min(1, Math.max(1, widthLimit) / wideTip.getBoundingClientRect().width);
+    if (scale < 1) wideTip.style.zoom = scale;
+    // A tooltip that scrolls as a whole keeps its card at full height.
+    wideTip.style.maxHeight = getComputedStyle(tip).overflowY === "auto" ? "" : `${Math.floor(maxHeight / scale)}px`;
   }
-  const {width: w, height: h} = (folderTip || tip).getBoundingClientRect();
+  const {width: w, height: h} = (wideTip || tip).getBoundingClientRect();
   const rightEdge = clientWidth - w - inset;
   const above = y - h - 14;
   let left = x - w / 2;
@@ -2415,7 +2470,11 @@ function hoverTips(tip, content, fit, getAnchor) {
 }
 // shared:step-tip:end
 const programMemoryMarkup = new WeakMap();
-function programSeconds(ms) { return `${Math.round(ms / 1000)} s`; }
+// A step tooltip with program memory is 36rem wide on a 900 px viewport; its charts fill the 552 px content width.
+const programChartWidth = () => globalThis.matchMedia?.('(min-width: 900px)')?.matches === true ? 552 : 344;
+// The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
+const programPlotRight = width => width - 106;
+function programSeconds(ms) { return durationMinutes(ms / 60000); }
 function programSwatch(series) { return `<span class="program-swatch ${series}" aria-hidden="true"></span>`; }
 function programValues(live, past, amounts, hanaDuration = null) {
   const last = live.segments.at(-1)?.at(-1);
@@ -2429,10 +2488,11 @@ function programValues(live, past, amounts, hanaDuration = null) {
     ...(hanaDuration != null ? [['Past hana crate', programSeconds(hanaDuration)]] : []),
   ];
 }
-function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, memoryMax, peakReading) {
+function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, memoryMax, peakReading, width) {
   const plotTop = bands.length ? 20 : 9;
   const base = bands.length ? 79 : 67;
-  const left = 4, right = 238;
+  const left = 4, right = programPlotRight(width);
+  const labelX = right + 7;
   const x = ms => left + ms / axisEnd * (right - left);
   const y = bytes => base - bytes / memoryMax * (base - plotTop);
   const coords = ([ms, bytes], factor = 1) => [x(ms * factor).toFixed(2), y(bytes).toFixed(2)];
@@ -2456,7 +2516,7 @@ function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, mem
       ? Math.max(7, Math.min(peakY, reserveY - 12))
       : Math.min(base - 1, Math.max(peakY, reserveY + 12));
     peakLabel = dot(peak, peakSeries, peakSeries === 'past' ? 1 : scale, 3) +
-      `<text class="${peakSeries}" x="245" y="${labelY}">${esc(peakReading.text)} peak</text>`;
+      `<text class="${peakSeries}" x="${labelX}" y="${labelY}">${esc(peakReading.text)} peak</text>`;
   }
   let crateBands = '';
   if (bands.length) {
@@ -2466,14 +2526,14 @@ function programPhaseChart(name, live, past, reserve, bands, axisEnd, scale, mem
       `<rect class="program-crate" x="${x(start)}" y="1" width="${Math.max(1, x(end) - x(start))}" height="${base - 1}"/>`).join('') +
       `<text class="past" x="${center}" y="9" text-anchor="middle">hana crate</text>`;
   }
-  return `<svg viewBox="0 0 344 ${base + 5}" role="img" aria-label="${name} program memory by elapsed time">
+  return `<svg viewBox="0 0 ${width} ${base + 5}" role="img" aria-label="${name} program memory by elapsed time">
     ${crateBands}${rule(base, 'axis')}
-    ${reserveY === null ? '' : rule(reserveY, 'reserve') + `<text x="245" y="${reserveY}">${esc(reserve.text)} reserved</text>`}
+    ${reserveY === null ? '' : rule(reserveY, 'reserve') + `<text x="${labelX}" y="${reserveY}">${esc(reserve.text)} reserved</text>`}
     ${last ? `<line class="program-marker" x1="${x(last[0] * scale)}" x2="${x(last[0] * scale)}" y1="${plotTop}" y2="${base}"/>` : ''}
     ${lines(past, 'past', 1)}${lines(live, 'live', scale)}${peakLabel}${last ? dot(last, 'live', scale, 3.5) : ''}
   </svg>`;
 }
-function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memoryMax, amounts) {
+function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memoryMax, amounts, width) {
   const last = live.segments.at(-1)?.at(-1);
   const pastDuration = past?.duration_ms ?? 0;
   const scaled = name === 'Compile' && pastDuration > 0 && live.duration_ms > 0 && !!last;
@@ -2488,12 +2548,14 @@ function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memo
     ...values.map(([label, value]) => field(label, value))].filter(row => row.value);
   return `<dd class="program-memory group"><section class="program-phase">
     <div class="program-heading"><h2>${name}</h2></div>
-    ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak)}
-    <div class="program-times"><span>0 s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
+    ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak, width)}
+    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
   </section></dd>` + tipCellsHtml(rows);
 }
 function programMemoryHtml(memory, amounts) {
-  if (programMemoryMarkup.has(memory)) return programMemoryMarkup.get(memory);
+  const width = programChartWidth();
+  const cached = programMemoryMarkup.get(memory);
+  if (cached?.width === width) return cached.html;
   const {live, past, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
   const memoryMax = Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
     live.compile.peak?.[1] ?? 0, live.test.peak?.[1] ?? 0, past?.compile.peak?.[1] ?? 0, past?.test.peak?.[1] ?? 0);
@@ -2502,9 +2564,9 @@ function programMemoryHtml(memory, amounts) {
   ])) + `<dd class="program-memory">
     <div class="program-key"><span>${programSwatch('live')}This run (live)</span><span>${programSwatch('past')}Past run</span></div>
   </dd>` +
-    programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile) +
-    programMemoryPhase('Test', live.test, past?.test, testReserve, [], 0, memoryMax, amounts.test);
-  programMemoryMarkup.set(memory, html);
+    programMemoryPhase('Compile', live.compile, past?.compile, compileReserve, past?.hana_crate_bands ?? [], past?.hana_compile_ms, memoryMax, amounts.compile, width) +
+    programMemoryPhase('Test', live.test, past?.test, testReserve, [], 0, memoryMax, amounts.test, width);
+  programMemoryMarkup.set(memory, {width, html});
   return html;
 }
 let displayedQueue = null;
@@ -2535,20 +2597,13 @@ const tips = hoverTips(tip, key => {
   const host = document.querySelector("dialog[open]") ?? document.body;
   if (tip.parentElement !== host) host.append(tip);
   return currentBuildsTooltip(key);
-}, undefined, trigger => trigger?.classList.contains("move-mark") ? trigger : undefined);
+});
 const showTip = tips.show, hideTip = tips.hide;
 document.getElementById("pill").addEventListener("click", hideTip);
 function placeTip(x, y) { placeTipAt(tip, x, y); }
 const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
 const $ = (id) => document.getElementById(id);
-$("bump-key").innerHTML = bumpMark("bump");
-document.addEventListener("focusin", ({target}) => {
-  if (target.classList.contains("move-mark") && target.dataset.tip) showTip(target.dataset.tip, 0, 0, target);
-});
-document.addEventListener("focusout", ({target}) => {
-  if (target.dataset.tip?.startsWith("moved:") && tips.key() === target.dataset.tip) hideTip();
-});
 $("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
   .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("");
 // The widest supported gate wait has one icon for each machine family.
@@ -2608,9 +2663,6 @@ function restoreReportView(view) {
     if ((tipKey.startsWith('row:') || tipKey.startsWith('wait:')) && !stepRow(tipKey, latest)) {
       hideTip();
       tip.replaceChildren();
-    } else if (tipKey.startsWith("moved:")) {
-      const mark = $("walk").querySelector(`.move-mark[data-tip="${CSS.escape(tipKey)}"]`);
-      if (mark) tips.refresh(currentBuildsTooltip(tipKey), mark); else hideTip();
     } else tips.refresh(currentBuildsTooltip(tipKey));
   }
 }
@@ -2661,7 +2713,6 @@ function render(d) {
   const kernelNote = compressedSwapNote(memory.kernel);
   $("kernel-note").textContent = kernelNote;
   $("kernel-note").hidden = !kernelNote;
-  $("cap-value").textContent = !hasCap(d) ? "Queue cap unavailable" : `Queue cap ${shown.memory.cap.text}`;
   const freeShown = groupBytes(r, "free");
   const capBytes = hasCap(d) ? d.cap * GIB : 0;
   const roomAt = builds + build.raw.covered;
@@ -2936,7 +2987,7 @@ function outsideQueueKey(row) { return `outside:${row.pid}:${row.start_time}`; }
 function validOutsideQueuePid(pid) { return Number.isInteger(pid) && pid > 1 && pid <= 2147483647; }
 function outsideQueueAge(row) {
   if (!Number.isFinite(row.age_seconds) || row.age_seconds < 0) return "—";
-  return row.age_seconds < 60 ? `${Math.floor(row.age_seconds)} s` : durationMinutes(row.age_seconds / 60);
+  return durationMinutes(Math.floor(row.age_seconds) / 60);
 }
 function outsideQueueCpu(row) { return row.current_cpu == null ? "—" : `${row.current_cpu.toFixed(0)}%`; }
 function outsideQueueTotal(row) { return `${row.cpu_seconds.toFixed(0)} s`; }
@@ -3171,14 +3222,21 @@ function renderReport(report) {
   const days = report.days;
   $("cost-window").textContent = `Last ${report.recent_days} days: ${reportDate(report.start, report.zone)} – ${reportDate(report.end, report.zone)} · ${report.zone}`;
   $("top-costs").innerHTML = report.top.length ? report.top.map(row =>
-    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${esc(row.action)}</span></p>`).join("") : "No data yet for this window.";
+    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${breakableName(row.action)}</span></p>`).join("") : "No data yet for this window.";
   restoreReportView(view);
 }
 
 const LABEL_GAP = 6;
 function placeBarLabels(container, limit) {
+  setBarLabels(container, barLabelSizes(container), limit);
+}
+
+function barLabelSizes(container) {
+  return [...container.children].map(label => label.getBoundingClientRect().width);
+}
+
+function setBarLabels(container, sizes, limit) {
   const labels = [...container.children];
-  const sizes = labels.map(label => label.getBoundingClientRect().width);
   let previousEnd = 0;
   labels.forEach((label, index) => {
     const remaining = sizes.slice(index).reduce((sum, size) => sum + size, 0) + LABEL_GAP * (sizes.length - index - 1);
@@ -3256,19 +3314,21 @@ const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
 let queueAccess = null;
 let queueDrag = null;
-let queueSending = false;
-let queueReply = null;
+// Moves show at once and stay until a reading written after the service answered them (List 944).
+let queueMoves = [];
+let queueSends = Promise.resolve();
 let queueHighlight = "";
 let queueHighlightTimer;
 let queueMessageTimer;
 let queueAction = null;
 
-function queueMessage(text, action = null) {
+function queueMessage(text, action = null, conflict = false) {
   clearTimeout(queueMessageTimer);
   const feedback = $("queue-feedback");
   const cancelled = text === queueOutsideMessage;
   feedback.hidden = !text;
   feedback.classList.toggle("cancelled", cancelled);
+  feedback.classList.toggle("conflict", conflict);
   $("queue-status").textContent = text;
   const button = $("queue-action");
   button.hidden = !action;
@@ -3277,14 +3337,17 @@ function queueMessage(text, action = null) {
   if (cancelled) queueMessageTimer = setTimeout(() => queueMessage(""), queueAccess.highlight_seconds * 1000);
 }
 
+// The reading with each move the person made that the reading does not hold yet.
 function queueReading(d) {
-  if (!queueReply || !d.move_revision) return d;
-  if (!queueReply.previousRevisions.includes(d.move_revision)) {
-    queueReply = null;
-    return d;
+  if (!d.move_line || !queueMoves.length) return d;
+  let line = d.move_line;
+  for (const move of queueMoves) {
+    const ids = queueLineIds(line);
+    if (ids.includes(move.rowId) && (move.drop.kind === "QueueHeadDrop" || ids.includes(move.drop.neighbor))) {
+      line = lineWithMove(line, move.rowId, move.drop);
+    }
   }
-  if (queueReply.conflict) return {...d, queueReady:false};
-  return queueWithOrder(d, queueReply.line);
+  return queueWithOrder(d, line);
 }
 
 function showQueue(d) {
@@ -3293,7 +3356,12 @@ function showQueue(d) {
     void fetch(queueMovePath, {cache:"no-store"}).then(response => response.ok ? response.json() : {})
       .then(access => { queueAccess = access; if (latest) showQueue(latest); }).catch(() => {});
   }
-  if (!queueDrag && !queueSending) showWalk(queueReading(d));
+  if (d.move_line) {
+    // A reading written after the service answered a move holds it; a row that left ends its move.
+    const ids = queueLineIds(d.move_line);
+    queueMoves = queueMoves.filter(move => ids.includes(move.rowId) && !(move.answeredAt && d.read_at > move.answeredAt));
+  }
+  if (!queueDrag) showWalk(queueReading(d));
 }
 
 function showWalk(d) {
@@ -3310,38 +3378,72 @@ function showWalk(d) {
 }
 
 function beginQueueDrag(id, pointer) {
-  if (!latest || queueSending || !queueAccess?.token) return false;
+  if (!latest || !queueAccess?.token) return false;
   const reading = queueReading(latest);
   if (!reading.move_line || reading.queueReady === false) return false;
-  const row = reading.waiters.find(item => item.move?.row_id === id);
+  const row = queueItems(reading).find(item => item.move.row_id === id);
   if (!row || row.move.movable === false) return false;
-  queueDrag = {reading, rows:reading.waiters, row, pointer, destination:null};
+  queueDrag = {reading, items:queueItems(reading), row, pointer, destination:null};
   queueMessage("");
   tips.hide();
   return true;
 }
 
+// The rows that move, waiting steps and kept places, in queue order (List 835).
+function queueItems(reading) {
+  return queueRows(reading.waiters, reading.held_places ?? []).filter(row => row.move);
+}
+
+// The move line after one row moves. The full order holds the waiting members, hidden ones included,
+// and the kept places, as the service orders them (List 835).
+function queueLineOrder(line) {
+  const kept = line.kept ?? [], keptRuns = line.kept_runs ?? [];
+  const order = [];
+  let placed = 0;
+  const placeKept = count => {
+    while (placed < Math.min(count, keptRuns.length)) order.push({member:kept[placed] ?? null, run:keptRuns[placed++]});
+  };
+  for (const member of line.members) {
+    placeKept(member.kept_before ?? 0);
+    order.push({member});
+  }
+  placeKept(keptRuns.length);
+  return order;
+}
+
+function queueLineIds(line) {
+  return queueLineOrder(line).map(item => item.member?.row_id);
+}
+
+function lineWithMove(line, rowId, drop) {
+  const order = queueLineOrder(line);
+  const [moving] = order.splice(order.findIndex(item => item.member?.row_id === rowId), 1);
+  order.splice(drop.kind === "QueueHeadDrop" ? 0
+    : order.findIndex(item => item.member?.row_id === drop.neighbor) + Number(drop.side === "after"), 0, moving);
+  const members = [], keptMembers = [], runs = [];
+  for (const item of order) {
+    if ("run" in item) {
+      keptMembers.push(item.member);
+      runs.push(item.run);
+    } else {
+      members.push({...item.member, kept_before:runs.length});
+    }
+  }
+  return {...line, members, kept_runs:runs, ...(line.kept ? {kept:keptMembers} : {})};
+}
+
 function previewQueueMove(neighbor) {
   const drag = queueDrag;
   if (!drag || !neighbor || neighbor === drag.row) return;
-  const rows = drag.rows.filter(row => row.move);
-  const from = rows.indexOf(drag.row), to = rows.indexOf(neighbor);
-  rows.splice(from, 1);
-  rows.splice(to, 0, drag.row);
-  let index = 0;
-  drag.rows = drag.rows.map(row => row.move ? rows[index++] : row);
+  const items = [...drag.items];
+  const from = items.indexOf(drag.row), to = items.indexOf(neighbor);
+  items.splice(from, 1);
+  items.splice(to, 0, drag.row);
+  drag.items = items;
   drag.destination = to === 0 ? {kind:"QueueHeadDrop"}
     : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
-  const line = drag.reading.move_line;
-  const members = [...line.members];
-  const moving = members.findIndex(member => member.row_id === drag.row.move.row_id);
-  const [member] = members.splice(moving, 1);
-  const drop = drag.destination;
-  const destination = drop.kind === "QueueHeadDrop" ? 0
-    : members.findIndex(item => item.row_id === drop.neighbor) + Number(drop.side === "after");
-  members.splice(destination, 0, member);
-  const preview = queueWithOrder(drag.reading, {...line, members});
-  const place = queuePlace(preview, drag.row.move.row_id, preview.move_revision);
+  const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
+  const place = queuePlace(preview, drag.row.move.row_id);
   queueMessage(drag.pointer === null ? `Place ${place}` : "");
   showWalk(preview);
 }
@@ -3354,11 +3456,10 @@ function finishQueueDrag(commit, message = "") {
   const walk = $("walk");
   if (drag.pointer !== null && walk.hasPointerCapture(drag.pointer)) walk.releasePointerCapture(drag.pointer);
   const moved = drag.pointer === null
-    ? drag.rows.indexOf(drag.row) !== drag.reading.waiters.indexOf(drag.row)
-    : queuePlace(displayedQueue, drag.row.move.row_id, drag.reading.move_revision)
-      !== queuePlace(drag.reading, drag.row.move.row_id, drag.reading.move_revision);
+    ? drag.items.indexOf(drag.row) !== queueItems(drag.reading).indexOf(drag.row)
+    : queuePlace(displayedQueue, drag.row.move.row_id) !== queuePlace(drag.reading, drag.row.move.row_id);
   if (commit && drag.destination && moved) {
-    void sendQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination});
+    addQueueMove(drag.row, drag.reading, {kind:"QueueMoveRequest", destination:drag.destination}, drag.destination);
   } else {
     queueMessage(message);
     if (latest) showQueue(latest);
@@ -3369,59 +3470,73 @@ function queueRequestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function queuePlace(reading, id, revision) {
-  if (reading.queueReady === false || reading.move_revision !== revision) return 0;
-  return reading.waiters.find(row => row.move?.row_id === id)?.place ?? 0;
+function queuePlace(reading, id) {
+  if (reading.queueReady === false) return 0;
+  const row = queueItems(reading).find(item => item.move.row_id === id);
+  return (row?.kind === "held" ? row.position : row?.place) ?? 0;
 }
 
-async function sendQueueMove(row, reading, request, id = queueRequestId()) {
-  const revision = reading.move_revision;
-  if (queueSending) return;
-  queueSending = true;
+function queueRowLabel(row) {
+  const {unit, step} = row.kind === "held" ? {unit:row.unit, step:"kept place"} : row.title ?? olderStepTitle(row);
+  return [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
+}
+
+// The drop that puts a row back after the row above it in the line before the move.
+function queueRestoreDrop(line, rowId) {
+  const ids = queueLineIds(line);
+  const above = ids.slice(0, ids.indexOf(rowId)).reverse().find(Boolean);
+  return above ? {kind:"QueueDrop", neighbor:above, side:"after"} : {kind:"QueueHeadDrop"};
+}
+
+// Show the move at once; the service confirms it behind the page, in the order the person made the moves.
+function addQueueMove(row, reading, request, drop, id = queueRequestId()) {
+  const rowId = row.move.row_id;
+  const move = {id, rowId, drop, answeredAt:0};
+  queueMoves.push(move);
+  const shown = queueReading(latest);
+  const from = queuePlace(reading, rowId), to = queuePlace(shown, rowId);
+  const label = queueRowLabel(row);
   const undo = request.kind === "QueueUndoRequest";
-  const previousRevisions = queueReply?.line.revision === revision
-    ? [...queueReply.previousRevisions, revision] : [revision];
-  queueMessage(undo ? "Restoring the queue place…" : "Saving the queue place…");
+  queueHighlight = rowId;
+  clearTimeout(queueHighlightTimer);
+  queueHighlightTimer = setTimeout(() => {
+    queueHighlight = "";
+    if (latest) showQueue(latest);
+  }, queueAccess.highlight_seconds * 1000);
+  queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
+    undo ? null : {label:"Undo", run:() => {
+      const current = queueReading(latest);
+      if (current.queueReady === false || !queueItems(current).some(item =>
+        item.move.row_id === rowId && item.move.movable !== false)) {
+        queueMessage("Undo not available");
+        return;
+      }
+      addQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id}, queueRestoreDrop(reading.move_line, rowId));
+    }});
+  if (!queueDrag) showWalk(shown);
+  queueSends = queueSends.then(() => sendQueueMove(move, row, reading.move_revision, request, drop));
+}
+
+async function sendQueueMove(move, row, revision, request, drop) {
+  const retry = reason => {
+    queueMoves = queueMoves.filter(item => item !== move);
+    queueMessage(reason, {label:"Retry", run:() => addQueueMove(row, queueReading(latest), request, drop, move.id)});
+  };
   try {
     const response = await fetch(queueMovePath, {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:id, row_id:row.move.row_id, revision, token:queueAccess.token})});
+      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})});
     const result = await response.json();
-    if (response.status === 409) {
-      if (result.line.revision !== revision) queueReply = {line:result.line, previousRevisions, conflict:true};
-      queueMessage(result.reason);
-    } else if (response.ok) {
-      queueReply = {line:result.line, previousRevisions};
-      queueHighlight = row.move.row_id;
-      clearTimeout(queueHighlightTimer);
-      queueHighlightTimer = setTimeout(() => {
-        queueHighlight = "";
-        if (latest) showQueue(latest);
-      }, queueAccess.highlight_seconds * 1000);
-      const {unit, step} = row.title ?? olderStepTitle(row);
-      const label = [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
-      const updated = queueReading(latest);
-      const from = queuePlace(reading, row.move.row_id, revision);
-      const to = queuePlace(updated, row.move.row_id, result.line.revision);
-      queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
-        undo ? null : {label:"Undo", run:() => {
-          const current = queueReading(latest);
-          if (current.queueReady === false || !current.move_revision || !current.waiters.some(item =>
-            item.move?.row_id === row.move.row_id && item.move.movable !== false)) {
-            queueMessage("Undo not available");
-            return;
-          }
-          void sendQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id});
-        }});
+    if (response.ok) {
+      move.answeredAt = result.answered_at;
     } else if (response.status === 503) {
-      queueMessage(result.reason, {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
+      retry(result.reason);
     } else {
-      queueMessage(result.reason || "The queue move was refused.");
+      queueMoves = queueMoves.filter(item => item !== move);
+      queueMessage(result.reason || "The queue move was refused.", null, true);
     }
   } catch {
-    queueMessage("The queue could not confirm the move.",
-      {label:"Retry", run:() => void sendQueueMove(row, reading, request, id)});
+    retry("The queue could not confirm the move.");
   } finally {
-    queueSending = false;
     if (latest) showQueue(latest);
     void pageRefresh.refresh(true);
   }
@@ -3440,8 +3555,8 @@ $("walk").addEventListener("pointerdown", event => {
   queueDrag.scrollFrame = requestAnimationFrame(scrollQueueDrag);
 });
 function queueRowAt({clientX, clientY}) {
-  const row = document.elementFromPoint(clientX, clientY)?.closest(".wait[data-tip]");
-  return queueDrag.rows.find(item => item.move && row?.dataset.tip === `wait:${item.key}`);
+  const row = document.elementFromPoint(clientX, clientY)?.closest(":is(.wait, .held)[data-tip]");
+  return queueDrag.items.find(item => row?.dataset.tip === `${item.kind === "held" ? "held" : "wait"}:${item.key}`);
 }
 
 function queuePointBelowHeader({clientX, clientY}, headerBottom =
@@ -3492,8 +3607,8 @@ $("walk").addEventListener("keydown", event => {
   else if (queueDrag.pointer !== null) return;
   else if (event.key === " " || event.key === "Enter") finishQueueDrag(true);
   else {
-    const rows = queueDrag.rows.filter(row => row.move);
-    previewQueueMove(rows[rows.indexOf(queueDrag.row) + (event.key === "ArrowUp" ? -1 : 1)]);
+    const items = queueDrag.items;
+    previewQueueMove(items[items.indexOf(queueDrag.row) + (event.key === "ArrowUp" ? -1 : 1)]);
   }
 });
 
@@ -3524,12 +3639,14 @@ function killView(row, item, outside) {
   const unavailable = "Kill is not available for this run yet";
   const offer = row?.offer, status = row?.status;
   if (row && item && (status?.kill_number ?? 0) <= item.number) {
+    if (item.held) return {text: "Kill waits for Undo", button: false, title: ""};
     if (!item.error) return {text: "Stopping", button: false, title: ""};
     return {text: `Not stopped: ${item.error}`, button: Boolean(offer), title: offer || status ? "" : unavailable};
   }
   if (!status) return {text: "", button: Boolean(offer), title: offer ? "" : unavailable};
   if (status.stop === "Stop unconfirmed") {
     const reason = status.reason || status.stop;
+    if (offer && reason === unavailable) return {text: "Last Kill refused", button: true, title: ""};
     return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(outside && offer), title: ""};
   }
   if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};
@@ -3671,33 +3788,58 @@ document.addEventListener("click", event => {
     placeKillDialog(control);
   }
 });
-$("kill-cancel").addEventListener("click", () => $("kill-dialog").close());
-$("kill-dialog").addEventListener("close", () => {
+function endKillConfirmation() {
   const reference = killConfirmation?.reference;
   killConfirmation = null;
   $("outside-queue").style.removeProperty("--kill-space");
   const button = [...document.querySelectorAll("td[data-kill-ref]")].find(cell => cell.dataset.killRef === reference)?.querySelector("button");
   button?.setAttribute("aria-expanded", "false");
   button?.focus({preventScroll: true});
+}
+
+// The close event comes later than the close. The confirmation ends at the close, so a Kill click at once opens a new one.
+function closeKillDialog() {
+  $("kill-dialog").close();
+  endKillConfirmation();
+}
+$("kill-cancel").addEventListener("click", closeKillDialog);
+// This event ends a close that the browser makes, such as Escape. A late event after a new open changes nothing.
+$("kill-dialog").addEventListener("close", () => {
+  if (killConfirmation && !$("kill-dialog").open) endKillConfirmation();
 });
 $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!killConfirmation) return;
   const {reference, offer, token} = killConfirmation;
-  const item = {number: offer.kill_number, error: ""};
+  const item = {number: offer.kill_number, error: "", held: false};
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
   killItems.set(reference, item);
-  $("kill-dialog").close();
+  closeKillDialog();
   showKillResults();
   let reason = "";
+  // The server holds the Kill for the Undo time. Undo stops it, and the run keeps going.
+  const held = value => () => {
+    item.held = value;
+    if (killItems.get(reference) === item) showKillResults();
+  };
   try {
-    const reply = fetch(KILL_PATH, {method: "POST", body});
+    const reply = window.heldFetch
+      ? window.heldFetch(KILL_PATH, {method: "POST", body, undoText: `Kill ${offer.step}.`},
+        undefined, held(true), undefined, held(false))
+      : fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
     const response = await reply;
+    item.held = false;
     const payload = await response.json();
     if (!response.ok) reason = payload.reason || "The request failed.";
-  } catch {
+  } catch (error) {
+    item.held = false;
+    if (window.SendUndone && error instanceof window.SendUndone) {
+      if (killItems.get(reference) === item) killItems.delete(reference);
+      showKillResults();
+      return;
+    }
     reason = "The request failed.";
   }
   if (killItems.get(reference) !== item) return;
@@ -3723,7 +3865,7 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="pid">Pid</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="2"'}>vCPU</th>` +
-    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="moved">Moved</th><th scope="col" class="row-action"></th>';
+    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
   const targetCell = (machine, named, state) => {
@@ -3733,9 +3875,8 @@ function renderWalk(d) {
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
-  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", move = null, actionName = "", killRef = "") => {
+  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", actionName = "", killRef = "") => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
-    const moved = move?.kind === "bump" ? bumpMark(move.who, `moved:${tip}`, move.who_id) : "—";
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
@@ -3743,22 +3884,21 @@ function renderWalk(d) {
       `<td class="duration">${esc(duration || "—")}</td><td class="verify">${esc(labels.verify)}</td><th scope="row" class="step"><span class="cell-text">${stepText(labels.step, waiting)}</span></th><td class="pid"${kill}>${kept ? "" : typeof pid === "number" ? pid : "—"}</td>` +
       target + `<td class="vcpus"${waiting ? ' colspan="2"' : ""}>${typeof vcpus === "number" ? vcpus : waiting ? "" : "—"}</td>` +
       (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
-      `<td class="moved">${moved}</td><td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
+      `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
   };
   const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
   $("walk-title").textContent = `Running, in start order (${runningCount})`;
   const rows = ordered.map(r => {
     const labels = queueRowLabels(r);
-    const placed = placedRow(r);
     const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.last_move, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, placed ? `on ${r.machine}` : "")) + `</div>`;
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
-  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "moved", "row-action"];
+  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "row-action"];
   tableRows.push(`<tr class="room" data-tip="room">${columnClasses.map(column => `<td class="${column}"></td>`).join("")}</tr>`);
   rows.push(`<div class="wrow room">${rowLabel({name: "Free"})}` + rowMemory("room") + `</div>`);
   const notices = $("bump-notices");
@@ -3781,13 +3921,15 @@ function renderWalk(d) {
     if (w.kind === "held") {
       localPosition = w.position;
       const unit = ownerText(w.unit);
-      const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}`;
+      const state = w.move && (w.move.row_id === lifted ? " queue-lift"
+        : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
+      const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
       const target = targetCell("", w.targets);
       const deadline = w.kept_until.split(" ", 1)[0];
-      cells(String(w.position), {step:"", verify:""}, `until ${deadline}`, null, target, null, tip, rowClass);
+      cells(String(w.position), {step:w.step, verify:w.verify}, `until ${deadline}`, null, target, null, tip, rowClass);
       const labels = {unit, name: "", nameSuffix: ": kept place",
         failureNote: w.failed_step ? `last run failed in ${w.failed_step}` : ""};
-      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${rowLabel(labels)}</div>`);
+      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
     if (w.kind !== "cloud") localPosition = w.place ?? localPosition + 1;
@@ -3798,7 +3940,7 @@ function renderWalk(d) {
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : []);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.last_move, w.name);
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.name);
     const reason = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
@@ -3821,16 +3963,33 @@ function renderWalk(d) {
   $("ticks").innerHTML = lowerTicks.join("");
   $("ticks-top").innerHTML = ticks.join("");
   const shown = shownReading(d);
-  $("walk-sum").textContent = !hasCap(d) ? `${shown.memory.taken.text} taken · cap unavailable`
-    : `${shown.memory.taken.text.split(" ")[0]} of ${shown.memory.cap.text} taken${shown.overCapBytes > 0 ? ` · ${shown.memory.overCap.text} over cap` : ""}`;
-  $("walk-sum").classList.toggle("over-cap", shown.overCapBytes > 0);
+  renderTaken(shown);
   $("walk-tokens").innerHTML = tokenPoolRows(d.tokens).map(row => `<dt>${esc(row.label)}</dt><dd>${esc(row.value)}</dd>`).join('');
+}
+// The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.
+function renderTaken(shown) {
+  const total = recorded(shown.ram.total_bytes) ? shown.ram.total_bytes : 0;
+  const {taken, overCap} = shown.memory;
+  const capBytes = hasCap(shown) ? shown.cap * GIB : 0;
+  const over = shown.overCapBytes > 0;
+  $("taken").hidden = !total || !(taken.bytes > 0);
+  $("taken").style.width = `${pctOf(taken.bytes, total)}%`;
+  $("taken").classList.toggle("over-cap", over);
+  $("taken-in").style.width = `${over ? capBytes / taken.bytes * 100 : 100}%`;
+  $("tv-taken").textContent = taken.text.split(" ")[0];
+  $("taken-over").hidden = !over;
+  $("tv-over").textContent = over ? overCap.text.split(" ")[0] : "";
+  $("cap-line").hidden = !total || !capBytes;
+  $("cap-line").style.left = `${pctOf(capBytes, total)}%`;
 }
 
 function queueWithOrder(reading, line) {
-  const kept = reading.held_places ?? [], keptRuns = line.kept_runs ?? [];
-  if (kept.length !== keptRuns.length || kept.some((row, index) => row.key !== keptRuns[index]))
-    return {...reading, queueReady:false};
+  // A kept place can move (List 835): the line names the kept places in their new order.
+  const byRun = new Map((reading.held_places ?? []).map(row => [row.key, row]));
+  const keptMembers = line.kept ?? [];
+  const kept = (line.kept_runs ?? []).map((run, index) =>
+    byRun.has(run) ? {...byRun.get(run), ...(keptMembers[index] ? {move:keptMembers[index]} : {})} : null);
+  if (kept.length !== byRun.size || kept.includes(null)) return {...reading, queueReady:false};
   const rows = new Map(reading.waiters.filter(row => row.move).map(row => [row.move.row_id, row]));
   const ordered = [], held = [];
   let position = 0;
@@ -3903,10 +4062,12 @@ function fitAxisLabels() {
     for (const label of labels) {
       label.hidden = false;
       label.style.marginLeft = "0px";
-      const rect = label.getBoundingClientRect();
-      const shift = Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
-      label.style.marginLeft = `${shift}px`;
     }
+    const shifts = labels.map(label => {
+      const rect = label.getBoundingClientRect();
+      return Math.max(bounds.left - rect.left, Math.min(0, bounds.right - rect.right));
+    });
+    labels.forEach((label, index) => label.style.marginLeft = `${shifts[index]}px`);
     const kept = [];
     for (const label of labels) {
       const rect = label.getBoundingClientRect();
@@ -3922,6 +4083,12 @@ function canvasFont(element) {
   return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
 }
 
+// Write a custom property on :root only when it changes, since each change recalculates the style of the whole page.
+function setRootProperty(name, value) {
+  const root = document.documentElement;
+  if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
+}
+
 const MIN_TRACK_WIDTH = 160;
 const TABLE_CAP_GAP = 12;
 const MIN_TABLE_CAP_GAP = 4;
@@ -3932,6 +4099,9 @@ function fitWalkDetails() {
   const track = walk.querySelector(".track");
   if (!latest || !table || !track || document.body.classList.contains("queue-unavailable")) return;
   const root = document.documentElement;
+  // A custom property inherits, so a write on :root recalculates the style of the whole page.
+  // The measure passes write on the chart and the table; :root gets each final value once.
+  const chart = walk.querySelector(".walk-chart");
   // Measure the table in the page flow, at the page width.
   walk.classList.remove("beside", "tight");
   walk.style.minWidth = "";
@@ -3944,7 +4114,7 @@ function fitWalkDetails() {
   function measure(labelWidth) {
     // The table starts half the cap line plus the gap after the cap.
     const neededWidth = tableWidth() + 0.5 + tableCapGap;
-    root.style.setProperty("--amt", labelWidth);
+    chart.style.setProperty("--amt", labelWidth);
     const fullTrackWidth = walk.getBoundingClientRect().right - track.getBoundingClientRect().left;
     const reservedWidth = capFraction > 0
       ? Math.max(0, (neededWidth - fullTrackWidth * (1 - capFraction)) / capFraction)
@@ -3959,15 +4129,24 @@ function fitWalkDetails() {
     context.font = canvasFont(cell);
     return context.measureText(text).width + parseFloat(getComputedStyle(cell).paddingRight);
   }
-  function measureColumn(name, preferred = 0) {
+  function textWidths(name) {
     const rows = name === "step" ? "tr:not(.wait)" : "tr";
     const widths = [...table.querySelectorAll(`${rows} > .${name}`)]
       .map(cell => textWidthWithPadding(cell, cell.textContent));
     if (name === "duration") {
       widths.push(textWidthWithPadding(table.querySelector("th.duration"), STEP_TABLE_HEADERS.waiting));
     }
+    return widths;
+  }
+  // The text widths change only with the tight spacing, so each spacing reads its cells once, before any column write.
+  const columnTexts = new Map();
+  function measureColumns(tight) {
+    if (!columnTexts.has(tight)) columnTexts.set(tight, {duration: textWidths("duration"), step: textWidths("step")});
+    return columnTexts.get(tight);
+  }
+  function setColumn(name, widths, preferred = 0) {
     const width = Math.ceil(Math.max(preferred, ...widths));
-    root.style.setProperty(`--${name}`, `${width}px`);
+    table.style.setProperty(`--${name}`, `${width}px`);
     return width;
   }
   context.font = canvasFont(walk.querySelector(".amounts"));
@@ -4004,8 +4183,9 @@ function fitWalkDetails() {
   root.classList.remove("layout-measuring");
   function layout(tight, label) {
     walk.classList.toggle("tight", tight);
-    measureColumn("duration");
-    const minimum = measureColumn("step");
+    const texts = measureColumns(tight);
+    setColumn("duration", texts.duration);
+    const minimum = setColumn("step", texts.step);
     const fit = measure(label);
     const width = Math.max(minimum, Math.min(preferredStepWidth, minimum + Math.floor(fit.tableSpare)));
     return {tight, label, width, fits: fit.remainingWidth >= minimumTrackWidth};
@@ -4016,8 +4196,9 @@ function fitWalkDetails() {
     if (choice.fits && choice.width >= chosen.width) chosen = choice;
   }
   walk.classList.toggle("tight", chosen.tight);
-  measureColumn("duration");
-  measureColumn("step", chosen.width);
+  const chosenTexts = measureColumns(chosen.tight);
+  setColumn("duration", chosenTexts.duration);
+  setColumn("step", chosenTexts.step, chosen.width);
   let fit = measure(chosen.label);
   // Use the available space for the cap gap before widening the walk.
   if (capFraction > 0 && fit.tableSpare < 0) {
@@ -4033,9 +4214,10 @@ function fitWalkDetails() {
     fit = measure(chosen.label);
   }
   const naturalWidth = tableWidth();
-  root.style.setProperty("--details", `${fit.reservedWidth}px`);
+  setRootProperty("--amt", chosen.label);
+  setRootProperty("--details", `${fit.reservedWidth}px`);
   // The top bar shares the chart scale; in a pane where the chart scrolls sideways it uses the card width.
-  root.style.setProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
+  setRootProperty("--bar-details", `${shortBy > 0 ? 0 : fit.reservedWidth}px`);
   walk.classList.add("beside");
   walk.classList.remove("measuring");
   // The chart takes its scale from its own track: the memory bar is hidden when RAM readings disagree.
@@ -4052,29 +4234,39 @@ function fitWalkDetails() {
   const capLeft = range.left + range.width * capFraction + 0.5 + tableCapGap;
   const tableLeft = !hasCap(latest) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
   walk.style.setProperty("--table-left", `${tableLeft - walk.getBoundingClientRect().left}px`);
-  for (const row of walk.querySelectorAll(".wrow[data-tip], .wrow.room")) {
-    const metadata = table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room");
-    if (!metadata) continue;
+  // Each pass reads or writes all rows, so the rows share one style and layout pass.
+  const pairs = [...walk.querySelectorAll(".wrow[data-tip], .wrow.room")].map(row =>
+    [row, table.querySelector(row.dataset.tip ? `tr[data-tip="${row.dataset.tip}"]` : "tr.room")]).filter(([, metadata]) => metadata);
+  const tableBoxLeft = table.getBoundingClientRect().left;
+  const detailWidths = pairs.filter(([row]) => row.classList.contains("cloud-work")).map(([row]) => {
     const detail = row.querySelector(".amounts");
-    if (row.classList.contains("cloud-work"))
-      detail.style.maxWidth = `${Math.max(0, table.getBoundingClientRect().left - detail.getBoundingClientRect().left - tableCapGap)}px`;
+    return [detail, Math.max(0, tableBoxLeft - detail.getBoundingClientRect().left - tableCapGap)];
+  });
+  for (const [detail, width] of detailWidths) detail.style.maxWidth = `${width}px`;
+  for (const [row, metadata] of pairs) {
     row.style.minHeight = "44px";
     metadata.style.height = "";
-    const height = Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height));
-    row.style.minHeight = `${height}px`;
-    metadata.style.height = `${height}px`;
   }
+  const heights = pairs.map(([row, metadata]) =>
+    Math.ceil(Math.max(row.getBoundingClientRect().height, metadata.getBoundingClientRect().height)));
+  pairs.forEach(([row, metadata], index) => {
+    row.style.minHeight = `${heights[index]}px`;
+    metadata.style.height = `${heights[index]}px`;
+  });
   walk.querySelectorAll(".queue-emphasis").forEach(node => node.remove());
-  for (const row of walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")) {
+  const fields = [...walk.querySelectorAll(".wrow.queue-lift, .wrow.queue-highlight")].map(row => {
     const field = document.createElement("div");
     field.className = row.classList.contains("queue-lift") ? "queue-emphasis lift" : "queue-emphasis";
     field.style.top = `${row.offsetTop}px`;
     field.style.height = `${row.offsetHeight}px`;
-    walk.append(field);
-  }
+    return field;
+  });
+  walk.append(...fields);
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
+    const tokensWidth = table.querySelector("thead .tokens").getBoundingClientRect().width;
+    table.style.setProperty("--tokens-width", `${tokensWidth}px`);
     queueRow.style.height = queueSpacer.style.height = "";
     const height = Math.ceil(Math.max(queueRow.getBoundingClientRect().height, queueSpacer.getBoundingClientRect().height));
     queueRow.style.height = queueSpacer.style.height = `${height}px`;
@@ -4104,22 +4296,22 @@ function placeMemoryBars(d) {
     const drawn = Math.min(size, chartEdge - left);
     return box(left, drawn, drawn < size ? `${className} over-cap` : className);
   };
+  // The rows write their labels first and read the label widths together, so all rows share one style and layout pass.
+  const amountContainers = [];
   function placeAmounts(row, amounts) {
     const container = row.querySelector(".amounts");
     container.innerHTML = amounts.map(amount => `<span class="bar-amount ${amount.kind}" data-start="${amount.left}" style="left:${amount.left}px">${esc(amount.text)}</span>`).join("");
-    const limit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
-    placeBarLabels(container, limit);
+    amountContainers.push(container);
   }
   let usedAt = tools, reservedAt = reserveAt;
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
   for (const row of document.querySelectorAll(".wrow[data-run]")) {
     const run = d.walk.find(run => run.key === row.dataset.run);
-    if (placedRow(run)) continue;
     const amount = shown.stepReadings.get(run);
     let bars = "";
     const amounts = [];
-    if (macRow(run)) {
-      if (run.kind === "mac-build" && recorded(run.used)) {
+    if (macRow(run) || placedRow(run)) {
+      if ((run.kind === "mac-build" || placedRow(run)) && recorded(run.used)) {
         const useWidth = Math.min(row.querySelector(".track").clientWidth, run.used * unit);
         bars = box(0, useWidth, "seg-remote");
         amounts.push({kind: "used-amount", left: 0, text: amount.used.text});
@@ -4147,7 +4339,7 @@ function placeMemoryBars(d) {
     if (run.kind !== "cloud") {
       placeAmounts(row, amounts);
       if (run.kind === "mac-unavailable") row.querySelector(".amounts").textContent = run.status;
-      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = macRow(run) ? "Used unavailable" : `Use unavailable: ${run.used.reason}`;
+      else if (!recorded(run.used)) row.querySelector(".amounts").textContent = unsampledState(run);
     }
   }
   const roomTrack = document.querySelector(".wrow.room .track");
@@ -4169,6 +4361,9 @@ function placeMemoryBars(d) {
     row.querySelector(".track").innerHTML = box(waitAt, drawnWidth, "waitb");
     placeAmounts(row, drawnWidth > 0 ? [{kind: "need-amount", left: waitAt, text: shown.waitReadings.get(waiter).need.text}] : []);
   }
+  const amountLimit = !hasCap(d) ? width : Math.max(0, progressEnd - LABEL_GAP);
+  const amountSizes = amountContainers.map(barLabelSizes);
+  amountContainers.forEach((container, index) => setBarLabels(container, amountSizes[index], amountLimit));
   const roomRow = roomTrack.closest(".wrow");
   const placeDivider = (row, top) => row.style.setProperty("--divider-top", `${top - row.getBoundingClientRect().top}px`);
   let dividerTop = Math.round(roomRow.getBoundingClientRect().top);
@@ -4228,9 +4423,30 @@ function cutCapLine() {
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
+// A waiting row's note runs past the label column into free row space. It stops before the first mark on its
+// memory track at the same height, and before the step table. With less room, it ends in an ellipsis as before.
+function fitWaitNotes() {
+  const walk = $("walk");
+  const table = walk.querySelector(".walk-table");
+  const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
+  const notes = [...walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")];
+  for (const note of notes) note.style.removeProperty("--note-room");
+  const rooms = notes.map(note => {
+    const line = note.getBoundingClientRect();
+    const labelRight = note.closest(".row-label").getBoundingClientRect().right;
+    const marks = [...note.closest(".wrow").querySelectorAll(".row-memory .track > *, .row-memory .amounts > *")]
+      .map(mark => mark.getBoundingClientRect())
+      .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
+    const end = Math.min(tableLeft, ...marks.map(mark => mark.left)) - LABEL_GAP;
+    return `${Math.floor(Math.max(labelRight, end) - line.left)}px`;
+  });
+  notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
+}
+
 function fitLabels() {
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
+  fitWaitNotes();
   cutCapLine();
   fitAxisLabels();
   // A narrow bracket shows two lines when no bracket is under it, then the amount alone, then nothing.
@@ -4247,12 +4463,22 @@ function fitLabels() {
     if (lbl.offsetWidth + 6 > seg.clientWidth) lbl.classList.add("tight");
     lbl.classList.toggle("hide", lbl.offsetWidth + 2 > seg.clientWidth);
   }
+  // A taken label that does not fit its part shows to the right of it.
+  for (const part of document.querySelectorAll("#taken > div")) {
+    const label = part.querySelector(".taken-label");
+    label.classList.remove("outside");
+    if (label.offsetWidth + 8 > part.clientWidth) label.classList.add("outside");
+  }
   placeOutsideKillDialog();
 }
 window.addEventListener("resize", fitLabels);
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+// bob, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
+function breakableName(text) {
+  return String(text).split(/(?<=::|_)(?=.)/).map(esc).join("<wbr>");
 }
 
 const consoleHidden = () => window.frameElement?.hidden === true;

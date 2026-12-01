@@ -24,13 +24,21 @@ from scripts.aws_target import admin_secrets, aws_page, aws_target, deploy, ledg
 from scripts.aws_target import config as aws_config
 from scripts.aws_target import plan_identity, quota_requests
 from scripts.aws_target.control_test_support import TestClock
-from scripts.aws_target.ledger_test_support import CostFixture, git_only, text_setting
+from scripts.aws_target.ledger_test_support import CostFixture, git_only, text_setting, write_settled_bill
 from scripts.buildlog import aws_report
 from scripts.for_you import action
 from scripts.lib import atomic_file, conf
 from scripts.message import send_budget
 from scripts.notify import push_texts
+from scripts.notify.user_action import ActionRequired
 from scripts.review_links import console_theme, review_link
+
+
+AWS_READ_FIX_ACTION = ActionRequired('Do the step under For you on the console.')
+PRICE_REFUSAL_BODY = (
+    'AWS refused the us-east-1 price read, because our AWS setup does not allow it yet. '
+    + 'The step adds the permission. After 2 hours without the read, test runs on AWS can pick a region that costs more.'
+)
 
 
 def table_texts(tables: spot_table.SpotTables) -> tuple[str, ...]:
@@ -606,7 +614,8 @@ region_transfer_usd={"us-west-1":0.00015}
                 runs = run_cost.gate_runs(book, start, end, region).runs
                 self.assertEqual([(run.instance_type, run.box_s) for run in runs], [(size, Decimal(360))])
                 self.assertEqual(sum(day.runs for day in book.spend_days(aws_config.read_settings(self.settings), now)), 1)
-                report = aws_report.gate_type_report(self.state, end.date().isoformat(), 1)
+                report = aws_report.gate_type_report(self.state, end.date().isoformat(), 1,
+                                                   settlement=aws_config.read_settings(self.settings))
                 self.assertTrue(any(line.startswith(f'| {size} |') for line in report.tables))
                 page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
                 payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
@@ -616,6 +625,7 @@ region_transfer_usd={"us-west-1":0.00015}
 
     def test_paid_run_cell_counts_the_runs_whose_bill_is_still_due(self) -> None:
         self.assertEqual(self.snapshot(), 0)
+        self.replace('cost_explorer_interval_seconds', '1')
         billed_size, due_size = self.standard
         home = self.regions[0]
         today = datetime.fromtimestamp(self.clock.now, UTC).date()
@@ -633,8 +643,8 @@ region_transfer_usd={"us-west-1":0.00015}
                                  Decimal(1), Decimal(0), Decimal(0), (ledger.UsageTypeCost(
                                      ledger.REGION_USAGE_PREFIXES[home][-1] + '-SpotUsage:' + billed_size,
                                      Decimal('0.05'), Decimal('0.1'), 'Hrs'),))
-        with mock.patch.object(ledger.CostLedger, 'read_bills', return_value=(bill,)):
-            tables = spot_table.spot_tables(self.state, max(int(self.clock.now), midnight + 120), settings_path=self.settings)
+        write_settled_bill(self.state, bill, self.settings)
+        tables = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings)
         cells = {table.title: table.rows[0][6] for table in tables.runs[0].tables}
         self.assertEqual(cells[billed_size], '0.0500 (1 bill due)')
         self.assertEqual(cells[due_size], '1 bill due')
@@ -938,8 +948,8 @@ region_transfer_usd={"us-west-1":0.00015}
             self.clock.advance(interval)
         self.assertEqual(len(self.notices), 1)
         key, text, timeout = self.notices[0]
-        self.assertIn(f'AWS refused the {self.regions[0]} price read.', text.body)
-        self.assertEqual(text.action, push_texts.render('aws.snapshot_failed', failures='').action)
+        self.assertEqual(text.body, PRICE_REFUSAL_BODY)
+        self.assertEqual(text.action, AWS_READ_FIX_ACTION)
         self.assertEqual(timeout, conf.read(self.settings).number('snapshot_notification_timeout_s'))
         self.failure = ''
         self.assertEqual(self.snapshot(), 0)
@@ -1256,7 +1266,7 @@ region_transfer_usd={"us-west-1":0.00015}
             self.assertEqual(self.snapshot(), 1)
         self.assertEqual(len(self.notices), 2)
         self.assertEqual(self.notices[0][0], self.notices[1][0])
-        self.assertEqual(self.notices[1][1].action, push_texts.render('aws.snapshot_failed', failures='').action)
+        self.assertEqual(self.notices[1][1].action, AWS_READ_FIX_ACTION)
         self.clock.advance(conf.read(self.settings).whole('price_refresh_seconds'))
         with redirect_stderr(StringIO()):
             self.assertEqual(self.snapshot(), 1)
@@ -1334,13 +1344,20 @@ region_transfer_usd={"us-west-1":0.00015}
         with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             self.assertTrue(aws_target.snapshot_failure_notice('fixture-streak', push, timeout))
         arguments = cast(list[str], run.call_args.args[0])
-        self.assertEqual(arguments[arguments.index('--to') + 1], 'user')
-        self.assertEqual(arguments[arguments.index('--text-id') + 1], 'aws.snapshot_failed')
-        self.assertEqual(arguments[arguments.index('--key') + 1], 'fixture-streak')
-        self.assertEqual(arguments, push_texts.user_send_argv(push, key='fixture-streak'))
-        self.assertEqual(push.action, push_texts.render('aws.snapshot_failed', failures='').action)
+        send_script = Path(__file__).resolve().parents[1] / 'message/send.py'
+        self.assertEqual(arguments[:-1], [
+            sys.executable, str(send_script), '--to', 'user', '--from', 'buildlog', '--need', 'note',
+            '--text-id', 'aws.snapshot_failed', '--key', 'fixture-streak', '--value',
+        ])
+        name, separator, value = arguments[-1].partition('=')
+        self.assertEqual((name, separator), ('failures', '='))
+        expected_failures = [{'region': 'us-east-1', 'read': 'price'}]
+        self.assertEqual(cast(object, json.loads(value)), expected_failures)
+        self.assertEqual(push.title, 'AWS refused a price read')
+        self.assertEqual(push.action, AWS_READ_FIX_ACTION)
         self.assertEqual(set(push.values), {'failures'})
-        self.assertIn(f'AWS refused the {self.regions[0]} price read.', push.body)
+        self.assertEqual(cast(object, json.loads(push.values['failures'])), expected_failures)
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY)
         self.assertEqual(run.call_args.kwargs['timeout'], timeout)
         with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('fixture notice', timeout)):
             self.assertFalse(aws_target.snapshot_failure_notice('fixture-streak', push, timeout))
@@ -1351,20 +1368,26 @@ region_transfer_usd={"us-west-1":0.00015}
         failures = tuple(aws_target.SnapshotFailure(region, int(self.clock.now), 'price', 'AwsUnavailable', reason)
                          for region in self.regions)
         push = aws_target.snapshot_failure_push(failures)
-        for region in self.regions:
-            self.assertIn(f'AWS refused the {region} price read.', push.body)
+        self.assertEqual(push.title, 'AWS refused 2 reads')
+        self.assertEqual(push.body,
+                         'AWS refused the price reads in us-east-1 and us-west-1, because our AWS setup does not allow them yet. '
+                         + 'The step adds the permission. After 2 hours without the reads, '
+                         + 'test runs on AWS can pick a region that costs more.')
         self.assertNotIn('DescribeSpotPriceHistory', push.body)
         self.assertNotIn(reason, push.body)
 
     def test_saved_failure_has_the_same_bounded_redacted_reason_as_the_log(self) -> None:
         self.failure = 'describe-spot-price-history'
         self.failure_reason = 'AccessDenied: fixture refusal ' * conf.read(self.settings).whole('snapshot_error_reason_max_chars')
-        with redirect_stderr(StringIO()):
+        with redirect_stderr(StringIO()) as log:
             self.assertEqual(self.snapshot(), 1)
         failure, = aws_target.snapshot_failures(aws_target.read_snapshot(self.state))
         self.assertEqual(len(failure.reason), conf.read(self.settings).whole('snapshot_error_reason_max_chars'))
         self.assertIn('AccessDenied', failure.reason)
-        self.assertIn(f'AWS refused the {self.regions[0]} price read.', self.notices[0][1].body)
+        self.assertIn(
+            f'aws_target: snapshot {failure.region} {failure.read} unavailable: {failure.error}: {failure.reason}',
+            log.getvalue().splitlines())
+        self.assertEqual(self.notices[0][1].body, PRICE_REFUSAL_BODY)
 
     def test_fresh_reply_without_an_offer_names_the_missing_price(self) -> None:
         self.omitted = self.gpu[-1]
@@ -1429,12 +1452,12 @@ class HoursCheckTests(CostFixture):
     observations: list[ledger.InstanceObservation] = []
     reservations: list[ledger.GateReservation] = []
     exposures: list[ledger.HanaComputeExposure] = []
-    bills: list[ledger.ChargeRead] = []
     notice_commands: list[tuple[str, ...]] = []
 
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.replace('cost_explorer_interval_seconds', '1')
         self.configure('region=us-east-1\ninstance_type=m7a.4xlarge\n'
                        + '# whole: 1..\nrun_cost_days=7\n# whole: 1..\nprice_max_age_seconds=7200\n'
                        + '# range: 0.001..\nsnapshot_notification_timeout_s=5\n'
@@ -1457,18 +1480,14 @@ class HoursCheckTests(CostFixture):
         self.builder = configuration.text('instance_type')
         self.observations = []
         self.limit = conf.decimal(configuration.text('billed_hours_gap_max_ratio'))
-        self.reservations, self.bills, self.notice_commands = [], [], []
+        self.reservations, self.notice_commands = [], []
         self.exposures = []
 
         def evidence(_book: ledger.CostLedger) -> ledger.LedgerEvidence:
             return ledger.LedgerEvidence(observations=list(self.observations), gate_reservations=list(self.reservations),
                                          hana_compute=list(self.exposures))
 
-        def bills(_book: ledger.CostLedger) -> tuple[ledger.ChargeRead, ...]:
-            return tuple(self.bills)
-
         _ = self.enterContext(mock.patch.object(ledger.CostLedger, 'read_snapshot', evidence))
-        _ = self.enterContext(mock.patch.object(ledger.CostLedger, 'read_bills', bills))
 
     def day(self, back: int) -> datetime:
         """Midnight UTC, back days before the clock's day."""
@@ -1484,10 +1503,11 @@ class HoursCheckTests(CostFixture):
 
     def bill(self, day: datetime, hours: dict[tuple[str, str], Decimal]) -> None:
         start = int(day.timestamp())
-        self.bills.append(ledger.ChargeRead(day.date().isoformat(), start + 90000, start, start + 86400,
+        reading = ledger.ChargeRead(day.date().isoformat(), start + 90000, start, start + 86400,
             Decimal(1), Decimal(0), Decimal(0), tuple(ledger.UsageTypeCost(
                 ledger.REGION_USAGE_PREFIXES[region][-1] + '-SpotUsage:' + size, Decimal(1), quantity, 'Hrs')
-                for (size, region), quantity in hours.items())))
+                for (size, region), quantity in hours.items()))
+        write_settled_bill(self.state, reading, self.settings)
 
     def checks(self) -> dict[run_cost.DayKey, run_cost.HoursCheck]:
         end = datetime.fromtimestamp(self.clock.now, UTC)
@@ -1495,7 +1515,8 @@ class HoursCheckTests(CostFixture):
         scope = aws_target.hours_check_scope(conf.read_or_repository('cloud_gate'))
         scope = replace(scope, sizes=(*scope.sizes, self.builder))
         return run_cost.day_hours_checks(ledger.CostLedger(self.state), end - timedelta(days=days), end, self.home,
-                                         self.builder, scope, self.limit)
+                                         self.builder, scope, self.limit,
+                                         settlement=aws_config.read_settings(self.settings))
 
     def notice_run(self, *, code: int = 0, stdout: str = 'SENT: fixture\n', sender_times_out: bool = False) -> int:
         def run(arguments: Sequence[str], *, capture_output: bool, text: bool, check: bool,
@@ -1547,7 +1568,8 @@ class HoursCheckTests(CostFixture):
         self.assertNotIn((self.size, self.home, self.day(0).date().isoformat()), checks)
         end = datetime.fromtimestamp(self.clock.now, UTC)
         window = run_cost.hours_checks(ledger.CostLedger(self.state), end - timedelta(days=3), end, self.home,
-                                       self.builder, run_cost.SpotHoursScope((self.size,), {}), self.limit)
+                                       self.builder, run_cost.SpotHoursScope((self.size,), {}), self.limit,
+                                       settlement=aws_config.read_settings(self.settings))
         self.assertEqual(window[self.size, self.home],
                          run_cost.hours_check(within + above, Decimal(2), self.limit))
         self.assertEqual(window[self.size, self.other], run_cost.HoursCheck(Decimal(0), Decimal('0.5'), Decimal(1), True))
@@ -1588,14 +1610,12 @@ class HoursCheckTests(CostFixture):
             ledger.HanaExposureClosed(stop), self.size, region=self.other))
         for billed, over in (('0.49', False), ('0', False), ('3.588', False), ('4.0', True)):
             with self.subTest(billed=billed):
-                self.bills.clear()
                 self.bill(day, {(self.size, self.other): Decimal(billed)} if billed != '0' else {})
                 check = self.checks()[self.size, self.other, day.date().isoformat()]
                 self.assertEqual((check.billed_hours, check.box_hours, check.hana_reserved_hours, check.hours_gap_over),
                                  (Decimal(billed), Decimal(0), Decimal('3.12'), over))
 
         self.gate(self.size, self.other, day, 3600)
-        self.bills.clear()
         self.bill(day, {(self.size, self.other): Decimal('.84')})
         check = self.checks()[self.size, self.other, day.date().isoformat()]
         self.assertTrue(check.hours_gap_over)
@@ -1606,7 +1626,6 @@ class HoursCheckTests(CostFixture):
         self.gate(self.size, self.home, day, 3600)
         for billed, over in (('0.84', True), ('0.85', False), ('1.15', False), ('1.16', True)):
             with self.subTest(billed=billed):
-                self.bills.clear()
                 self.bill(day, {(self.size, self.home): Decimal(billed)})
                 check = self.checks()[self.size, self.home, day.date().isoformat()]
                 self.assertEqual(check.hours_gap_over, over)

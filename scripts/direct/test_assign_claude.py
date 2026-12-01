@@ -1,6 +1,8 @@
 """Test Claude launcher validation and artifact placement."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 from collections.abc import Callable, Generator
 import json
 import os
@@ -8,7 +10,7 @@ import select
 import shlex
 import signal
 import socket
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +18,7 @@ from unittest.mock import patch
 from scripts.whoami.account_test_support import write_codex_auth
 from typing import ClassVar, cast
 
+from scripts.accounts import worker_names
 from scripts.direct import assign_claude_test_support as support
 from scripts.lib.test_models_registry import RegistryReadProbe
 from scripts.lib import models_registry, process_group, process_start, unit_runs
@@ -29,9 +32,9 @@ from scripts.production.cli_fixture import process_boundary
 
 def configure_pane_account(home: Path, notes: Path) -> None:
     """Give the child command a signed-in private worker account."""
-    configuration = home / ".claude/config"
-    configuration.mkdir(parents=True, exist_ok=True)
-    _ = (configuration / "accounts.json").write_text(json.dumps({"workers": "codex1"}))
+    state = worker_names.migrated_accounts_state(home)
+    state.file.parent.mkdir(parents=True, exist_ok=True)
+    _ = state.file.write_text(json.dumps({"workers": "codex1"}))
     notes.mkdir(parents=True, exist_ok=True)
     _ = (notes / "codex1.md").write_text("---\nlogin: worker@example.invalid\n---\n")
     account = home / ".codex"
@@ -92,8 +95,8 @@ def stop_assignment(command: list[str], environment: dict[str, str], number: int
         listener.bind(address)
         listener.listen()
         listener.settimeout(TEST_HANG_GUARD_SECS)
-        with subprocess.Popen(command[3:], env={**environment, "TEST_STOP_SOCKET": address},
-                start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as launcher:
+        with launch_process(command[3:], env={**environment, "TEST_STOP_SOCKET": address},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as launcher:
             try:
                 with ExitStack() as connections:
                     peers: list[socket.socket] = []
@@ -120,10 +123,9 @@ def stop_assignment(command: list[str], environment: dict[str, str], number: int
                     if private_worker:
                         pid = int((Path(environment["STUB_CLAUDE_ROOT"]) / "private-worker-pid").read_text())
                         assert isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie))
-                return subprocess.CompletedProcess(command, launcher.returncode, output, errors), child
+                return subprocess.CompletedProcess(command, launcher.wait(), output, errors), child
             finally:
-                with suppress(ProcessLookupError):
-                    process_group.send_process_group(launcher.pid, signal.SIGKILL)
+                launcher.send_group_signal(signal.SIGKILL)
                 _ = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
 
 
@@ -213,7 +215,7 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
         session = self.start_phase("custom-models-path")
         environment = self.launch_environment(session)
         custom = self.root / "custom-models.conf"
-        _ = custom.write_text(Path(environment.pop("MODELS_CONFIG_FILE")).read_text())
+        _ = custom.write_text((Path(environment["CONF_DIR"]) / "models.conf").read_text())
         configuration = models_registry.launch_configuration({
             "MODELS_LAUNCH_CONFIGURATION": json.dumps([str(custom), custom.read_text()]),
         })
@@ -272,7 +274,7 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_implementation_reads_one_registry_snapshot_across_its_child_processes(self) -> None:
         session = self.start_phase("registry-snapshot")
         environment = self.environment()
-        probe = RegistryReadProbe(self.root, Path(environment["MODELS_CONFIG_FILE"]))
+        probe = RegistryReadProbe(self.root, (Path(environment["CONF_DIR"]) / "models.conf"))
         result = self.run_assignment(self.assign_command(session), probe.environment(environment))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(probe.reads()), 1, probe.reads())
@@ -427,7 +429,7 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
 
     def test_model_resolution_failure_preserves_the_previous_pass(self) -> None:
         session = self.start_phase("resolve-failed")
-        registry = self.root / ".claude/config/models.conf"
+        registry = self.root / "models.conf"
         _ = registry.write_text("invalid configuration\n")
         before = (session / "progress_history_state.json").read_bytes()
         result = self.checked_launch(session)

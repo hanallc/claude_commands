@@ -28,7 +28,10 @@ from scripts.production import showrunner_tree
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.production.add_showrunner import NoEndingTab, herdr_tab_open
 from scripts.herdr import herdr
-from scripts.production.production_doc import LegacyProduction, Production, Refusal, production_field, read_production, read_new_production, optional_field, FieldPresent
+from scripts.production.production_doc import (
+    FieldPresent, LegacyProduction, Production, Refusal, optional_field, production_field, read_production,
+    read_new_production, with_merge_checkout,
+)
 
 from scripts.style import rules, style_config
 from scripts.style import style_ledger
@@ -112,7 +115,6 @@ class LegacyStyleEnrollmentNotNeeded(Enum):
 
 @dataclass(frozen=True)
 class LegacyStyleEnrollment:
-    relative_log: Path
     files: tuple[tuple[Path, str], ...]
 
     def publish(self) -> None:
@@ -133,14 +135,8 @@ class StyleProduction:
     doc: Path
     proposals: str
     merge_tests: tuple[str, ...]
+    log: staff.ShowrunnerLog
     enrollment: LegacyStyleEnrollment | LegacyStyleEnrollmentNotNeeded = LegacyStyleEnrollmentNotNeeded.CURRENT_DOCUMENT
-
-    @property
-    def log(self) -> Path:
-        if isinstance(self.enrollment, LegacyStyleEnrollment):
-            return self.enrollment.relative_log
-        return (Path(production_field(self.doc.read_text().splitlines(), "Log")) if self.doc.is_file()
-                else Path("docs") / f"{self.name}-log.md")
 
 
 def _git(repo: Path, *arguments: str) -> str:
@@ -203,18 +199,18 @@ class UnfinishedStyleCheckout:
     branch: str
 
 
-def _enrolled_style_checkout(standing: NoStyleProduction) -> UnfinishedStyleCheckout:
+def _enrolled_style_checkout(standing: NoStyleProduction, log: staff.ShowrunnerLog) -> UnfinishedStyleCheckout:
     from scripts.production.production_admission import require_guard_ready
 
     _require_bootstrap_destination(standing.doc, standing.repository)
     try:
-        document = read_new_production(standing.doc, standing.name)
+        document = read_new_production(standing.doc, standing.name, log=log)
     except Refusal as error:
         raise Refusal(f"{standing.doc}: conflicts with the legacy style bootstrap. {error}") from error
-    if document.merge_checkout != standing.repository:
-        raise Refusal(f"{standing.doc}: Merge checkout must name {standing.repository}")
+    if document.enrolled_main != standing.repository:
+        raise Refusal(f"{standing.doc}: expected the main checkout at {standing.repository}")
     try:
-        _ = session_staff.production_session_directory(document.doc, document.checkout)
+        _ = session_staff.production_session_directory(document.doc)
     except ValueError as error:
         raise Refusal(f"{standing.doc}: {error}") from error
     _require_bootstrap_destination(document.log, standing.repository)
@@ -229,7 +225,7 @@ def _unfinished_style_checkout(standing: NoStyleProduction) -> UnfinishedStyleCh
     for candidate in (checkout, checkout.with_name("production")):
         doc = candidate / "docs" / f"{name}-production.md"
         if doc.is_file():
-            branch = production_field(doc.read_text().splitlines(), "Merge branch")
+            branch = session_staff.showrunner_git(doc).branch
             return UnfinishedStyleCheckout(candidate, doc, branch)
         branch = branches.get(candidate.resolve(), "")
         if not branch and (record := worktree_records.checkout_record(candidate)) is not None:
@@ -240,22 +236,29 @@ def _unfinished_style_checkout(standing: NoStyleProduction) -> UnfinishedStyleCh
     return None
 
 
-def _request(name: str) -> StyleProduction:
+def _request(name: str, log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED) -> StyleProduction:
     parent = read_production(name)
     lines = parent.doc.read_text().splitlines()
     proposals = production_field(lines, "Proposals")
-    declared_repo = Path(production_field(lines, "Repository")).expanduser().resolve()
-    standing = standing_style_production(declared_repo)
+    standing = standing_style_production(session_staff.showrunner_git(parent.doc).repository)
     repository, name = standing.repository, standing.name
     branch_point = parent.merge_branch.removeprefix("refs/heads/")
     _ = _git(repository, "check-ref-format", f"refs/heads/{branch_point}")
     branch_tip = _git(repository, "rev-parse", "--verify", f"refs/heads/{branch_point}^{{commit}}")
     if isinstance(standing, StandingStyleProduction):
         checkout, doc = standing.checkout, standing.doc
-        branch = read_production(standing.name).merge_branch
+        existing = read_production(standing.name)
+        branch = existing.merge_branch
+        if isinstance(log, staff.ShowrunnerLog) and log != existing.log_binding:
+            raise Refusal(f"{name}: --log differs from the staff record")
+        log = existing.log_binding
     else:
-        route = (_enrolled_style_checkout(standing) if standing.doc.exists() or standing.doc.is_symlink()
-                 else _unfinished_style_checkout(standing))
+        default = staff.ShowrunnerLog(Path("docs") / f"{name}-log.md")
+        if standing.doc.exists() or standing.doc.is_symlink():
+            log = session_staff.showrunner_log_binding(standing.doc, log, default=default)
+            route = _enrolled_style_checkout(standing, log)
+        else:
+            route = _unfinished_style_checkout(standing)
         if route is not None:
             checkout, doc, branch = route.checkout, route.doc, route.branch
         else:
@@ -268,10 +271,12 @@ def _request(name: str) -> StyleProduction:
             suffix = f"integration-{name}"
             checkout = build_folders.worktree_path(build_folders.repo_word(repository), merge_unit.name, suffix)
             doc = standing.doc
-            branch = f"{merge_unit.name}-{suffix}"
+            branch = worktrees.extra_unit_branch(merge_unit.name, suffix)
+        if isinstance(log, staff.ShowrunnerLogUnfilled):
+            log = default
     return StyleProduction(
         parent, repository, name, branch_point, branch_tip, branch, checkout, doc, proposals,
-        tuple(line for line in lines if line.startswith("- **Merge tests:** ")),
+        tuple(line for line in lines if line.startswith("- **Merge tests:** ")), log,
     )
 
 
@@ -316,7 +321,7 @@ def _check_existing(style: StyleProduction) -> bool:
     if style.doc.is_file():
         lines = style.doc.read_text().splitlines()
         _require_branch_point(style, production_field(lines, "Branch point").removeprefix("refs/heads/"))
-        existing = read_new_production(style.doc, style.name)
+        existing = read_new_production(style.doc, style.name, log=style.log)
         if production_field(lines, "Kind") != "style" or existing.merge_branch != style.merge_branch:
             raise Refusal(f"{style.doc}: does not describe {style.name} on {style.merge_branch}")
     elif style.merge_branch.startswith(LEGACY_STYLE_BRANCH_PREFIX):
@@ -359,8 +364,8 @@ def _enroll_legacy_bootstrap(style: StyleProduction, standing: NoStyleProduction
            for row in staff.snapshot().find(kind="showrunner")):
         raise Refusal(f"{style.name}: the legacy style bootstrap already has a staff row")
     require_guard_ready()
-    legacy = read_new_production(style.doc, style.name)
-    if (not isinstance(legacy.merge_checkout, LegacyProduction) or legacy.checkout != style.checkout
+    legacy = read_new_production(style.doc, style.name, log=style.log)
+    if (not isinstance(legacy.enrolled_main, LegacyProduction) or legacy.checkout != style.checkout
             or legacy.doc != style.doc or not worktree_records.registered_checkout(style.checkout, style.repository, style.merge_branch)):
         raise Refusal(f"{style.doc}: expected an unregistered style bootstrap on {style.merge_branch}")
     main = git_files.at(style.repository)
@@ -369,11 +374,8 @@ def _enroll_legacy_bootstrap(style: StyleProduction, standing: NoStyleProduction
 
     source = style.doc.read_bytes().decode("utf-8")
     lines = source.splitlines(keepends=True)
-    repository = optional_field(source.splitlines(), "Repository")
-    if isinstance(repository, FieldPresent):
-        declared = production_field(source.splitlines(), "Repository")
-        if Path(declared).expanduser().resolve() != style.repository:
-            raise Refusal(f"{style.doc}: Repository must name {style.repository}")
+    if session_staff.showrunner_git(style.doc).repository != style.repository:
+        raise Refusal(f"{style.doc}: expected a worktree of {style.repository}")
     log = legacy.log.resolve()
     if (legacy.log != log or not log.is_relative_to(style.checkout) or log == style.checkout or log == legacy.doc):
         raise Refusal(f"{legacy.log}: expected a separate log below {style.checkout}")
@@ -397,18 +399,10 @@ def _enroll_legacy_bootstrap(style: StyleProduction, standing: NoStyleProduction
     elif live_log.exists():
         raise Refusal(f"{live_log}: conflicts with the missing legacy style log")
 
-    index = next(index for index, line in enumerate(lines) if line.startswith("- **Showrunner checkout:**"))
-    newline = "\r\n" if lines[index].endswith("\r\n") else "\n"
-    lines.insert(index, f"- **{MERGE_CHECKOUT_FIELD}:** {style.repository}{newline}")
-    repository_line = f"- **Repository:** {style.repository}{newline}"
-    for repository_index, line in enumerate(lines):
-        if line.startswith("- **Repository:**"):
-            lines[repository_index] = repository_line
-            break
-    else:
-        lines.insert(index, repository_line)
+    newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
+    lines = with_merge_checkout(lines, style.checkout, newline=newline)
     files.append((standing.doc, "".join(lines)))
-    return replace(style, doc=standing.doc, enrollment=LegacyStyleEnrollment(relative_log, tuple(files)))
+    return replace(style, doc=standing.doc, enrollment=LegacyStyleEnrollment(tuple(files)))
 
 
 def _production_text(style: StyleProduction) -> str:
@@ -416,13 +410,9 @@ def _production_text(style: StyleProduction) -> str:
         f"# Production — {style.name}", "",
         "> **Status: PRODUCTION — running.** Standing style coverage and mechanical fixes.", "",
         "## Production Context", "",
-        f"- **Repository:** {style.repository}",
-        f"- **Merge branch:** {style.merge_branch}",
         "- **Kind:** style",
         f"- **Branch point:** {style.branch_point}",
-        f"- **Showrunner checkout:** {style.checkout}",
-        f"- **{MERGE_CHECKOUT_FIELD}:** {style.repository}",
-        f"- **Log:** {style.log}",
+        f"- **{MERGE_CHECKOUT_FIELD}:** {style.checkout}",
         f"- **Proposals:** {style.proposals}",
         "- **Updates:** on demand", "- **Push:** git", *style.merge_tests, "",
         "## Style units", "", "| Unit | Families | Open tickets |", "| --- | --- | --- |",
@@ -440,7 +430,6 @@ def _plan_text(style: StyleProduction, assignment: style_config.StyleUnitAssignm
         f"# {assignment.unit} — {family}", "",
         "> **Standing:** style_plan.py", "", "## Delegation Context", "",
         f"- **Project:** {style.repository.name} — standing {family} style coverage",
-        f"- **Repository:** {style.repository}",
         (f"- **Launch:** `~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py "
          + f"--production {style.name} {assignment.unit} --unit-type style "
          + f"--plan {PLAN_DIRECTORY / (assignment.unit + '-unit.md')}`"),
@@ -510,7 +499,7 @@ def _pilot_steps(steps: tuple[str, ...], pilot: AllStyleUnits | PilotUnits, name
 
 def _exclude(style: StyleProduction) -> None:
     relative_doc = style.doc.relative_to(style.repository if style.doc.is_relative_to(style.repository) else style.checkout)
-    patterns = ("/docs/style-production/", f"/{relative_doc.as_posix()}", f"/{style.log.as_posix()}")
+    patterns = ("/docs/style-production/", f"/{relative_doc.as_posix()}", f"/{style.log.path.as_posix()}")
     for pattern in patterns:
         ensure_excluded(style.repository, pattern)
 
@@ -519,6 +508,11 @@ def _run_script(script: Path, *arguments: str) -> None:
     result = subprocess.run([str(SCRIPTS / "lib/py"), str(script), *arguments], check=False)
     if result.returncode:
         raise Refusal(f"{script.name} exited {result.returncode}; rerun add_style to continue")
+
+
+def _launch(arguments: list[str]) -> int:
+    """Run the showrunner launcher and return its exit status."""
+    return subprocess.run([str(SCRIPTS / "lib/py"), str(LAUNCHER), *arguments], check=False).returncode
 
 
 def _open_session_guidance(style: StyleProduction, reason: str) -> str:
@@ -583,7 +577,7 @@ def _steps(style: StyleProduction, existing: bool) -> tuple[str, ...]:
          else f"set Proposals in existing production doc {style.doc}"
          if style.doc.exists() else f"write missing production doc {style.doc}"),
         f"write missing standing plans for the configured units under {style.checkout / PLAN_DIRECTORY}",
-        f"exclude docs/style-production/, {style.doc} and {style.log} in shared info/exclude",
+        f"exclude docs/style-production/, {style.doc} and {style.log.path} in shared info/exclude",
         f"initialize ledger at {style.branch_tip} with {style.merge_branch}; launch via add_showrunner.py",
     )
 
@@ -594,10 +588,13 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--model", required=True)
     _ = parser.add_argument("--effort", required=True)
     _ = parser.add_argument("--check", action="store_true")
+    _ = parser.add_argument("--log", type=Path, help="the log path relative to the showrunner checkout")
     _ = parser.add_argument("--pilot", action="append", default=[], metavar="UNIT[=CRATE,...]")
     args = parser.parse_args(argv)
     try:
-        style = _request(cast(str, args.production))
+        path = cast(Path | None, args.log)
+        log = staff.ShowrunnerLog(path) if path is not None else staff.SHOWRUNNER_LOG_UNFILLED
+        style = _request(cast(str, args.production), log)
         existing = _check_existing(style)
         standing = standing_style_production(style.repository)
         if isinstance(standing, NoStyleProduction) and style.doc != standing.doc:
@@ -651,23 +648,21 @@ def main(argv: list[str]) -> int:
         with style_ledger.open_ledger(style.checkout) as ledger:
             ledger.ensure_synced_tip(style_tip, style.merge_branch)
         if isinstance(standing_style_production(style.repository), NoStyleProduction):
-            production = read_new_production(style.doc, style.name)
-            doc_options = ["--doc", str(production.doc)]
+            production = read_new_production(style.doc, style.name, log=style.log)
+            doc_options = ["--doc", str(production.doc), "--log", style.log.path.as_posix()]
         else:
             production = read_production(style.name)
             doc_options = []
-        result = subprocess.run([
-            str(SCRIPTS / "lib/py"), str(LAUNCHER), "--production", production.name, *doc_options,
-            "--model", cast(str, args.model), "--effort", cast(str, args.effort),
-        ], check=False)
-        if result.returncode in (1, 3):
-            print("add_style: " + _open_session_guidance(style, f"exit {result.returncode}"), file=sys.stderr)
-            return result.returncode
-        if result.returncode:
-            raise Refusal(f"{LAUNCHER.name} exited {result.returncode}; rerun add_style to continue")
+        status = _launch(["--production", production.name, *doc_options,
+                          "--model", cast(str, args.model), "--effort", cast(str, args.effort)])
+        if status in (1, 3):
+            print("add_style: " + _open_session_guidance(style, f"exit {status}"), file=sys.stderr)
+            return status
+        if status:
+            raise Refusal(f"{LAUNCHER.name} exited {status}; rerun add_style to continue")
         _attach_parent(style)
         return 0
-    except (Refusal, worktree_records.Refused, rules.RuleValidationError, style_ledger.LedgerError,
+    except (Refusal, staff.StaffRefused, worktree_records.Refused, rules.RuleValidationError, style_ledger.LedgerError,
             OSError, ValueError, sqlite3.Error) as error:
         print("add_style: " + " ".join(str(error).splitlines()), file=sys.stderr)
         return 2

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.lib.process_group import signal_descendant
 from scripts.agents import remote
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
@@ -29,9 +30,10 @@ import sys
 from unittest.mock import patch
 from scripts.agents import remote
 from scripts.production import staff
-from scripts.production.staff_test_support import observe_operation_lock
 
 if "COPY_REAL_FLOCK" in os.environ:
+    # Only the lock-order test needs this support module, and it costs about 130 ms to import.
+    from scripts.production.staff_test_support import observe_operation_lock
     observe_operation_lock()
 with (patch.object(remote, "local_machine", return_value="natedev"),
       patch.object(remote, "other_machine", return_value="mac"),
@@ -80,6 +82,10 @@ os.execv(flock, [flock, *sys.argv[1:]])
 def use_default() -> Path:
     _ = os.environ.pop("STAFF_FILE")
     return Path.home() / ".local/state/staff/staff.json"
+
+
+# The staff owner starts through the real launcher, before a test replaces subprocess.Popen.
+START_PROCESS = subprocess.Popen
 
 
 @dataclass
@@ -133,6 +139,8 @@ class MacCopyTests(StaffTestCase):
         self.assertEqual(self.runner.sends, [])
 
     def test_mac_write_forwards_and_never_launches_a_copy(self) -> None:
+        with mock.patch.object(subprocess, "Popen", START_PROCESS):
+            _ = self.shared_owner.port
         with self.machine("mac"):
             with mock.patch.object(staff, "_remote_row") as forward:
                 _ = staff.ensure("showrunner", name="forward", runtime_id="unused")
@@ -291,7 +299,10 @@ os.execv({timeout!r}, [{timeout!r}, *sys.argv[1:]])
             try:
                 self.assertEqual(self.notice(listener), b"ssh")
                 # Trigger the timeout after SSH starts to ignore SIGTERM.
-                os.kill(int(timeout_pid.read_text()), signal.SIGALRM)
+                if sys.platform == "linux":
+                    signal_descendant(int(timeout_pid.read_text()), signal.SIGALRM)
+                else:
+                    os.kill(int(timeout_pid.read_text()), signal.SIGALRM)
                 contender = subprocess.run(["flock", "-w", "3", str(self.lock), "true"],
                                            check=False, stdin=subprocess.DEVNULL)
                 self.assertEqual(contender.returncode, 0, "The contender could not take the lock before the deadline.")

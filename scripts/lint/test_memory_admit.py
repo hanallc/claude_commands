@@ -25,6 +25,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from scripts.lib.process_supervisor import launch
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 import contextlib
 from contextlib import closing
@@ -257,7 +259,7 @@ def setUpModule() -> None:
         "BUILDLOG_LIVE_MEMORY_TRIPWIRE": os.environ.get(
             "BUILDLOG_LIVE_MEMORY_TRIPWIRE", str(root / "live-memory-reads.jsonl")
         ),
-        "LINT_CONFIG_FILE": str(root / "lint.conf"), "CONF_DIR": str(Path(root / "build_admission.conf").parent),
+        "CONF_DIR": str(root),
         "BUILDLOG_BUILDS_CGROUP": str(root / "builds.slice"),
         "USER_ZONE": "America/New_York",
     })))
@@ -285,7 +287,7 @@ class BuildBudgetTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "build_admission.conf"
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")), "CONF_DIR": str(Path(self.config).parent)})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.config.parent)})))
         _ = write_config_fixture(self.config, "build_budget_gib=21")
         commit_config_fixture(self.config)
 
@@ -336,8 +338,8 @@ class BuildBudgetTests(unittest.TestCase):
 
 
 class CloudFinalizationTests(unittest.TestCase):
-    def test_release_removes_cloud_progress_and_module_counter_files(self) -> None:
-        from scripts.build_queue import cloud_progress
+    def test_release_removes_cloud_progress_module_counter_and_remote_use_files(self) -> None:
+        from scripts.build_queue import cloud_progress, remote_use
 
         with AdmissionFixture() as fixture:
             sidecar = fixture.root / "cloud.cgroup"
@@ -347,10 +349,11 @@ class CloudFinalizationTests(unittest.TestCase):
             grant = only_admitted(fixture.server.handle_request(request))
             cloud_progress.publish(sidecar, cloud_progress.CloudProgress("running", 16, 0, fixture.clock.now()))
             progress.publish_counter(sidecar, progress.ProgressCounter("modules", 4, 10))
+            remote_use.publish(sidecar, remote_use.RemoteUse(16, remote_use.UnknownUse(), remote_use.PidNotReported(), 1.0))
             cloud_file = Path(str(sidecar) + ".cloud.json")
             self.assertTrue(cloud_file.exists())
             fixture.release(grant)
-            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json")):
+            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json"), remote_use.use_path(sidecar)):
                 with self.subTest(path=path.name):
                     self.assertFalse(path.exists())
             self.assertFalse(fixture.server.reservations)
@@ -2227,7 +2230,7 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         super().setUp()
         self.enterContext(patch.dict(os.environ, {
             **fake_memory_readings(self.root),
-            "LINT_CONFIG_FILE": str(self.root / "lint.conf"), "CONF_DIR": str(Path(self.root / "build_admission.conf").parent),
+            "CONF_DIR": str(self.root),
         }))
         _ = write_config_fixture(self.root / "build_admission.conf", "")
         commit_config_fixture(self.root / "build_admission.conf")
@@ -3755,7 +3758,6 @@ class HistoryAdmissionTests(MemoryQueueFixture):
         write_memory_config(config)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             **fake_memory_readings(self.root, total_kib=60 * GIB // 1024),
-            "LINT_CONFIG_FILE": str(config),
         })))
 
 
@@ -4259,7 +4261,9 @@ class LiveMemoryTripwireTests(MemoryQueueFixture):
                     os.environ["BUILDLOG_LIVE_MEMORY_TRIPWIRE"] = setting
                 # Keep the default-path contract without reading host memory.
                 with patch.object(Path, "read_bytes", return_value=b"full avg10=0 total=0\n"):
-                    self.assertIsInstance(gate.read_pressure(policy=admission_policy_fixture()), admission_records.Pressure)
+                    self.assertIsInstance(gate.read_pressure(policy=admission_policy_fixture()),
+                                          (admission_records.NoPressureHold, admission_records.MemoryPressure,
+                                           admission_records.PressureUnavailable))
 
     def test_shell_refuses_live_meminfo_or_pressure_and_records_one_reading(self) -> None:
         for reading in ("/proc/meminfo", "/proc/pressure/memory"):
@@ -5192,21 +5196,28 @@ class ProcessRunUseTests(unittest.TestCase):
 class ProcessMemoryTests(unittest.TestCase):
 
     def test_scope_membership_reads_a_deep_tree_without_recursion(self) -> None:
+        # The tree has two levels for each frame left under the recursion limit, so a recursive reader fails.
+        frames_left = 60
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             leaf = root
-            for _level in range(520):
+            for _level in range(2 * frames_left):
                 _ = (leaf / "cgroup.procs").write_text("")
                 leaf /= "d"
                 leaf.mkdir()
             _ = (leaf / "cgroup.procs").write_text("123\n")
-            membership = gate.ScopeMembershipPass()
-            self.assertEqual(membership.read(root), {123})
-            with (patch.object(Path, "read_text", side_effect=AssertionError("membership read twice")),
-                  patch.object(Path, "iterdir", side_effect=AssertionError("directory listed twice"))):
-                self.assertEqual(membership.read(root / "d"), {123})
-            _ = (leaf / "cgroup.procs").write_text("234\n")
-            self.assertEqual(gate.ScopeMembershipPass().read(leaf), {234})
+            limit = sys.getrecursionlimit()
+            sys.setrecursionlimit(len(inspect.stack(0)) + frames_left)
+            try:
+                membership = gate.ScopeMembershipPass()
+                self.assertEqual(membership.read(root), {123})
+                with (patch.object(Path, "read_text", side_effect=AssertionError("membership read twice")),
+                      patch.object(Path, "iterdir", side_effect=AssertionError("directory listed twice"))):
+                    self.assertEqual(membership.read(root / "d"), {123})
+                _ = (leaf / "cgroup.procs").write_text("234\n")
+                self.assertEqual(gate.ScopeMembershipPass().read(leaf), {234})
+            finally:
+                sys.setrecursionlimit(limit)
 
     def test_tree_counts_resident_bytes_and_records_swap_separately(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -5254,7 +5265,7 @@ class ProcessMemoryTests(unittest.TestCase):
             environment = fake_memory_readings(root, available_kib=2 * GIB // 1024, total_kib=60 * GIB // 1024)
             config = root / 'build_admission.conf'
             write_memory_config(config)
-            environment.update({'BUILDLOG_DIR': str(root), 'BUILDLOG_PROC': str(proc), 'LINT_CONFIG_FILE': str(config)})
+            environment.update({'BUILDLOG_DIR': str(root), 'BUILDLOG_PROC': str(proc)})
             with patch.dict(os.environ, environment), patch.object(time, 'time', return_value=NOW.timestamp()):
                 inputs = fixture_queue_inputs(directory, gate.process_table(proc), NOW_EPOCH, admission_policy_fixture())
                 inputs = replace(inputs, blockers_for=frozenset({"400-waiter"}))
@@ -5365,11 +5376,11 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
             with self.subTest(command=command, enclosing_copy=enclosing_copy):
                 grants.clear()
                 observed_grants.clear()
-                result = subprocess.run(["bash", str(VERIFY), command, "sample", *options], cwd=self.root,
-                    env={**self.environment, "COPIES_STEP_SOURCE": enclosing_copy},
-                    start_new_session=True, capture_output=True, text=True,
-                    check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with launch(["bash", str(VERIFY), command, "sample", *options], cwd=self.root,
+                            env={**self.environment, "COPIES_STEP_SOURCE": enclosing_copy},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    output, errors = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                    self.assertEqual(process.returncode, 0, output + errors)
                 self.assertEqual([grant[0] for grant in grants], [step])
                 for name, run in grants:
                     self.assertIsInstance(run, wire.RunIdentity, name)
@@ -6182,6 +6193,55 @@ class StrictTargetLineTests(unittest.TestCase):
                         self.assert_behind(row, 1)
 
 
+class MemoryStopRetryTests(unittest.TestCase):
+    """List 888: a retry after a memory stop takes no slot loan; it waits for room and calm pressure."""
+
+    def retry_row(self, *, marked: bool, free: int, pressure: admission_records.Pressure) -> gate.PassRow:
+        run = LiveBuildRun(90, "90", NOW_EPOCH - 10)
+        slot = admission_records.BetweenStepsSlot(run, "previous", 12 * GIB, NOW_EPOCH + 10,
+            identity=admission_records.HoldPredatesStepFacts())
+        fields: dict[str, object] = {"memory_kill_retry": True} if marked else {}
+        waiter = cast(admission_records.Waiter, cast(object, {"pid": 2, "start_time": "2", "need": 12 * GIB,
+            "since": NOW_EPOCH - 98, "session_id": "session-2", "session_name": "row 2", "step": "nextest",
+            "build_run": run, **fields}))
+        owner = admission_records.waiter_owner(waiter)
+        active = fixture_reservation(100, GIB, step="nextest", folder="/runner")
+        running = admission_records.RunningStep("runner", "runner", "nextest", "/runner", GIB,
+            admission_records.PromisedMemory(GIB), pid=100)
+        inputs = admission_records.QueueInputs([(Path("2"), waiter)], (running,), (active,),
+            admission_records.HostMemory(free * GIB, 64 * GIB), pressure, admission_records.ReadyToStart(),
+            NOW_EPOCH, slots=(admission_records.ContinuationSlot(slot, owner),))
+        policy = admission_policy_fixture()
+        policy = replace(policy, timing=replace(policy.timing, recovery_start_seconds=0))
+        return next(row for row in gate.admission_pass(inputs, inputs.now, policy).rows if row.owner == owner)
+
+    def shown(self, row: gate.PassRow) -> str:
+        return admission_records.reason_phrase(row.reason, ())
+
+    def test_a_retry_waits_while_pressure_is_not_calm(self) -> None:
+        pressure = admission_records.MemoryPressure(30.0, condition="full")
+        loaned = self.retry_row(marked=False, free=40, pressure=pressure)
+        self.assertIsInstance(loaned.admission, gate.ProposedAdmission)
+        self.assertIsInstance(loaned.decision.room.basis, admission_records.WithinSlot)
+        retry = self.retry_row(marked=True, free=40, pressure=pressure)
+        self.assertIsInstance(retry.admission, gate.NotAdmitted)
+        self.assertEqual(self.shown(retry), "retry after a memory stop: pressure not calm")
+
+    def test_a_retry_starts_when_the_pressure_ends(self) -> None:
+        retry = self.retry_row(marked=True, free=40, pressure=admission_records.NoPressureHold())
+        self.assertIsInstance(retry.admission, gate.ProposedAdmission)
+        self.assertIsInstance(retry.decision.room.basis, admission_records.Fits)
+
+    def test_a_retry_waits_for_room_although_its_slot_covers_the_need(self) -> None:
+        loaned = self.retry_row(marked=False, free=2, pressure=admission_records.NoPressureHold())
+        self.assertIsInstance(loaned.admission, gate.ProposedAdmission)
+        self.assertIsInstance(loaned.decision.room.basis, admission_records.WithinSlot)
+        retry = self.retry_row(marked=True, free=2, pressure=admission_records.NoPressureHold())
+        self.assertIsInstance(retry.admission, gate.NotAdmitted)
+        self.assertFalse(retry.decision.room.passes)
+        self.assertEqual(self.shown(retry), "retry after a memory stop: no room")
+
+
 class QueueExplanationTests(MemoryQueueFixture):
     @override
     def setUp(self) -> None:
@@ -6486,6 +6546,32 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(gate.passed_rows(fault.policy.walk, fault.rows[2].owner, inputs.pending_remote_starts),
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
 
+    def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
+        # The head starts on another machine. It keeps its place and its need on natedev (List 705).
+        _ = self.waiting(300, 20 * GIB, 20)
+        _ = self.waiting(400, 2 * GIB, 10)
+        snapshot = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+        head_row = snapshot.ordered[0][1]
+        inputs = replace(snapshot, pending_remote_starts=frozenset({admission_records.waiter_owner(head_row)}))
+        policy = admission_policy_fixture()
+        result = gate.admission_pass(inputs, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "admit"])
+        self.assertEqual(cast(admission_records.HeadAdmissionStatus, result.rows[0].reason).cause,
+                         admission_records.BehindHead("remote startup", head_row["since"], ""))
+        self.assertEqual(self.passed_by_started_owner(inputs, result),
+                         {result.rows[1].owner: gate.PassedRows(0, 0, 1, 0, 0, 0)})
+
+        # A row that fits only without the head's need waits for room, not for the head's order.
+        path, waiter = inputs.ordered[1]
+        large = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 50 * GIB})])
+        alone = replace(large, ordered=large.ordered[1:], pending_remote_starts=frozenset())
+        self.assertEqual([row.decision.state for row in gate.admission_pass(alone, inputs.now, policy).rows], ["admit"])
+        held = gate.admission_pass(large, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in held.rows], ["hold", "hold"])
+        behind = held.policy.walk[1].decision
+        self.assertIsInstance(behind.order_hold, admission_records.NoOrderHold)
+        self.assertIsInstance(behind.room.basis, admission_records.DoesNotFit)
+
     def test_verify_waiting_only_for_its_run_limit_does_not_hold_another_repository(self) -> None:
         _ = self.waiting(300, 2 * GIB, 20, repository_name="hana", step="nextest")
         _ = self.waiting(400, 2 * GIB, 10, repository_name="claude_commands", step="nextest")
@@ -6765,7 +6851,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         super().setUp()
         self.config = self.root / "build_admission.conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            **fake_memory_readings(self.root), "LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")),
+            **fake_memory_readings(self.root),
         })))
         self.write_config()
         commit_config_fixture(self.config)

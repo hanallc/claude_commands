@@ -20,6 +20,7 @@ import time
 from typing import cast, override
 
 from scripts.build_hold.owning_session import NoOwningSession
+from scripts.lib import free_space
 from scripts.lib import process_start as process_identity
 from scripts.lib.process_start_test_support import process_reader
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -28,7 +29,7 @@ import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire, admission_service, execution_identity, placement
-from scripts.build_queue.test_placement import PlacementFixture, placement_request
+from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
 from scripts.build_targets import build_targets as build_targets, target_config, targets
 from scripts.build_targets.test_targets import fixture_mac_mirror
 from scripts.mac_test import eligibility, claim_state, mac_test as mac_test, offload as offload
@@ -67,6 +68,7 @@ class SshEligibilityTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, "HOME": str(self.root), "MAC_TEST_CONFIG": str(self.root / "mac_test.conf"),
             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"),
+            "BUILD_TARGETS_STATE_DIR": str(self.root / ".local/state/build-targets"),
             "BUILDLOG_DIR": str(self.root / "buildlog"), "BUILD_HOLD_DIR": str(self.root / "holds"),
             "BUILD_HOLD_RELEASE_DIR": str(self.root / "releases"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
@@ -116,7 +118,7 @@ class SshEligibilityTests(unittest.TestCase):
         self.assertNotIn("nix print-dev-env", script)
         self.assertNotIn("dev-shell.py", script)
         self.assertNotIn("probe_remote_folder", script)
-        self.assertIn('df -g "$HOME"', script)
+        self.assertIn(free_space.IMPORTANT_USAGE_KEY, script)
         self.assertIn('$(hostname -s)', script)
         self.assertIn(r"free_gib=%s\nhost=%s\nrc=0\n", script)
         return offload.CommandOutput(0, "free_gib=100\nhost=fixture\nrc=0\n", "") if self.reachable else (

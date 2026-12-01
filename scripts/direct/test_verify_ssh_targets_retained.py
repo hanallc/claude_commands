@@ -61,7 +61,7 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
         self.configure("natedev,mac")
         self.enable_mac()
         settings = self.root / "mac_test.conf"
-        _ = write_config_fixture(settings, "leftover_timeout_s=1\n")
+        _ = write_config_fixture(settings, "leftover_timeout_s=1\nfloor_sweep_timeout_s=1\n")
         _ = self.hold_memory()
         slots_during_authorization: list[int] = []
         previous = self.admission.server.handle_request
@@ -90,7 +90,8 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
         if status == 2:
             self.assertIn("the Mac does not answer; stop and submit again", errors)
         else:
-            self.assertIn("cleanup timed out after 1 s", output)
+            # The leftover second plus the trim second.
+            self.assertIn("cleanup timed out after 2 s", output)
             self.assertNotIn("the Mac does not answer; stop and submit again", errors)
         # A Mac run takes no natedev run slot (036f97c797: the slot comes with the first local memory grant).
         self.assertEqual(slots_during_authorization, [])

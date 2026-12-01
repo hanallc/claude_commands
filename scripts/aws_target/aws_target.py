@@ -31,7 +31,7 @@ from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecu
 from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
-from scripts.for_you.action import ActionStore, ActionStoreError, action_id
+from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
 from scripts.lib import conf
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
@@ -52,7 +52,6 @@ SNAPSHOT_DUMP_LINE = re.compile(
     r'(?i)^(?:(?:request|response|headers?)\b|'
     + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
-PRICE_READ_REQUESTER = 'aws-unit'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 
 
@@ -143,11 +142,9 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
-    """Name each regional permission error and its repair."""
-    lines: list[str] = []
-    for failure in failures:
-        lines.append(f'AWS refused the {failure.region} {failure.read} read.')
-    return push_texts.render('aws.snapshot_failed', failures='\n'.join(lines))
+    """Send the region and read name for each permission error."""
+    reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
+    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads))
 
 
 def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:
@@ -382,8 +379,9 @@ def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[
     start = end - timedelta(days=days)
     try:
         scope = hours_check_scope(conf.read_or_repository('cloud_gate'))
+        settlement = run_cost.read_bill_settlement_policy(configuration)
         checks = run_cost.day_hours_checks(ledger.CostLedger(directory), start, end, configuration.text('region'),
-                                           configuration.text('instance_type'), scope, limit)
+                                           configuration.text('instance_type'), scope, limit, settlement=settlement)
     except (ledger.LedgerUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
         print(f'aws_target: hours check unavailable: {type(error).__name__}: {error}', file=sys.stderr)
         return 1
@@ -488,6 +486,13 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
             last = 0
         if not force and last and 0 <= now - last < configuration.whole('price_refresh_seconds'):
             return 0
+        # The stamp is the last scheduled read, written before the reads, so a read that fails or stops does not
+        # repeat within the refresh interval. A forced read leaves it, so the next hourly read still runs.
+        if not force:
+            _ = lock.seek(0)
+            _ = lock.truncate()
+            _ = lock.write(str(now))
+            lock.flush()
         api = scaler_snapshot_api(configuration, admin_secrets.credentials_file(), execute)
         document = read_snapshot(directory)
         prices = list(ledger.rows(document, 'prices'))
@@ -593,11 +598,6 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                     streak = replace(streak, notice_claimed=False)
                     save_snapshot()
                     print('aws_target: snapshot user notice remains pending', file=sys.stderr)
-        # The stamp is the last scheduled read. A forced read leaves it, so the next hourly read still runs.
-        if not force:
-            _ = lock.seek(0)
-            _ = lock.truncate()
-            _ = lock.write(str(now))
         if aws_unavailable and allow_aws_unavailable:
             print('aws_target: AWS not available', file=sys.stderr)
         return status or int(aws_unavailable and not allow_aws_unavailable)
@@ -608,66 +608,107 @@ USAGE_ONLY = json.dumps({'Not': {'Dimensions': {'Key': 'RECORD_TYPE', 'Values': 
 
 def fetch_account_charges(api: AwsCli, start: int, end: int, now: int,
                           read_usd: Decimal) -> tuple[ledger.ChargeRead, ...]:
-    """Read daily account costs by usage type and count every API page."""
+    """Read daily account costs by usage type and count every API page.
+
+    A read that fails after AWS answered a page raises ChargeReadError with the fee of the answered pages.
+    """
     period = f'Start={datetime.fromtimestamp(start, UTC):%Y-%m-%d},End={datetime.fromtimestamp(end, UTC):%Y-%m-%d}'
     days: dict[str, ledger.ChargeRead] = {}
     token = ''
     pages = 0
-    while True:
-        arguments = ['--time-period', period, '--granularity', 'DAILY', '--metrics', 'UnblendedCost', 'UsageQuantity',
-                     '--group-by', 'Type=DIMENSION,Key=USAGE_TYPE', '--filter', USAGE_ONLY, '--no-paginate']
-        if token:
-            arguments.extend(('--next-page-token', token))
-        reply = api.call('get-cost-and-usage', *arguments, service='ce')
-        items = ledger.rows(reply, 'ResultsByTime')
-        if not items:
-            raise ValueError('Cost Explorer daily reply is unavailable')
-        pages += 1
-        for item in items:
-            bounds = ledger.mapping(item['TimePeriod'])
-            day = ledger.text(bounds, 'Start')
-            usage: list[ledger.UsageTypeCost] = []
-            for group in ledger.rows(item, 'Groups'):
-                keys = cast(list[str], group['Keys'])
-                metrics = ledger.mapping(group['Metrics'])
-                cost = ledger.mapping(metrics['UnblendedCost'])
-                quantity = ledger.mapping(metrics['UsageQuantity'])
-                if cost.get('Unit') != 'USD':
-                    raise ValueError('Cost Explorer requires USD')
-                usage.append(ledger.UsageTypeCost(keys[0], conf.decimal(ledger.text(cost, 'Amount')),
-                                                  conf.decimal(ledger.text(quantity, 'Amount')), ledger.text(quantity, 'Unit')))
-            previous = days.get(day)
-            combined: dict[str, ledger.UsageTypeCost] = {}
-            for row in (*previous.usage_types, *usage) if previous else usage:
-                old = combined.get(row.usage_type, ledger.UsageTypeCost(row.usage_type, Decimal(0)))
-                combined[row.usage_type] = replace(row, usd=old.usd + row.usd, quantity=old.quantity + row.quantity)
-            types = tuple(row for _, row in sorted(combined.items()))
-            days[day] = ledger.ChargeRead(day, now,
-                int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp()),
-                int(datetime.fromisoformat(ledger.text(bounds, 'End')).replace(tzinfo=UTC).timestamp()),
-                sum((row.usd for row in types), Decimal(0)), Decimal(0), Decimal(0), types,
-                item['Estimated'] is True or bool(previous and previous.provisional))
-        token = str(reply.get('NextPageToken', ''))
-        if not token:
-            break
+    try:
+        while True:
+            arguments = ['--time-period', period, '--granularity', 'DAILY', '--metrics', 'UnblendedCost', 'UsageQuantity',
+                         '--group-by', 'Type=DIMENSION,Key=USAGE_TYPE', '--filter', USAGE_ONLY, '--no-paginate']
+            if token:
+                arguments.extend(('--next-page-token', token))
+            reply = api.call('get-cost-and-usage', *arguments, service='ce')
+            pages += 1
+            items = ledger.rows(reply, 'ResultsByTime')
+            if not items:
+                raise ValueError('Cost Explorer daily reply is unavailable')
+            for item in items:
+                bounds = ledger.mapping(item['TimePeriod'])
+                day = ledger.text(bounds, 'Start')
+                usage: list[ledger.UsageTypeCost] = []
+                for group in ledger.rows(item, 'Groups'):
+                    keys = cast(list[str], group['Keys'])
+                    metrics = ledger.mapping(group['Metrics'])
+                    cost = ledger.mapping(metrics['UnblendedCost'])
+                    quantity = ledger.mapping(metrics['UsageQuantity'])
+                    if cost.get('Unit') != 'USD':
+                        raise ValueError('Cost Explorer requires USD')
+                    # AWS can send a usage group with an empty quantity Unit. The Unit is only a label, so keep it as ''.
+                    unit = quantity.get('Unit', '')
+                    if not isinstance(unit, str):
+                        raise ValueError('Cost Explorer usage unit is not text')
+                    usage.append(ledger.UsageTypeCost(keys[0], conf.decimal(ledger.text(cost, 'Amount')),
+                                                      conf.decimal(ledger.text(quantity, 'Amount')), unit))
+                previous = days.get(day)
+                combined: dict[str, ledger.UsageTypeCost] = {}
+                for row in (*previous.usage_types, *usage) if previous else usage:
+                    old = combined.get(row.usage_type, ledger.UsageTypeCost(row.usage_type, Decimal(0)))
+                    combined[row.usage_type] = replace(row, usd=old.usd + row.usd, quantity=old.quantity + row.quantity)
+                types = tuple(row for _, row in sorted(combined.items()))
+                days[day] = ledger.ChargeRead(day, now,
+                    int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp()),
+                    int(datetime.fromisoformat(ledger.text(bounds, 'End')).replace(tzinfo=UTC).timestamp()),
+                    sum((row.usd for row in types), Decimal(0)), Decimal(0), Decimal(0), types,
+                    item['Estimated'] is True or bool(previous and previous.provisional))
+            token = str(reply.get('NextPageToken', ''))
+            if not token:
+                break
+    except Exception as error:
+        if not pages:
+            raise
+        raise ledger.ChargeReadError(str(error) or type(error).__name__, read_usd * pages) from error
     readings = tuple(days[day] for day in sorted(days))
     return (*readings[:-1], replace(readings[-1], query_usd=read_usd * pages))
+
+
+def price_read_due(directory: Path, configuration: conf.ConfigRead, now: int) -> bool:
+    """Say if no Spot quota row is current and no scheduled price read started in the refresh interval.
+
+    The hourly read skips while AWS is off, so after AWS turns on the gate has no current quota row."""
+    try:
+        quotas = ledger.read_spot_quotas(directory)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        quotas = ()
+    if any(0 <= now - row.read_at <= configuration.whole('price_max_age_seconds') for row in quotas):
+        return False
+    try:
+        last = int((directory / 'spot-prices.lock').read_text().strip() or '0')
+    except FileNotFoundError:
+        last = 0
+    except (OSError, ValueError):
+        return False
+    return not (last and 0 <= now - last < configuration.whole('price_refresh_seconds'))
+
+
+def start_price_read(settings_path: Path, directory: Path) -> None:
+    """Start the hourly price read apart from the tick, because the read takes longer than the tick time limit."""
+    _ = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'snapshot', '--settings', str(settings_path),
+                          '--directory', str(directory)], stdin=subprocess.DEVNULL, start_new_session=True)
 
 
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
-                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time) -> None:
+                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
+                 start_read: Callable[[Path, Path], None] | None = None) -> None:
         self.settings_path = settings_path
         self.directory = directory
         self.execute = execute
         self.clock = clock
+        self.start_read = start_read
 
     def tick(self) -> None:
         if not isinstance(aws_switch(*machine_settings()), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
+        if price_read_due(self.directory, configuration, now):
+            (start_price_read if self.start_read is None else self.start_read)(self.settings_path, self.directory)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
                      configuration.number('aws_timeout_s'), self.execute)
         _ = self.refresh_charges(api, now)
@@ -678,7 +719,8 @@ class AccountRefresh:
             settings = read_settings(self.settings_path)
             return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
 
-        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
+        return measurement.read_charges(self.settings_path, self.directory, now, fetch,
+                                        after_failure=ledger.AfterFailedRead.READ_AGAIN)
 
 
 def refused_key_code(error: Exception) -> str:

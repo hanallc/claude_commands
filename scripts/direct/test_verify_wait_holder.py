@@ -1,6 +1,8 @@
 """Record resource holders through private event pipes and real verify calls."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 from scripts.build_queue import admission_client, admission_records, admission_protocol as wire, admission_service as service, placement
 
 import json
@@ -17,7 +19,8 @@ from unittest import mock
 from scripts.direct import phase_wait_holder
 from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.direct.verify_token_wait_test_support import BOARD, VERIFY, VerifyTokenWaitFixture
-from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, recorded_holders, wait_for_verify_state, wait_rows
+from scripts.direct.holder_wait_test_support import recorded_holders, wait_rows
+from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, wait_for_verify_state
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, TAPLO_STUB
 from scripts.build_queue.admission_test_support import PrivateHostEvidence, caller_admission, caller_provider_controls
 from scripts.lint.memory_test_support import write_config_fixture
@@ -566,7 +569,7 @@ class _RecordedHoldWaitFixture(VerifyHoldWaitFixture):
 
 
 class VerifyHoldHolderTests(_RecordedHoldWaitFixture):
-    def start_hold_step(self) -> subprocess.Popen[str]:
+    def start_hold_step(self) -> ManagedProcess[str]:
         """Call the real hold wrapper before the real cargo launcher."""
         script = self.fixture.root / "held-step.sh"
         _ = script.write_text('set -euo pipefail\nsource "$1"\n'
@@ -581,10 +584,10 @@ STEP_RECORD_ACTIVE=0 TOKEN_HELD=0 TEST_BUILD_INPUTS_READY=0
 export BUILDLOG_CALL_ID="direct-hold-$$" BUILDLOG_CALLER=verify
 run_once cargo check
 ''')
-        process = subprocess.Popen(["bash", str(script), str(SCRIPTS / "lint/invoke.sh"),
+        process = self.enterContext(launch_process(["bash", str(script), str(SCRIPTS / "lint/invoke.sh"),
                                     str(SCRIPTS / "direct/progress_history.py")], cwd=self.fixture.root,
                                    env=self.fixture.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, start_new_session=True)
+                                   text=True))
         self.addCleanup(self.stop_process, process)
         return process
 
@@ -663,7 +666,7 @@ class VerifyTargetWaitHolderTests(_RecordedHoldWaitFixture):
         local_wait = root / "target-local-wait.py"
         _ = local_wait.write_text(f"""import sys
 sys.path.insert(0, {str(VERIFY.parents[2])!r})
-from scripts.direct.verify_hold_wait_test_support import wait_for_target_holder
+from scripts.direct.holder_wait_test_support import wait_for_target_holder
 wait_for_target_holder(sys.argv[3])
 """)
         self.fixture.environment.update({"BUILD_TARGETS_SCRIPT": str(VERIFY.parents[1] / "build_targets/build_targets.py"),
@@ -706,12 +709,12 @@ if "--assignment-file" in arguments:''', 1)
         write_text_atomic(path, json.dumps(row))
         return row
 
-    def pause(self, process: subprocess.Popen[str], number: int,
+    def pause(self, process: ManagedProcess[str], number: int,
               expected: dict[str, object]) -> list[dict[str, object]]:
         marker = self.fixture.root / f"target-holder-{number}"
         session = Path(self.fixture.environment["UNIT_RUN_DIR"])
         try:
-            # verify suppresses duplicates before the recorder (verify.sh:1671), so a wrong repeated holder reaches the guard.
+            # verify suppresses duplicates before the recorder (verify.sh:1676), so a wrong repeated holder reaches the guard.
             wait_for_verify_state(marker.exists, marker.parent, process, marker.name)
         except (TimeoutError, FixtureHang):
             recorded = recorded_holders(wait_rows(session))
@@ -723,7 +726,7 @@ if "--assignment-file" in arguments:''', 1)
     def resume(self, number: int) -> None:
         (self.fixture.root / f"target-resume-{number}").touch()
 
-    def start_pinned_route(self) -> subprocess.Popen[str]:
+    def start_pinned_route(self) -> ManagedProcess[str]:
         """Check target waits through the real placement command."""
         return self.start("check", "sample", "--target", "mac", "--no-cache")
 
@@ -965,7 +968,7 @@ class VerifyMemoryRouteHolderTests(_RecordedHoldWaitFixture):
         config = self.fixture.root / "lint.conf"
         _ = write_config_fixture(config, "mend=on\nfmt=on\nclippy=on\n")
         self.fixture.environment.update({"LINT_CONFIG_READER": str(SCRIPTS / "lint/lint_config.sh"),
-            "LINT_CONFIG_FILE": str(config), "LINT_SKIP_SWEEP": "1",
+            "CONF_DIR": str(config.parent), "LINT_SKIP_SWEEP": "1",
             "TEST_TAPLO_EVENTS": str(self.fixture.root / "taplo-events.jsonl"), "TEST_TAPLO_STATUS": "0",
             "TEST_RUNNER_MAC": "failed", "TEST_RUNNER_STATUS": "101"})
         process = self.start("lint", "sample")

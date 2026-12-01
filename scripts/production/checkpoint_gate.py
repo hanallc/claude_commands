@@ -6,24 +6,29 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tomllib
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
+from threading import Thread
 from typing import Literal, NamedTuple, TypedDict, cast
 
-from scripts.build_queue.first_step import FirstStepRefused, gate_targets
 from scripts.copies import copies
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, command_program
+from scripts.lib.build_steps import (
+    GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
+    command_program, parse_command_program,
+)
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.step_report import report as report
 from scripts.message import session_send
-from scripts.production import showrunners, staff
+from scripts.production import production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -36,10 +41,6 @@ class Stop(Exception):
         self.state: str = state
         self.detail: str = detail
         self.message: str = message
-
-
-def report(step: str, state: str, detail: str) -> None:
-    print(f"{step}: {state} — {detail}", flush=True)
 
 
 def tool(name: str, fallback: Path, override: str) -> str:
@@ -168,6 +169,8 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
 
 def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, ...]:
     """Report unavailable placement as a blocked checkpoint."""
+    # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
+    from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
         return gate_targets(command, folder).names
     except FirstStepRefused as error:
@@ -198,6 +201,104 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
     return arguments
 
 
+def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> list[str]:
+    """Place a gate in its prepared checkout and keep its environment and lease.
+
+    gate-step reads the configured targets itself: names passed here would ask the queue
+    for named machines, which only a showrunner can do (List 845).
+    """
+    scripts = Path(__file__).resolve().parents[1]
+    start = gate_program_start(command)
+    return [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
+            "--repo", str(folder.resolve()),
+            *(word for fd in locks for word in ("--lease-fd", str(fd))),
+            "--", *command[start:]]
+
+
+class GateStepLaunch(NamedTuple):
+    """One gate step with its own checkout, lease descriptors and environment."""
+    command: list[str]
+    folder: Path
+    locks: tuple[int, ...]
+    environment: dict[str, str]
+
+
+def run_gate_step_commands(launches: Sequence[GateStepLaunch]) -> tuple[subprocess.CompletedProcess[str], ...]:
+    """Start every gate step at one time; an interrupt stops each supervisor and waits for it."""
+    outputs: list[tuple[str, str]] = [("", "")] * len(launches)
+    errors: list[BaseException] = []
+    with ExitStack() as running:
+        children: list[subprocess.Popen[str]] = []
+        readers: list[Thread] = []
+
+        def drain(index: int) -> None:
+            try:
+                outputs[index] = children[index].communicate()
+            except BaseException as error:
+                errors.append(error)
+
+        try:
+            for launch in launches:
+                children.append(running.enter_context(subprocess.Popen(
+                    launch.command, cwd=launch.folder, env=launch.environment, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, pass_fds=launch.locks)))
+            readers.extend(Thread(target=drain, args=(index,), daemon=True) for index in range(len(children)))
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join()
+        except BaseException:
+            for child in children:
+                with suppress(Exception):
+                    child.send_signal(signal.SIGINT)
+            for reader in readers:
+                while reader.is_alive():
+                    try:
+                        reader.join()
+                    except KeyboardInterrupt:
+                        continue
+            raise
+    if errors:
+        raise errors[0]
+    return tuple(subprocess.CompletedProcess(launch.command, cast(int, child.returncode), stdout, stderr)
+                 for launch, child, (stdout, stderr) in zip(launches, children, outputs, strict=True))
+
+
+def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+    """Interrupt the supervisor so it can stop and reap its gate."""
+    with subprocess.Popen(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, pass_fds=locks) as child:
+        try:
+            stdout, stderr = child.communicate()
+        except BaseException:
+            signal_attempt_finished = False
+            drain_output = True
+            while True:
+                try:
+                    if not signal_attempt_finished:
+                        with suppress(Exception):
+                            child.send_signal(signal.SIGINT)
+                        signal_attempt_finished = True
+                    if drain_output:
+                        try:
+                            _ = child.communicate()
+                            break
+                        except Exception:
+                            drain_output = False
+                    # Close the pipes so a writer cannot block while we wait.
+                    for stream in (child.stdout, child.stderr):
+                        if stream is not None:
+                            with suppress(Exception):
+                                stream.close()
+                    with suppress(Exception):
+                        _ = child.wait()
+                    break
+                except KeyboardInterrupt:
+                    continue
+            raise
+        return subprocess.CompletedProcess(command, cast(int, child.returncode), stdout, stderr)
+
+
 def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
     locks = copies.COMMAND_LOCKS.get()
@@ -205,15 +306,16 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
     scripts = Path(__file__).resolve().parents[1]
     start = gate_program_start(command)
     use_copy = bool(merge_head) and command_program(command[start:]) in GATE_SCRIPTS
+    targets = () if use_copy else checkpoint_gate_targets(command, folder)
     if use_copy:
         submitted = [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "run",
                      "--repo", str(folder.resolve()), "--commit", merge_head, "--",
                      *gate_copy_command(command[start:])]
-    elif targets := checkpoint_gate_targets(command, folder):
-        submitted = [str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
-                     "--repo", str(folder.resolve()),
-                     *(word for fd in locks for word in ("--lease-fd", str(fd))), "--", *command]
+    elif targets:
+        submitted = gate_step_command(command, folder, locks)
     try:
+        if targets:
+            return run_gate_step_command(submitted, folder, locks)
         return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks)
     except OSError as error:
         if raise_start_errors and not use_copy:
@@ -246,6 +348,56 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
         return failed_tests(output)
     green = frozenset(GATE_GREEN_ALONE.findall(output))
     return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
+
+
+def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
+    """Read modules that failed before passing a rerun."""
+    return frozenset(GATE_GREEN_ALONE.findall(output)) if runs_merge_gate(command) else frozenset()
+
+
+def gate_command_words(command: Sequence[str]) -> Sequence[str]:
+    """Read the gate command after a leading env with assignments."""
+    if not command or Path(command[0]).name != "env":
+        return command
+    index = 1
+    while index < len(command) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", command[index]):
+        index += 1
+    return command[index:]
+
+
+def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str] | None:
+    """Select the red modules. Keep the environment and a checkout of dot."""
+    command = red.step.command
+    program = parse_command_program(gate_command_words(command), keep_path=True)
+    if isinstance(program, OtherCommand) or Path(program[0]).name not in {"gate.py", "merge_gate.py"} or not red.names:
+        return None
+    options = list(program[1])
+    checkout_option: list[str] = []
+    if "--checkout" in options:
+        index = options.index("--checkout")
+        checkout_option = options[index:index + 2]
+        if checkout_option != ["--checkout", "."]:
+            return None
+        del options[index:index + 2]
+    if any(word not in {"--tests-only", "--affected", "--full"} for word in options):
+        return None
+    for name in red.names:
+        path = Path(name)
+        if (not re.fullmatch(r"[\w./-]+\.py", name) or name.startswith(("/", "-", "."))
+                or ".." in path.parts or len(path.parts) < 2):
+            return None
+    prefix = command[:len(command) - len(program[1])]
+    script = Path(program[0])
+    if script.is_absolute() and script.is_relative_to(checkout):
+        prefix[-1] = str(probe / script.relative_to(checkout))
+    return [*prefix, *checkout_option, "--tests-only",
+            *(word for name in sorted(red.names) for word in ("--module", name))]
+
+
+def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozenset[str]) -> bool:
+    """Require an ordinary test failure for each selected module."""
+    return (red_names(command, output) == modules
+            and all(match[2] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
 
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
@@ -415,12 +567,13 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
     failed: list[tuple[CheckpointTestStep, frozenset[str], frozenset[str]]] = []
     count = 0
     for count, (step, result) in enumerate(initial_test_results(steps, log, merge_head=merge_head), 1):
-        if not test_passed(result):
-            output_text = result.stdout + result.stderr
+        output_text = result.stdout + result.stderr
+        rerun_red: frozenset[str] = frozenset() if retry_failed_steps else gate_rerun_red(step.command, output_text)
+        if not test_passed(result) or rerun_red:
             names = red_names(step.command, output_text)
             if not retry_failed_steps:
                 report("test", "ok", f"{count} commands ran; 1 red; log {log}")
-                raise unit_red((RedStep(step, names),), log)
+                raise unit_red((RedStep(step, names | rerun_red),), log)
             failed.append((step, failed_tests(output_text), names))
     red_steps: list[RedStep] = []
     for step, tests, first_names in failed:
@@ -436,9 +589,7 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
         if test_passed(result) and (alone or package in flakes):
             note = (f"known flaky tests {', '.join(sorted(tests))}: red in {name}, green alone" if alone
                     else f"known flake {package}: red in batch, green alone")
-            production.log.parent.mkdir(parents=True, exist_ok=True)
-            with production.log.open("a", encoding="utf-8") as ledger:
-                _ = ledger.write(f"- {datetime.now(production.zone):%H:%M %Z}: {note}\n")
+            _ = production_log.append_lines(production.log, (f"- {datetime.now(production.zone):%H:%M %Z}: {note}",))
         else:
             # The rerun decides which names stay red; the first run names them when the rerun names none.
             names = red_names(command, result.stdout + result.stderr) or first_names

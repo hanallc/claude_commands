@@ -773,8 +773,14 @@ A phase-bound design uses the unit run and records no separate design phase.
 The one-shot managed review closes its phase and run in `assign.py` after worker cleanup.
 `worker.dispatch` owns successful pass completion; `assign.py` records pass failure only.
 Detached worker results use `detached_runs.deliver` and `send.deliver_worker_text`.
+`detached_runs.py start` reads the caller's worker role from staff.
+It refuses `review` and `astra-reviewer` before it creates a folder, takes a lock, or saves a run record.
+The command prints one line to stderr and exits 2.
+Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
 The run record saves the caller's staff ID. The supervisor starts in a separate process session.
+After the supervisor starts, the command prints the start line first and then cleans up old runs.
+An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
 After the command ends, the supervisor starts `detached_runs.py deliver <record>` in a new Python process.
 This process imports the current delivery code and saves the delivery outcome in the run record.
@@ -828,9 +834,12 @@ The record saves the command's process group as `command_group`.
 4. Check that the caller's stop route still applies.
 5. Save the stop reason and pane cancellation if both checks pass.
 6. Send TERM through pidfds to processes that still belong to the run slice.
-7. Give the processes the stop grace to exit.
+7. Give the processes the stop grace to exit. A slice with a registered AWS gate controller adds the longest controller stop limit. The stop prints the full wait.
 8. Write `1` to the slice's `cgroup.kill` if the slice is still populated.
 9. Confirm that `cgroup.events` reports `populated 0` or that the kernel removed the empty slice.
+10. Stop each registered gate controller. Wait for a submission that stops its own unit, up to the controller stop limit. A registry link that its holder removed after the listing counts as ended.
+
+The added wait lets a merge batch roll back and a gate step stop its AWS unit before KILL.
 
 An unreadable slice, a replacement directory, or a slice that stays populated after KILL produces an error.
 The record stays running until the supervisor or recovery can confirm that the slice is empty.

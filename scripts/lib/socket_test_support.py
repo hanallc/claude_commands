@@ -8,7 +8,6 @@ import socket
 from types import TracebackType
 
 from scripts.lib import build_folders, conf
-from scripts.lint.memory_test_support import config_environment
 from pathlib import Path
 from typing import override
 
@@ -73,8 +72,6 @@ class ShortSocketDirectory:
     """Keep a short socket folder in its own parent under the configured system root."""
 
     def __init__(self, prefix: str) -> None:
-        if configuration := os.environ.get("CONF_DIR"):
-            _ = config_environment(Path(configuration))
         self._lifetime: ExitStack = ExitStack()
         folder = self._lifetime.enter_context(build_folders.temporary_build_folder(
             build_folders.UniqueBuildFolder(prefix, build_folders.ExplicitBuildParent(socket_parent()))))
@@ -103,12 +100,17 @@ def descriptor_socket_path(directory: int, leaf: str) -> str:
     return str(socket_address(Path("/proc/self/fd") / str(directory), leaf))
 
 
+def browser_socket_variables(folder: str) -> dict[str, str]:
+    """Point the browser's temporary folder, and so its sockets, at a short folder."""
+    _ = socket_address(Path(folder), BROWSER_SINGLETON_LEAF)
+    return {"TMPDIR": folder, "MAC_CHROMIUM_TMPDIR": folder}
+
+
 @contextmanager
 def browser_socket_environment() -> Generator[dict[str, str]]:
     """Keep browser sockets in a private short folder until the browser exits."""
     with short_socket_directory(BROWSER_PREFIX) as temporary:
-        _ = socket_address(Path(temporary), BROWSER_SINGLETON_LEAF)
-        yield {**os.environ, "TMPDIR": temporary, "MAC_CHROMIUM_TMPDIR": temporary}
+        yield {**os.environ, **browser_socket_variables(temporary)}
 
 
 class ShortUnixSocket(socket.socket):

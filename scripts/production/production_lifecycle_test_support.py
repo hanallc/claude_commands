@@ -245,8 +245,6 @@ class LifecycleFixture(unittest.TestCase):
             f"> **Status: PRODUCTION — {status}.** Example production.",
             "", "## Production Context", "",
             "- **Merge branch:** `production`",
-            f"- **Showrunner checkout:** `{self.checkout}`",
-            "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes",
             "- **Push:** git",
@@ -353,9 +351,14 @@ class LifecycleFixture(unittest.TestCase):
     def owner_id(self, production_name: str = "example") -> staff.StaffId:
         return next(row.id for row in staff.find(kind="showrunner") if row.name == production_name)
 
+    def showrunner_doc(self, production_name: str) -> Path:
+        return self.root / f"{production_name}-checkout" / f"{production_name}-production.md"
+
     def showrunner(self, production_name: str, *, live: bool = False) -> None:
         """Publish the private owner and its update timer."""
-        doc = self.root / f"{production_name}-production.md"
+        doc = self.showrunner_doc(production_name)
+        doc.parent.mkdir(exist_ok=True)
+        _ = self.git("init", "-qb", "main", cwd=doc.parent)
         self.write(doc, f"# {production_name}\n")
         owners = [row for row in staff.find(kind="showrunner") if row.name == production_name]
         owner = (staff.set_doc(owners[0].id, staff.LiveDoc(remote.local_machine(), doc)) if owners

@@ -16,10 +16,11 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import placement
 from scripts.mac_test import eligibility, nextest_log, offload
+from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture
-from scripts.lib import conf, test_hang_guard
+from scripts.lib import conf, free_space, test_hang_guard
 
 
 class OffloadForwardTests(OffloadCommandFixture):
@@ -100,10 +101,9 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
                                mac_trim=sweep.MacRunTrim.LEASED_MIRROR))
 """
         setup = (
-            'cd .local/state/mac-test/test-mirror/hana && { find "$HOME"/.local/state/mac-test/test-mirror/hana/target -maxdepth 5 -type d '
-            + r"\( -name deps -o -name build -o -name .fingerprint -o -name examples \) -prune -o "
-            + f"-type d -name 's-*-working' -mmin +{config.abandoned_session_minutes} -prune "
-            + "-exec sh -c 'for session do rm -rf -- \"$session\" \"${session%-working}.lock\"; done' sh {} + >/dev/null 2>&1 || :; } && "
+            "cd .local/state/mac-test/test-mirror/hana && "
+            + removal_script('"$HOME"/.local/state/mac-test/test-mirror/hana/target', config.abandoned_session_minutes)
+            + " && "
         )
         expected = (
             setup
@@ -155,7 +155,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         )
         self.assertTrue(fetch.startswith(setup + guarded_fetch + "run_nextest_logged() "))
         self.assertTrue(fetch.endswith("; echo mac_cleanup=kept"))
-        self.assertNotIn("df -g", fetch)
+        self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, fetch)
         self.assertNotIn("rm -rf -- target/shots", command)
         self.assertNotIn("clear_mirror_fetch_folder", expected)
 

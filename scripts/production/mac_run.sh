@@ -26,6 +26,13 @@ if [[ $1 == prepare || $1 == cleanup || $1 == upload ]]; then
   argv_file=$2
   shift 2
 fi
+# Every ssh and scp call takes the shared options: a lost connection ends after the unreachable wait.
+load_ssh_options() {
+  local lines
+  lines=$("$lib/py" -c 'from scripts.mac_test import eligibility; print(*eligibility.mac_ssh_options(), sep="\n")' \
+    "$lib/../mac_test/eligibility.py") || return 2
+  ssh_options=("${(@f)lines}")
+}
 cleanup_legacy_scratch() {
   local state=$1 host=${MAC_QUEUE_HOST:?}
   local clone clone_arg clone_task bundle confirmation remote
@@ -49,7 +56,8 @@ cleanup_legacy_scratch() {
       ~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py end --task ${(q)clone_task} >&2 &&
       ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py unregister-remote --host localhost --path $clone_arg >&2 &&
       print -r -- 'mac_run: scratch cleanup complete' || { print -u2 -r -- "\$out"; exit 4; }"
-    if ! confirmation=$(ssh -o BatchMode=yes "$host" "/bin/zsh -c ${(q)remote}") ||
+    load_ssh_options || return 4
+    if ! confirmation=$(ssh "${ssh_options[@]}" "$host" "/bin/zsh -c ${(q)remote}") ||
        [[ $confirmation != 'mac_run: scratch cleanup complete' ]]; then
       print -u2 -r -- "mac_run: scratch cleanup unconfirmed for $clone"
       return 4
@@ -61,13 +69,15 @@ cleanup_legacy_scratch() {
 if [[ $callback_mode == upload ]]; then
   bundle=$(< "$argv_file.bundle")
   remote_bundle=$(< "$argv_file.upload")
-  exec scp -q "$bundle" "${MAC_QUEUE_HOST:?}:$remote_bundle"
+  load_ssh_options || exit 4
+  exec scp -q "${ssh_options[@]}" "$bundle" "${MAC_QUEUE_HOST:?}:$remote_bundle"
 fi
 if [[ $callback_mode == cleanup ]]; then
   if [[ ${MAC_QUEUE_RECOVER_SMOKE:-} == 1 && -f $argv_file.fixed-smoke ]]; then
     episode=${argv_file:h:t}
     [[ ${#episode} == 32 && $episode != *[^0-9a-f]* ]] || exit 4
-    ssh -o BatchMode=yes "${MAC_QUEUE_HOST:?}" \
+    load_ssh_options || exit 4
+    ssh "${ssh_options[@]}" "${MAC_QUEUE_HOST:?}" \
       'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/mac_test/mac_queue_run.py" smoke-recover '"$episode" || exit 4
   fi
   if [[ -e $argv_file.state || -h $argv_file.state ]]; then
@@ -112,8 +122,18 @@ source_repo=$(conf_value production mac_run_source) || exit 2
 source_arg=${(q)source_repo}
 [[ $source_repo != \~/* ]] || source_arg="\$HOME/${(q)${source_repo#\~/}}"
 
+probe_timeout=$(conf_value mac_test probe_timeout_s) || exit 2
+terminate_grace=$(conf_value mac_gate terminate_grace_seconds) || exit 2
+load_ssh_options || exit 2
+# A short call ends at its own limit, also when the Mac still answers keepalives.
+short_ssh() {
+  local deadline=$1
+  shift
+  timeout --kill-after="$terminate_grace" "$deadline" ssh "${ssh_options[@]}" "$host" "$@"
+}
+
 if [[ -z $callback_mode ]]; then
-  ssh -o BatchMode=yes $host true 2>/dev/null || { print "mac unreachable"; exit 3 }
+  short_ssh "$probe_timeout" true 2>/dev/null || { print "mac unreachable"; exit 3 }
   exec "$lib/py" "$lib/../mac_test/mac_queue_run.py" --what "mac run $sha" --kind run --package hana \
     --worktree "$repo" --cwd '' --lifecycle-script "${0:A}" -- "$repo" "$sha" "$hold"
 fi
@@ -127,7 +147,7 @@ sha=$(git -C "$repo" rev-parse --verify "$sha^{commit}") || exit 2
 copy_owner=$("$lib/py" -c 'import sys; from pathlib import Path; from scripts.copies import copies; print(copies.source_owner(Path(sys.argv[2])))' "$lib/../copies/copies.py" "$repo") || exit 4
 
 # Prefer the exact commit when the Mac source already has it.
-base=$(ssh -o BatchMode=yes "$host" "git -C $source_arg rev-parse --verify $sha^{commit} 2>/dev/null || git -C $source_arg rev-parse --verify HEAD") || exit 4
+base=$(short_ssh "$probe_timeout" "git -C $source_arg rev-parse --verify $sha^{commit} 2>/dev/null || git -C $source_arg rev-parse --verify HEAD") || exit 4
 [[ $base =~ '^[0-9a-f]{40}$' ]] || {
   print -u2 "mac_run: the Mac source returned no commit"
   exit 4

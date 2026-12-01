@@ -11,6 +11,7 @@ from typing import NewType
 
 from scripts.lib import build_folders
 from scripts.lib.session_folder import ROOT_ENV as SESSION_ROOT_ENV
+from scripts.lib.showrunner_state import STATE_ROOT_ENV
 
 
 RUN_FOLDER_ENV = build_folders.TEST_RUN_FOLDER_ENV
@@ -41,6 +42,15 @@ def use_test_runs_parent(parent: PreparedTestRunsParent) -> None:
     _prepared_parent = parent
 
 
+def private_roots(folder: Path) -> dict[str, str]:
+    """Give a test run a session root and a showrunner state root in its own folder.
+
+    Both roots are absent folders, so no test makes a live session folder or reads the live List.
+    The gate and the direct test start both use this default.
+    """
+    return {SESSION_ROOT_ENV: str(folder / "session"), STATE_ROOT_ENV: str(folder / "showrunner-state")}
+
+
 @contextmanager
 def test_run_folder(
     parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT,
@@ -54,17 +64,14 @@ def test_run_folder(
 
 @contextmanager
 def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
-    """Set TMPDIR for one run and restore the caller's temporary parent afterward.
-
-    The session root is an absent folder in the run folder, so no fixture launch makes a live session folder.
-    """
-    previous = {name: os.environ.get(name) for name in ("TMPDIR", RUN_FOLDER_ENV, SESSION_ROOT_ENV)}
+    """Set TMPDIR and the private roots for one run, and restore the caller's values afterward."""
+    previous = {name: os.environ.get(name) for name in ("TMPDIR", RUN_FOLDER_ENV, SESSION_ROOT_ENV, STATE_ROOT_ENV)}
     old_tempdir = tempfile.tempdir
     request = build_folders.UniqueBuildFolder("r", build_folders.ExplicitBuildParent(parent))
     with build_folders.temporary_build_folder(request) as path:
         os.environ["TMPDIR"] = str(path)
         os.environ[RUN_FOLDER_ENV] = str(path)
-        os.environ[SESSION_ROOT_ENV] = str(path / "session")
+        os.environ.update(private_roots(path))
         tempfile.tempdir = None
         try:
             yield path

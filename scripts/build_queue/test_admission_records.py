@@ -258,13 +258,13 @@ class FolderOwnerTests(unittest.TestCase):
         registration = copy_record.Registered("run:fixture", {"owner_unit": "copy_unit"})
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))),
               patch.object(scratch, "task_of", return_value=registration) as task_of):
-            token = copies.ACTIVE_GATES.set((copies.ActiveGate(tree, tree, "gate_unit"),))
+            token = records.ACTIVE_GATES.set((records.ActiveGate(tree, tree, "gate_unit"),))
             try:
                 self.assertEqual(records.folder_owner(tree), "gate_unit")
                 self.assertEqual(copies.recorded_owner(tree), "gate_unit")
                 task_of.assert_not_called()
             finally:
-                copies.ACTIVE_GATES.reset(token)
+                records.ACTIVE_GATES.reset(token)
             self.assertEqual(records.folder_owner(tree), "copy_unit")
             self.assertEqual(copies.recorded_owner(tree), "copy_unit")
             task_of.return_value = copy_record.NotRegistered()

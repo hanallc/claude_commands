@@ -22,38 +22,33 @@ The showrunner uses those results to decide the next action.
   `Production` holds `doc`, `name`, `merge_branch`, `checkout`, `log` and `zone`.
   It also retains the resolved staff row as `owner`.
   `ProductionDocument` holds an unbound document; `for_owner` produces a `Production`.
-  The reader takes `Merge branch`, `Showrunner checkout` and `Log` from that document.
-  `Log` must remain relative to the showrunner checkout.
+  The reader takes `showrunner_log` from the staff row.
+  For a legacy production, Git in the showrunner folder supplies the merge branch.
+  `session_staff.showrunner_folder` reads the document's Git top level.
+  Resolve the log path from that folder.
 
 Staff supplies unit membership, order, names, parents, and locations.
 Git supplies the current branch.
 `.unit.toml` supplies the plan, port, and responsibilities.
-Responsibilities name duties, such as nightly review; they do not restrict changed paths.
+Responsibilities name duties, such as build check; they do not restrict changed paths.
 Production documents contain no Units table.
 A plan has no production-name header; its unit's staff parent selects the production.
 `unit_lookup.doc_owner` resolves a document owner, and `StaffSnapshot.parent_of` resolves a parent.
 Callers share one staff snapshot within an operation.
 
-- **Retired units**: `agents retire NAME` records a completed retirement as a `RemovedWorktree`.
-  The row stays in `staff.json` with its fixed identity and parent.
-  Status, the board, status reports, waits, and the stall watch exclude retired units.
-  `unit_lookup.doc_units(doc, record)` returns every recorded unit in staff order.
-  `merge_checkpoint.py`, `ci_points.py`, and `production_lifecycle.py` retain access to retired rows.
-  `agents resume NAME` refuses a retired unit and names `--retired`.
-  `agents resume NAME --retired` restores the worktree, director, and retained workers.
-  The showrunner asks the user yes or no before it runs `--retired`.
-
 `agents retire NAME` finds the unit and its workers in one staff snapshot.
-It stops each row's `current_session` through `stop_resume.stop`.
-Uncommitted work and commits outside the merge branch prevent removal.
+Uncommitted work and commits outside the merge branch can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
-Retire releases build holds, berth reservations, and Mac claims.
-It reports other cleanup failures as anomalies.
-It removes the worktree and branch.
-The staff row stays with a `RemovedWorktree` location.
-Unit settings remain parked under the staff id.
-Retire writes no retired note or saved branch ref.
-Resume restores the folder from the merge branch and resumes `current_session`.
+Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
+It releases build holds, berth reservations, and Mac claims.
+It reports cleanup failures and preserved work after staff removal.
+Conversation files stay on disk for search.
+
+Status, the board, status reports, waits, and the stall watch omit old retired units.
+`unit_lookup.doc_units(doc, record)` includes their rows for merge and production checks.
+Resume refuses an old retired unit.
+`agents retire STAFF_ID` checks the retired branch and removes the unit and worker records when the checks pass.
+The command keeps Git refs and folders.
 
 - **Merged work.** Git ancestry proves whether a checkpoint reached the merge branch. Git merge bases supply the last shared unit commit. Unit checkpoint records supply CI counts. Unit `phase_started` records supply phase starts. Commit subjects supply no state.
 
@@ -69,14 +64,20 @@ Resume restores the folder from the merge branch and resumes `current_session`.
   Registration and the log and question commands call it before their work.
   Scheduled prompt delivery reads the current owner and document schedule without adopting state.
 
+### Showrunner write guard
+
+`max_shell_target_scopes` in `config/showrunner_write_guard.conf` defaults to 32.
+The guard merges alternative shell states when their count exceeds this limit.
+
 ### Unit start: `add_unit.py` and `/showrunner:add_unit`
 
 `add_unit.py` runs through `scripts/lib/py`.
 It takes `--production <showrunner name>` and the unit name.
 Its mode is `--plan <path>`, `--brief <words>`, or `--standby`.
 Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume`, `--cwd`, `--timeout`, and `--check`.
+When the request omits a mode, `launch_request` reads it from the unit worktree's `.unit.toml`.
 
-- **Request.** `launch_request` keeps the requested staff name. It creates no suffix or alias. `UnitLaunchConfiguration` carries the production, branch, worktree, plan, port, session, timeout, and responsibilities. A resumed session requires `--cwd` and `--plan`.
+- **Request.** `launch_request` keeps the requested staff name. `UnitLaunchConfiguration` carries the production, branch, worktree, plan, port, session, timeout, and responsibilities. A resumed session requires `--cwd`.
   Shutdown restart resumes staff sessions directly. It does not call `add_unit.py`.
 
 - New work and restores launch without an account hold or admission claim.
@@ -123,14 +124,14 @@ Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume
   Unreadable records retain their error for the caller.
   The stall watch uses the current director's held runs, as described under Calibration and gotchas.
 
-- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--resume`, `--cwd`, and `--plan`. The showrunner first uses `--check`, then closes the old session and runs the launch.
+- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--attach`, `--cwd`, and `--plan`. add_unit stops the old session, then runs the launch.
 
 ### Shared runtime configuration
 
 `scripts/lib/conf.py` owns Python reads of `config/*.conf`.
 `conf.read(file) -> ConfigRead` reads and parses one file for a pass.
 Callers pass that read to helpers instead of reading each setting again.
-`ConfigRead` provides `text`, `number`, `whole`, `words`, `values`, and `origin(key, convert)`.
+`ConfigRead` provides `text`, `number`, `whole`, `words`, `values`, `keys` and `origin(key, convert)`. `keys()` names each key, from the recovered file when the live file is unreadable, and checks no value.
 `UseConfiguredValue.CURRENT` selects a fresh read when a helper receives no operation read.
 It lives beside `ConfigRead` in `conf.py`.
 Helpers use `ConfigRead | UseConfiguredValue` with that named default.
@@ -149,7 +150,7 @@ The [accounts configuration section](accounts.md#runtime-configuration-and-const
 `conf.sh` supports bash 3.2 and zsh.
 Its `conf_value` uses shell builtins for valid integer and text settings and calls Python when validation needs it.
 
-`/tune` publishes one user-approved setting through `scripts/lib/tune.py`.
+`/tune` saves one user-approved setting through `scripts/lib/tune.py`.
 It validates the requested value and preserves the line's comments and spacing.
 Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
@@ -157,11 +158,17 @@ It refuses a `#` after whitespace and refuses outer whitespace.
 It records the change in `$XDG_STATE_HOME/live-settings/waiting.json` under a lock.
 `/tune` writes the value live on the Mac over ssh in the same step.
 It then starts each notes part that `readers` in `config/live_settings.conf` names for the file.
+`/tune`, `/zone` and CLI row edits do not commit or push. They print `main: waiting; the next merge or the notes timer adds this row`.
+The merge push publishes the waiting rows to main under the main push lock that the merge holds.
+`promotion.publish` and `publish_legacy_main` call `live_settings.publish_in_merge` after the destinations land, inside that hold.
+It publishes only rows of the promoted repository. A failure is one `settings: warning` line, and the promotion stays green.
+When no merge runs, the quota part of the notes timer publishes them through `live_settings.publish_waiting()`.
+The timer skips while `main_push_lock.merge_running` finds a held `showrunner-merge-*.lock`, so main never moves under a merge because of a Save.
 The commit holds only that row and uses `tune(<file>): <key> <old> -> <new>` with a `User-Approved:` trailer.
 Other waiting rows in the same file stay live and uncommitted.
 A recorded change whose live value has changed again gets no commit; the newest value reaches main.
-A refused or busy main keeps the value live and the change recorded; the quota part of the notes timer publishes it when main is free.
-A same-value retry finishes publication without another commit.
+A refused or busy main keeps the value live and the change recorded; the next publication sends it.
+A same-value retry changes nothing.
 `scripts/lib/main_publish.py` supplies the shared publication path for `/tune` and `/zone`.
 Its preparation and push each take a short [main push lock](repair-rounds.md#shared-main-push-lock).
 It accepts unpublished subjects beginning `tune(`, `zone(`, or `user zone: `.
@@ -247,15 +254,26 @@ Its subject is `Merge <unit> phase <N> as-built (<short>) into <branch>`.
 Each local Promote checkout must exist before the command pushes.
 
 For an enrolled production, use the exact staff document for live policy.
-The showrunner starts in the main checkout from `Repository`.
-The serving merge unit publishes from the integration worktree on `Merge branch`.
+The showrunner starts in the Git checkout that contains its staff document.
+The serving merge unit publishes from the integration worktree at `Merge checkout`.
 Run the enrolled production's merge tests in item 143 test copies.
-Resolve the live LOG relative to the main checkout.
+Resolve the staff log path relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
 - **Origin ancestry:** The checkpoint must occur on an origin branch. The command fetches and checks the unit's Branch first. If necessary, it fetches all origin heads. Machine-readable fetch output identifies current origin refs. Stale tracking refs cannot certify a checkpoint. Neither ancestry checks nor worktree cleanup prune shared refs. This also applies when the checkout normally fetches one branch. The ancestry line names the containing branch. Without a containing branch, the result stays `commit is not on origin`. Scope, conflict checks, and merging use the submitted checkpoint hash. The overlap report checks other units' branches and dirty worktrees. It excludes the submitting unit. Push preparation, publication, batch preparation, and promotion fetch explicit refspecs before they read full origin ref names.
-- **Inputs:** The showrunner staff row supplies the production name and document path. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge branch`, `Showrunner checkout`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
+- **Branch cleanup on main.** Cleanup follows promotion or a direct push to main.
+  If the phase names a checkout, its worktree record supplies the work branch.
+  Otherwise, cleanup reads the worktree records for the standard phase checkout and then the unit checkout.
+  The branch must contain the checkpoint on origin.
+  The checkpoint keeps this branch name for retries. If the name is unknown, cleanup keeps all branches.
+  Each current tip of the work branch must contain the submitted checkpoint.
+  Git must prove that the publication and each present branch tip are ancestors of origin main.
+  Cleanup keeps recorded unit branches, production merge branches, and branches in use by staff.
+  It checks the integration repository for checkouts and rebases that use the branch.
+  It reports a retained branch and its reason on one line.
+  It deletes the origin ref with a lease and the local ref with its expected commit.
+- The showrunner staff row supplies the production name, document path, and log path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout` and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
 
 - **Input rules.** A code checkpoint needs a `--review-trial` line and a one-line `--delivers`; a shrink refuses `--delivers`.
   [Review regime records](review-regime-trial.md) define the line.
@@ -372,6 +390,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Each caller retains its own rollback rule for a failed push.
      `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch>` with the configured fix subject and optional `--cancel-prior`.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
+     Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
+     So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      Mac promotion calls `pull_mac_checkout(mac, source)` with the first Promote checkout as source.
      The Mac pulls through [`main_publish.mac_pull_command`](repair-rounds.md#mac-pulls-and-visible-change-ownership).
@@ -449,6 +469,12 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
   A row in either section covers the same change when its merge contains the checkpoint.
   A row without a known merge also covers the change.
+  A row of another merge covers a checkpoint that its merge brought, with any words.
+  A merge brought the checkpoint when its first parent lacked it.
+  A line whose Images page picture has an approved last answer is covered.
+  That line adds no row and no verdict; the scan prints `covered: image <id> approved <date>`.
+  The date comes from the answer file time, in the user zone.
+  A line with an unavailable image and no approved answer keeps the image refusal.
   A later fix can add a new row with the same words.
   `_merge_covered` reserves text matches before pairing unused rows by this merge's hash.
   It pairs ready changes first, in commit order.
@@ -529,8 +555,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   A failed main push or Mac pull adds no rows.
   The next successful call adds the rows from earlier promoted merges.
 - **Overrides for tests:** `MERGE_CHECKPOINT_VERIFY`, `MERGE_CHECKPOINT_VALIDATE_AND_PUSH`, `MERGE_CHECKPOINT_REVIEW_REGIME`, `MERGE_CHECKPOINT_SCRATCH`.
-- **Unit targeted tests.** A `claude_commands` unit runs `gate.py --affected` through `copies.py run`.
-  Use the command in `<FinalGate/>` in `docs/direct/final_gate_commit.md`.
+- **Unit targeted tests.** In a Claude session, start the `claude_commands` affected gate with `detached_runs.py start`.
+  See [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
   The gate uses the shared runner with affected-module selection.
 - **The `~/.claude` repo's own gate.** `scripts/production/gate.py` checks ancestry and checkout changes before it merges a checkpoint with `--no-ff`.
   The gate runs all test modules under a memory governor.
@@ -545,7 +571,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   See [merge-gate-and-test-speed.md](merge-gate-and-test-speed.md).
 
 Before the call, the showrunner checks the overlap notice, new public items without a consumer, and the design check.
-After the call, it runs `<ChangeReviewFeatureLog/>` for a merge in `~/rust/hana` or `~/rust/hana_catalyst`.
+After the call, it runs `<ChangeReviewFeatureLog/>` for the Hana and Claude projects.
+The staff document identifies each showrunner folder.
 It records one feature log proposal per change review row. See `docs/as-built/feature-log.md`.
 It then runs `<ClearGate/>` and `<CrossUnitChange/>`.
 It runs `<CIPoint/>` only when `ci_points.py due` reports that CI is due.
@@ -558,7 +585,7 @@ It calls the feature log only for projects that close work by change review (Han
 ### Smoke launch
 
 `smoke_launch.sh` resolves its checkout to an absolute path before any folder change.
-`checkout_cargo` runs `cargo build` and `cargo metadata` through `direnv exec` from that checkout.
+The script uses `nix_env.py exec` from the checkout for both Cargo calls and the Hana launch.
 The checkout's `.cargo/config.toml` applies even when another folder calls the script.
 The caller's working directory stays unchanged.
 
@@ -579,6 +606,13 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
 
 - `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` prints `retire: skipped — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
 
+- Before `wrap` promotes, it checks the local tip and the tip at each origin URL against the integration tip.
+  After promotion, it checks these tips against main on origin before retiring the unit worktree.
+  Each check requires commit ancestry, including for a protected origin tip.
+  A tip outside that history holds retirement and names the branch on one line.
+  Wrap can remove the retiring unit's own branch after it reaches main.
+  Before each removal, it checks other units' saved branches, Git worktrees, and Git operation markers.
+  The origin lease and the local expected tip protect branch updates during removal.
 - `produce.md` names each subcommand in `<LoadProduction/>`, `<OpenMergeBranch/>`, `<PromoteMain/>` and `<Wrap/>` and keeps the close-out approvals, the live smoke verdict and the CI, smoke and mirror text.
 
 ### The List: `the_list.py`
@@ -606,9 +640,37 @@ The log keeps dated changes in file order, newest last, with the source on each 
 The Added line preserves initial field values, including state, ETA, next step, and latest status.
 Quoted log values preserve line endings as JSON escapes.
 
-States are `New`, `Working`, `Scheduled`, `Blocked`, `Waiting for nate`, `Delivered`, `Done`, `Paused`, and `Closed`.
+States are `New`, `Working`, `Scheduled`, `Blocked`, `Needs me`, `Delivered`, `Done`, `Paused`, and `Closed`.
 Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
+
+Only `the_list.py deliver --id L<N> --how --where --proof` moves an ordinary item to Delivered.
+A report item goes to Delivered when its repair is ready to check, and the Studio **Works** button closes it.
+`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Delivered <time>.` and `Proof:`.
+The script takes the time from the clock. It sets the next step to `Nothing is open.` and the ETA to `Delivered`.
+The Studio **Works** status says `When: Live since <time>`, with the time the report item became Delivered.
+An item that went Delivered without the fixed status gets it once from `deliver --proof`.
+That When line gives the time of the first log entry that set Delivered.
+Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
+`add` and `update` refuse `--state Delivered`.
+`add` and `update` follow the item model (item 941):
+
+- Only a Working item goes to Needs me, Blocked or Paused. `add` starts an item New, Working or Scheduled.
+- A Working item needs an owner and an ETA: a date, or `Waiting for nate`. A change of the state, owner or ETA checks it.
+- A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
+- A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
+- A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
+
+When an item becomes Delivered or Closed, each Blocked item that waits only for Delivered or Closed items goes to Working.
+That write uses the source of the write that finished the item.
+`update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
+`the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
+It accepts only a Delivered report item and sets it to Working.
+It writes the Studio button's state change under the producer's name, never as nate's click.
+The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
+To change a Delivered item, move it to another state first.
+A producer runs `deliver` only on items it produces.
+The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
 Linked changes supply review information on the List.
 The List shows a waiting panel while each unanswered question has a pending send or confirmed delivery.
 If a question send fails, the item shows Question not delivered.
@@ -640,7 +702,7 @@ Unknown opened and updated times remain empty.
 Other time fields accept offset ISO times and read a date as local midnight.
 An empty optional time removes that time.
 
-1. Add an item with `the_list.py add --owner <showrunner staff id> --title <text> --source <source>`.
+1. Add an item with `the_list.py add --item-type <type> --owner <showrunner staff id> --title <text> --source <source>`.
 2. Use `add --number <n>` as morty to advance the sequence to a specified number.
 3. Change fields with `update --id L<n> --source <source>` and the corresponding field options.
 4. Park or unpark an item with `park --id L<n> --until <condition> --source <source>`.
@@ -669,7 +731,7 @@ The List removes the button for the withdrawn ask. `go_check.py` refuses it.
 The List page Go closes the ask with its go id and logs a “Go given” line; see review-links.md, [Asks for nate's Go](review-links.md#asks-for-nates-go).
 When no ask that shows a box stays open, the item becomes read if it has no other unread change.
 An ask whose target has no staff row shows no box.
-A Go that leaves no ask with a box on a Waiting for nate item also sets Working and asks the producer for the next step, as Mark read does.
+A Go that leaves no ask with a box on a Needs me item also sets Working and asks the producer for the next step, as Mark read does.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
 
@@ -693,20 +755,24 @@ Use `following` after a run occurs to apply the change from the next run.
 Use `all` to change or remove the series.
 Use `--repeat ''` to remove the repeat and keep the pending run.
 Supply a new start if the pending start is in the past.
-Use scoped `update --state Working`, `park`, or `close` to remove a repeat schedule.
+Use scoped `update --state Working --eta <date>`, `park`, or `close` to remove a repeat schedule.
 A manual state change, including reopening, settles all runs awaiting confirmation in one save.
 The same save clears their deadlines.
 Runs awaiting the owner instruction keep their delivery state.
 The next run stays scheduled.
 The record keeps its earlier log entries when the schedule changes or ends.
 A producer can change its own schedules. Morty can change all schedules.
-Herdr upkeep checks the List on natedev after it restores the shared server.
-The job uses its existing lock and interval.
+Herdr upkeep starts the List check on natedev after it restores the shared server.
+The check runs as the systemd user unit `the-list-scheduled` (`the_list.py fire-scheduled`), so it does not use the upkeep time limit.
+Only one check runs at a time: upkeep starts no second unit while one is active.
+The unit stops after four notice time limits and one more for cleanup.
 It reads the next check time from each item header.
 It loads the item when a run, notice, or confirmation deadline is due.
 The next scan gives a deferred item an earlier turn.
 If no deferred item has priority, a scan that reaches its time limit resumes after the last item it inspected.
 Delivery has separate time limits for a notice, an item, and the whole check.
+The notice time limit is the full `send.py` budget, because a session send can take 40 s.
+The item limit is 1.5 notice limits, and the check limit is 4 notice limits.
 The first send attempt for each item can use less than the notice time limit.
 The List checks the time left for a later notice before preparation and before launch.
 If the time is shorter than the notice time limit, the notice stays ready for the next pass.
@@ -731,7 +797,9 @@ The start message includes `--run` to select that exact run.
 The owner saved for that run or morty can confirm.
 On the Mac, the command forwards the confirmation to natedev.
 The confirmation time starts when the sender accepts the owner's instruction or the List marks its delivery uncertain.
-If the confirmation time passes, the List sends one phone text to nate and a second message to the producer.
+If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
+It sends no phone text to nate.
+A run saved before this change can still hold a phone notice; the List never sends it.
 The List stores the result on the run's start line.
 Each future run can start while an earlier run awaits confirmation.
 After the active runs finish, an item still in Working returns to Scheduled if runs remain.
@@ -751,7 +819,8 @@ They can use `--blocked-by` only for their own List items.
 Other producers can list only their own items, including with `--all`.
 If the directory or a record is unreadable, the producer's list reports an incomplete result and exits nonzero.
 The command shows any readable items in scope and omits details of the read error.
-Producers can update their own items with `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--evidence`, and `--add-evidence`.
+Producers can use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, and `--next-check` on their own items.
+They can also use `--owner`, `--related-to`, `--blocked-by`, `--evidence`, and `--add-evidence`.
 Their updates use the caller's staff name as the log source.
 Their `add` can set `--producer` to their own name or staff ID. The item goes to the caller by default.
 The CLI refuses another producer and `--number` on their `add`.
@@ -760,7 +829,7 @@ The CLI saves new items in morty's store on the machine where it runs. Every pro
 These commands require `--source` and use its words as the log source.
 Close clears the parking time.
 The writer checks the assigned producer under the same lock as the save.
-Only morty can change the owner or producer of an existing item.
+Only morty can change the producer of an existing item.
 Only morty can run `mark-read`, `clean-evidence`, `link`, and `unlink`.
 
 Morty uses `--producer <name or staff id>` on add or update to assign an item.
@@ -794,17 +863,43 @@ The CLI reads character limits in `config/the_list.conf` when add or update sets
 
 The CLI refuses a write if the applicable text setting is missing, invalid, or too small for the supplied text.
 The limit applies when the CLI next sets that text. Existing text stays readable at any length.
-`--blocked-by L<n>:<condition> ...` records dependencies; `--related-to L<n> ...` records related items.
+`--blocked-by L<n>:<condition> ...` records dependencies.
+`--related-to L<n> ...` records related items.
 Either option with no values clears its field.
 References use numbers in the folder of the item that the command edits.
+On update, a producer can link its own item to another producer's item.
+A link update writes only the item that the producer edits.
 Add and update check references when they set dependency or related fields.
 The store refuses missing references, self-dependencies, and dependency cycles.
 Other changes, including mark-read, do not read referenced records.
-Closing a prerequisite preserves its dependents' conditions.
+Closing or delivering a prerequisite keeps its dependents' conditions and moves a Blocked dependent to Working (see the item model rules).
+
+Use `the_list.py tag --id L<n> --add <tag>` to add a tag. An item has at most `max_tags` tags (`config/the_list.conf`, 3); a save refuses one more.
+Use `--remove <tag>` to remove it.
+Morty supplies `--source`. For other producers, the command uses the caller's staff name.
+The writer checks the assigned producer under the write lock.
+Tags use lowercase text and one space between words.
+A tag cannot contain a comma or a line break.
+A tag cannot contain a Unicode control character (`Cc`) or a lone surrogate (`Cs`).
+The record keeps tags in the order added.
+Each tag change writes a separate note with the full tag list.
+An empty tag list writes `Tags: none`.
+The tag type reserves `none` for an empty tag list.
+A tag change preserves the unread state.
+`the_list.py tags` lists tags and counts open items in the caller's List scope.
+Repeat `--tag <tag>` on `the_list.py list` to require all selected tags.
 
 Closed and removed records remain on disk with their time, closing words, and log.
 The `.next-number` record in morty's List folder stores the next number.
+The `.list-handoffs.json` index in the showrunner state folder names each List row with a filed exchange key or a report key.
+Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
+Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
+The `.list-handoffs.stamps` file holds the stamp of each List folder at the last index update.
+A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
+A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
+The List for Go pushes is on natedev.
+The Mac forwards the Go push request before natedev reads the item and selects the ask.
 If the counter is missing, the allocator reads the record names and the migration log in all existing List folders.
 This scan includes invalid and Closed records and the migration entries for removed records.
 The first number is one more than the highest recorded number.
@@ -819,7 +914,7 @@ Reopening creates a new unread update.
 Mark-read clears the unread time without sending a message.
 Update and park refuse Closed items until reopen restores them.
 The table uses `# | Owner | Producer | Item | State | Next step | ETA | Update`; Producer shows the producer's name.
-It sorts Waiting for nate first, unread items second, and next check times third.
+It sorts Needs me first, unread items second, and next check times third.
 State cells include the check time and identify overdue checks.
 Items with active parks and Closed items remain hidden by default.
 
@@ -878,27 +973,24 @@ An open Review exchange requires the shared answer command and its current quest
 `records` skips invalid records, reports each path and cause on stderr, and watches those paths for cache refresh.
 Invalid UTF-8 receives the same refusal as invalid record fields.
 
-The status line counts only answer-ready investigations after questions.
-A unit or producer counts only its own investigations.
-A showrunner counts its own investigations and its units' investigations through the existing production unit scope.
-A showrunner without a production document counts its own investigations and watches its investigation folder.
-Child showrunners retain their own counts.
-Read investigations do not count.
 The console's Review page shows investigations with Owner and Show filters.
-The user selects Mark read on an answer-ready card to remove it from the default view and the status line count.
+The terminal footer shows no investigations count.
+The user selects Mark read on an answer-ready card to remove it from the default view.
 New answers mark the navigation entry until the user visits the page.
-The count cache watches each folder and record that it reads.
-A missing folder uses its nearest existing parent until the folder appears.
 
 ### Updates, time, log and questions: `update_registration.py`
 
 - `time <ISO or HH:MM>` prints `time: ok — HH:MM <zone>` in the user's zone, never UTC.
 
 - `log "<event>" [--state <file>] [--before-compaction]` appends the event with the user-zone time.
-  Every tenth event and each explicit compaction log also writes a STATE block.
-  The block lists staff units with their phase, last merge, and wait.
-  Missing judgment fields show `not stated`.
-  It also records held merges, open user items, and the state's current `next` list.
+  Each line names one event and its actor. `production.log_event_max_chars` limits the full line.
+  The default is 200 characters in `config/production.conf`.
+  A multiple of ten events or `--before-compaction` makes `log` replace the final STATE block.
+  The block shows held merges, open user items and next actions.
+- Code writers use the same lock and keep their event text. Each event goes before STATE.
+- `log-compact --production <name>` saves and prints a copy at `<log>.before-764`.
+  It keeps all event lines and moves the three fields from the latest STATE block to the end.
+  The first append to a legacy log saves the same backup before it removes old STATE blocks.
 - **Compaction hooks**: `scripts/hooks/showrunner-compaction.py` acts only for a session named by a production update timer (`showrunners.production_of`). On SessionStart `compact` or `resume`, it names `/showrunner:produce <doc> resume`, unless the resuming prompt already runs it. The command prints the current `next` list from the state file. The showrunner acts on that list first. PreCompact writes no state block. A showrunner can still run `log --before-compaction` by hand. Compaction runs by itself during work. The per-call context message is off in `config/context_usage.conf`. With `message = on`, the hook uses its existing thresholds and showrunner text.
 
 - `questions [--state <file>]` applies the state's `open_for_user` items.
@@ -1056,11 +1148,16 @@ Pane labels do not identify a consultation.
   Showrunner sessions retain the full production counts.
   `counts_row.py --unit <staff id>` writes `<showrunner state>/counts/<unit staff id>`.
   Each cache retains the counts line, deadline, and watched paths.
+  Successful reads add the `review-cache=1` format tag.
+  The status line refreshes a nonempty counts line without the current format tag.
   A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
+  A status line refresh keeps decoded proposal and question headers in `<showrunner state>/counts/record-headers.json`.
+  Each saved header holds the file stamp; a header is read again when the stamp changes.
+  Only the status line refresh uses this file; other readers read each header from its file.
   A unit cache ends with `source=unit:<staff id>`.
   A source marker mismatch forces a refresh, even when the cache is newer than staff.
   The status line refreshes only that unit's cache when a watched path changes or the deadline passes.
-  Failed reads use the existing retry deadline.
+  Failed reads save a blank counts line and use the existing retry deadline.
 
 - **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `USER_ZONE_CONF` or `config/user_zone.conf`.
   `send_later.py --at` reads the user's zone and sends UTC to systemd.
@@ -1259,7 +1356,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     A finished phase counts as merged through checkpoint ancestry, a successful result for its unit and phase, or a matching merge subject.
     A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
     The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
-    The production document's `Showrunner checkout` supplies the repository for main and carried-commit checks.
+    The Git checkout that contains the staff document supplies the repository for main and carried-commit checks.
     A named phase dependency uses its owning production's checkout.
     The board caches repository evidence and shares copied-checkpoint decisions with dependencies.
     Exact successful results and matching merge subjects resolve open checkpoints before additional Git checks.
@@ -1336,7 +1433,8 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     Numbers use thousands commas; times and the date use the production zone.
   - **Style reads and tests:** `unit_phases.main` passes each unit's staff worktree to `style_ledger.ledger_location`. A missing plan folder does not affect this lookup. A worktree that cannot be resolved supplies no ledger data for that row. It passes the explicit unit-to-database map to the renderer even when phase records are unavailable. One read-only SQLite connection serves each distinct database; missing databases or tables supply no data. No ledger lock or migration runs. The command overlaps independent reads. `display_cells.py` owns the shared step and escaping helpers used by both tables. `style_units.table` requires the keyword argument `ledger_paths` (unit id to database path); it never reads ledger paths from phase records. It also accepts `now`, `zone`, and `decision_folder` for fixed test inputs. Relative proposal paths use that folder; absolute paths stay absolute.
 
-- **Open proposals table (`proposals_table.py [--production <showrunner name>]`, `/showrunner:proposals`, user 2026-10-12).** Prints one Markdown table, `| Proposed by | Proposal | Date | State |`, of every proposal still open for the user. It reads only, and finds the doc as the units table does. Three sources, in this order:
+- **Open proposals table (`proposals_table.py [--production <showrunner name>]`, `/showrunner:proposals`, user 2026-10-12).** The command prints a table of open proposals with the columns Proposed by, Proposal, Date, and State.
+  It resolves the production document through staff and reads these three sources.
   - **Issues** (2026-10-15, replacing the `proposals/index.md` table and the `docs/plans/proposal-*.md` scan): each `*.md` directly in the issues folder that the optional `- **Proposals:**` line names, of the production doc only (`proposals_folder.scope_docs`; the productions below list their own, user 2026-10-27), a file read once (`issues_folder`; a relative folder is taken from the showrunner checkout; without the line there are no issue rows). Subfolders hold research notes and are not read. `issues.py` reads the frontmatter between the leading `---` lines, a list inline (`[issue, proposal]`) or as `- item` lines, and strips quotes and a wiki link's brackets, keeping its alias over its target (`"[[2026-10-09]]"` reads `2026-10-09`). A row shows while `status` is `open` and `tags` holds `proposal`; rows sort by `date_created`. Proposed by is `proposed_by`, else `—`; the Proposal is the file's name; the Date is `date_created`.
   - **The plan backlog**: each line ending `proposed` or `deferred` of the ledger the `- **Improvement queue:**` line names (`proposals_folder.ledger`), for the doc only (user 2026-10-27); a production with no such line has no backlog rows. A file a line names is beside its ledger. The proposer is the `Proposed <date> by <who>` words of the file the line names, else `plan backlog`. Proposed lines join the issues waiting for review in `/next proposal` and the For-you proposals count; accepted and deferred lines do not count.
   - **Add-ons**: each top-level entry of `next_items_pending.md` in `<run root>/<run id>/` for each run root `unit_runs.run_roots()` reads at use (`/session/<name>/run`, `/tmp/claude/unit`, `/tmp/claude/delegate`), for every run of the unit's plan (`plan_history.plan_runs`), with the list's last change as its date. A plan that has moved to `docs/as-built` is also looked up under `docs/plans`, the path its runs recorded. An entry's text is its `Title:` line, else its bold lead, else the words after its action word, else the first sentence of its `Proposed`, `Need`, `Why needed` or `Why` line. An action word alone (`add`, `change`, `remove`) is never the text (user 2026-10-12, after two rows read `add`).
@@ -1354,7 +1452,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
   Recording prints and flushes new entries before it publishes the complete ledger atomically. An interrupted print leaves them available on retry. A partial final candidate from an interrupted append is replaced on rerun; proposed, deferred, accepted, declined, done and relayed states count as recorded, including the dated outcomes written by `/next`.
   - **Order.** `rank` reads the tag: `N min` or `N h` is user-visible time, `N%` is a share of tokens, and a line with no tag or other words is unmeasured. Time comes before tokens, each largest first; unmeasured lines come last, in the ledger's order. `/next efficiency` takes its candidates and their order from this table.
   - **Pick.** Row one reads `recommended` only when its gain is measured; with nothing measured no row is marked.
-  - **Settings.** `config/nightly_review.conf` holds the nightly review's tunables: the state folders, the session and unit names, the review modes, the message sample size and history window, the table cell width, the note path and the command path. Each value is read when it is used. `XDG_STATE_HOME` and `NIGHTLY_REVIEW_NOTE` still override the state base and the note path.
+  - **Settings.** `config/nightly_review.conf` holds the candidate list's tunables: the state folders, the table cell width and the note path. The nightly review that wrote proposals was removed (List 917, 2026-11-30); the ledger and this list stay. Each value is read when it is used. `XDG_STATE_HOME` and `NIGHTLY_REVIEW_NOTE` still override the state base and the note path.
   - **Vault note.** `write_note(body)` rewrites `~/rust/hanadocs/nightly improvement list.md` after the table prints and after every `record` that exits 0; `NIGHTLY_REVIEW_NOTE`, read at each write, replaces the path. The note is the line `Read <YYYY-MM-DD HH:MM> <zone label> from the nightly review's ledger on <short host>. The nightly review rewrites this note; edits made here are lost.`, a blank line, then the table as printed or `no open candidates`. The read time is in the user's zone, and the host is `socket.gethostname()` up to its first dot. The write is a dot-named temp file in the note's folder, mode `0o644`, then `os.replace`. The ledger stays the one record and the note is a copy: nothing is written when the note's folder is missing or this machine holds no `ledger.md`, so a machine without the ledger never replaces natedev's note. Every step after the path is chosen sits in one `OSError` handler, the two existence checks included, because `Path.is_dir` and `Path.is_file` can raise: a failure prints `candidates: cannot write <path>: <error>` to stderr and leaves stdout and the exit status as they were. The note sits at the vault root, outside the excluded `showrunners/` folder, so the vault's Git sees every rewrite. A test keeps `NIGHTLY_REVIEW_NOTE` on a temp path, because the default is the live vault.
   - **`record <report>`.** The watcher runs it on `Nightly proposal ready: <path>`; the night is the report's folder name. It appends the proposal (`# <title>`, `**Target:**`, `**Gain per week:**`) and each item under `**Also found:**` or `**Noted:**`: a `- ` or numbered line, whose bold lead is its title and whose closing tag is its gain. A paragraph closes the item list, so a list of what was denied that night is no candidate. A line whose start (`- <night> <area>: <title>`) the ledger already holds is not written again: a second run adds nothing, and a decided line keeps its outcome. A report with no title or target exits 1 and writes nothing.
   - **`outcome E<n> <state>`.** Writes one outcome on ledger line n, the `E<n>` id that the Review page and `/next efficiency` show; an `<owner>/` prefix is allowed. The states are `accepted --applied '<repo> <sha>'` (`accepted <date>, applied (<repo> <sha>)`), `declined`, `deferred`, `done` (`done <date>`) and `relayed` (`relayed <date>`). Only an open line takes an outcome; the same outcome again prints `unchanged`. `--ledger <path>` selects another production's ledger; only the nightly review's own ledger rewrites the vault note. No session edits the ledger by hand.
@@ -1375,6 +1473,7 @@ Each subcommand takes `--production`.
 A unit uses its Unit value or its current session name.
 `units_from_doc` reads `unit_lookup.doc_units` and the lookup.
 `search` and `agenda` skip retired units.
+`agenda` uses the latest unfinished phase from each unit's progress history.
 `named_unit` (`scratch-test`, `eta-request`) refuses a retired unit as `unknown unit <name>`.
 
 ### Status and stall watch
@@ -1426,7 +1525,7 @@ Copied pane marks do not select rows.
 
 - Git and the unit records supply merged state. Unit renames do not require a commit subject reader. The checkpoint command still writes merge subjects for people.
 
-- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session; `--check` writes and starts nothing. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
+- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
 
 - `merge_checkpoint.py` restores the tip before the checkpoint merge on red when origin still has its old tip.
   Rollback includes main merges from this run and preserves earlier unpublished work.

@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
-from typing import TypedDict, cast
+import tempfile
+from typing import ClassVar, TypedDict, cast, override
 import unittest
 from unittest import mock
 
@@ -23,6 +25,7 @@ from scripts.lib import conf
 from scripts.lib.process_start import Started, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.production import staff
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -36,9 +39,14 @@ class RunProbe(TypedDict):
 
 
 class VerifyRunPlaceTests(unittest.TestCase):
-    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
-        """Execute startup and detachment without the command guard."""
-        scripts = fixture.root / "scripts"
+    runtime_template: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        """Build the copied runtime one time; each test copies it to its own root."""
+        template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="verify-run-place-")))
+        scripts = template / "scripts"
         direct = scripts / "direct"
         direct.mkdir(parents=True)
         (direct / "file_lock.sh").symlink_to(VERIFY.with_name("file_lock.sh"))
@@ -55,7 +63,14 @@ class VerifyRunPlaceTests(unittest.TestCase):
         lint = scripts / "lint"
         lint.mkdir()
         _ = (lint / "invoke.sh").write_text("return 0\n")
-        _ = copy_helpers(fixture.root, *VERIFY_HELPERS)
+        _ = copy_helpers(template, *VERIFY_HELPERS)
+        copy_runtime(template)
+        cls.runtime_template = template
+
+    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
+        """Execute startup and detachment without the command guard."""
+        _ = shutil.copytree(self.runtime_template, fixture.root, symlinks=True, dirs_exist_ok=True)
+        direct = fixture.root / "scripts/direct"
         probe = direct / "probe.py"
         _ = probe.write_text('''import json, os, sys
 print(json.dumps({"pid": int(sys.argv[1]), "run": os.environ.get("BUILDLOG_RUN", ""), "name": sys.argv[2],
@@ -94,11 +109,10 @@ fi
 :
 '''
         _ = script.write_text(source)
-        copy_runtime(fixture.root)
         return script
 
     def start(self, script: Path, name: str, *words: str,
-              **changes: str) -> subprocess.Popen[str]:
+              **changes: str) -> ManagedProcess[str]:
         repository = script.parents[2] / "repository"
         repository.mkdir()
         _ = (repository / "Cargo.toml").write_text("[workspace]\n")
@@ -106,18 +120,17 @@ fi
         _ = subprocess.run(["git", "init", "--quiet"], cwd=repository, env=environment, check=True,
                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         environment.update({"IN_NIX_SHELL": "fixture", "HOME": str(script.parents[2]), **changes})
-        process = subprocess.Popen(["bash", str(script), name, *words], cwd=repository, env=environment,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, start_new_session=True)
+        process = self.enterContext(launch(["bash", str(script), name, *words], cwd=repository, env=environment,
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True))
         self.addCleanup(self.stop, process)
         return process
 
-    def stop(self, process: subprocess.Popen[str]) -> None:
-        if process.poll() is None:
-            send_process_group(process.pid, signal.SIGKILL)
+    def stop(self, process: ManagedProcess[str]) -> None:
+        process.send_group_signal(signal.SIGKILL)
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def probe(self, process: subprocess.Popen[str]) -> RunProbe:
+    def probe(self, process: ManagedProcess[str]) -> RunProbe:
         assert process.stdout is not None
         self.assertTrue(select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
                         "verify startup did not reach the probe")
@@ -125,12 +138,12 @@ fi
         self.assertTrue(line, "verify startup exited before the probe")
         return cast(RunProbe, json.loads(line))
 
-    def proceed(self, process: subprocess.Popen[str]) -> None:
+    def proceed(self, process: ManagedProcess[str]) -> None:
         assert process.stdin is not None
         _ = process.stdin.write("continue\n")
         process.stdin.flush()
 
-    def verb_status(self, process: subprocess.Popen[str], status: int) -> None:
+    def verb_status(self, process: ManagedProcess[str], status: int) -> None:
         assert process.stdin is not None
         _ = process.stdin.write(f"{status}\n")
         process.stdin.flush()

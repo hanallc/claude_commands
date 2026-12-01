@@ -282,6 +282,8 @@ with socket.socket(socket.AF_UNIX) as connection:
             command_dir = root / uuid.uuid4().hex
             command_dir.mkdir()
             unit = hana_receiver.command_unit(command_dir)
+            self.addCleanup(subprocess.run, ['systemctl', '--user', 'reset-failed', unit],
+                            capture_output=True, timeout=10, check=False)
             stop = ['systemctl', '--user', 'stop', unit]
             self.addCleanup(subprocess.run, stop, capture_output=True, timeout=10, check=False)
             settings = hana_receiver.ReceiverSettings(10, 1, 83, 1048576, 120, 23)

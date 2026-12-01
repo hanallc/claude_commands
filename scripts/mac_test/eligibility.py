@@ -10,13 +10,17 @@ import math
 import re
 from pathlib import Path
 import time
-from typing import Literal, NewType, cast
+from typing import TYPE_CHECKING, Literal, NewType, Protocol, cast
 from urllib.parse import quote
 
 from scripts.build_targets import target_config
 from scripts.buildlog import repository, store
 from scripts.lib import conf
-from scripts.mac_test import cargo_manifest, claim_state
+from scripts.mac_test import cargo_manifest
+from scripts.mac_test.mirror_root import RESOLVE_MAC_REPOSITORY, ResolveMacRepository
+
+if TYPE_CHECKING:
+    from scripts.mac_test import claim_state
 
 
 MAC_LINUX_TARGET = "mac-linux"
@@ -213,6 +217,27 @@ def server_alive_options(unreachable_wait_s: int) -> tuple[str, ...]:
     """The SSH keepalive options: a session with no answer ends after the unreachable wait, on each route."""
     count = math.ceil(unreachable_wait_s / SERVER_ALIVE_INTERVAL_SECONDS)
     return ("-o", f"ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECONDS}", "-o", f"ServerAliveCountMax={count}")
+
+
+class SshTimeouts(Protocol):
+    """The two SSH limits that every SSH and scp call takes."""
+
+    @property
+    def connect_timeout_s(self) -> float: ...
+
+    @property
+    def unreachable_wait_s(self) -> int: ...
+
+
+def ssh_options(config: SshTimeouts) -> list[str]:
+    """The options of every SSH and scp call: a lost connection ends after the unreachable wait."""
+    return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={config.connect_timeout_s:g}",
+            *server_alive_options(config.unreachable_wait_s)]
+
+
+def mac_ssh_options() -> list[str]:
+    """The SSH and scp options from the Mac settings and the build target registry."""
+    return ssh_options(probe_settings(conf.read("mac_test")))
 
 
 @dataclass(frozen=True)
@@ -534,7 +559,7 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
                          verb: MacVerb, target: str = "", *, kind: str = "",
                          backoff: BackoffState | ReadBackoff = READ_BACKOFF,
                          mac_repository: claim_state.MacMirrorIdentity | claim_state.WholeMacScope
-                         | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY
+                         | ResolveMacRepository = RESOLVE_MAC_REPOSITORY
                          ) -> KnownRepository | IneligibleMacStep:
     """Share repository, package/workspace and backoff rules with eligible --kind."""
     platform = configured_ssh_target(target).platform if target else "macos"
@@ -543,7 +568,10 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
     enabled = config.enabled if isinstance(config, OffloadConfig) else config.value("offload", conf.on_off)
     if not enabled:
         return IneligibleMacStep("off")
-    if isinstance(mac_repository, claim_state.ResolveMacRepository):
+    # A late import: most importers of this module never ask about a Mac step.
+    from scripts.mac_test import claim_state
+
+    if isinstance(mac_repository, ResolveMacRepository):
         mac_repository = claim_state.mac_repository_identity(str(repo_root))
     if isinstance(mac_repository, claim_state.WholeMacScope):
         return IneligibleMacStep("repo")

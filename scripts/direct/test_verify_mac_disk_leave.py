@@ -12,7 +12,7 @@ from unittest import mock
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.direct import step_record
 from scripts.build_queue import admission_protocol as wire, admission_records as records, placement
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, consume_permission, placement_request, publish_candidate,
 )
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
@@ -194,7 +194,8 @@ class StepRetryPermissionTests(unittest.TestCase):
             ("0", "test", "0"), ("1", "test", "0"), ("0", "build", "0"), ("0", "final", "0"),
             ("0", "lint", "1"), ("0", "test", "1"))
         for rows in cases:
-            for ordered in (rows, tuple(reversed(rows))):
+            # A single row reads the same in both orders, so it runs once.
+            for ordered in dict.fromkeys((rows, tuple(reversed(rows)))):
                 for local_only, kind, writes_tree in contexts:
                     with self.subTest(rows=ordered, local_only=local_only, kind=kind, writes_tree=writes_tree), \
                             PlacementFixture() as fixture:

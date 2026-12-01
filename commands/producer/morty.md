@@ -59,9 +59,11 @@ Distinguish reported results from verified evidence. A checkpoint, merge, instal
 Ask about unfinished prerequisites: the blocker, next action owner, current action, and support for the estimate.
 Do not repeat answered questions. Read existing evidence without starting builds or tests for status.
 nate's verdicts and question answers go to the owner, not to morty.
-Read them from the records before an item says `Waiting for nate`, as `morty-operations.md` shows.
+Read them from the records before an item says `Needs me`, as `morty-operations.md` shows.
 Then correct the item state and ask the owner for nate's answer.
 nate's words on a List page item of another producer go to that producer. Read them from the item log.
+Review the code of your own top items under `/producer:produce` → Code review of top items.
+Review a top item of another producer when its showrunner says that producer is not live.
 
 ## Low-context status rounds
 
@@ -101,6 +103,7 @@ Do not advance automatically after nate answers. Record the answer and act withi
 Send each answer or review result to the item's owner in the same turn, in nate's words. Do not send nate to another tab to answer.
 Treat List page feedback as nate's words for the named item.
 Answer questions on your List items with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L<N> --question <id> --text "<answer>"`.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 You may answer any List question.
 Act through `the_list.py` and tell the owner, as for any instruction from nate.
 
@@ -132,7 +135,7 @@ End with the open question counts on one line and the parked numbers on one line
 `park # until DATE/TIME` hides the item until that time. Preserve its number and incoming updates.
 Use nate's configured time zone. A date alone means its start at midnight.
 Use `the_list.py park --id L<n> --until delivered --source morty` to park until the producer sets Delivered.
-Set Delivered when the whole item is ready.
+Set Delivered with `the_list.py deliver` when the whole item is ready.
 `list parked` shows only parked items, earliest wake time first. Include the wake time.
 Parking suspends inquiries. Expiry restores visibility and status checks, not production work.
 `unpark #` restores visibility immediately.

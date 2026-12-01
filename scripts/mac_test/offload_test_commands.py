@@ -5,6 +5,7 @@ import shlex
 from pathlib import Path
 
 from scripts.lib.checkout_test_support import SOURCE, fixture_shim_source, python_tool_source
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 
 JSON_SHELL = r'''
@@ -287,7 +288,8 @@ if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'l
         if [[ $run_status_line == *$'\n'* ]]; then printf '%s\n' "${run_status_line%$'\n'*}"; fi
         report_verdict "$verdict" "$key"
         if [[ -n $run_cleanup_line ]]; then printf '%s\n' "$run_cleanup_line"; fi
-        python3 - "$claim_file" <<'SETTLE_FENCE'
+        # The startup hook gives the settle start the dataclass code cache, as scripts/lib/py does.
+        PYTHONPATH=''' + shlex.quote(startup_pythonpath("")) + r''' python3 - "$claim_file" <<'SETTLE_FENCE'
 ''' + python_tool_source(r'''
 from pathlib import Path
 import subprocess

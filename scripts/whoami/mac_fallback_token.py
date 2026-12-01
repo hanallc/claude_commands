@@ -16,14 +16,10 @@ from typing import BinaryIO
 
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import user_zone
+from scripts.lib.agent_program import CLAUDE_OAUTH_TOKEN_ENV as ENV_NAME, CLAUDE_PROVIDER_OVERRIDES
 from scripts.whoami import note_file
 
-ENV_NAME = "CLAUDE_CODE_OAUTH_TOKEN"
 NOTE_NAME = "Mac fallback token.md"
-OBSERVATION_MAX_AGE = timedelta(days=1)
-# Write the note at most once in each interval, so the vault sync commits it rarely.
-# A missed write still leaves half the stale limit.
-OBSERVATION_INTERVAL = OBSERVATION_MAX_AGE / 2
 
 
 class Unknown(Enum):
@@ -49,8 +45,15 @@ class MacFallbackToken:
     def expires(self) -> datetime:
         return self.made + timedelta(days=365)
 
-    def recently_checked(self, now: datetime, max_age: timedelta = OBSERVATION_MAX_AGE) -> bool:
-        return isinstance(self.checked_at, datetime) and timedelta(0) <= now - self.checked_at <= max_age
+    def recently_checked(self, now: datetime,
+                         max_age: timedelta | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> bool:
+        if not isinstance(self.checked_at, datetime):
+            return False
+        try:
+            limit = note_file.observation_max_age() if isinstance(max_age, conf.UseConfiguredValue) else max_age
+        except conf.Unusable:
+            return False
+        return timedelta(0) <= now - self.checked_at <= limit
 
     def active_login_failure(self, now: datetime) -> datetime | Unknown:
         failure, good = self.last_login_failure, self.last_good_use
@@ -97,22 +100,7 @@ def prepare_child(environment: dict[str, str]) -> datetime | TokenUnavailable:
             raise ValueError("GPG returned no Mac fallback token")
     except UnicodeError:
         raise ValueError("GPG returned unreadable Mac token data") from None
-    # See https://code.claude.com/docs/en/authentication#authentication-precedence.
-    # See https://code.claude.com/docs/en/env-vars for endpoint overrides.
-    # See https://code.claude.com/docs/en/network-config for TLS overrides.
-    for name in (
-        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE",
-        "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
-        "ANTHROPIC_BASE_URL", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
-        "ANTHROPIC_BEDROCK_MANTLE_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL",
-        "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
-        "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
-        "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR",
-        "NODE_OPTIONS", "NODE_USE_SYSTEM_CA", "OPENSSL_CONF",
-        "CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY",
-        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_DISABLE_MTLS_RELOAD_ON_STALE_CONNECTION",
-    ):
+    for name in CLAUDE_PROVIDER_OVERRIDES:
         _ = environment.pop(name, None)
     environment["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] = "1"
     environment[ENV_NAME] = value
@@ -185,7 +173,7 @@ def publish_metadata(*, now: datetime | None = None) -> None:
         previous = _read(path)
         token = previous if isinstance(previous, MacFallbackToken) and previous.made == made else MacFallbackToken(made)
         at = now if now is not None else datetime.now(timezone.utc)
-        if not token.recently_checked(at, OBSERVATION_INTERVAL):
+        if not token.recently_checked(at, note_file.observation_max_age() / 2):
             _write(path, replace(token, checked_at=at))
 
 

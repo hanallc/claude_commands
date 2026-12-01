@@ -8,9 +8,11 @@ import errno
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 import pty
+import resource
 import select
 import shlex
 import shutil
@@ -44,6 +46,7 @@ from scripts.lib import atomic_file, build_folders, conf, copy_record, removal_g
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
+from scripts.lib.process_supervisor import launch
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state, floor_claims, mac_test
@@ -292,8 +295,9 @@ class SweepCase(unittest.TestCase):
         host = conf.local_host_key_name()
         _ = write_config_fixture(conf.path("build_folders"), f"removal.path_templates.{host}={root}/<repo>/<unit>/<short> {root}/<repo>/ci/<number>\n")
 
-    def output_fixture(self) -> Path:
-        return Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.output_root))).resolve()
+    def output_fixture(self, scope: ExitStack | None = None) -> Path:
+        enter = self.enterContext if scope is None else scope.enter_context
+        return Path(enter(tempfile.TemporaryDirectory(dir=self.output_root))).resolve()
 
     def target(self) -> Target:
         return Target(self.output_fixture())
@@ -3942,9 +3946,11 @@ class FloorTests(SweepCase):
         self.assert_manual_review(mapping.build_directory)
 
 
-    def base(self) -> Path:
-        base = self.output_fixture()
-        self.enterContext(mock.patch.dict(os.environ, {
+    def base(self, scope: ExitStack | None = None) -> Path:
+        """Make a sweep fixture folder. A scope removes it and its patches when the scope ends."""
+        enter = self.enterContext if scope is None else scope.enter_context
+        base = self.output_fixture(scope)
+        enter(mock.patch.dict(os.environ, {
             **{key: value for key, value in copies_environment(base).items() if key != "HOME"},
             tmp_sweep.STATE_ENV: str(base),
             "BUILDLOG_DIR": str(base / "buildlog"),
@@ -3952,19 +3958,19 @@ class FloorTests(SweepCase):
         }))
         self.declare_output_root(base)
         create_step_index(build_index.index_path())
-        _ = self.enterContext(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
-        _ = self.enterContext(mock.patch.object(sessions, "live_sessions", return_value=[]))
-        _ = self.enterContext(mock.patch.object(sweep, "process_uses", return_value={}))
+        _ = enter(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
+        _ = enter(mock.patch.object(sessions, "live_sessions", return_value=[]))
+        _ = enter(mock.patch.object(sweep, "process_uses", return_value={}))
         _ = write_config_fixture(conf.path("lint"),
                                  FLOOR_TEST_SETTINGS + f"sweep_ci_targets={base / 'ci-1'} {base / 'ci-2'}\n"
                                  + f"sweep_floor_roots={base}\nsweep_phone_floor_gib=0\n")
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_floor_alert", side_effect=AssertionError("unexpected floor alert send")))
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_phone_push", side_effect=AssertionError("unexpected phone push send")))
-        _ = self.enterContext(mock.patch.object(
+        _ = enter(mock.patch.object(
             sweep, "send_holder_message", side_effect=AssertionError("unexpected session message send")))
-        _ = self.enterContext(mock.patch.object(sweep, "holder_sessions", return_value={}))
+        _ = enter(mock.patch.object(sweep, "holder_sessions", return_value={}))
         return base
 
     def test_base_blocks_real_phone_sends(self) -> None:
@@ -4578,10 +4584,11 @@ class FloorTests(SweepCase):
         self.assertIn("Not swept: CI's targets (0.0 GiB).", cast(str, send.call_args.args[0]))
 
     @contextmanager
-    def crossing_delivery(self, replies: dict[str, list[int]]) -> Generator[CrossingDelivery]:
+    def crossing_delivery(self, replies: dict[str, list[int]],
+                          scope: ExitStack | None = None) -> Generator[CrossingDelivery]:
         send_floor_alert = fixture_send_floor_alert
         send_holder_message = fixture_send_holder_message
-        base = self.base()
+        base = self.base(scope)
         _ = write_config_fixture(conf.path("lint"), "sweep_phone_floor_gib=150\n")
         delivery = CrossingDelivery(base)
         delivered: set[str] = set()
@@ -5063,7 +5070,9 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                                ("Mac", "recorded checkout target root"), ("natedev", "recorded checkout target root"),
                                ("Mac", "git checkout target root"), ("natedev", "git checkout target root"),
                                ("Mac", "recorded git checkout target root"), ("natedev", "recorded git checkout target root")):
-            with self.subTest(machine=machine, links=links), self.crossing_delivery({}) as delivery:
+            # Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill /dev/shm.
+            with (self.subTest(machine=machine, links=links), ExitStack() as subtest,
+                  self.crossing_delivery({}, subtest) as delivery):
                 # The fixture paths are under TMPDIR, so their length varies. This test checks the choice
                 # text, not the length fit, so neither limit may drop a folder line.
                 _ = write_config_fixture(conf.path("lint"), "sweep_message_limit=100000\nsweep_push_text_limit=100000\n")
@@ -5467,7 +5476,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
         ):
             for offset in (-1, 0, 1):
                 with self.subTest(state=state, offset=offset), redirect_stderr(io.StringIO()):
-                    _ = write_config_fixture(conf.path("lint"), f"sweep_push_text_limit={len(rendered.message) + offset}\n")
+                    _ = write_config_fixture(conf.path("lint"), f"sweep_push_text_limit={len(rendered.phone_message) + offset}\n")
                     push = sweep.fit_disk_floor_push(140 * GIB, 150 * GIB, selected, lint_settings=conf.read("lint"))
                     self.assertEqual(push, rendered if offset == 1 else fallback)
 
@@ -6087,10 +6096,8 @@ raise SystemExit(int(os.environ[variable]))
                              sweep.FloorChannelOutcome.FAILED)
 
     def test_phone_alert_wait_covers_configured_review_while_session_wait_stays_short(self) -> None:
-        config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "notify.conf"
-        _ = config.write_text("review_timeout_seconds=90\n")
-        with (mock.patch.object(review, "NOTIFY_CONFIG", config),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+        _ = write_config_fixture(conf.path("notify"), "review_timeout_seconds=90\n")
+        with (mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
               redirect_stdout(io.StringIO())):
             self.assertEqual(sweep.send_floor_alert("disk notice"), sweep.FloorChannelOutcome.DELIVERED)
             self.assertEqual(sweep.send_phone_push(render("nixos.disk_low", free="9", shortfall="1")),
@@ -7697,6 +7704,10 @@ NO_MAC_OPEN_FILES: tuple[tuple[str, int, str], ...] = ()
 
 
 class MacCullTests(SweepCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.process_reads: list[frozenset[str]] = []
+
     def mirror(self) -> Path:
         return MacMirrorRoot.read(conf.read("mac_test")).local_path()
 
@@ -7721,9 +7732,16 @@ class MacCullTests(SweepCase):
 
         policy = sweep.MacFloor((str(mirror),), read_claims(0), mirror, busy)
         settings = sweep.MacCullSettings(conf.read("mac_test"), 48 * 3600)
+        self.process_reads = []
+
+        def lsof(prefix: str | tuple[str, ...], *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
+            self.assertTrue(require_complete)
+            self.process_reads.append(frozenset((prefix,) if isinstance(prefix, str) else prefix))
+            return tmp_sweep.ProcessUsesKnown(list(open_files))
+
         with (mock.patch.object(sweep, "free_bytes", side_effect=free),
               mock.patch.object(floor_claims, "read_claims", side_effect=read_claims),
-              mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown(list(open_files))),
+              mock.patch.object(tmp_sweep, "lsof_paths", side_effect=lsof),
               mock.patch.object(sweep, "mac_build_process_use", return_value=sweep.NoBuildProcessUse())):
             return sweep.cull_mac_floor(policy, settings, 1, 0, str(self.build_home), False,
                                         lint_settings=conf.read("lint"))
@@ -7744,6 +7762,25 @@ class MacCullTests(SweepCase):
         self.assertTrue(fresh.parent.is_dir())
         self.assertTrue(later.parent.is_dir())
         self.assertTrue(used.parent.is_dir())
+
+    def removal_rows(self) -> list[tuple[object, object, object, object]]:
+        return [(row["folder"], row["cause"], row["extent"], row["bytes_freed"]) for row in self.trim_rows()]
+
+    def test_floor_writes_one_floor_take_row_for_a_whole_output_removal(self) -> None:
+        old, _ = self.output("old", time.time() - 4 * DAY)
+        target = old.parent
+        result = self.cull(lambda _: int(not target.exists()))
+        self.assertFalse(target.exists())
+        self.assertEqual(self.removal_rows(), [(str(target), "floor take", "whole", result.removed)])
+
+    def test_floor_writes_one_floor_take_row_for_a_trim_of_a_recent_repository(self) -> None:
+        now = time.time()
+        tree, older = self.output("sample", now - 4 * DAY)
+        _ = unit(tree, "deps", "newer", DEMO, now)
+        _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        outcome = self.cull(lambda _: int(not older.exists()))
+        self.assertFalse(older.exists())
+        self.assertEqual(self.removal_rows(), [(str(tree.parent), "floor take", "partial", outcome.removed)])
 
     def test_floor_removes_kept_remote_claim_output_only_after_idle_release(self) -> None:
         from scripts.copies.remote_test_support import warm_claim_servers
@@ -7844,6 +7881,33 @@ class MacCullTests(SweepCase):
         self.assertTrue(held_payload.is_file())
         self.assertTrue(held.parent.is_dir())
         self.assertTrue(leased_payload.is_file())
+
+    def repository_with_two_outputs(self, used: float) -> tuple[Path, Path, Path]:
+        """The mirror target and the ~/build main output of one repository: (mirror target, main, main's file)."""
+        mirror_tree, _ = self.output("sample", used)
+        tree, payload = cargo_target(self.build_home / "build", "sample", DEMO, used)
+        main = tree.parents[1] / "main"
+        _ = tree.parent.rename(main)
+        self.date_output(main, used)
+        return mirror_tree.parent, main, main / payload.relative_to(tree.parent)
+
+    def test_floor_reads_the_processes_once_for_all_outputs_of_a_repository(self) -> None:
+        target, main, _ = self.repository_with_two_outputs(time.time() - 4 * DAY)
+        outcome = self.cull(lambda _: int(not target.exists()))
+        self.assertEqual(outcome.status, 0)
+        self.assertFalse(target.exists())
+        self.assertTrue(main.is_dir())
+        both = frozenset({str(target), str(main)})
+        # The pass start and the held check read once for both outputs; the removal check reads its own output.
+        self.assertEqual(self.process_reads, [both, both, frozenset({str(target)})])
+
+    def test_an_open_file_in_one_output_keeps_every_output_of_the_repository(self) -> None:
+        target, main, opened = self.repository_with_two_outputs(time.time() - 4 * DAY)
+        outcome = self.cull(lambda _: 0, open_files=((str(opened), 1, "open for reading"),))
+        self.assertEqual(outcome.status, 0)
+        self.assertEqual(set(outcome.held_targets), {str(target), str(main)})
+        self.assertTrue(target.is_dir())
+        self.assertTrue(opened.is_file())
 
     def test_floor_keeps_open_files_and_uses_the_mirror_run_record(self) -> None:
         now = time.time()
@@ -8017,7 +8081,7 @@ class MacCullTests(SweepCase):
         self.date_output(tree.parent, now - 3 * DAY)
         os.utime(older, (now - 4 * DAY, now - 4 * DAY))
         self.date_output(tree / ".fingerprint" / f"sample-{APP}", now - 4 * DAY)
-        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
             self.assertEqual(self.trim(tree, 84 * 1024), 0)
         self.assertFalse(older.exists())
         self.assertTrue(remaining.is_file())
@@ -8055,8 +8119,8 @@ class MacCullTests(SweepCase):
         os.utime(opened, (now - 3 * DAY, now - 3 * DAY))
         os.utime(later, (now - 2 * DAY, now - 2 * DAY))
 
-        def uses(path: str, *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
-            self.assertEqual(path, str(tree.parent))
+        def uses(path: tuple[str, ...], *, require_complete: bool) -> tmp_sweep.ProcessUsesKnown:
+            self.assertEqual(path, (str(tree.parent),))
             self.assertTrue(require_complete)
             paths = [] if older.exists() else [(str(opened), 1, "open for reading")]
             return tmp_sweep.ProcessUsesKnown(paths)
@@ -8079,7 +8143,7 @@ class MacCullTests(SweepCase):
             os.utime(payload, (used, used))
         outside = write(tree.parent / "notes")
         budget = sum(path.stat().st_blocks * 512 for path in (newer, outside, grouped, fingerprint)) + 8 * 1024
-        with mock.patch.object(sweep, "mac_output_in_use", return_value=False):
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
             self.assertFalse(incremental.exists())
@@ -8090,12 +8154,130 @@ class MacCullTests(SweepCase):
             with redirect_stdout(output):
                 self.assertEqual(self.trim(tree, 0), 1)
         self.assertFalse(grouped.exists())
-        self.assertFalse(newer.exists())
         self.assertFalse(fingerprint.exists())
+        # A file in a folder below a Cargo directory may belong to a unit, so it never goes alone (List 984).
+        self.assertTrue(newer.is_file())
         self.assertTrue(outside.is_file())
         marker = tree.parent / sweep.RUSTC_INFO
-        retained_bytes = (outside.stat().st_blocks + marker.stat().st_blocks) * 512
+        retained_bytes = (outside.stat().st_blocks + marker.stat().st_blocks + newer.stat().st_blocks) * 512
         self.assertIn(f"over budget: {retained_bytes} bytes, budget 0 bytes", output.getvalue())
+
+    def new_layout_unit(self, tree: Path, used: float) -> tuple[Path, Path, Path]:
+        """A build script unit in Cargo's newer layout: (its folder, its fingerprint record, its out file)."""
+        folder = tree / "build" / "libsqlite3-sys" / "e808abcb23cdcf3e"
+        record = write(folder / sweep.UNIT_FINGERPRINT_DIR / "run-build-script-build-script-build.json")
+        out = write(folder / "out" / "bindgen.rs")
+        _ = write(folder / "run" / "stdout")
+        self.date_output(folder, used)
+        return folder, record, out
+
+    def test_post_run_trim_removes_a_new_layout_unit_whole(self) -> None:
+        now = time.time()
+        tree, grouped = self.output("sample", now - DAY)
+        folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
+        kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
+        budget = sum(path.stat().st_blocks * 512 for path in kept) + 8 * 1024
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
+            self.assertEqual(self.trim(tree, budget), 0)
+        self.assertFalse(folder.exists())
+        self.assertTrue(grouped.is_file())
+
+    def test_post_run_trim_writes_one_budget_take_row_only_when_it_frees_space(self) -> None:
+        now = time.time()
+        tree, _ = self.output("sample", now - DAY)
+        folder, _, _ = self.new_layout_unit(tree, now - 5 * DAY)
+        size = sum(path.lstat().st_blocks * 512 for path in tree.parent.rglob("*"))
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False):
+            self.assertEqual(self.trim(tree, size + GIB), 0)
+            self.assertEqual(self.trim_rows(), [])
+            kept = [path for path in tree.parent.rglob("*") if path.is_file() and not path.is_relative_to(folder)]
+            self.assertEqual(self.trim(tree, sum(path.stat().st_blocks * 512 for path in kept) + 8 * 1024), 0)
+        self.assertFalse(folder.exists())
+        (row,) = self.trim_rows()
+        self.assertEqual((row["folder"], row["cause"], row["extent"]), (str(tree.parent), "budget take", "partial"))
+        self.assertGreater(cast(int, row["bytes_freed"]), 0)
+
+    def test_a_stopped_trim_takes_a_new_layout_fingerprint_before_its_outputs(self) -> None:
+        tree, _ = self.output("sample", time.time())
+        folder, record, out = self.new_layout_unit(tree, time.time() - 5 * DAY)
+        remove = sweep.remove_checked_entry
+        removed: list[Path] = []
+
+        def stop_after_one(entry: removal_guard.CheckedEntry,
+                           held: build_folders.FreeFolderRemovalLease | sweep.LeasedCargoGroup,
+                           ) -> sweep.ConfirmedDeletion:
+            if removed:
+                return sweep.ConfirmedDeletion(0, 1)
+            removed.append(entry.path)
+            return remove(entry, held)
+
+        with (mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
+              mock.patch.object(sweep, "remove_checked_entry", side_effect=stop_after_one),
+              redirect_stdout(io.StringIO())):
+            _ = self.trim(tree, 0)
+        # Cargo builds the unit again when its fingerprint is gone; an out file alone gone breaks the build.
+        self.assertEqual(removed, [folder / sweep.UNIT_FINGERPRINT_DIR])
+        self.assertFalse(record.exists())
+        self.assertTrue(out.is_file())
+
+    def test_post_run_trim_opens_each_directory_of_a_large_group_once(self) -> None:
+        tree, payload = self.output("sample", time.time() - 2 * DAY)
+        parts = [write(tree / "deps" / f"{payload.name}.part{index}") for index in range(80)]
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        # About 40 free descriptors: one chain of directories per entry needs about 400 for this group.
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/dev/fd")) + 40, hard))
+        try:
+            output = io.StringIO()
+            with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False), redirect_stdout(output):
+                status = self.trim(tree, 0)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(status, 1, output.getvalue())
+        self.assertIn("over budget", output.getvalue())
+        self.assertFalse(payload.exists())
+        self.assertFalse(any(part.exists() for part in parts))
+
+    def test_post_run_trim_keeps_test_checkouts_in_the_target_tmp_folder(self) -> None:
+        tree, payload = self.output("sample", time.time() - 2 * DAY)
+        checkout = write(tree.parent / sweep.MAC_TARGET_TMP_DIR / "templates" / "edges" / ".git" / "HEAD")
+        manifest = write(checkout.parents[1] / "Cargo.toml")
+        output = io.StringIO()
+        with mock.patch.object(sweep, "mac_outputs_in_use", return_value=False), redirect_stdout(output):
+            status = self.trim(tree, 0)
+        self.assertEqual(status, 1, output.getvalue())
+        self.assertNotIn("source checkout", output.getvalue())
+        self.assertIn("over budget", output.getvalue())
+        self.assertFalse(payload.exists())
+        self.assertTrue(checkout.is_file())
+        self.assertTrue(manifest.is_file())
+
+    def test_mac_trim_raises_its_open_file_limit_to_the_mac_maximum(self) -> None:
+        reply = subprocess.CompletedProcess(["sysctl"], 0, "245760\n", "")
+        for platform, limits, expected in (("darwin", (256, resource.RLIM_INFINITY), (245760, resource.RLIM_INFINITY)),
+                                           ("darwin", (256, 1024), (1024, 1024)),
+                                           ("darwin", (245760, resource.RLIM_INFINITY), None),
+                                           ("linux", (256, 1024), None)):
+            with (self.subTest(platform=platform, limits=limits),
+                  mock.patch.object(sys, "platform", platform),
+                  mock.patch.object(subprocess, "run", return_value=reply),
+                  mock.patch.object(resource, "getrlimit", return_value=limits),
+                  mock.patch.object(resource, "setrlimit") as setrlimit):
+                sweep.raise_mac_open_file_limit()
+            if expected is None:
+                setrlimit.assert_not_called()
+            else:
+                setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, expected)
+
+    def test_mac_trim_refuses_an_unreadable_open_file_maximum(self) -> None:
+        for reply in (subprocess.CompletedProcess(["sysctl"], 0, "unknown\n", ""),
+                      subprocess.CalledProcessError(1, ["sysctl"])):
+            run = mock.patch.object(subprocess, "run", return_value=reply) if isinstance(
+                reply, subprocess.CompletedProcess) else mock.patch.object(subprocess, "run", side_effect=reply)
+            with (self.subTest(reply=reply), mock.patch.object(sys, "platform", "darwin"), run,
+                  mock.patch.object(resource, "setrlimit") as setrlimit,
+                  self.assertRaisesRegex(OSError, "kern.maxfilesperproc")):
+                sweep.raise_mac_open_file_limit()
+            setrlimit.assert_not_called()
 
     def trim(self, tree: Path, budget: int) -> int:
         checkout = tree.parents[1]
@@ -8116,7 +8298,7 @@ class MacCullTests(SweepCase):
                + "run_in_mac_cwd(sys.argv[1], sys.argv[2:])")
         with (subprocess.Popen([sys.executable, "-c", run, str(checkout), sys.executable, "-c", program],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ) as queued,
-              mock.patch.object(sweep, "mac_output_in_use", return_value=False)):
+              mock.patch.object(sweep, "mac_outputs_in_use", return_value=False)):
             stdout = cast(BinaryIO, queued.stdout)
             try:
                 self.assertTrue(select.select([stdout], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -8133,6 +8315,18 @@ class MacCullTests(SweepCase):
                     queued.kill()
             self.assertEqual(self.trim(tree, budget), 0)
             self.assertFalse(older.exists())
+
+    def test_post_run_trim_stops_at_the_natedev_wait_limit(self) -> None:
+        tree, older = self.output("sample", time.time() - 3 * DAY)
+        clock = mock.Mock(wraps=time)
+        monotonic = mock.Mock(side_effect=itertools.chain([0.0], itertools.repeat(1e9)))
+        clock.monotonic = monotonic
+        output = io.StringIO()
+        with (mock.patch.object(sweep, "time", clock), mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
+              redirect_stdout(output)):
+            self.assertEqual(self.trim(tree, 0), 1)
+        self.assertEqual(output.getvalue(), f"trim time limit reached (kept {tree.parent})\n")
+        self.assertTrue(older.is_file())
 
     def test_post_run_trim_reports_a_missing_mirror_mark(self) -> None:
         tree, payload = self.output("sample", time.time() - DAY)
@@ -8161,7 +8355,7 @@ class MacCullTests(SweepCase):
         marker = tree.parent / "unrelated"
         _ = marker.write_text("keep")
         with (build_folders.mac_mirror_hold(tree.parents[1], build_folders.MacMirrorHold.SHARED) as descriptor,
-              mock.patch.object(sweep, "mac_output_in_use", return_value=False),
+              mock.patch.object(sweep, "mac_outputs_in_use", return_value=False),
               mock.patch.dict(os.environ, {sweep.BUDGET_ENV: str(84 * 1024 / GIB),
                                            floor_claims.MIRROR_LEASE_FDS: ""})):
             arguments = (str(tree.parent), conf.read("lint"), False, 60)
@@ -8513,9 +8707,8 @@ with (mock.patch.object(sweep, "__file__", __file__),
                 master_stream = terminal.enter_context(os.fdopen(master, "rb"))
                 transport = None
                 if mode == "transport killed":
-                    transport = terminal.enter_context(subprocess.Popen(
-                        [sys.executable, "-c", "import os; os.read(0, 1)"], stdin=subprocess.PIPE,
-                        pass_fds=(master,), start_new_session=True))
+                    transport = terminal.enter_context(launch(
+                        [sys.executable, "-c", "import os; os.read(0, 1)"], stdin=subprocess.PIPE, pass_fds=(master,)))
                     master_stream.close()
                 waiting_for_lock = mode.startswith("retry")
                 barrier_path = lock if waiting_for_lock else base / "scan.lock"
@@ -8794,12 +8987,16 @@ class BudgetTests(unittest.TestCase):
         _ = budget_path.write_text("# range: 0..\nsweep_budget_gib=17\n")
         target = root / "target"
         target.mkdir()
-        repository = Path(__file__).resolve().parents[2] / "config" / "lint.conf"
+        repository = root / "repository" / "lint.conf"
+        repository.parent.mkdir()
+        _ = repository.write_text("# range: 32..32\nsweep_doc_index_mib=32\n"
+                                  + "# whole: 1..\nsweep_max_tree_depth=3\n")
         doc_budget = int(conf.read(repository).number("sweep_doc_index_mib") * MIB)
         environment = {key: value for key, value in os.environ.items() if key != "CONF_DIR"}
         environment.update({sweep.BUDGET_ENV: "", sweep.DOC_INDEX_ENV: ""})
         with (mock.patch.dict(os.environ, environment, clear=True),
               mock.patch.object(conf, "directory", return_value=root),
+              mock.patch.object(conf, "_repository_path", return_value=repository),
               mock.patch.object(sweep, "process_uses", return_value={}),
               mock.patch.object(sweep, "_build_trees", return_value=[]),
               mock.patch.object(sweep, "prune_doc_index", return_value=0) as prune,

@@ -6,10 +6,12 @@ from collections.abc import Sequence
 from contextlib import nullcontext, redirect_stdout
 from functools import cached_property
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 from typing import cast, override
@@ -23,6 +25,29 @@ from scripts.mac_test.mirror_root import MacMirrorRoot
 
 
 CONFIG = Path(__file__).resolve().parents[2] / "config"
+
+# The Mac process tools answer from a JSON table of [pid, executable, arguments, cwd] rows.
+FAKE_MAC_PROCESS_TOOLS = r'''import json
+import re
+import sys
+
+tool, table, arguments = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(table, encoding="utf-8") as stream:
+    rows = json.load(stream)
+if tool == "id":
+    print(501)
+elif tool == "ps":
+    for pid, executable, _words, _cwd in rows:
+        print(pid, 501, executable)
+elif tool == "lsof":
+    for pid, _executable, _words, cwd in rows:
+        print(f"p{pid}\nfcwd\nn{cwd}")
+elif tool == "pgrep":
+    pattern = re.compile(arguments[arguments.index("-f") + 1].replace("[:space:]", r"\s"))
+    found = [pid for pid, _executable, words, _cwd in rows if pattern.search(" ".join(words))]
+    print(*found, sep="\n")
+    raise SystemExit(0 if found else 1)
+'''
 
 
 def command_pattern(scope: offload.MirrorScope) -> re.Pattern[str]:
@@ -144,6 +169,45 @@ class MirrorScriptTests(unittest.TestCase):
                     self.assertNotIn(path, script)
                 for pattern in patterns:
                     self.assertNotRegex(script, pattern)
+
+    def activity(self, processes: Sequence[tuple[str, tuple[str, ...], str]]) -> mac_test.MacActivity:
+        """Run the real activity script with a fake Mac process table: (executable, arguments, cwd) rows."""
+        stubs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        table = stubs / "table.json"
+        _ = table.write_text(json.dumps([[100 + index, *row] for index, row in enumerate(processes)]))
+        _ = (stubs / "fake_mac.py").write_text(FAKE_MAC_PROCESS_TOOLS)
+        for name in ("pgrep", "lsof", "ps", "id"):
+            tool = stubs / name
+            _ = tool.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(stubs / 'fake_mac.py'))} "
+                                + f"{name} {shlex.quote(str(table))} \"$@\"\n")
+            tool.chmod(0o755)
+        run = subprocess.run
+
+        def on_fake_mac(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            # The ssh call runs its script here; the process tools answer from the table.
+            return run(["/bin/sh", "-c", arguments[-1]], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       check=False, timeout=10, env={**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
+
+        with mock.patch.object(subprocess, "run", side_effect=on_fake_mac):
+            return mac_test.check_mac_activity(mac_test.read_config(), "fixture-mac")
+
+    def test_activity_check_counts_only_the_runs_own_test_command(self) -> None:
+        repository = self.repositories[0]
+        config = eligibility.read_config(self.settings.source)
+        request = offload.OffloadRequest(CONFIG, repository.name, "script-test", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+        checks = (self.host_probe_script(), mac_test.mac_activity_script(), offload.probe_script(repository),
+                  offload.leftover_check_script(repository, observe=True, mirror_root=self.root),
+                  offload.remote_cleanup_command(config, request, repository),
+                  offload.start_fence_command(identity, "mac", settle=True, report_holders=True))
+        # The lost run has no process; other runs' check commands run from the home folder.
+        other_runs = [("/bin/sh", ("/bin/sh", "-c", script), "/Users/fixture") for script in checks]
+        test_run = ("/bin/sh", ("/bin/sh", "-c", offload.remote_test_command(config, request, repository)),
+                    "/Users/fixture")
+        for processes, expected in ((other_runs, mac_test.MacIdle()), ([*other_runs, test_run], mac_test.MacActive(1, 1))):
+            with self.subTest(test_run=len(processes) > len(other_runs)):
+                self.assertEqual(self.activity(processes), expected)
 
     def test_mac_probe_child_decodes_the_original_path(self) -> None:
         lines = self.host_probe_script().splitlines()

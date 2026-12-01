@@ -559,7 +559,9 @@ broadcast.py [--here] --from NAME (--all TEXT | --producers TEXT | --showrunners
 
 `BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
 The group type stays separate from the roster's `Role` because flags overlap.
-Every group excludes closed workers before delivery and empty-group checks.
+Every group skips workers whose reach is `CannotReceiveMessages`.
+The filter applies before delivery and empty-group checks.
+The report omits these workers.
 The roster keeps these rows for direct sends and other readers.
 
 | Flag | Members |
@@ -579,10 +581,10 @@ The roster keeps these rows for direct sends and other readers.
 - Broadcast runs `send.py --to <address> --from <sender> --here --text ...` for each selected `Messageable` row.
   It runs up to 24 sends at a time (`AT_ONCE`) without action flags.
   If a recipient disappears after the roster read, the delivery fails on that machine.
-  Each selected `CannotReceiveMessages` row prints the refusal from `send.py`.
+  Each selected non-worker with `CannotReceiveMessages` prints the refusal from `send.py`.
   These refusals do not affect the sent count or the exit status.
-- A send that saves the message for an open review reports `kept`. For a recipient selected by `--producers`, it reports `held: in a review`.
-  Both outcomes leave the sent count and exit status unchanged.
+- Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
+  A kept message leaves the sent count and exit status unchanged.
 - Without `--here`, `ssh <other machine> env -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID [BROADCAST_SEND=...] BROADCAST_CLOSING_MACHINES=... broadcast.py --here --from <sender> <same groups>` runs in parallel (120 s timeout); its lines print under `<host>: `. The replay spells an all-workers group `--all-workers` (accepted by `main`, absent from `USAGE`) so it does not inherit an earlier `--of`. ssh exit 255, a timeout, or a nonzero exit with no `NOT sent` line yields `<host>: NOT sent: <why>`.
 - `--of` is resolved once across both machines before any delivery: one director gives its machine and address; several give exit 2 with `<target> matches more than one unit director:` and their addresses; none gives `unknown unit <target>; known units:`. If the other machine is not reached, `--of` sends nothing: one `NOT sent` line, exit 1. `--of` without a following `--workers` is a usage error.
 - `--production` resolves a showrunner's staff name or session address across both machines before delivery.
@@ -734,7 +736,8 @@ Release recalculates the priority of a kept decision.
 - A source that cannot be read becomes one problem line naming it; the rest still prints. Every consumer prints `Roster.problems` and continues.
 
 - Every address is unique on both machines: `session:<id>`, `worker:<parent>/<worker>`, `codex:<thread id>`.
-  A `CannotReceiveMessages` row has an empty address and takes no messages. Broadcast skips that row.
+  A `CannotReceiveMessages` row has an empty address and takes no messages.
+  Broadcast skips worker rows with this reach.
 
 - Pane state determines whether a worker can receive a message.
 
