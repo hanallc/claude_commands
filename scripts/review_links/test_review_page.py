@@ -4266,10 +4266,15 @@ STEPS
  field.focus();
  refresh();
  field.value='Keep my words.';
- field.dispatchEvent(new win.InputEvent('input',{bubbles:true,data:'.',inputType:'insertText'}));
- const typed=performance.now();
+ // The user types until the check. Under load a frame can come later than the typing delay.
+ let typed=0,typing=true;
+ const type=()=>{field.dispatchEvent(new win.InputEvent('input',{bubbles:true,data:'.',inputType:'insertText'}));
+  typed=performance.now();};
+ const keepTyping=()=>{if(typing){type();setTimeout(keepTyping,250);}};
+ type();setTimeout(keepTyping,250);
  reply.resolve(fresh());
  await frames();
+ typing=false;
  check(reads===1 && form()===original,'The response waits while the user types.');
  await until(()=>revision()==='fresh-revision' && !form().dataset.sending,'the fresh card',doc.body);
  check(performance.now()-typed>=1900,'The form waits for the typing delay.');
