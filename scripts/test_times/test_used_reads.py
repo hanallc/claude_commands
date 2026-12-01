@@ -11,6 +11,7 @@ import sys
 import tempfile
 from typing import cast
 import unittest
+from unittest import mock
 
 from scripts.lib.checkout_test_support import direct_test_fixture_environment
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -50,6 +51,14 @@ class RepositoryPathTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "The child read watch uses Linux inotify")
 class ChildReadWatchTests(unittest.TestCase):
+    def test_a_module_run_without_the_record_switch_starts_no_watch_and_names_no_log(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in (used_reads.RECORD_USED_READS, used_reads.USED_READS_LOG)}
+        with mock.patch.dict(os.environ, {**environment, "TEST_TIMES_OUT": str(root / "times.json")}, clear=True):
+            self.assertIsInstance(used_reads.start_watch(root, root / "used-reads.log"), used_reads.NoChildReadWatch)
+            self.assertNotIn(used_reads.USED_READS_LOG, os.environ)
+
     def test_the_watch_sees_a_child_read_in_a_new_folder_and_not_a_write(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         watch = used_reads.ChildReadWatch(root)
@@ -116,7 +125,8 @@ class Reads(unittest.TestCase):
             (module / "home" / ".claude" / "scripts" / "lib").mkdir(parents=True)
             environment = direct_test_fixture_environment(root)
             environment.update({**interpreter_cache_environment(root / "cache"), "HOME": str(root / "home"),
-                                "GATE_PARENT_PID": str(os.getpid()), "PYTHONPATH": str(root)})
+                                "GATE_PARENT_PID": str(os.getpid()), "PYTHONPATH": str(root),
+                                used_reads.RECORD_USED_READS: "1"})
             environment = gate.test_module_environment(module, environment)
             result = subprocess.run([str(REPOSITORY / "scripts/lib/py"), str(RUNNER), str(root), case.name],
                                     cwd=REPOSITORY, env=environment, capture_output=True, text=True, check=False,

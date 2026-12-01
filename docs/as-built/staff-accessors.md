@@ -224,6 +224,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference; holder keys are fixed staff ids, and the current name, session and message address come from the row |
 | `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session |
 | `scripts/buildlog/mac_idle_test_support.py` | read | snapshot |
+| `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
 | `scripts/copies/copies.py` | read | local_snapshot, caller_identity; current owner names by row id |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
 | `scripts/build_queue/admission_records.py` | read | caller_identity |
@@ -348,6 +349,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
+| `scripts/production/new_item_answer.py` | read | StaffId type for the List keeper that the new item check passes on |
 | `scripts/production/next_item.py` | read | snapshot |
 | `scripts/production/production_admission.py` | write | record_path, snapshot, authority_snapshot, set_doc; checks and records a change to the document binding |
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
@@ -423,6 +425,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List keeper and the notice recipients. |
 | `scripts/review_links/list_page.py` | read | The staff snapshot supplies owners, the alert showrunner, and the identities for count queries. StaffRow top_item marks the top priority item. |
 | `scripts/review_links/list_page_test_support.py` | write | StaffRow, StaffId, StaffRoot and StaffSnapshot build the List page fixture staff; snapshot reads it; set_producer_top_item, clear_producer_top_item and settle_priority_request change the private fixture staff file. |
+| `scripts/review_links/studio_cache.py` | read | The kept Studio page stores the staff snapshot of its render; a changed snapshot renders the page again. |
 | `scripts/review_links/studio_page.py` | read | Active producers get Studio tabs. The snapshot comes from `list_page.render`. |
 | `scripts/agents/clone_session.py` | write | create_session adds the clone with its distinct native ID. |
 | `scripts/agents/inventory.py` | read | local_snapshot |

@@ -1421,7 +1421,10 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                     @override
                     def html_response(self, status: int, content: bytes, *,
                                       delivery_pending: bool | None = None, builds_version: str = "",
-                                      content_security_policy: str = "", cache_gzip: bool = False) -> None:
+                                      content_security_policy: str = "", cache_gzip: bool = False,
+                                      prepared: bytes = b"") -> None:
+                        # The probe changes the content, so the prepared gzip copy does not apply.
+                        del prepared
                         if self.path in (studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
                             content = content.replace(b'</body>', probe.encode() + b'</body>')
                         super().html_response(status, content, delivery_pending=delivery_pending,

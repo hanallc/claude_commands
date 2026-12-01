@@ -338,6 +338,10 @@ try:
             margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
+            recording = gate_request.get('record_used_reads') is True
+            if recording:
+                from scripts.test_times.module_run import RECORD_USED_READS
+                os.environ[RECORD_USED_READS] = '1'
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
@@ -346,6 +350,10 @@ try:
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
                                         mode=gate_runner.SuiteMode(links['mode']))
+            if recording:
+                measured = [job.times for job in gate.jobs if isinstance(job.times, dict)]
+                print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "
+                      + f'of {len(measured)} modules', flush=True)
         else:
             gate = gate_runner.run_suites(repo, full=True, machine=gate_runner.WholeMachine(timings),
                                         suite_location=suite_location,

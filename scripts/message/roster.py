@@ -1640,6 +1640,15 @@ def peer_snapshot(environment: Mapping[str, str],
     return Roster(result.entries, problems, [f"{host}: {warning}" for warning in result.warnings])
 
 
+def peer_authority(membership: staff.StaffSnapshot) -> PeerAuthority | ReadPeerAuthority:
+    """Supply this machine's staff document, so the peer does not read its own staff."""
+    try:
+        return PeerAuthority(membership, role_map.read_role_map(),
+                             session_staff.RowResolver(membership).production_document_facts())
+    except role_map.RoleMapUnavailable:
+        return READ_PEER_AUTHORITY
+
+
 def peer_roster(environment: Mapping[str, str],
                 authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster:
     result = peer_snapshot(environment, authority)
@@ -1666,11 +1675,7 @@ def roster(environment: Mapping[str, str], scope: RosterScope, *,
             local.problems[:0] = problems
             return local
         case AllMachines():
-            try:
-                authority = PeerAuthority(membership, role_map.read_role_map(),
-                                          session_staff.RowResolver(membership).production_document_facts())
-            except role_map.RoleMapUnavailable:
-                authority = ReadPeerAuthority()
+            authority = peer_authority(membership)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 peer = pool.submit(peer_roster, environment, authority)
                 with session_staff.supplied_production_facts(

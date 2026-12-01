@@ -121,6 +121,10 @@ Without a saved theme, each page follows the light or dark mode of the system, a
 A choice changes the shell and every open console page at once, without a reload.
 `console_theme.palette` gives each color token its light, dark and High contrast values.
 High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
+Below **Undo time**, the macOS-style switch **Show closed items in The Studio** is off by default (item 1009).
+The server saves it in `.review-link-studio-closed.json` in the store folder. The switch moves at once; a refused save moves it back.
+When off, the Studio hides closed items, has no Closed chip, and counts no closed item. A link to a closed item in an open item still opens it.
+An open Studio takes a new switch state on its next refresh.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, and Scheduled.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -365,11 +369,11 @@ The frame measures each open window at these times:
 - when a picture loads.
 It measures first with the current value. A window that meets with the value keeps it, so the measure keeps the scroll of the window.
 Only when the window does not meet with the value, the frame removes it and measures again.
-This second measure is necessary for the zoom image, because its width follows its height limit.
+This second measure is necessary for the zoom panel, because its top and height follow the value.
 A scroll does not change the left and right edges. On a scroll, the frame moves the copy and sets the value again only when it changes.
 A centered window stays centered on both axes.
 Its maximum height is `100dvh - 2 * max(16px, --page-window-top)`, so a tall window that meets the area clears the copy.
-New item, the other console dialogs and the picture zoom image use this limit.
+New item and the other console dialogs use this limit. The zoom panel starts at `max(16px, --page-window-top)` and ends 16px above the bottom of the view.
 A window that does not meet the area has no value, so it keeps the place and the height limit of main.
 The Accounts color picker keeps its place next to its swatch, and the copy covers none of its controls.
 The List review box is placed at the top of the view, so it starts below the action area.
@@ -668,7 +672,9 @@ Temporary change images stay outside the Images page and its new mark.
 A page without an items function, or an unavailable page, never shows the icon.
 The console posts `open=<id>` for the page it shows to `/console/news`.
 While the Rebuilds page is open, it posts an empty `open=`, which records no page as seen.
-It posts when it loads, at each page choice, and at each `page_refresh_seconds` interval while the browser tab is visible.
+A window without focus also posts an empty `open=`.
+Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
+It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
@@ -863,6 +869,13 @@ Proposals show `<owner>/P<n>` and efficiencies show `<owner>/E<n>`, where the ow
 The table columns are Id, Type, Owner, Item, State and Age.
 One row can open its card in place.
 `record_table.py` supplies the table styles, filters, sorting and open-row controls for Review and The List.
+It also supplies the empty filter row for Review, The List, Disks and AWS.
+When a filter has no matches, the row names the selected filters and search text.
+**Clear search** clears the text, keeps the other filters and focuses the search box.
+**Show all items** resets the filters and focuses the first filter control.
+The row shows only when a reset would show a result.
+Review and The List keep their usual empty text when a reset would show no results.
+Disks keeps the rows that group smaller folders or sessions.
 When a Review action removes a card, the shared table keeps a copy of the row and its open details in place.
 The copy fades and collapses while the rows below slide up.
 `card_fade_out_ms` in `config/review_links.conf` sets the duration. Its initial value is 450 ms.
@@ -1404,6 +1417,14 @@ The existing question ID rule refuses a reply to a superseded exchange.
 A native answer without the current question ID cannot replace a newer Review question.
 `change_review.py verdict` refuses a verdict while a change is Waiting for an answer.
 These commands retain the existing refusal text and exit 1.
+
+Item 1021: an answer that makes a new List item names it.
+1. Each staff answer command takes `--new-item L<n>`: `the_list.py answer`, `change_page.py answer-question`, `update_registration.py reply`, `images.py answer` and `investigation.py answer`.
+2. The option checks that item L<n> exists and adds the line `New item: L<n>` to the answer text. The line goes with the answer into every store and every filed copy.
+3. An answer whose text says "new item" or "new List item" with no such line is refused: "This answer names a new item. Add --new-item L<number>." The console names "New item window", "New item button" and similar do not count.
+4. The List shows the line under the answer as "New item: #<n> <title>", a link that opens the item card.
+5. The new item shows "From question: #<n> <question> · answered by <name>, <time>" under its description, a link back to the item that holds the question. `the_list.folder_links` finds that answer from the folder index, which rereads only changed rows.
+6. `scripts/production/new_item_answer.py` holds the shared check.
 Each showrunner check uses its delivery attempt as the validation ID.
 Initial and recovered messages include `change_review.py verdict --validation <id>` with the complete answer command.
 The native verdict command refuses a missing, old or completed validation ID under the same rule.
@@ -1769,7 +1790,20 @@ An unconfirmed action keeps the row expanded.
 If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
-`/console/studio.html` reads the numbered List records on each request.
+`/console/studio.html` reads the numbered List records when it renders.
+The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+A read gets the kept page while each of these stays the same:
+- every file and folder that the render opened or listed, by its file stamp before the read;
+- the staff snapshot, the user zone and the Review records object;
+- the page age, which is at most `page_refresh_seconds` from the render start.
+A Python audit hook records the file stamps on the render thread.
+A path that the render only tests for existence gets no stamp, so the age limit bounds that case.
+Otherwise the read renders again, so a read after a write shows the write.
+Two reads of one query share one render.
+A background worker renders a query again before its page expires or after a write.
+It does this for `studio_cache_warm_seconds` after the last read of that query.
+A failed render keeps no page, and the next read tries again.
+The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
 For a new draft, select a producer in **To**.
@@ -1857,7 +1891,7 @@ A second click reverses that order.
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
 The rows go in this order: Tag, Owner, Type, Show.
 The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
-The last chip, No type, has no icon and counts the items with no type.
+The last chip, No type, has no icon and counts the items with no type. It shows only while an item has no type (item 753); a saved No type place then reads as All.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
@@ -1872,7 +1906,7 @@ The other filters stay selected.
 The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
-The chip order is All, New, Working, Needs me, Blocked, Paused, Delivered, and Parked (item 941).
+The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
 Tags appear as small filled pills under each item title, below the unit words. Each pill starts with #, for example #proposal.
@@ -1907,21 +1941,23 @@ Each item shows under one Show chip, which follows its state (item 941).
 New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
-Needs me also holds Answered items, because they wait for Nate to read the answer.
-An unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
+Answered holds question items in the Answered state and question items with an unread answer, open or closed.
+They wait for Nate to read the answer, and they do not count under Needs me.
+On any other item, an unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
 A question item with an open follow-up shows under Working, because the producer has the next move.
 Mark read clears the unread mark and applies the chip for the saved state.
 Parked holds items with an active park, no unread answer, and no open Go request.
-An unread answer on a parked item shows under Needs me until Mark read returns it to Parked.
+An unread answer on a parked item shows under Needs me, or Answered for a question item, until Mark read returns it to Parked.
 A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
 It shows under the chip for its state, then under Needs me, and Mark read returns it to Parked.
 The log order decides which came first.
 A question that Nate asks does not change the chip.
-Saved links with the retired Show values still open: `questions` and `answers` select Needs me.
+Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
 `producer-answering`, `waiting-answer`, and `morty-answering` select Working.
 `scheduled` selects New.
 `done` selects Closed.
-All includes every item, including parked and Closed items.
+All includes every item, including parked and Closed items, when the Settings switch shows closed items.
+With the switch off, a closed item shows only while a link or the reader opens it. A Closed address selects All.
 The page reads the Closed rows (`?closed-rows=1`) only when one can show (item 713).
 That is the Closed chip, a search, a link to a closed item, or no open row for the filters.
 Under All, the rows load when the reader comes near the end of the open rows.
@@ -1941,7 +1977,7 @@ Words break only at ASCII spaces and marks, so Python and the browser split the 
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
-The “need you” total uses the Needs me chip count.
+The “need you” total adds the Needs me and Answered chip counts.
 A zero-count chip stays visible and dimmed.
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
@@ -2746,8 +2782,18 @@ Each new item gets a type. `the_list.py add` requires `--item-type`, and a produ
 A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
 A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
 A change of type only keeps the unread mark of the item, as a tag change does.
-morty runs `the_list.py type-move` to give each item with no type the type that its title starts with.
-It writes nothing without `--write`, and it lists each item and the count that keeps no type.
+morty runs `the_list.py type-move` to give each item with no type its most likely type (item 753).
+It writes nothing without `--write`, and it lists each item under its type.
+`the_list.likely_type` reads the title with rule words, and type-move and the List 753 backfill both use it:
+1. A type word before a colon, such as `Bug:`, decides. `Unstable test:` is a Bug, `Goal:` an Enhancement, `Job:` a Task.
+2. A question, or a title that starts with "Should", is a Question. "Why" or "Find out" starts an Investigation.
+3. A plan, a design or a mockup is a Proposal.
+4. A true directive is a Task: "nate checks ...", or a verb such as Remove or Measure first, with no outcome verb.
+5. A repair word, such as "no longer", "fails" or "fix", gives a Bug.
+6. With no sign in the title, the backfill reads the commit subject lead: `fix` is a Bug, `feat` an Enhancement.
+7. All else is a new or better thing: an Enhancement. No item keeps no type.
+The status words of an old item do not count: they describe the work, such as a repair round, not the item.
+The backfill gives each new change item its likely type; a change row that a unit files later is still a Task.
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
 Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
 Delivered green and Closed dim gray.
@@ -2990,11 +3036,11 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 An open follow-up keeps an unparked question item under **Working** until it gets a reply.
 A question item in **Working** that waits for its first reply also stays under **Working**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item with no open follow-up under **Needs me**.
+An unread reply puts a question item with no open follow-up under **Answered**.
 This includes question items in **Closed** or **Needs me**.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
-The **Needs me** filter includes parked question items with an unread reply.
+The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
@@ -3085,7 +3131,7 @@ Publishing a row clears the marker so an initialized folder cannot accept a seco
 Source recovery checks the complete List before it writes the reserved row.
 The writer saves pending exchanges before it writes the List item.
 A new unread Review answer adds one log entry with its words, time, and author in the same save.
-The Studio shows **New answer** under **Needs me** while the reply mark remains.
+The Studio shows **New answer** under **Answered** while the reply mark remains.
 An ordinary item uses **Needs me**.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.
@@ -3162,14 +3208,19 @@ A card with an image shows these parts in order.
 5. The **Feedback** field. `feedback_rows` in `config/review_links.conf` sets its height.
 6. The **Approved**, **Send Feedback**, and **Ask question** buttons.
 
-A plain click on a single image or either pair image opens the shared image zoom.
-The zoom centers the full image over a dark backdrop within the page view.
-It fits the view with a 16px margin and never exceeds the image's natural size.
-When the image meets the action area, its height also clears the copy, and the image stays centered.
-Escape or a click on the backdrop or image closes it.
-In a pair zoom, a badge above the image says Before or After.
+A plain click on a single image or either pair image opens the shared image zoom (item 707).
+The zoom is a panel over the page. A dim backdrop covers the rest of the page.
+The panel spans the area of the image: the item with its log (`.list-panel`), a dialog such as New item, an element with `data-image-zoom-area`, or `main`. It is at least 480px wide.
+The panel starts at the top of the image, and moves up when the image needs more room. It stays in the view with a 16px margin.
+A tool row is at the top of the panel: the badge and arrow buttons of a group, then − (Make smaller), the level, + (Magnify), Open in a new tab and × (Close).
+The image starts at Fit: the whole image shows in the panel, and never larger than its natural size.
+The steps are Fit, 1.5×, 2×, 3× and 4× of Fit. + and = step up and − steps down. A click on the image steps up and keeps the point under the pointer in place.
+A tool that turns off at the end of the steps is dim, and focus goes back to the panel.
+A magnified image scrolls in the panel.
+Escape, × or a click on the backdrop closes it.
+In a pair zoom, a badge in the tool row says Before or After.
 The left arrow key shows the before image and the right arrow key shows the after image.
-A left and a right arrow button at the sides of the view do the same. A button is dim and off at the end of the pair.
+A left and a right arrow button in the tool row do the same. A button is dim and off at the end of the pair. A move shows the next image at Fit.
 A hover or keyboard focus on a button that is on shows a tip, such as "Press ← to show Before". On a Mac the tip names ◀ or ▶. A screen without hover shows no tip, so a tap only changes the picture.
 A single image has no badge, no arrow buttons, and ignores the arrow keys. An arrow key with a modifier keeps the browser action.
 In a sequence zoom, the badge shows the place and name, such as "2 of 5: Builds", and the arrows move through every image.
@@ -3178,6 +3229,8 @@ The page keeps its scroll position and returns focus to the image link that open
 Shift, Ctrl, Meta and Alt clicks retain the browser's link action.
 Middle clicks and the right-click menu retain the browser's link action.
 `page_frame.ZOOM_STYLE` and `ZOOM_SCRIPT` supply one zoom through `change_page.document`.
+`page_frame.with_zoom` adds them in `serve.owned_document` to each owned console page that lacks them.
+Every image link with `data-image-zoom` uses it: the Images page, the Changes page, the Review page, the List and Studio item screenshots, the New item screenshot and the pasted image previews.
 One document click listener handles `data-image-zoom` links, including links from later page updates.
 The modal dialog takes focus and uses the image's alt text as its accessible name.
 
@@ -3856,6 +3909,20 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 - `GET /console/go-check?id=<go id>&caller=<staff id>` answers `go_check.py` with JSON `ok` and `text`.
   It gives 200 and marks the record used for the first check by the target, and 403 for each refusal.
 - Each request writes the standard access line to stderr.
+
+### Pasted images in words boxes
+
+List 707. nate can paste an image into a words box. The image goes with the words to the assignee.
+- The boxes: the Studio item words box and its schedule words box, the Review item words box, the Images Feedback box and the Builds Kill box. A box has the `data-paste-image` attribute.
+- Title, filter and search fields take no image. The New item window keeps its own image upload.
+- `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
+- A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
+- The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
+- A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
+- Each preview has an × button. It deletes the image line from the box and the preview goes.
+- A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
+- An image whose line nate deletes before the send stays in `pasted/`.
 
 ### Undo after Send
 

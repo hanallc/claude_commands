@@ -2416,8 +2416,16 @@ class MacProcess:
     arguments: str
 
 
+MacProcessTable = Mapping[int, MacProcess]
+
+
 def mac_build_process_use(path: Path) -> TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse:
     """Find the folder path in the Mac process list."""
+    return mac_process_table_use(read_mac_process_table(), path)
+
+
+def read_mac_process_table() -> MacProcessTable | BuildProcessScanUnavailable:
+    """Read the Mac process list once."""
     try:
         result = subprocess.run(MAC_BUILD_PS, capture_output=True, text=True, check=True,
                                 timeout=MAC_BUILD_PS_TIMEOUT)
@@ -2434,7 +2442,14 @@ def mac_build_process_use(path: Path) -> TargetUse | BuildProcessScanUnavailable
         processes[pid] = MacProcess(int(fields[1]), fields[2])
     if not processes:
         return BuildProcessScanUnavailable("empty Mac process list from ps")
+    return processes
 
+
+def mac_process_table_use(processes: MacProcessTable | BuildProcessScanUnavailable,
+                          path: Path) -> TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse:
+    """Find the folder path in one read of the Mac process list."""
+    if isinstance(processes, BuildProcessScanUnavailable):
+        return processes
     caller = os.getpid()
     excluded = {caller}
     caller_row = processes.get(caller)
@@ -4588,18 +4603,28 @@ def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
 
 def mac_output_in_use(path: Path, *, entries: Sequence[Path] = ()) -> bool:
     """Keep a folder when another process uses it or the check is unavailable."""
+    return mac_outputs_in_use((path,), entries=entries)
+
+
+def mac_outputs_in_use(paths: Sequence[Path], *, entries: Sequence[Path] = ()) -> bool:
+    """Keep the folders when another process uses one of them; one lsof and one ps read serve all of them."""
     from scripts.lint import tmp_sweep
 
-    uses = tmp_sweep.lsof_paths(str(path), require_complete=True)
+    if not paths:
+        return False
+    uses = tmp_sweep.lsof_paths(tuple(str(path) for path in paths), require_complete=True)
     if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
         return True
     if any(Path(name).is_relative_to(path)
            and (not entries or any(Path(name).is_relative_to(entry) for entry in entries)
                 or how == tmp_sweep.WORKS_IN and any(entry.is_relative_to(name) for entry in entries))
            and (pid != os.getpid() or how == tmp_sweep.WORKS_IN)
-           for name, pid, how in uses.paths):
+           for path in paths for name, pid, how in uses.paths):
         return True
-    return sys.platform == "darwin" and not isinstance(mac_build_process_use(path), NoBuildProcessUse)
+    if sys.platform != "darwin":
+        return False
+    processes = read_mac_process_table()
+    return any(not isinstance(mac_process_table_use(processes, path), NoBuildProcessUse) for path in paths)
 
 
 def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObservation,
@@ -4750,9 +4775,14 @@ def raise_mac_open_file_limit() -> None:
 
 
 def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
-    """Trim only the registered mirror that the caller still leases."""
+    """Trim only the registered mirror that the caller still leases.
+
+    The trim stops before the next Cargo group at floor_sweep_timeout_s, the time natedev waits for it.
+    A natedev caller that ends at that limit leaves no trim on the Mac that holds the mirror lease.
+    """
     try:
-        mirror = MacMirrorRoot.read(conf.read("mac_test")).local_path()
+        mac_settings = conf.read("mac_test")
+        mirror = MacMirrorRoot.read(mac_settings).local_path()
         checkout = target.parent
         if target.name != "target" or checkout.parent != mirror:
             return 2
@@ -4769,6 +4799,7 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
                 return 1
+            deadline = time.monotonic() + mac_settings.number("floor_sweep_timeout_s")
             output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
             outputs = {output: observe_mac_output(output)}
             with mac_output_locks(outputs) as locks:
@@ -4776,7 +4807,9 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
                     print(display_field(f"output locks are busy (kept {target})"))
                     return 1
                 result = trim_mac_outputs(outputs, budget, recent_minutes, cause="budget take",
-                                          lint_settings=lint_settings, stop=lambda: False)
+                                          lint_settings=lint_settings, stop=lambda: time.monotonic() >= deadline)
+        if result.remaining_bytes > budget and time.monotonic() >= deadline:
+            print(display_field(f"trim time limit reached (kept {target})"))
         return int(bool(result.deletion.failures) or result.remaining_bytes > budget)
     except conf.Unusable as error:
         print(display_field(f"cannot read Mac trim settings: {error} (kept {target})"))
@@ -4911,9 +4944,8 @@ def mac_repository_is_held(outputs: Sequence[MacBuildOutput], names: frozenset[s
         return True
     if any(mirror.name in names for mirror in policy.busy_mirrors):
         return True
-    return any(claims.holds(str(output.path), policy.mirror)
-               or mac_output_in_use(output.path)
-               for output in outputs)
+    return (any(claims.holds(str(output.path), policy.mirror) for output in outputs)
+            or mac_outputs_in_use([output.path for output in outputs]))
 
 
 @contextmanager

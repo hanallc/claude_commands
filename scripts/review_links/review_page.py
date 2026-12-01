@@ -32,7 +32,7 @@ from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, page_frame, page_version, record_table
-from scripts.review_links import review_items, review_link
+from scripts.review_links import pasted_image, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
@@ -1214,7 +1214,7 @@ def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type
     field = html.escape(identity, quote=True)
     limit = f' maxlength="{maxlength}"' if maxlength else ''
     return (f'<label class="review-words-label" for="{field}">Your words</label>'
-            + f'<textarea id="{field}" name="{name}" rows="{rows}"{limit} '
+            + f'<textarea id="{field}" name="{name}" rows="{rows}"{limit} {pasted_image.ATTRIBUTE} '
             + f'placeholder="{html.escape(placeholder, quote=True)}"></textarea>')
 
 
@@ -3539,6 +3539,11 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   availableForFilters(entry,filters) && ownerHasType(entry,filters)) ? filters.owner : '',
  shows:showValues,
  staffChipFilters:['owner'],
+ emptyFilters:(root,{keys})=>[
+  ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
+  ...(keys.size ? ['Linked reviews'] : []),
+ ],
+ firstFilter:root=>root.querySelector('#list-search'),
  visible:isListed,
  sortValues:data=>data.sortValues===undefined ? entrySortValues(data) : undefined,
  applied:(items,filters,{rows,matches,count})=>{

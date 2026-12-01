@@ -35,10 +35,10 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.lib.user_zone import shown_time
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
-from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions
+from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -3814,6 +3814,34 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                      (1, "", f"the_list: {expected}\n"))
                     self.assertEqual(path.read_bytes(), before)
 
+    def test_answer_names_its_new_item_and_the_new_item_links_back(self) -> None:
+        source = self.add("Why is the chart low?")
+        made = self.add("Chart: show the memory of the row")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.ask_question(MORTY.id, source.id, the_list.PageRequest("ask", "question", "Why?"), status)
+        refused = f"the_list: {new_item_answer.REFUSAL}\n"
+        self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "It is a new List item."),
+                         (1, "", refused))
+        self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "Done.", "--new-item", "L999"),
+                         (1, "", "the_list: No List item L999.\n"))
+        self.assertEqual(new_item_answer.answer_text("Open the New item window.", ""), "Open the New item window.")
+        self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "It is a new item.",
+                                      "--new-item", made.id), (0, f"answered {source.id} Q1\n", ""))
+        answer = the_list.load(MORTY.id, source.id).questions[0].answer
+        assert answer is not None
+        self.assertEqual(answer.text, f"It is a new item.\n\nNew item: {made.id}")
+        _, sources = the_list.folder_links(MORTY.id)
+        self.assertEqual((sources[made.number].number, sources[made.number].question), (source.number, "Why?"))
+        links = list_page.ListLinks.loaded(MORTY.id)
+        shown = list_page.answer_html(answer.text, list_page.AnswerLinks(MORTY.id, links))
+        self.assertIn(f'New item: <a data-list-linked-card aria-haspopup="dialog" href=', shown)
+        self.assertIn(f'>#{made.number} Chart: show the memory of the row</a>', shown)
+        self.assertNotIn("New item: L", shown)
+        back = list_page.from_question_html(list_page.ListRecord(MORTY.id, the_list.load(MORTY.id, made.id)), links,
+                                            START, staff_names.StaffNames(staff.snapshot()))
+        self.assertIn("<h3>From question</h3>", back)
+        self.assertIn(f">#{source.number} Why?</a> · answered by ", back)
+
     def test_go_keeps_other_unread_changes_unread(self) -> None:
         def go(item: the_list.ListItem) -> the_list.ListItem:
             ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
@@ -4392,27 +4420,51 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", identity, "--item-type", "Bug", "--source", "morty")[0], 0)
         self.assertIs(the_list.load(MORTY.id, identity).item_type, the_list.ItemType.BUG)
 
-    def test_type_move_sets_the_title_type_only_with_write(self) -> None:
+    def test_likely_type_reads_the_title_then_the_commit_lead(self) -> None:
+        cases = {
+            ("Bug: the page is slow", ()): the_list.ItemType.BUG,
+            ("Unstable test: test_merge fails", ()): the_list.ItemType.BUG,
+            ("Should the queue keep its place?", ()): the_list.ItemType.QUESTION,
+            ("Why is the gate slow", ()): the_list.ItemType.INVESTIGATION,
+            ("Assess the context window", ()): the_list.ItemType.INVESTIGATION,
+            ("Test folders no longer go into memory", ()): the_list.ItemType.BUG,
+            ("Mockup of the Owner filter", ()): the_list.ItemType.PROPOSAL,
+            ("nate checks the new page", ()): the_list.ItemType.TASK,
+            ("Remove the old chip", ()): the_list.ItemType.TASK,
+            ("Remove the old chip: the page no longer shows it", ()): the_list.ItemType.BUG,
+            ("The page no longer shows the owner", ()): the_list.ItemType.BUG,
+            ("A test fixture for the queue", ()): the_list.ItemType.ENHANCEMENT,
+            ("The Studio row", ("fix(studio): keep the row",)): the_list.ItemType.BUG,
+            ("The Studio row", ("checkpoint(l1): x", "feat(studio): a row")): the_list.ItemType.ENHANCEMENT,
+            ("A wider box", ()): the_list.ItemType.ENHANCEMENT,
+        }
+        for (title, subjects), expected in cases.items():
+            with self.subTest(title=title, subjects=subjects):
+                self.assertIs(the_list.likely_type(title, subjects), expected)
+
+    def test_type_move_sets_the_likely_type_only_with_write(self) -> None:
         bug = self.add("Bug: the page is slow")
-        enhancement = self.add("Enhancement: a wider box")
+        enhancement = self.add("A wider box")
         typed = self.add("Bug: picked by its producer", changes={"item_type": the_list.ItemType.TASK})
-        _ = self.add("Plan the year")
+        proposal = self.add("Plan the year")
         before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
         expected = (
             "{heading}",
             "Bug: 1",
             "  L1 (morty) Bug: the page is slow",
             "Enhancement: 1",
-            "  L2 (morty) Enhancement: a wider box",
-            "No type after the move: 1",
+            "  L2 (morty) A wider box",
+            "Proposal: 1",
+            "  L4 (morty) Plan the year",
         )
-        dry = "\n".join(expected).format(heading="Item type move: 2 items change. Dry run: no record changes.")
+        dry = "\n".join(expected).format(heading="Item type move: 3 items change. Dry run: no record changes.")
         self.assertEqual(self.command("type-move"), (0, dry + "\n", ""))
         self.assertEqual({entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}, before)
-        written = "\n".join(expected).format(heading="Item type move: 2 items changed.")
+        written = "\n".join(expected).format(heading="Item type move: 3 items changed.")
         self.assertEqual(self.command("type-move", "--write"), (0, written + "\n", ""))
-        self.assertEqual([the_list.load(MORTY.id, item.id).item_type for item in (bug, enhancement, typed)],
-                         [the_list.ItemType.BUG, the_list.ItemType.ENHANCEMENT, the_list.ItemType.TASK])
+        self.assertEqual([the_list.load(MORTY.id, item.id).item_type for item in (bug, enhancement, typed, proposal)],
+                         [the_list.ItemType.BUG, the_list.ItemType.ENHANCEMENT, the_list.ItemType.TASK,
+                          the_list.ItemType.PROPOSAL])
         self.assertEqual(the_list.load(MORTY.id, bug.id).unread_since, bug.unread_since)
         self.assertEqual(self.command("type-move")[1].splitlines()[0],
                          "Item type move: 0 items change. Dry run: no record changes.")
@@ -4453,6 +4505,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = self.add("Wait", changes={"state": the_list.ItemState.BLOCKED})
         tagged = self.add("Tagged")
         _ = the_list.add_tag(MORTY.id, tagged.id, the_list.Tag("speed"), source="nate")
+        # Waiting for nate is the ETA of a Working item, so the move does not list it.
+        _ = self.add("Show the mockup", changes={"state": the_list.ItemState.WORKING,
+                                                 "eta": the_list.EtaStatus.WAITING_FOR_NATE})
         before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
         self.assertEqual(self.command("model-move"), (0, "\n".join((
             "Item model move: dry run. No record changes.",
@@ -4460,7 +4515,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             "  Waiting for nate -> Needs me: 1",
             "Needs me without a sentence (item 912 gives them): 1",
             "  L1 (morty) Choose tags",
-            "Working without an owner or a dated ETA (its producer moves it to New, Blocked or Paused): 1",
+            "Working without an owner or an ETA (its producer moves it to New, Blocked or Paused): 1",
             "  L2 (morty) Build it",
             "Blocked without item numbers: 1",
             "  L4 (morty) Wait",
@@ -4488,6 +4543,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20",
                                       "--source", "nate"), (0, "", ""))
         refused(the_list.WORKING_FIELDS, "--eta", "No time yet")
+        # A Working item can wait for nate, for example on a mockup.
+        self.assertEqual(self.command("update", "--id", item.id, "--eta", "Waiting for nate", "--source", "nate"),
+                         (0, "", ""))
+        self.assertIs(the_list.load(MORTY.id, item.id).eta, the_list.EtaStatus.WAITING_FOR_NATE)
         refused(the_list.NEEDS_ME_SENTENCE, "--state", "Needs me")
         refused(the_list.BLOCKED_NUMBERS, "--state", "Blocked")
         self.assertEqual(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
@@ -4500,6 +4559,26 @@ the_list.fire_scheduled(timedelta(minutes=2))
         # The sentence leaves with the Needs me state, so the next move needs a new one.
         self.assertEqual(the_list.load(MORTY.id, item.id).needs_me_sentence, "")
         refused(the_list.NEEDS_ME_SENTENCE, "--state", "Needs me")
+
+    def test_a_working_report_item_follows_the_item_model(self) -> None:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.")
+        destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        identity = f"L{destination.number}"
+        sentence = "Choose a mockup."
+
+        def update(*options: str) -> tuple[int, str, str]:
+            return self.command("update", "--id", identity, *options, "--source", "nate")
+
+        self.assertEqual(update("--state", "Delivered", "--next-step", "Try it."),
+                         (1, "", f"the_list: {the_list.REPORT_DELIVERED_FROM_WORKING}\n"))
+        self.assertEqual(update("--state", "Working", "--eta", "Waiting for nate"), (0, "", ""))
+        self.assertEqual(update("--state", "Needs me", "--needs-me-sentence", sentence), (0, "", ""))
+        self.assertEqual(update("--state", "Delivered", "--next-step", "Try it."),
+                         (1, "", f"the_list: {the_list.REPORT_DELIVERED_FROM_WORKING}\n"))
+        self.assertEqual(update("--state", "Working"), (0, "", ""))
+        self.assertEqual(update("--state", "Paused"), (0, "", ""))
+        self.assertIs(the_list.load(destination.keeper, identity).state, the_list.ItemState.PAUSED)
 
     def test_load_reads_legacy_repaired_as_delivered_and_done_as_closed_at_its_update(self) -> None:
         item = self.add()
@@ -4987,7 +5066,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             updated = the_list.load(MORTY.id, item.id)
             self.assertEqual(updated.next_step, "Check it.")
             self.assertEqual(updated.unit, "example")
-            # Item 941: a Working item needs a dated ETA with its owner.
+            # Item 941: a Working item needs an ETA with its owner.
             self.assertEqual(self.command("update", "--id", item.id, "--owner", "nate", "--eta", "Nov 20"), (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).owner, the_list.UnassignedOwner.NATE)
         self.assertEqual(the_list.load(BOB.id, item.id), item)

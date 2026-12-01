@@ -29,7 +29,7 @@ import sys
 import tempfile
 from threading import Lock, local
 import time
-from typing import BinaryIO, Literal, cast, final
+from typing import BinaryIO, Final, Literal, cast, final
 from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
@@ -334,6 +334,16 @@ class _GateAttemptCliTimings:
         self.clock: Callable[[], float] = clock
         self.started_at: float = clock()
         self._pending: list[ledger.GateAwsCliCall] = []
+        self._steps: list[ledger.GateLocalStep] = []
+
+    @contextmanager
+    def step(self, name: str) -> Generator[None]:
+        started_at = self.clock()
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._steps.append(ledger.GateLocalStep(name, started_at, started_at + (time.monotonic() - started)))
 
     def timed_api(self, api: AwsCli) -> AwsCli:
         def execute(arguments: Sequence[str], *, capture_output: bool, text: bool,
@@ -363,13 +373,21 @@ class _GateAttemptCliTimings:
                 {'service': call.service, 'operation': call.operation,
                  'started_at': call.started_at, 'ended_at': call.ended_at}
                 for call in sorted(calls, key=lambda call: call.started_at)]
+        steps = self._steps[:]
+        if steps:
+            row[ledger.GATE_LOCAL_STEPS_FIELD] = [
+                {'name': step.name, 'started_at': step.started_at, 'ended_at': step.ended_at} for step in steps]
         append_launch(self.directory, row, gate_job=self.gate_job)
         del self._pending[:len(calls)]
+        del self._steps[:len(steps)]
 
 
 @dataclass(frozen=True)
 class _NoGateCliTiming:
     """This worker has no active execution to record."""
+
+    def step(self, _name: str) -> AbstractContextManager[None]:
+        return nullcontext()
 
 
 def capacity_error(reason: str) -> bool:
@@ -737,12 +755,28 @@ def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
         return {}
 
 
+@dataclass(frozen=True)
+class InlineCleanup:
+    """The launch cleans due attempts in its own process before it reserves."""
+
+
+@dataclass(frozen=True)
+class ServiceCleanup:
+    """The launch starts the reconcile service for due attempts and does not wait for it (List 781)."""
+
+
+INLINE_CLEANUP: Final = InlineCleanup()
+SERVICE_CLEANUP: Final = ServiceCleanup()
+type LaunchCleanup = InlineCleanup | ServiceCleanup
+
+
 @final
 class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
     def __init__(self, api: AwsCli, book: ledger.CostLedger, settings_path: Path, sidecar: Path, *,
                  clock: Callable[[], float] = time.time, pause: Callable[[float], None] = time.sleep,
-                 dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> None:
+                 dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
+                 launch_cleanup: LaunchCleanup = INLINE_CLEANUP) -> None:
         self.api = api
         self.box_region = api.region
         self.box_zone: str = ''
@@ -753,6 +787,7 @@ class GateWorker:
         self.clock = clock
         self.pause = pause
         self.dispatch = dispatch
+        self.launch_cleanup = launch_cleanup
         self.size_vcpus: int = 0
         self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.kept_modules: int = 0
@@ -950,6 +985,21 @@ class GateWorker:
 
     def cleanup_due(self, reservation: ledger.GateReservation) -> bool:
         return cleanup_due(reservation, int(self.clock()))
+
+    def start_reconcile(self) -> None:
+        """Hand due cleanups to the reconcile service, so a launch does not wait for an old box to end (List 781).
+
+        A failed service start cleans up in this process, as before.
+        """
+        now = int(self.clock())
+        if not any(cleanup_due(row, now) for row in self.book.read_snapshot().gate_reservations):
+            return
+        try:
+            start_reconcile_service(reconcile_command(self.book.directory, start_only=True, account=self.settings_path),
+                                    settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print('The cloud gate reconcile did not start: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
+            self.reconcile()
 
     def reconcile(self) -> None:
         """Clean expired or dead attempts while preserving live workers."""
@@ -1407,14 +1457,17 @@ class GateWorker:
 
     def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
                new_launch: bool) -> str | CloudDeclined:
-        with self._launch_access(request, deployment):
+        with ExitStack() as stack:
+            with self._cli_timing.step('launch_access'):
+                _ = stack.enter_context(self._launch_access(request, deployment))
             if new_launch:
                 bucket = ledger.text(deployment, 'bucket')
                 attempt = ledger.text(request, 'attempt')
                 guest = folder / 'guest.py'
                 _ = guest.write_text(gate_box.GUEST)
                 if request.get('source_form') == gate_source.SOURCE_FORM:
-                    permission = self.launch_switch(request)
+                    with self._cli_timing.step('launch_switch'):
+                        permission = self.launch_switch(request)
                     if isinstance(permission, CloudDeclined):
                         self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
                         return permission
@@ -1425,7 +1478,9 @@ class GateWorker:
                     uploads = []
                 uploads += [('requests/' + attempt + '.json', folder / 'request.json'),
                             ('requests/' + attempt + '.guest.py', guest)]
-                if seconds := recorded_module_seconds(cast(list[str], request['modules'])):
+                with self._cli_timing.step('module_seconds'):
+                    seconds = recorded_module_seconds(cast(list[str], request['modules']))
+                if seconds:
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
                     uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
@@ -1454,14 +1509,21 @@ class GateWorker:
         interruption_confirmed = False
         result_seen_at: int | ledger.GateResultNotReceived = ledger.GATE_RESULT_NOT_RECEIVED
         try:
+            step = self._cli_timing.step
             if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord) and not (folder / 'launch.json').exists():
-                switch = self.launch_switch(request)
+                with step('launch_switch'):
+                    switch = self.launch_switch(request)
                 if isinstance(switch, CloudDeclined):
                     return {'status': 'fallback', 'reason': switch.reason}
             # Read the wait before any launch, so a bad value costs no box.
             unreachable_wait_s = target_config.unreachable_wait_seconds(conf.read_or_repository('build_targets'))
-            self.reconcile()
-            previous = next((row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
+            with step('reconcile'):
+                if isinstance(self.launch_cleanup, ServiceCleanup):
+                    self.start_reconcile()
+                else:
+                    self.reconcile()
+            with step('read_snapshot'):
+                previous = next((row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
             if previous is not None and isinstance(previous.state, (ledger.GateAbsent, ledger.GateTerminated)):
                 return {'status': 'fallback', 'reason': 'The saved attempt has ended'}
             claim = request.get('placement_claim')
@@ -1472,22 +1534,28 @@ class GateWorker:
             new_launch = not (folder / 'launch.json').exists()
             if new_launch and previous is None:
                 if request.get('task') != 'paired':
-                    self.charges()
+                    with step('charges'):
+                        self.charges()
                 offered = ledger.gate_booking(settings(), attempt, int(self.clock()), ledger.instant(request, 'expires'))
-                reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or ''),
-                    daily_limit=daily_limit_scope(ledger.text(request, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in request
-                    else COUNTED_IN_DAILY_LIMIT))
+                with step('reserve_gate'):
+                    reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or ''),
+                        daily_limit=daily_limit_scope(ledger.text(request, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in request
+                        else COUNTED_IN_DAILY_LIMIT))
                 if isinstance(reservation, (ledger.GateCapReached, ledger.GateAttemptEnded)):
                     return {'status': 'fallback', 'reason': reservation.reason}
             identity = process_start(os.getpid())
             if not isinstance(identity, Started):
                 raise ValueError('The worker has no readable process identity')
             owner = ledger.GateWorkerOwner(os.getpid(), identity.start, str(folder.resolve()))
-            self.book.gate_owner(attempt, owner, now=self.clock())
+            with step('gate_owner'):
+                self.book.gate_owner(attempt, owner, now=self.clock())
             if new_launch and claim is not None:
                 if previous is not None:
-                    self.charges()
-                if reason := self._check_launch_booking(attempt):
+                    with step('charges'):
+                        self.charges()
+                with step('check_launch_booking'):
+                    reason = self._check_launch_booking(attempt)
+                if reason:
                     return {'status': 'fallback', 'reason': reason}
             launched = self._start(folder, request, deployment, new_launch=new_launch)
             if isinstance(launched, CloudDeclined):
@@ -2041,6 +2109,10 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         # The box installs natedev's type checker and runs the check; natedev runs it when the result has none.
         request['type_dirs'] = list(type_dirs)
         request['type_checker'] = checker
+    if mode is gate.SuiteMode.GATE and gate.used_reads_due():
+        # bob, List 643, Dec 1: used reads cost about 14% of the test CPU, so one merge gate each day records them.
+        request['record_used_reads'] = True
+        print('used reads: this run records them (no green merge gate run yet today)', flush=True)
     return request
 
 
@@ -2750,7 +2822,8 @@ def main() -> int:
         configuration = conf.read(settings_path)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'), settings().number('api_timeout_s'))
         # The reconcile step publishes no progress, so it has no sidecar.
-        return GateWorker(api, ledger.CostLedger(directory), settings_path, sidecar or Path(os.devnull), dispatch=dispatch)
+        return GateWorker(api, ledger.CostLedger(directory), settings_path, sidecar or Path(os.devnull), dispatch=dispatch,
+                          launch_cleanup=SERVICE_CLEANUP)
 
     if reconcile:
         gate_worker().reconcile()
