@@ -53,9 +53,9 @@ Ctrl-C returns 130 and retains the hold.
 Status derives `draining (N runs left)` or `held` from live keep entries.
 It names each queued or running CI job and the time that state began.
 Clear and drain require a future release time in the named zone.
-At that time, status adds `overdue` and the enforcer sends the holder one message.
-The hold stays in force until release.
-Release the hold or repeat clear or drain with a later ETA to end the overdue state.
+At that time, the hold ends by itself and the enforcer sends the holder one message.
+To end the hold earlier, release it.
+To extend the hold, repeat clear or drain with a later ETA.
 `quiet` waits up to ten minutes for every user's cargo and compiler processes to end.
 Load alone does not delay it.
 Exit 1 names remaining builds by user.
