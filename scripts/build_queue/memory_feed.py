@@ -1890,8 +1890,6 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                           "unit": "tests" if build.counter.phase.startswith("test:") else "units"}
                          if isinstance(build.counter, progress.ProgressCounter) else
                          {"kind": "NoProgress", "reason": build.counter.reason})}
-    if isinstance(build.cpu_seconds, float):
-        row["cpu"] = {"seconds": build.cpu_seconds}
     if placement_notes is not None:
         row["runs_on"] = placement_notes["runs_on"]
         row["targets"] = placement_notes["targets"]
@@ -1902,6 +1900,8 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
             row["mac_state"] = placement_notes["mac_state"]
         if "because_parts" in placement_notes:
             row["because_parts"] = placement_notes["because_parts"]
+    if isinstance(build.cpu_seconds, float):
+        row["cpu"] = {"seconds": build.cpu_seconds}
     return row
 
 
