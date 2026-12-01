@@ -1731,7 +1731,7 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
             run = gate_box.decode_run(row['gate'])
             gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at,
                 cast(list[gate_record.ModuleRun], record['modules']), gate_box.execution_records(run))
-            store.append_locked(handle, record)
+            store.append_locked(handle, gate_record.row_with_kept_read_sets(record, destination.parent))
     from scripts.buildlog.record import keep_result
     imported: dict[str, object] = {'id': record_id}
     try:
