@@ -3635,6 +3635,7 @@ function killView(row, item, outside) {
   const unavailable = "Kill is not available for this run yet";
   const offer = row?.offer, status = row?.status;
   if (row && item && (status?.kill_number ?? 0) <= item.number) {
+    if (item.held) return {text: "Kill waits for Undo", button: false, title: ""};
     if (!item.error) return {text: "Stopping", button: false, title: ""};
     return {text: `Not stopped: ${item.error}`, button: Boolean(offer), title: offer || status ? "" : unavailable};
   }
@@ -3806,20 +3807,35 @@ $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!killConfirmation) return;
   const {reference, offer, token} = killConfirmation;
-  const item = {number: offer.kill_number, error: ""};
+  const item = {number: offer.kill_number, error: "", held: false};
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
   killItems.set(reference, item);
   closeKillDialog();
   showKillResults();
   let reason = "";
+  // The server holds the Kill for the Undo time. Undo stops it, and the run keeps going.
+  const held = value => () => {
+    item.held = value;
+    if (killItems.get(reference) === item) showKillResults();
+  };
   try {
-    const reply = fetch(KILL_PATH, {method: "POST", body});
+    const reply = window.heldFetch
+      ? window.heldFetch(KILL_PATH, {method: "POST", body, undoText: `Kill ${offer.step}.`},
+        undefined, held(true), undefined, held(false))
+      : fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
     const response = await reply;
+    item.held = false;
     const payload = await response.json();
     if (!response.ok) reason = payload.reason || "The request failed.";
-  } catch {
+  } catch (error) {
+    item.held = false;
+    if (window.SendUndone && error instanceof window.SendUndone) {
+      if (killItems.get(reference) === item) killItems.delete(reference);
+      showKillResults();
+      return;
+    }
     reason = "The request failed.";
   }
   if (killItems.get(reference) !== item) return;
