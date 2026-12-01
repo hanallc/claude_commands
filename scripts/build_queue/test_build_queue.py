@@ -306,18 +306,38 @@ class QueueTests(unittest.TestCase):
         bump, = self.bumps()
         self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(selected, 1), "roster-unit"))
 
-    def test_unitless_bump_refuses_without_writing_priority(self) -> None:
-        _ = self.waiter(100, "")
+    def test_unitless_bump_with_words_moves_the_run_alone_to_the_head(self) -> None:
+        # List 949: a showrunner run has no unit; the bump moves that row to place 1, as a page drag does.
         with mock.patch.object(memory_admit, "priority_labels", return_value={}):
-            self.assertEqual(self.bump_output("1"), (3, "build queue: waiting step 1 has no unit\n", ""))
-        self.assertEqual(self.bumps(), [])
+            _ = self.waiter(100, "head")
+            _ = self.waiter(200, "tail")
+            run = self.waiter(300, "")
+            selected = self.fixture.server.waiters[run.episode].row.get("move_id", "")
+            output = self.bump_output("3", "--words", "move the merge test first")
+            bump, = self.bumps()
+            self.assertEqual(output, (0, f"build queue: recorded {bump.id}\n", ""))
+            self.assertEqual((bump.action, bump.unit, bump.reason),
+                             (person_actions.SetBump(selected, 3), "", "move the merge test first"))
+            _ = self.fixture.server.run_pass()
+            self.assertEqual(self.fixture.queue_pids(), [300, 100, 200])
+            self.assertEqual(self.priority_units(), [])
+            self.assertEqual(person_actions.bump_status(self.fixture.state_dir), ())
+            state = admission_service.read_state(self.fixture.state_dir)
+            move = state.bumps.moves[run.episode]
+            self.assertEqual((move.step_key, move.from_place, move.to_place), (selected, 3, 1))
+            # A restart applies the bump no second time.
+            self.fixture.restart()
+            self.assertEqual(admission_service.read_state(self.fixture.state_dir).bumps, state.bumps)
 
-    def test_waiter_with_no_session_or_unit_cannot_be_bumped(self) -> None:
-        _ = self.waiter(100, "", session_id="")
+    def test_waiter_with_no_session_or_unit_moves_to_the_head(self) -> None:
+        _ = self.waiter(100, "head")
+        _ = self.waiter(200, "", session_id="")
         with mock.patch.object(memory_admit, "priority_labels") as read:
-            self.assertEqual(self.bump_output("1"), (3, "build queue: waiting step 1 has no unit\n", ""))
-        read.assert_not_called()
-        self.assertEqual(self.bumps(), [])
+            self.assertEqual(self.bump_output("2")[0], 0)
+            read.assert_not_called()
+            _ = self.fixture.server.run_pass()
+        self.assertEqual(self.fixture.queue_pids(), [200, 100])
+        self.assertEqual(self.priority_units(), [])
 
     def test_clear_from_any_session_records_the_actor(self) -> None:
         for claude, codex, actor in (("ordinary-session", "codex-session", "ordinary-session"),

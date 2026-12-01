@@ -3751,7 +3751,8 @@ with open({str(published)!r}, 'w') as output:
                 cwd.mkdir(exist_ok=True)
                 name = "independent" if case == "unowned" else "boss"
                 arguments = [] if case == "unowned" else ["--resume", str(member.current_session)]
-                environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(account),
+                inherited = {key: value for key, value in os.environ.items() if key != session_folder.FOLDER_ENV}
+                environment = {**inherited, "CLAUDE_CONFIG_DIR": str(account),
                                "PATH": f"{self.root}{os.pathsep}{os.defpath}", "TMPDIR": str(self.root)}
                 prepared = herdr.PreparedAgentEnvironment(cwd, environment)
 
@@ -4896,6 +4897,51 @@ class HerdrTests(unittest.TestCase):
                     self.assertIn("expected one foreground codex process, found 2", errors.getvalue())
                 self.assertNotIn("private-argument", errors.getvalue())
                 self.assertNotIn(current, errors.getvalue())
+
+    def test_a_codex_fork_that_changes_after_the_pane_report_is_read_again(self) -> None:
+        current = fixture_runtime_id("forked-child-changes")
+        command = ["codex", "resume", current]
+        leader, other, shell = 998075, 998076, 998070
+        reported: list[dict[str, object]] = [{"pid": leader, "name": "codex", "argv": command},
+                    {"pid": other, "name": "tokio-rt-worker", "argv": command}]
+        git: dict[str, object] = {"pid": other, "name": "git", "argv": ["git", "status"]}
+        cases: tuple[tuple[str, str, list[dict[str, object]] | None,
+                           tuple[herdr.CodexForegroundDescendant, ...], bool], ...] = (
+            ("fork ran exec", "exec", [reported[0], git],
+             (herdr.CodexForegroundDescendant(other, "git", False),), True),
+            ("fork exited", "gone", [reported[0]], (), True),
+            ("fork is a zombie", "zombie", None,
+             (herdr.CodexForegroundDescendant(other, "tokio-rt-worker", True),), False),
+        )
+        for case, change, fresh, descendants, read_again in cases:
+            with self.subTest(case=case):
+                shutil.rmtree(self.proc)
+                self.proc.mkdir()
+                fake_unit_host.process(os.environ, leader, shell, command, {})
+                (self.proc / str(leader) / "exe").symlink_to(self.fake)
+                _ = (self.proc / str(leader) / "status").write_text(f"Tgid:\t{leader}\n")
+                if change != "gone":
+                    argv = ["git", "status"] if change == "exec" else command
+                    fake_unit_host.process(os.environ, other, leader, argv, {})
+                    (self.proc / str(other) / "exe").symlink_to(self.fake)
+                    _ = (self.proc / str(other) / "status").write_text(f"Tgid:\t{other}\n")
+                    if change == "zombie":
+                        stat = self.proc / str(other) / "stat"
+                        _ = stat.write_text(stat.read_text().replace(" S ", " Z ", 1))
+                reads: list[int] = []
+
+                def again(processes: list[dict[str, object]] | None = fresh) -> dict[str, object]:
+                    reads.append(1)
+                    return {"shell_pid": shell, "foreground_process_group_id": leader,
+                            "foreground_processes": processes or []}
+
+                info = herdr._PaneProcessInfo(  # pyright: ignore[reportPrivateUsage]
+                    {"shell_pid": shell, "foreground_process_group_id": leader, "foreground_processes": reported},
+                    again)
+                with patch.object(herdr, "_PLATFORM", "linux"):
+                    self.assertEqual(herdr.foreground_pane_owner(info),
+                                     herdr.ProvedCodexForeground(leader, command, None, descendants))
+                self.assertEqual(len(reads), 1 if read_again else 0)
 
     def test_pane_report_and_resume_accept_an_empty_or_matching_identity(self) -> None:
         current = fixture_runtime_id("herdr-codex-launch")

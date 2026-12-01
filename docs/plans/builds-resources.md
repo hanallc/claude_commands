@@ -2432,7 +2432,7 @@ Each Mac run without `--target-dir` trims the mirror target to `mac_budget_gib.<
 - `scripts/build_queue/memory_feed.py`, `scripts/build_queue/test_memory_feed.py` — `test_swapped_demand_stays_right_of_the_cap_when_reserved_fills_free_memory`.
 - `scripts/build_queue/memory_live.html`.
 
-**Gotchas:** with a shortfall, the reserved block is shorter than the reserved amount; the legend and the walk chart show the full amount ("25.9 of 14.2 GiB taken").
+**Gotchas:** with a shortfall, the reserved block is shorter than the reserved amount; the legend and the taken bar show the full amount (25.9 taken over a 14.2 GiB cap).
 
 ### Phase 124 — The Builds page memory bar names every GiB  · status: done
 
