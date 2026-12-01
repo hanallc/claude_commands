@@ -3200,7 +3200,7 @@ function renderReport(report) {
   const days = report.days;
   $("cost-window").textContent = `Last ${report.recent_days} days: ${reportDate(report.start, report.zone)} – ${reportDate(report.end, report.zone)} · ${report.zone}`;
   $("top-costs").innerHTML = report.top.length ? report.top.map(row =>
-    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${esc(row.action)}</span></p>`).join("") : "No data yet for this window.";
+    `<p class="report-top-row"><strong>${esc(row.cause)} on ${machineName(row.machine)}: ${esc(costRange(row))}.</strong>${row.window.state === "matches recent" ? "" : ` ${days}-day mean: ${esc(reportCost(row.window))}.`}${row.share ? ` ${esc(row.share)}` : ""}<span class="action">${breakableName(row.action)}</span></p>`).join("") : "No data yet for this window.";
   restoreReportView(view);
 }
 
@@ -4386,6 +4386,10 @@ window.addEventListener("resize", fitLabels);
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+// bob, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
+function breakableName(text) {
+  return String(text).split(/(?<=::|_)(?=.)/).map(esc).join("<wbr>");
 }
 
 const consoleHidden = () => window.frameElement?.hidden === true;
