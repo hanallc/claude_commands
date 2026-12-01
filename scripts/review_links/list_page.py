@@ -686,6 +686,14 @@ def state_note_html(item: the_list.ListItem) -> str:
             f'{words}</small>')
 
 
+def needs_me_html(item: the_list.ListItem) -> str:
+    """Show first in an open Needs me item the same sentence as the row note."""
+    if item.state is not the_list.ItemState.NEEDS_ME or not item.needs_me_sentence:
+        return ""
+    return ('<section class="list-needs-me" data-needs-me><p><strong>You:</strong> '
+            + html.escape(item.needs_me_sentence) + '</p></section>')
+
+
 def shows_eta(item: the_list.ListItem, eta: the_list.Eta, *, scheduled: bool) -> bool:
     """Show a time only for Working or scheduled work; the model gives other states no ETA."""
     return not isinstance(eta, the_list.EtaStatus) and (scheduled or item.state == the_list.ItemState.WORKING)
@@ -1667,7 +1675,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
                       for label, _, text in (line.partition(": ") for line in delivered))
             + '</section>') if delivered else ''
-    return ('<div class="list-panel"><div>' + done + report + asks + (exchanges if question_first else '')
+    return ('<div class="list-panel"><div>' + needs_me_html(item) + done + report + asks
+            + (exchanges if question_first else '')
             + '<div class="list-item-fields">' + fields + '</div>' + changes_html + linked_items + links
             + ('' if question_first else exchanges)
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
@@ -4056,6 +4065,10 @@ scrollbar-width:thin;scrollbar-color:var(--ink-3) transparent}
 .list-done{margin:0 0 16px;padding:10px 12px;border-left:4px solid var(--done);border-radius:6px;
 background:var(--done-bg);line-height:1.45}
 .list-done p{display:grid;grid-template-columns:64px 1fr;margin:0}
+.list-needs-me{margin:0 0 16px;padding:10px 12px;border-left:4px solid light-dark(#835600,#edc46d);border-radius:6px;
+background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
+.list-needs-me p{margin:0}
+.list-needs-me strong{color:light-dark(#835600,#edc46d)}
 .list-done p span:first-child{color:var(--ink-3)}
 .list-done .list-done-mark{display:block;margin-bottom:6px}
 .list-done-mark span{display:inline-block;padding:1px 8px;border-radius:4px;background:var(--done);color:var(--card);
