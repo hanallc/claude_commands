@@ -308,7 +308,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "edit-title",
+                    "unlink-item", "undo-unlink-item", "link-order", "edit-title", "edit-description",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -993,8 +993,7 @@ class ListItem:
     tags: tuple[Tag, ...] = ()
     # The one thing nate does before a Needs me item can go on.
     needs_me_sentence: str = ""
-    # The Accounts fault that this bug tracks, so a repeat of the fault finds the same item.
-    fault_id: str = ""
+    description: str = ""
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -1168,7 +1167,7 @@ class ItemFieldChanges(TypedDict, total=False):
     done_when: str
     schedule: Schedule
     needs_me_sentence: str
-    fault_id: str
+    description: str
 
 
 class ItemChanges(ItemFieldChanges, total=False):
@@ -2043,8 +2042,6 @@ def _validate(item: ListItem) -> None:
     _ = _item_state(item.state)
     if item.needs_me_sentence:
         _line(item.needs_me_sentence, "Needs me sentence")
-    if item.fault_id:
-        _line(item.fault_id, "fault id")
     if (item.state is ItemState.ANSWERED and item.native_question is NoQuestionItem.ORDINARY
             and item.keyless_question_kind is NoQuestionItem.ORDINARY):
         raise ListError("Only a question can be Answered.")
@@ -2089,7 +2086,8 @@ def _validate(item: ListItem) -> None:
     if item.state == ItemState.DELIVERED and isinstance(item.report, ListReport):
         _line(item.next_step, "how to try the repair")
     for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
-                        ("evidence", item.evidence), ("done_when", item.done_when)):
+                        ("evidence", item.evidence), ("done_when", item.done_when),
+                        ("description", item.description)):
         _ = _field_text(value, name)
     seen_runs: set[str] = set()
     seen_logs: set[int] = set()
@@ -2251,7 +2249,7 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                 case "parked_until":
                     values[field] = parking_value(text)
                 case _:
-                    if field == "title" or field in ("needs_me_sentence", "fault_id") and text:
+                    if field == "title" or field == "needs_me_sentence" and text:
                         _line(text, field)
                     elif field == "unit":
                         _validate_unit(text)
@@ -2704,7 +2702,7 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     _read_asks(fields.get("asks", "[]")),
                     _read_report(fields.get("report", ""), fields.get("report_review_key", "")),
                     exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags,
-                    needs_me_sentence=fields.get("needs_me_sentence", ""), fault_id=fields.get("fault_id", ""))
+                    needs_me_sentence=fields.get("needs_me_sentence", ""), description=fields.get("description", ""))
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -2767,6 +2765,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
               "closed": _time_text(item.closed), "closing_words": item.closing_words}
     if item.schedule is not NoSchedule.UNSET:
         fields["schedule"] = json.dumps(_schedule_fields(item.schedule), ensure_ascii=False)
+    if item.description:
+        fields["description"] = item.description
     if isinstance(item.new_item_draft_id, list_draft.NewItemDraft):
         fields["new_item_draft_id"] = item.new_item_draft_id.stored()
     check = _scheduled_check(item)
@@ -2795,8 +2795,6 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
     if item.needs_me_sentence and item.state is ItemState.NEEDS_ME:
         # An item that leaves Needs me drops its sentence, so a later move needs a new one.
         fields["needs_me_sentence"] = item.needs_me_sentence
-    if item.fault_id:
-        fields["fault_id"] = item.fault_id
     if isinstance(item.report, ListReport):
         fields["report"] = _stored_report(item.report)
         if item.report.original_evidence_key:
@@ -3243,6 +3241,9 @@ def question_visibility(keeper: staff.StaffId, item: ListItem,
     return WaitingForAnswer() if waiting else QuestionAttention(frozenset(failed))
 
 
+_LINK_CYCLE = "dependencies must not form a cycle"
+
+
 def _check_links(number: int, changes: ItemChanges, *, require_related: Callable[[int], None],
                  read_dependency: Callable[[int], ListItem]) -> None:
     for related in changes.get("related_to", ()):
@@ -3251,7 +3252,7 @@ def _check_links(number: int, changes: ItemChanges, *, require_related: Callable
 
     def visit(target: int) -> None:
         if target == number:
-            raise ListError("dependencies must not form a cycle")
+            raise ListError(_LINK_CYCLE)
         if target in visited:
             return
         visited.add(target)
@@ -4620,10 +4621,27 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
             review_keys: tuple[str, ...] = ()) -> ListEdit:
-    """Save one edit and its log entry under the write lock.
+    """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     """
+    result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
+                            assigned_to=assigned_to, question_move=question_move, action_words=action_words,
+                            follow=follow, review_keys=review_keys)
+    if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
+        _start_followers(keeper, result.item)
+    return result
+
+
+def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, datetime], ListItem],
+                   what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
+                   unread: bool | Callable[[ListItem], bool],
+                   page_action: PageItemNotice | PageRequest | NoPageRequest,
+                   assigned_to: staff.StaffId | AllItems,
+                   question_move: QuestionMove,
+                   action_words: str,
+                   follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
+                   review_keys: tuple[str, ...]) -> ListEdit:
     store = _store(keeper)
     _ = store.path(identity)
     with store.locked():
@@ -4727,40 +4745,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             else:
                 _save_ask_changes(store, item, changed)
             saved = SavedEdit(item, changed)
-    if saved.item.state in _FINISHED_STATES and saved.before.state not in _FINISHED_STATES:
-        _release_blocked(keeper, saved.item.number, source)
     return saved
-
-
-_FINISHED_STATES = frozenset({ItemState.DELIVERED, ItemState.CLOSED})
-
-
-def _release_blocked(keeper: staff.StaffId, number: int, source: str) -> None:
-    """Move each Blocked item back to Working when every item it waits for is Delivered or Closed (item 941)."""
-    def finished(dependency: ItemDependency) -> bool:
-        return load(keeper, f"L{dependency.number}").state in _FINISHED_STATES
-
-    def release(item: ListItem, _: datetime) -> ListItem:
-        if item.state is not ItemState.BLOCKED or not all(map(finished, item.blocked_by)):
-            return item
-        return replace(item, state=ItemState.WORKING)
-
-    # Read only the front matter: about 70 ms CPU on a live-size List (944 items), where a full read takes 400 ms.
-    store = _store(keeper)
-    for path in sorted(store.folder().iterdir()):
-        if path.suffix != ".md" or not store.valid_id(path.stem):
-            continue
-        try:
-            fields, _ = store.read(path.stem)
-            waits = (fields.get("state") == ItemState.BLOCKED.value
-                     and any(entry.number == number
-                             for entry in _dependencies(cast(object, json.loads(fields.get("blocked_by", "[]"))))))
-        except (OSError, ValueError) as error:
-            # An unreadable record moves nowhere; the finished item still saves.
-            print(f"List item {keeper}/{path.stem}: {error}", file=sys.stderr)
-            continue
-        if waits:
-            _ = _change(keeper, path.stem, release, FieldChange("Updated", {"state": ItemState.WORKING}), source)
 
 
 def _open(item: ListItem) -> None:
@@ -5631,6 +5616,20 @@ def update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source
     return _update(keeper, identity, changes, source=source, schedule_edits={}).item
 
 
+def refresh_evidence(keeper: staff.StaffId, identity: str, evidence: str) -> ListItem:
+    """Rewrite an open item's evidence with no log entry and no unread mark: a repeat read is not news."""
+    store = _store(keeper)
+    with store.locked():
+        item = load(keeper, identity)
+        _open(item)
+        if item.evidence == evidence:
+            return item
+        changed = replace(item, evidence=evidence)
+        _validate(changed)
+        _save_ask_changes(store, item, changed)
+        return changed
+
+
 DELIVERED_MARK = "Done."
 NOTHING_OPEN = "Nothing is open."
 NOT_PROVED = "Live, not proved yet."
@@ -5758,33 +5757,252 @@ def not_fixed(keeper: staff.StaffId, identity: str, words: str, reason: str, *, 
 def save_title(keeper: staff.StaffId, identity: str, request: str, before: str, title: str) -> ListItem:
     """Save the title at the shown value and keep a receipt for retries."""
     receipt = PageRequest(request, "edit-title", title, before)
-    return _update(keeper, identity, {"title": title}, source="nate", schedule_edits={}, title_edit=receipt).item
+    return _update(keeper, identity, {"title": title}, source="nate", schedule_edits={}, page_edit=receipt).item
+
+
+def added_words(item: ListItem) -> str:
+    """Give the words that filed the item: the latest status of its Added log line."""
+    for change in item.log:
+        if isinstance(change.what, FieldChange) and change.what.action == "Added":
+            return change.what.fields.get("latest_status", "")
+    return ""
+
+
+def item_description(item: ListItem) -> str:
+    """Give the saved description; until nate saves one, give the report words or the words that filed the item."""
+    if item.description:
+        return item.description
+    return item.report.words if isinstance(item.report, ListReport) else added_words(item)
+
+
+def save_description(keeper: staff.StaffId, identity: str, request: str, before: str, description: str) -> ListItem:
+    """Save the description at the shown value and keep a receipt for retries."""
+    if not description.strip():
+        raise ListError("Write a description before you save it.")
+    receipt = PageRequest(request, "edit-description", description, before)
+    return _update(keeper, identity, {"description": description}, source="nate", schedule_edits={},
+                   page_edit=receipt).item
+
+
+_ON_MAIN_STATES = frozenset((ItemState.DELIVERED,))
+
+
+def reached_main(item: ListItem) -> bool:
+    """Tell if the work of an item is on main: it is Delivered, or it was Delivered before it closed."""
+    if item.state in _ON_MAIN_STATES:
+        return True
+    return item.state is ItemState.CLOSED and any(
+        isinstance(change.what, FieldChange) and change.what.fields.get("state") in _ON_MAIN_STATES
+        for change in item.log)
+
+
+# An After link is a blocked_by entry with this condition (List 941): the item waits until the item before is done.
+AFTER_CONDITION = "Delivered"
+_BEFORE_DONE_STATES = _ON_MAIN_STATES | {ItemState.CLOSED}
+FOLLOW_SOURCE = "the List"
+
+
+def after_numbers(item: ListItem) -> tuple[int, ...]:
+    """Give the numbers of the items that this item follows."""
+    return tuple(dependency.number for dependency in item.blocked_by if dependency.condition == AFTER_CONDITION)
+
+
+def before_done(item: ListItem) -> bool:
+    """Tell if an item before ends its wait: it is Delivered or Closed."""
+    return item.state in _BEFORE_DONE_STATES
+
+
+def _done_before(keeper: staff.StaffId, number: int) -> bool:
+    """Tell if the item before is done. A missing item is not done."""
+    try:
+        return before_done(load(keeper, f"L{number}"))
+    except (OSError, ListError):
+        return False
+
+
+def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
+    """Move each Blocked item that follows only done items to Working. The After index names the followers."""
+    for number, befores in after_links(keeper).items():
+        if done.number not in befores:
+            continue
+        try:
+            follower = load(keeper, f"L{number}")
+        except (OSError, ListError):
+            continue
+        if (follower.state is ItemState.BLOCKED and len(befores) == len(follower.blocked_by)
+                and all(_done_before(keeper, before) for before in befores)):
+            _ = _change(keeper, follower.id, _start_follower, FieldChange("Updated", {"state": ItemState.WORKING}),
+                        FOLLOW_SOURCE)
+
+
+def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
+    return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
+
+
+_after_index_lock = threading.Lock()
+_after_indexes: dict[Path, dict[Path, tuple[record_store.FileStamp, int, tuple[int, ...]]]] = {}
+
+
+def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
+    """Give the After numbers of each item that has any. A call reads again only the rows that changed."""
+    store = _store(keeper)
+    folder = store.folder()
+    with _after_index_lock:
+        known = _after_indexes.get(folder, {})
+        rows: dict[Path, tuple[record_store.FileStamp, int, tuple[int, ...]]] = {}
+        for path in folder.glob(f"{store.prefix}*.md"):
+            stamp = record_store.file_stamp(path)
+            row = known.get(path)
+            if row is None or row[0] != stamp:
+                try:
+                    item = load(keeper, path.stem)
+                except (OSError, ListError):
+                    continue
+                row = stamp, item.number, after_numbers(item)
+            rows[path] = row
+        _after_indexes[folder] = rows
+    return {number: befores for _, number, befores in rows.values() if befores}
+
+
+def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[tuple[int, ...], ...]:
+    """Give the steps of the sequence through one item, from each item's After numbers.
+
+    A step holds the items that run in parallel. An item sits in the latest step it can,
+    so the items just before one item share its step before.
+    """
+    followers: dict[int, list[int]] = {}
+    for follower, numbers in befores.items():
+        for before in numbers:
+            followers.setdefault(before, []).append(follower)
+    part, waiting = {number}, [number]
+    while waiting:
+        current = waiting.pop()
+        for neighbour in (*befores.get(current, ()), *followers.get(current, ())):
+            if neighbour not in part:
+                part.add(neighbour)
+                waiting.append(neighbour)
+    if len(part) == 1:
+        return ()
+    heights: dict[int, int] = {}
+
+    def height(current: int, path: frozenset[int]) -> int:
+        if current not in heights:
+            later = [after for after in followers.get(current, ()) if after not in path]
+            heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
+        return heights[current]
+
+    top = max(height(member, frozenset()) for member in part)
+    return tuple(tuple(sorted(member for member in part if heights[member] == level)) for level in range(top, -1, -1))
+
+
+class LinkOrder(StrEnum):
+    RELATED = "related"
+    AFTER = "after"
+
+
+def _shown_link(words: str) -> tuple[int, list[object]]:
+    data = cast(object, json.loads(words))
+    fields = cast(list[object], data) if isinstance(data, list) else []
+    number = fields[0] if fields else None
+    if type(number) is not int:
+        raise ListError("Use a linked item shown on this page.")
+    return number, fields[1:]
+
+
+def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
+    """Add an After link. A New or Working item waits as Blocked until the item before it is done."""
+    blocked = (*item.blocked_by, ItemDependency(number, AFTER_CONDITION))
+    try:
+        _check_links(item.number, {"blocked_by": blocked}, require_related=lambda _: None,
+                     read_dependency=lambda link: load(keeper, f"L{link}"))
+    except ListError as error:
+        if str(error) != _LINK_CYCLE:
+            raise
+        raise ListError(f"Item {number} already comes after this item. An After link cannot make a circle.") from error
+    waits = item.state in (ItemState.NEW, ItemState.WORKING) and not before_done(load(keeper, f"L{number}"))
+    return replace(item, blocked_by=blocked, state=ItemState.BLOCKED if waits else item.state)
+
+
+def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
+    """Remove an After link. An item that waited on it starts when nothing else holds it."""
+    blocked = tuple(link for link in item.blocked_by if (link.number, link.condition) != (number, AFTER_CONDITION))
+    held = item.state is ItemState.BLOCKED and not _done_before(keeper, number)
+    befores = tuple(link.number for link in blocked if link.condition == AFTER_CONDITION)
+    starts = held and len(befores) == len(blocked) and all(_done_before(keeper, link) for link in befores)
+    return replace(item, blocked_by=blocked, state=ItemState.WORKING if starts else item.state)
+
+
+def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem, datetime], ListItem],
+                                                               Callable[[ListItem], ListEvent]]:
+    """Give a link edit and its log entry, which names the links and any state change."""
+    seen: list[ListItem] = []
+
+    def change(item: ListItem, _: datetime) -> ListItem:
+        seen.append(item)
+        return edit(item)
+
+    def event(changed: ListItem) -> ListEvent:
+        fields: LogFields = {"related_to": changed.related_to}
+        if seen and changed.blocked_by != seen[-1].blocked_by:
+            fields["blocked_by"] = changed.blocked_by
+        if seen and changed.state is not seen[-1].state:
+            fields["state"] = changed.state
+        return FieldChange("Updated", fields)
+
+    return change, event
+
+
+def save_link_order(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Make a shown linked item Related or After. An After item waits until the item before it is done."""
+    number, rest = _shown_link(request.words)
+    shown_order = rest[0] if len(rest) == 1 else None
+    if not isinstance(shown_order, str) or shown_order not in tuple(LinkOrder):
+        raise ListError("Use a linked item shown on this page.")
+    order = LinkOrder(shown_order)
+
+    def edit(item: ListItem) -> ListItem:
+        befores = after_numbers(item)
+        if number not in befores and number not in item.related_to:
+            raise ListError("The linked items changed. Open the item again.")
+        if order is LinkOrder.AFTER and number not in befores:
+            related = tuple(link for link in item.related_to if link != number)
+            return replace(_wait_after(keeper, item, number), related_to=related)
+        if order is LinkOrder.RELATED and number in befores:
+            return replace(_drop_after(keeper, item, number), related_to=(*item.related_to, number))
+        return item
+
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
 def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
-    """Remove a link at the shown revision or restore it from its removal receipt."""
-    def edit(item: ListItem, _: datetime) -> ListItem:
+    """Remove a link at the shown revision or restore it from its removal receipt.
+
+    The words name the item, the shown Related items and, for an After link, "after".
+    """
+    def edit(item: ListItem) -> ListItem:
         removal = request if request.action == "unlink-item" else _page_requests(item).get(request.words)
         if not isinstance(removal, PageRequest) or removal.action != "unlink-item":
             raise ListError("The Unlink request is unavailable.")
-        data = cast(object, json.loads(removal.words))
-        if not isinstance(data, list):
+        number, rest = _shown_link(removal.words)
+        if len(rest) not in (1, 2) or rest[1:] not in ([], [LinkOrder.AFTER.value]):
             raise ListError("Use a linked item shown on this page.")
-        fields = cast(list[object], data)
-        if len(fields) != 2:
-            raise ListError("Use a linked item shown on this page.")
-        number, entries = fields
-        before = _related(entries)
-        if type(number) is not int or number not in before:
+        before = _related(rest[0])
+        unlink = request.action == "unlink-item"
+        if len(rest) == 2:
+            if item.related_to != before or (number in after_numbers(item)) != unlink:
+                raise ListError("The linked items changed. Open the item again.")
+            return _drop_after(keeper, item, number) if unlink else _wait_after(keeper, item, number)
+        if number not in before:
             raise ListError("Use a linked item shown on this page.")
         after = tuple(link for link in before if link != number)
-        expected, related = (before, after) if request.action == "unlink-item" else (after, before)
+        expected, related = (before, after) if unlink else (after, before)
         if item.related_to != expected:
             raise ListError("The linked items changed. Open the item again.")
         return replace(item, related_to=related)
 
-    return _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"related_to": item.related_to}),
-                   PAGE_SOURCE, page_action=request).item
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
@@ -5869,7 +6087,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             schedule_edits: ScheduleChanges, add_evidence: str = "",
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
-            say_schedule: bool = False, title_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
+            say_schedule: bool = False, page_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
             delivery: DeliveryRule = DeliveryRule.FREE, state_rules: StateRules = StateRules.FREE) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
@@ -5889,8 +6107,12 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
-        if isinstance(title_edit, PageRequest) and item.title != title_edit.form_words:
-            raise ListError("The title changed. Check the current title before saving.")
+        if isinstance(page_edit, PageRequest):
+            if page_edit.action == "edit-description":
+                if item_description(item) != page_edit.form_words:
+                    raise ListError("The description changed. Check the current description before saving.")
+            elif item.title != page_edit.form_words:
+                raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
@@ -5954,7 +6176,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if add_evidence:
             fields["evidence"] = changed.evidence
         return FieldChange("Updated", fields)
-    return _change(keeper, identity, edit, event, source, assigned_to=scope, page_action=title_edit)
+    return _change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit)
 
 
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
@@ -6002,6 +6224,11 @@ def change_item_links() -> dict[str, tuple[str, ...]]:
             raise ListError(f"{item.id}: this List number exists in two List folders.")
         result[item.id] = item.reviews
     return result
+
+
+def closed_item_ids() -> frozenset[str]:
+    """Name the List items that are closed."""
+    return frozenset(row.item.id for row in scan_list_records() if row.item.state is ItemState.CLOSED)
 
 
 def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
@@ -6885,7 +7112,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "edit-title"):
+                          "undo-unlink-item", "link-order", "edit-title", "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")

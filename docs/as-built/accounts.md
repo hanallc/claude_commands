@@ -1275,15 +1275,24 @@ The relay has used this design since 2026-10-01.
 Every other note is a fault. The Accounts page shows only the hand steps.
 The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
 Only natedev runs the fault watch, because the List lives there.
-`account_faults.fault_key()` keeps the words of a note and replaces each number with `#`.
+`account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
 `~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
 It also holds each fault key with its first time, last time, read count, filed flag and bug number.
 A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
-A fault that stays makes one List bug: owner and producer brain, kept by morty.
-The bug's `fault_id` field holds the first 10 hex digits of the key hash. The watch finds the bug by that field.
-`account_faults.py move-fault-tags` lists each old `fault:<id>` tag; `--write` moves it into the `fault_id` field.
-Its evidence line is `<count> reads, first <time>, last <time>: <note>`. Each later read of the fault rewrites that line.
+A fault that stays makes one List bug: owner and producer brain, kept by morty, with no tag.
+Its title is plain words: `Accounts page: <subject> <what is wrong> on <machine>`, without the cause and step clauses.
+The state file keeps the bug number. The watch finds the bug by that number, never by a tag.
+Its evidence line is `<count> reads, first <time>, last <time>: <note>`.
+Each later read rewrites that line through `the_list.refresh_evidence()`, with no log entry and no unread mark.
+When a filed fault is gone from a pass, its bug gets one logged evidence line: `Ended <time>. <evidence>`.
+A filed fault whose note is now a hand step (the same cause, a new step clause) is marked as a hand step and is not ended.
+After that hand step is also gone for `fault_bug.clean_reads_to_close` passes (`config/accounts.conf`, 3), the watch closes the bug with the end time.
+Every other ended bug stays open until its producer closes it with the root cause.
+A fault that comes back while its bug is open takes up its count again and rewrites the evidence line.
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
+A bug that cannot be read starts a new hold, and the new bug has no relation.
+An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
+Its step gives the command: `run <label> in a terminal, then /login as <label>`.
 A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.

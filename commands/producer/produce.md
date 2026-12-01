@@ -109,7 +109,8 @@ Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta
 A Working item needs an owner and an ETA with a date.
 Only a Working item goes to Needs me, Blocked or Paused.
 For Needs me, give `--needs-me-sentence` with one sentence on what nate does.
-For Blocked, give `--blocked-by` with the items it waits for. It goes back to Working when each one is Delivered or Closed.
+For Blocked, give `--blocked-by N:Delivered` for each item it waits for.
+It goes back to Working when each one is Delivered or Closed. Other condition words keep it Blocked.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.

@@ -351,6 +351,24 @@ class RunnerCompletionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stderr, "")
 
+    def test_trim_line_after_the_leftover_time_is_kept_until_the_trim_deadline(self) -> None:
+        script = ("echo mac_exit=0; sleep 0.5; "
+                  "echo 'mac_trim=status=0 elapsed_seconds=1 over_budget=no size_kib=1 budget_gib=1 detail='; "
+                  "echo mac_cleanup=kept")
+        with redirect_stdout(io.StringIO()) as streamed:
+            kept = offload.ProcessController().stream_mac_run(["/bin/sh", "-c", script],
+                                                              offload.CleanupAfterVerdict(30))
+        self.assertIsInstance(kept, offload.ReportedMacStatus)
+        if isinstance(kept, offload.ReportedMacStatus):
+            self.assertEqual(kept.cleanup, offload.CleanupKept())
+        self.assertIn("mac_trim=status=0", streamed.getvalue())
+        with redirect_stdout(io.StringIO()) as streamed:
+            cut = offload.ProcessController().stream_mac_run(["/bin/sh", "-c", script], offload.CleanupAfterVerdict(0.1))
+        self.assertIsInstance(cut, offload.ReportedMacStatus)
+        if isinstance(cut, offload.ReportedMacStatus):
+            self.assertEqual(cut.cleanup, offload.CleanupStreamTimedOut(0.1))
+        self.assertNotIn("mac_trim=", streamed.getvalue())
+
     def test_missing_completion_reports_the_runner_exit_without_claiming_link_loss(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
@@ -723,6 +741,18 @@ class OffloadSettingsTests(unittest.TestCase):
                 self.assertIn(field, result.splitlines())
                 placement_report.assert_called_once()
                 attempt_record.assert_called_once()
+
+    def test_after_verdict_time_adds_the_trim_time_only_to_runs_that_trim(self) -> None:
+        _ = write_config_fixture(self.settings, "leftover_timeout_s=10\nfloor_sweep_timeout_s=180\n", template="mac_test")
+        config = eligibility.read_config(self.settings)
+        request = offload.OffloadRequest(self.root, "hana", "fixture-call", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        self.assertEqual(offload.after_verdict_seconds(config, request), 190)
+        self.assertEqual(offload.after_verdict_seconds(config, replace(request, fetch=offload.FetchFolder("target/shots"))),
+                         10)
+        for words in (("--target-dir", "out"), ("--target-dir=out",)):
+            with self.subTest(words=words):
+                self.assertEqual(offload.after_verdict_seconds(config, replace(request, nextest_words=words)), 10)
 
     def test_mac_command_sends_repository_identity_only_when_nonempty(self) -> None:
         config = eligibility.read_config(self.settings)

@@ -183,6 +183,43 @@ class MacQueueViewTests(unittest.TestCase):
             self.assertEqual(queue_view.mac_build_from_record(queue_view.mac_build_record(build)), build)
             return build
 
+    def test_mac_cpu_sums_each_process_and_its_recorded_compiles(self) -> None:
+        """List 661: own and reaped child time of each member, plus the sccache compiles that each cargo asked for."""
+        with QueueFixture(captured=False) as fixture:
+            folder = str(fixture.root)
+            records = fixture.root / "rustc-cpu"
+            records.mkdir()
+            _ = (records / "cargo-100.cpu").write_text("2.5\n1.5\n")
+            _ = (records / "cargo-777.cpu").write_text("9.0\n")
+            processes = {
+                100: {"parent": 1, "command": "/bin/cargo build", "executable": "/bin/cargo",
+                      "resident_bytes": 1234, "started_at": NOW},
+                101: {"parent": 100, "command": "rustc", "executable": "/bin/rustc",
+                      "resident_bytes": 1234, "started_at": NOW},
+            }
+            for seconds, expected in (({100: 10.0, 101: 3.0}, 17.0), ({100: 10.0, 101: None}, -1.0)):
+                with self.subTest(seconds=seconds):
+                    script = queue_view.mac_build_script().replace("print(json.dumps(read_reading()))",
+                        f"read_processes = lambda: {processes!r}\n"
+                        + "read_captures = lambda processes: {}\n"
+                        + "read_gate_records = lambda: {}\n"
+                        + f"output = lambda arguments: 'p100\\nn{folder}\\n'\n"
+                        + "repository_name = lambda folder: 'hana'\n"
+                        + "project_record = lambda folder: dict(recorded_unit='', session='', repository='')\n"
+                        + "process_environment = lambda pid: {}\n"
+                        + f"process_cpu_seconds = {seconds!r}.get\n"
+                        + f"drop_ended_records(Path({str(records)!r}), read_processes())\n"
+                        + f"print(json.dumps(read_builds(cpu_records=Path({str(records)!r}))))")
+                    result = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    row, = cast(list[dict[str, object]], json.loads(result.stdout.removesuffix("rc=0\n")))
+                    self.assertEqual(row["cpu_seconds"], expected)
+                    self.assertEqual(sorted(record.name for record in records.iterdir()), ["cargo-100.cpu"])
+                    row["counter"] = {}
+                    build = queue_view.mac_build_from_record(row)
+                    self.assertEqual(build.cpu_seconds,
+                                     expected if expected >= 0 else queue_view.MacCpuUnavailable())
+
     def test_mac_agent_id_takes_priority_over_the_app(self) -> None:
         build = self.mac_source_build(("/Applications/Zed.app/Contents/MacOS/zed",), agent="agent-id")
         self.assertEqual((build.session, build.source_name), ("agent-id", ""))

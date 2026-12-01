@@ -38,7 +38,7 @@
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
-import {accessSync, constants, statSync} from 'node:fs';
+import {accessSync, constants, statSync, writeSync} from 'node:fs';
 import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
@@ -727,6 +727,8 @@ try {
       let targetId;
       let ws;
       let debuggerError;
+      // Set when the proof tab is attached; the stop reads the page state through it.
+      let readPageState;
       const pending = new Map();
       const events = new Map();
       const rejectPending = error => {
@@ -738,6 +740,23 @@ try {
       };
       chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
       chrome?.once('error', rejectPending);
+      // The test's hang guard stops the proof with SIGTERM. The proof then names what it still waits for.
+      process.once('SIGTERM', () => {
+        const opened = Date.now();
+        const requests = [...pending.values()].map(request =>
+          `${[request.method, request.detail].filter(Boolean).join(' ')} (${Math.round((opened - request.sent) / 1000)} s)`);
+        const lines = [`page proof stopped: debugger ${ws ? ['connecting', 'open', 'closing', 'closed'][ws.readyState] : 'not started'}`,
+          `open DevTools requests: ${requests.length ? requests.join('; ') : 'none'}`,
+          `open DevTools events: ${events.size ? [...events.keys()].join('; ') : 'none'}`];
+        lines.push(`queue move posts to the stub: ${queuePostCount}, last ${queuePost?.kind ?? 'none'}`);
+        writeSync(2, lines.join('\n') + '\n');
+        // The open requests fail, so the proof ends through its own cleanup.
+        const stop = () => rejectPending(new Error('The page proof was stopped.'));
+        if (!readPageState || ws?.readyState !== 1) return stop();
+        // Chrome still answers a new request beside one that waits; the guard's SIGKILL ends a page that does not.
+        readPageState().then(state => writeSync(2, `page state: ${JSON.stringify(state)}\n`),
+          error => writeSync(2, `page state unread: ${error.message}\n`)).finally(stop);
+      });
       browserProof: try {
         const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
           let output = '';
@@ -769,7 +788,8 @@ try {
         const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
           if (debuggerError) { reject(debuggerError); return; }
           const next = ++id;
-          pending.set(next, {resolve,reject});
+          const detail = method === 'Runtime.evaluate' ? JSON.stringify(params.expression.trim().slice(0, 240)) : '';
+          pending.set(next, {resolve,reject,method,detail,sent:Date.now()});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
         // A tab behind another tab in its window is hidden, and its animation frames never run.
@@ -777,6 +797,16 @@ try {
         ({targetId} = await send('Target.createTarget', {url:'about:blank',newWindow:true}));
         const {sessionId} = await send('Target.attachToTarget', {targetId,flatten:true});
         const call = (method,params) => send(method,params,sessionId);
+        // The page's own queue state, for the stop report: the status line, the move controls and the pending moves.
+        readPageState = async () => (await call('Runtime.evaluate', {returnByValue:true, expression:`({
+          path:location.pathname,
+          status:document.querySelector('#queue-status')?.textContent ?? null,
+          action:(button => button ? (button.hidden ? '' : button.textContent) : null)(document.querySelector('#queue-action')),
+          handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
+          drag:typeof queueDrag === 'undefined' ? null : Boolean(queueDrag),
+          moves:typeof queueMoves === 'undefined' ? null : queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+          ready:typeof displayedQueue === 'undefined' || !displayedQueue ? null : displayedQueue.queueReady !== false
+        })`})).result.value;
         // Only one window has the input focus; the focus checks need it in this window.
         await call('Emulation.setFocusEmulationEnabled', {enabled:true});
         const evaluate = async expression => {
@@ -2359,20 +2389,36 @@ try {
         await evaluate('renderReading({...latest, read_at:latest.read_at+1}); true');
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
-        const waitForLine = line => evaluate(`new Promise(resolve => {
-          const node = document.querySelector('#queue-status');
-          const ready = () => node.textContent === ${JSON.stringify(line)};
-          if (ready()) return resolve(true);
-          const observer = new MutationObserver(() => {
-            if (ready()) { observer.disconnect(); resolve(true); }
-          });
-          observer.observe(node, {childList:true, characterData:true, subtree:true});
-        })`);
+        // The page writes the line in the same event as the drop, the key or the click. When the page has
+        // no drag and no move waits for its answer, another line is a failure: it ends at once with the page state.
+        const waitForLine = async line => {
+          const shown = await evaluate(`new Promise(resolve => {
+            const node = document.querySelector('#queue-status');
+            const ready = () => node.textContent === ${JSON.stringify(line)};
+            if (ready()) return resolve(true);
+            const observer = new MutationObserver(() => {
+              if (ready()) { observer.disconnect(); resolve(true); }
+            });
+            observer.observe(node, {childList:true, characterData:true, subtree:true});
+            // The action that writes the line also ends its drag, so an open drag here is part of the failure.
+            void queueSends.then(() => new Promise(next => setTimeout(next))).then(() => {
+              if (ready()) return;
+              observer.disconnect();
+              resolve({line:node.textContent, handles:[...document.querySelectorAll('.queue-grip')].map(grip => grip.dataset.moveId),
+                drag:queueDrag?.row.move.row_id ?? null, moves:queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+                ready:displayedQueue?.queueReady ?? null});
+            });
+          })`);
+          assert.equal(shown, true, `The queue line is not ${JSON.stringify(line)}: ${JSON.stringify(shown)}`);
+        };
+        // Each move waits for its answer before the next step, so no answer changes the fixture during a step.
         const sent = () => evaluate('queueSends.then(() => true)');
         await waitForLine('typesafe · test affected moved from 5 to 2');
+        await sent();
         assert.equal((await snapshot()).action,'Undo');
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('typesafe · test affected moved from 2 to 5');
+        await sent();
         assert.deepEqual((await snapshot()).handles, units);
         unnamedPlace = 0;
         queueFixture.move_revision += 'head';
@@ -2441,6 +2487,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
         await waitForLine('typesafe · test affected moved from 4 to 3');
+        await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
@@ -2698,7 +2745,7 @@ try {
           progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
           run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
             path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
-          program_memory:programMemory};
+          program_memory:programMemory, cpu:{seconds:1412.4}};
         servedReading = {...base, walk:[run], waiters:[], held_places:[]};
         try {
           for (const width of [1440, 390]) {
@@ -2747,6 +2794,7 @@ try {
                   tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
                   fitsValue('dd.folder') && fitsValue('dd.call'),
                 charts:card.querySelectorAll('.program-memory svg').length,
+                cpu:labels.find(label => label.textContent === 'CPU used')?.nextElementSibling?.textContent,
                 chartEdges:(() => {
                   const right = bounds(card).right - parseFloat(getComputedStyle(card).paddingRight);
                   return [...card.querySelectorAll(':scope > dd.program-memory, .program-phase svg')]
@@ -2759,6 +2807,7 @@ try {
                   height:Math.ceil(Math.max(tipBox.bottom,rowBox.bottom,chartBox.bottom))-top,scale:1}};
             })()`);
             if (runningTipProof) console.log(JSON.stringify(layout));
+            assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
             assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
             if (width === 1440) {

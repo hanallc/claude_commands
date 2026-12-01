@@ -39,7 +39,7 @@ from scripts.review_links.browser_test_support import firefox_probe_results
 
 REPLY_TYPES = (new_item.ItemType.BUG, new_item.ItemType.QUESTION, new_item.ItemType.INVESTIGATION,
                new_item.ItemType.ENHANCEMENT, new_item.ItemType.PROPOSAL,
-               new_item.ItemType.EFFICIENCY, new_item.ItemType.FEEDBACK)
+               new_item.ItemType.EFFICIENCY)
 
 def member(identity: str, kind: staff.Kind, name: str, parent: staff.StaffRow | None = None) -> staff.StaffRow:
     reports: staff.ReportsTo | staff.StaffRoot = staff.ReportsTo(parent.id) if parent is not None else staff.StaffRoot()
@@ -165,18 +165,17 @@ class NewItemTests(ServerFixture):
         self.assertEqual(code, new_item.Outcome.USAGE)
         self.assertEqual(output.splitlines(), [
             "/new_item <type> <assignee> <description> [extra, such as a time]",
-            "Types: bug, question, investigation, proposal, efficiency, feedback, enhancement, scheduled",
+            "Types: bug, question, investigation, proposal, efficiency, enhancement, scheduled",
             "Assignee: a producer, a showrunner or a unit",
             "/new_item scheduled natedev Set the time zone back to Eastern time. Start Fri Nov 27 13:00.",
             "Resend a reply command: new_item.py resend-reply <item-id>",
         ])
         self.assertEqual((self.server.reads, self.server.posts), (0, []))
 
-    def test_seven_review_types_file_as_server_kinds(self) -> None:
+    def test_six_review_types_file_as_server_kinds(self) -> None:
         self.assertEqual([*new_item.ItemType, new_item_dialog.SCHEDULED_KIND],
-                         ["bug", "question", "investigation", "proposal", "efficiency", "feedback", "enhancement", "scheduled"])
+                         ["bug", "question", "investigation", "proposal", "efficiency", "enhancement", "scheduled"])
         investigation = new_item_dialog.SubmissionKind.INVESTIGATION
-        self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.FEEDBACK], investigation)
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.EFFICIENCY], investigation)
         for kind in new_item_dialog.SubmissionKind:
             self.assertEqual(new_item.FILED_KINDS[new_item.ItemType(kind.value)], kind)
@@ -401,8 +400,8 @@ class NewItemTests(ServerFixture):
 
     def test_an_item_for_this_session_says_so(self) -> None:
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": DWIGHT.id}):
-            receipt = self.run_main("feedback", "dwight", "The status of item 65 is old.")
-        self.assertEqual(receipt, (0, "Feedback → dwight, this session. List item 3.\n", ""))
+            receipt = self.run_main("investigation", "dwight", "The status of item 65 is old.")
+        self.assertEqual(receipt, (0, "Investigation → dwight, this session. List item 3.\n", ""))
 
     def test_a_unit_receipt_uses_the_reply_recipients_session(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
