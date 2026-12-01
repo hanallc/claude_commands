@@ -3118,8 +3118,8 @@ class CostLedger:
                         after_failure: AfterFailedRead = AfterFailedRead.REUSE_LAST_GOOD) -> ChargeRead | MeasurementUnavailable:
         """Refresh recent account bills through the shared schedule and recovery lock.
 
-        A failed read keeps the last good bill. After a failed read, only a READ_AGAIN caller (the hourly
-        account refresh) pays for a new read, so gate starts make no paid read until a read succeeds.
+        A failed read is saved with its fee. A REUSE_LAST_GOOD caller (a gate start) then gets the last good bill
+        and makes no paid read until a read succeeds. A READ_AGAIN caller (the account refresh) gets the error.
         """
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
@@ -3154,10 +3154,13 @@ class CostLedger:
                 return last_good
             try:
                 readings = fetch(start, end)
-            except Exception as error:  # Any failed read keeps the last good bill; the hourly refresh reads again.
+            except Exception as error:  # Each failed read is saved with its fee.
                 query_usd = error.query_usd if isinstance(error, ChargeReadError) else Decimal(0)
                 state.charge_read_failures.append(ChargeReadFailure(now, str(error) or type(error).__name__, query_usd))
                 self._save(state)
+                if after_failure is AfterFailedRead.READ_AGAIN:
+                    # The account refresh reports the error itself, so a refused key still stops every later call.
+                    raise
                 print(f'aws_target: Cost Explorer read failed: {error!r}', file=sys.stderr)
                 return last_good
             estimate_state = replace(state)

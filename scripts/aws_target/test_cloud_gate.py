@@ -3121,11 +3121,19 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = worker.charges()
         self.assertLess(min(row.usd for row in self.book.read_snapshot().reconciliations), Decimal(0))
         self.fake.billing_pages = [{'ResultsByTime': []}]
+        numeric_settings(self.settings, {'cost_explorer_read_usd': '.01'})
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
                                       self.book, self.settings, self.folder / 'reservation.cgroup',
                                       clock=lambda: self.now + 172800)
-        with self.assertRaisesRegex(ValueError, 'daily reply is unavailable'):
+        # List 947: a failed read keeps the last good bill, saves its fee, and the next start makes no paid read.
+        with redirect_stderr(StringIO()):
             worker.charges()
+            reads = len([row for row in self.fake.commands if 'get-cost-and-usage' in row])
+            worker.charges()
+        self.assertEqual(len([row for row in self.fake.commands if 'get-cost-and-usage' in row]), reads)
+        failures = self.book.read_snapshot().charge_read_failures
+        self.assertEqual([(row.reason, row.query_usd) for row in failures],
+                         [('Cost Explorer daily reply is unavailable', Decimal('0.01'))])
 
     def test_remote_failure_remains_red_without_fallback(self) -> None:
         self.fake.result = self.result(1)
