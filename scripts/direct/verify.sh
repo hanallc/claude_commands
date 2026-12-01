@@ -1153,10 +1153,11 @@ verify_helper() {
                 [[ -z "$entry" ]] || forwarded+=("$entry")
             done
         fi
-        exec 72>"$VERIFY_HELPER_LOCK"
+        # Append mode keeps the busy mark of the request that holds the lock.
+        exec 72>>"$VERIFY_HELPER_LOCK"
         # An incomplete environment must not reach the request pipe.
         if [[ ${#verify_helper_environment[@]} -gt 0 && -z "${verify_helper_environment[-1]}" ]] &&
-                lock_file_descriptor 72 2>/dev/null && (
+                lock_file_descriptor 72 2>/dev/null && { printf busy >&72; } 2>/dev/null && (
             printf '%s\0' "$1" "$PWD" "$(( $# - 1 ))" "${@:2}"
             for entry in "${verify_helper_environment[@]}"; do
                 # Match Bash's exported variables. Skip function entries and the external command's _.
@@ -1172,6 +1173,7 @@ verify_helper() {
             && IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
             && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
             && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
+            : > "$VERIFY_HELPER_LOCK"
             exec 72>&-
             if [[ "$status" =~ ^[0-9]+$ ]]; then
                 printf '%s' "$output"
@@ -2422,8 +2424,22 @@ collect_hold_wait() {
     fi
 }
 
+# A signal can cut a request that the helper already took. Its reply would answer
+# the next request, so cleanup uses its own Python processes after that.
+stop_busy_verify_helper() {
+    [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK" ]] || return 0
+    # The helper ignores the signals of the verify process group.
+    if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null || true
+        VERIFY_HELPER_PID=""
+    fi
+    exec 70>&- 71<&-
+    VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT=""
+}
+
 interrupt_hold_wait() {
     local waiter_pid=$HOLD_WAITER_PID last_job_pid=${!:-}
+    stop_busy_verify_helper
     if [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]]; then
         # A signal can arrive after Bash starts the job and before Verify saves its PID.
         if [[ -z "$waiter_pid" && -n ${placement_previous_job_pid+x} &&
@@ -2431,18 +2447,10 @@ interrupt_hold_wait() {
             waiter_pid=$last_job_pid
         fi
         if [[ -n "$waiter_pid" ]]; then
-            "${STEP_RECORD_SCRIPT%/*}/../lib/py" "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" \
-                "$waiter_pid" TERM 2>/dev/null || {
+            verify_helper "${STEP_RECORD_SCRIPT%/*}/../lib/process_group.py" "$waiter_pid" TERM 2>/dev/null || {
                 [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$waiter_pid" >&2
             }
         fi
-        # Stop the helper before cleanup makes another request.
-        if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-            kill -TERM "$VERIFY_HELPER_PID" 2>/dev/null || true
-            VERIFY_HELPER_PID=""
-        fi
-        exec 70>&- 71<&-
-        VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT=""
         PLACEMENT_CLIENT_ACTIVE=0
     elif [[ -n "$waiter_pid" ]]; then
         kill -TERM "$waiter_pid" 2>/dev/null || true
@@ -3556,9 +3564,10 @@ placement_once() {
     PLACEMENT_CLIENT_ACTIVE=1
     [[ $- != *m* ]] || monitor=1
     set -m
-    BUILDLOG_PLACEMENT_WAIT_RESULT="$wait_result" \
+    # The request runs in its own process so a signal leaves the helper free for cleanup.
+    BUILDLOG_PLACEMENT_WAIT_RESULT="$wait_result" VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" \
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" -- "${PLACEMENT_COMMAND[@]}" \
-        > "$HOLD_WAIT_DIR/placement-reply" &
+        > "$HOLD_WAIT_DIR/placement-reply" 70>&- 71<&- &
     HOLD_WAITER_PID=$!
     if [[ "$monitor" == 0 ]]; then set +m; fi
     wait "$HOLD_WAITER_PID" || status=$?

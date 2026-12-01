@@ -21,7 +21,7 @@ import sysconfig
 import tempfile
 import time
 import traceback
-from types import ModuleType
+from types import FrameType, ModuleType
 from typing import Callable, cast
 
 
@@ -279,6 +279,7 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
             os.chdir(directory)
             replace_environment(environment)
             tempfile.tempdir = temporary_parent
+            keep_for_cleanup()
         _ = stdout.seek(0)
         _ = stderr.seek(0)
         output, errors = stdout.read(), stderr.read()
@@ -289,6 +290,16 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
         except OSError:
             pass
     return status, output, errors
+
+
+def ignore_group_signal(_number: int, _frame: FrameType | None) -> None:
+    """Keep the helper for cleanup after a signal to the verify process group."""
+
+
+def keep_for_cleanup() -> None:
+    # A handler, not SIG_IGN: a child process starts with the default action.
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        _ = signal.signal(number, ignore_group_signal)
 
 
 def stop_when_parent_exits(parent: int) -> None:
@@ -308,6 +319,7 @@ def main() -> int:
             _ = target.write("verify_helper.py\t0\t0\n")
     parent = os.getppid()
     stop_when_parent_exits(parent)
+    keep_for_cleanup()
     programs: dict[str, LoadedProgram | SeparateProcess] = {}
     sources = LoadedSources()
     with os.fdopen(os.dup(0), "rb", buffering=0) as source, os.fdopen(os.dup(1), "wb") as reply:
