@@ -4218,6 +4218,11 @@ border-radius:999px;overflow-wrap:anywhere;cursor:pointer}
 .list-tag-chip:hover{border-color:var(--ink-3)}
 .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink);
 color:var(--filter-selected-ink)}
+/* Item 941: a tag under the title is a small filled pill with a #, so it differs from the unit words. */
+.list-row-tags .list-tag-chip{min-height:22px;padding:1px 8px;font-size:12px;
+background:color-mix(in srgb,var(--accent) 12%,var(--card));border-color:transparent}
+.list-row-tags .list-tag-chip [data-tag-label]::before{content:"#";color:var(--ink-2);margin-right:1px}
+.list-row-tags .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink)}
 .list-tag-field{position:relative;max-width:100%}
 .list-tag-field input{width:8rem;min-height:26px;border-radius:8px}
 .list-tag-field input:is(:focus,:not(:placeholder-shown)){border-color:var(--accent)}

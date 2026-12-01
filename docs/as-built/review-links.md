@@ -1875,7 +1875,7 @@ The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
-Tags appear as chips under each item title.
+Tags appear as small filled pills under each item title, below the unit words. Each pill starts with #, for example #proposal.
 The Tag row counts open items that match the words and the other filters.
 The server applies the `tag` query before the first paint.
 The server and browser ignore query tags that contain control characters or lone surrogates.
