@@ -4586,15 +4586,21 @@ class MacLinuxGateRoute(Protocol):
     def new_run_settings(self) -> GuestToolSettings | GuestNotStartedOutcome | str: ...
 
 
+# The Mac SSH hop gives exit status 0 for each command, so the guest prints this word when it finds both tools.
+GUEST_TYPE_TOOLS_FOUND = 'type-tools-found'
+GUEST_TYPE_TOOLS_PROBE = ('command -v "${GATE_BASEDPYRIGHT:-basedpyright}" >/dev/null && '
+                          + f'command -v "${{GATE_UV:-uv}}" >/dev/null && echo {GUEST_TYPE_TOOLS_FOUND}')
+
+
 def guest_has_type_tools(guest: MacLinuxGateRoute) -> bool:
     try:
         settings = guest.new_run_settings()
         if isinstance(settings, str) or not hasattr(settings, 'command'):
             return False
-        command = cast(GuestToolSettings, settings).command(
-            'command -v "${GATE_BASEDPYRIGHT:-basedpyright}" && command -v "${GATE_UV:-uv}"')
-        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=30, check=False).returncode == 0
+        command = cast(GuestToolSettings, settings).command(GUEST_TYPE_TOOLS_PROBE)
+        found = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, timeout=30, check=False).stdout
+        return GUEST_TYPE_TOOLS_FOUND in found.splitlines()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
 
