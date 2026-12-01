@@ -5367,7 +5367,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
     def test_socketless_running_sessions_restart_or_print_and_unassigned_sessions_print_once(self) -> None:
         for row in self.rows:
             assert isinstance(row.home, staff.SessionHome)
-            (row.home.path / "projects/fixture" / f"{row.current_session}.jsonl").unlink()
+            (row.home.path / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl").unlink()
         for dry_run in (True, False):
             with self.subTest(dry_run=dry_run):
                 records = self.records_for(self.running | {"orphan"})
