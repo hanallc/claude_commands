@@ -1524,7 +1524,7 @@ if(example.filterOn){
  const opened=()=>dialog.querySelector('[data-list-item]');
  const clickLink=(keeper,number)=>{
   const link=[...recordDetails(target(4)).querySelectorAll('[data-list-linked-card]')]
-   .find(link=>link.textContent.startsWith('#'+number+' '));
+   .find(link=>link.textContent==='#'+number);
   link.href='#item='+encodeURIComponent(keeper+'/L'+number);
   link.click();
  };
@@ -12390,9 +12390,9 @@ window.fetch=async(_path,options={})=>{
   show(item===row ? 'parked' : 'all');
   if(item===other) other.querySelector('.list-toggle').click();
   const pick=selector=>recordDetails(item).querySelector(selector);
-  const box=rectangle(pick('textarea'));
+  const box=rectangle(pick('[data-feedback-form] textarea'));
   const remove=rectangle(pick('[value=remove]')),park=rectangle(pick('[data-later-toggle]'));
-  check(pick('textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
+  check(pick('[data-feedback-form] textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
   check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
@@ -12887,7 +12887,7 @@ window.fetch=async(_path,options={})=>{
                 for key, value in (("EDGE", edge), ("AFTER_PAGE", after), ("REMOVED_ROWS", removed)):
                     steps = steps.replace(key, json.dumps(value).replace("</", "<\\/"))
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=before,
-                                             open_number=opened, window_size=(1280, 1150))
+                                             open_number=opened, window_size=(1280, 1300))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_refresh_preserves_the_open_row_when_the_page_fits(self) -> None:
@@ -13094,7 +13094,7 @@ window.fetch=async(_path,options={})=>{
             "AFTER_PAGE", json.dumps(after).replace("</", r"<\/"))
         for case, checks in enumerate(cases):
             with self.subTest(case=case):
-                height = 900 if scroll_start == "bottom" else 800
+                height = 1050 if scroll_start == "bottom" else 800
                 self.browser_action_sequence(steps + checks, add_item=False, markup=before, window_size=(1280, height))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
