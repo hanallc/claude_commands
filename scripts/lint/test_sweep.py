@@ -8119,6 +8119,48 @@ class MacCullTests(SweepCase):
         self.assertFalse(payload.exists())
         self.assertFalse(any(part.exists() for part in parts))
 
+    def test_post_run_trim_keeps_test_checkouts_in_the_target_tmp_folder(self) -> None:
+        tree, payload = self.output("sample", time.time() - 2 * DAY)
+        checkout = write(tree.parent / sweep.MAC_TARGET_TMP_DIR / "templates" / "edges" / ".git" / "HEAD")
+        manifest = write(checkout.parents[1] / "Cargo.toml")
+        output = io.StringIO()
+        with mock.patch.object(sweep, "mac_output_in_use", return_value=False), redirect_stdout(output):
+            status = self.trim(tree, 0)
+        self.assertEqual(status, 1, output.getvalue())
+        self.assertNotIn("source checkout", output.getvalue())
+        self.assertIn("over budget", output.getvalue())
+        self.assertFalse(payload.exists())
+        self.assertTrue(checkout.is_file())
+        self.assertTrue(manifest.is_file())
+
+    def test_mac_trim_raises_its_open_file_limit_to_the_mac_maximum(self) -> None:
+        reply = subprocess.CompletedProcess(["sysctl"], 0, "245760\n", "")
+        for platform, limits, expected in (("darwin", (256, resource.RLIM_INFINITY), (245760, resource.RLIM_INFINITY)),
+                                           ("darwin", (256, 1024), (1024, 1024)),
+                                           ("darwin", (245760, resource.RLIM_INFINITY), None),
+                                           ("linux", (256, 1024), None)):
+            with (self.subTest(platform=platform, limits=limits),
+                  mock.patch.object(sys, "platform", platform),
+                  mock.patch.object(subprocess, "run", return_value=reply),
+                  mock.patch.object(resource, "getrlimit", return_value=limits),
+                  mock.patch.object(resource, "setrlimit") as setrlimit):
+                sweep.raise_mac_open_file_limit()
+            if expected is None:
+                setrlimit.assert_not_called()
+            else:
+                setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, expected)
+
+    def test_mac_trim_refuses_an_unreadable_open_file_maximum(self) -> None:
+        for reply in (subprocess.CompletedProcess(["sysctl"], 0, "unknown\n", ""),
+                      subprocess.CalledProcessError(1, ["sysctl"])):
+            run = mock.patch.object(subprocess, "run", return_value=reply) if isinstance(
+                reply, subprocess.CompletedProcess) else mock.patch.object(subprocess, "run", side_effect=reply)
+            with (self.subTest(reply=reply), mock.patch.object(sys, "platform", "darwin"), run,
+                  mock.patch.object(resource, "setrlimit") as setrlimit,
+                  self.assertRaisesRegex(OSError, "kern.maxfilesperproc")):
+                sweep.raise_mac_open_file_limit()
+            setrlimit.assert_not_called()
+
     def trim(self, tree: Path, budget: int) -> int:
         checkout = tree.parents[1]
         with (floor_claims.mirror_lock_path(checkout).open("a+") as owner,
