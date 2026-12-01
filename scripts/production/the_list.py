@@ -5656,21 +5656,46 @@ def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
     return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
 
 
-def sequence_steps(items: Mapping[int, ListItem], number: int) -> tuple[tuple[int, ...], ...]:
-    """Give the steps of the sequence through one item. A step holds the items that run in parallel.
+_after_index_lock = threading.Lock()
+_after_indexes: dict[Path, dict[Path, tuple[record_store.FileStamp, int, tuple[int, ...]]]] = {}
 
-    An item sits in the latest step it can, so the items just before one item share its step before.
+
+def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
+    """Give the After numbers of each item that has any. A call reads again only the rows that changed."""
+    store = _store(keeper)
+    folder = store.folder()
+    with _after_index_lock:
+        known = _after_indexes.get(folder, {})
+        rows: dict[Path, tuple[record_store.FileStamp, int, tuple[int, ...]]] = {}
+        for path in folder.glob(f"{store.prefix}*.md"):
+            stamp = record_store.file_stamp(path)
+            row = known.get(path)
+            if row is None or row[0] != stamp:
+                try:
+                    item = load(keeper, path.stem)
+                except (OSError, ListError):
+                    continue
+                row = stamp, item.number, after_numbers(item)
+            rows[path] = row
+        _after_indexes[folder] = rows
+    return {number: befores for _, number, befores in rows.values() if befores}
+
+
+def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[tuple[int, ...], ...]:
+    """Give the steps of the sequence through one item, from each item's After numbers.
+
+    A step holds the items that run in parallel. An item sits in the latest step it can,
+    so the items just before one item share its step before.
     """
     followers: dict[int, list[int]] = {}
-    for item in items.values():
-        for before in after_numbers(item):
-            followers.setdefault(before, []).append(item.number)
+    for follower, numbers in befores.items():
+        for before in numbers:
+            followers.setdefault(before, []).append(follower)
     part, waiting = {number}, [number]
     while waiting:
         current = waiting.pop()
-        befores = after_numbers(items[current]) if current in items else ()
-        for neighbour in (*befores, *followers.get(current, ())):
-            if neighbour in items and neighbour not in part:
+        for neighbour in (*befores.get(current, ()), *followers.get(current, ())):
+            if neighbour not in part:
                 part.add(neighbour)
                 waiting.append(neighbour)
     if len(part) == 1:
@@ -5679,7 +5704,7 @@ def sequence_steps(items: Mapping[int, ListItem], number: int) -> tuple[tuple[in
 
     def height(current: int, path: frozenset[int]) -> int:
         if current not in heights:
-            later = [after for after in followers.get(current, ()) if after in part and after not in path]
+            later = [after for after in followers.get(current, ()) if after not in path]
             heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
         return heights[current]
 

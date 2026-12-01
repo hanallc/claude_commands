@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
@@ -1346,6 +1346,7 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -
     blockers = [
         f'<li><a data-record-jump href="{html.escape(item_link(entry.keeper, link.number))}">#{link.number}</a>'
         + ' — ' + item_text_html(link.condition) + '</li>' for link in item.blocked_by
+        if link.condition != the_list.AFTER_CONDITION  # Linked items shows each After link.
     ]
     links: dict[str, str] = {}
     for source in sorted(item_link_sources(item, log, displayed_next_step), key=lambda source: source.time):
@@ -1361,10 +1362,134 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -
     return '<section class="item-links"><h3>Links</h3><ul>' + ''.join(blockers) + ''.join(links.values()) + '</ul></section>'
 
 
+def linked_numbers(item: the_list.ListItem) -> tuple[int, ...]:
+    """Give the items that one item links to, Related or After."""
+    return tuple(sorted({*item.related_to, *the_list.after_numbers(item)}))
+
+
+@dataclass(frozen=True)
+class ListLinks:
+    """The After numbers of one List folder and a reader for its items."""
+
+    befores: Mapping[int, Sequence[int]]
+    read: Callable[[int], the_list.ListItem | None]
+
+    @staticmethod
+    def of_records(entries: Iterable[ListRecord]) -> dict[Path, ListLinks]:
+        """Index the shown rows by folder; a full page has every row in memory."""
+        folders: dict[Path, dict[int, the_list.ListItem]] = {}
+        for entry in entries:
+            folders.setdefault(the_list.list_folder_identity(entry.keeper), {})[entry.item.number] = entry.item
+        return {folder: ListLinks({number: befores for number, item in items.items()
+                                   if (befores := the_list.after_numbers(item))}, items.get)
+                for folder, items in folders.items()}
+
+    @staticmethod
+    def loaded(keeper: staff.StaffId) -> ListLinks:
+        """Read the links of one folder for a single item; each linked item is read once."""
+        read_items: dict[int, the_list.ListItem | None] = {}
+
+        def read(number: int) -> the_list.ListItem | None:
+            if number not in read_items:
+                try:
+                    read_items[number] = the_list.load(keeper, f"L{number}")
+                except (OSError, the_list.ListError):
+                    read_items[number] = None
+            return read_items[number]
+
+        return ListLinks(the_list.after_links(keeper), read)
+
+
+NO_LINKS = ListLinks({}, lambda _: None)
+SEQUENCE_NOTE = "Items can run in parallel. The next item starts when all items before it are Delivered."
+
+
+def waiting_befores(item: the_list.ListItem, links: ListLinks) -> tuple[int, ...]:
+    """Give the items before this item that are not done yet."""
+    return tuple(number for number in the_list.after_numbers(item)
+                 if (before := links.read(number)) is None or not the_list.before_done(before))
+
+
+def waits_line_html(numbers: Sequence[int]) -> str:
+    """Name the items that an item still waits for."""
+    if not numbers:
+        return ''
+    names = (f"item {numbers[0]}" if len(numbers) == 1
+             else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
+    return f'<small data-list-waits>Waits for {names}</small>'
+
+
+def waits_html(item: the_list.ListItem, links: ListLinks) -> str:
+    return waits_line_html(waiting_befores(item, links)) if item.state is the_list.ItemState.BLOCKED else ''
+
+
+def state_with_waits_html(item: the_list.ListItem, links: ListLinks) -> str:
+    return state_badge(item.state) + waits_html(item, links)
+
+
+@dataclass(frozen=True)
+class ItemSequence:
+    """The steps of the sequence through one item, and the items in it."""
+
+    number: int
+    steps: tuple[tuple[int, ...], ...]
+    items: Mapping[int, the_list.ListItem]
+    waits: Mapping[int, tuple[int, ...]]
+
+    @staticmethod
+    def of(item: the_list.ListItem, links: ListLinks) -> ItemSequence:
+        steps = the_list.sequence_steps({**links.befores, item.number: the_list.after_numbers(item)}, item.number)
+        items = {number: found for step in steps for number in step
+                 if (found := item if number == item.number else links.read(number)) is not None}
+        return ItemSequence(item.number, steps, items,
+                            {number: waiting_befores(found, links) for number, found in items.items()})
+
+    def version(self) -> str:
+        return repr((self.steps, tuple((number, item.title, item.state, self.waits[number])
+                                       for number, item in sorted(self.items.items()))))
+
+
+def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
+    """Show the steps before and after this item. A step with two or more items runs in parallel."""
+    if not sequence.steps:
+        return ''
+
+    def step_item(number: int) -> str:
+        found = sequence.items.get(number)
+        here = number == sequence.number
+        if found is None:
+            href = html.escape(item_link(entry.keeper, number))
+            return (f'<li class="sequence-item"><a data-list-linked-card aria-haspopup="dialog" href="{href}">'
+                    + f'#{number} not found</a></li>')
+        classes = 'sequence-item' + (' done' if the_list.before_done(found) else '') + (' here' if here else '')
+        current = ' aria-current="true"' if here else ''
+        you = '<span class="sequence-here">this item</span>' if here else ''
+        blocked = found.state is the_list.ItemState.BLOCKED
+        waits = waits_line_html(sequence.waits[number]) if blocked else ''
+        return (f'<li class="{classes}"{current}><span class="sequence-top">'
+                + f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(ListRecord(entry.keeper, found))}">'
+                + f'#{number}</a>{you}</span><span class="sequence-title" title="{html.escape(found.title, quote=True)}">'
+                + f'{html.escape(found.title)}</span>'
+                + f'<span class="sequence-state">{state_badge(found.state)}{waits}</span></li>')
+
+    steps: list[str] = []
+    for step in sequence.steps:
+        items = ''.join(step_item(number) for number in step)
+        if len(step) == 1:
+            steps.append(f'<li class="sequence-step"><ol>{items}</ol></li>')
+        else:
+            steps.append('<li class="sequence-step parallel"><span class="sequence-parallel">In parallel</span>'
+                         + f'<ol>{items}</ol></li>')
+    current = next(index for index, step in enumerate(sequence.steps, start=1) if sequence.number in step)
+    return (f'<section class="item-sequence" data-sequence><h3>Sequence <span>· step {current} of '
+            + f'{len(sequence.steps)}</span></h3><p class="sequence-note">{SEQUENCE_NOTE}</p>'
+            + '<ol class="sequence-line">' + ''.join(steps) + '</ol></section>')
+
+
 def linked_rows(entry: ListRecord) -> list[ListRecord]:
     """Read the rows that one item links to. A removed row stays out, so its link shows not found."""
     rows: list[ListRecord] = []
-    for number in sorted(entry.item.related_to):
+    for number in linked_numbers(entry.item):
         try:
             rows.append(ListRecord(entry.keeper, the_list.load(entry.keeper, f"L{number}")))
         except (FileNotFoundError, the_list.ListError):
@@ -1373,7 +1498,7 @@ def linked_rows(entry: ListRecord) -> list[ListRecord]:
 
 
 LINK_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Item</span><span>On main</span>'
-                   + '<span>ETA</span><span>State</span><span></span></li>')
+                   + '<span>ETA</span><span>State</span><span>Order</span><span></span></li>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
 NO_ETA = '<span class="link-eta">—</span>'
 
@@ -1392,11 +1517,22 @@ def linked_eta_html(item: the_list.ListItem, today: datetime) -> str:
     return f'<span class="link-eta">{text}</span>'
 
 
-def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord], secret: str) -> str:
+def link_order_html(number: int, after: bool) -> str:
+    """Let nate choose if this item comes After the linked item or is only Related to it."""
+    options = ''.join(f'<option value="{order.value}"{' selected="selected"' if (order is the_list.LinkOrder.AFTER) == after else ""}>'
+                      + f'{order.value.capitalize()}</option>' for order in the_list.LinkOrder)
+    return (f'<span><select class="link-order{" after" if after else ""}" data-link-order="{number}"'
+            + f' aria-label="Order of #{number}">{options}</select></span>')
+
+
+def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord], secret: str,
+                      links: ListLinks, sequence: ItemSequence | None = None) -> str:
+    """Show the Sequence through this item, then its Linked items with their Order."""
     rows: list[str] = []
     closed = 0
     today = the_list.now().astimezone(user_zone())
-    for number in sorted(entry.item.related_to):
+    afters = the_list.after_numbers(entry.item)
+    for number in linked_numbers(entry.item):
         linked = linked_records.get((the_list.list_folder_identity(entry.keeper), number))
         is_closed = linked is not None and linked.item.state is the_list.ItemState.CLOSED
         closed += int(is_closed)
@@ -1412,29 +1548,34 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
             else:
                 progress = NOT_ON_MAIN + linked_eta_html(linked.item, today)
             cells = ('<span class="link-item">' + numbered_item_link(linked) + '</span>' + progress
-                     + '<span>' + state_badge(linked.item.state) + '</span>')
-        closed_attr = ' data-linked-closed="true"' if is_closed else ''
-        rows.append(f'<li{closed_attr}>{cells}<span><button type="button" data-unlink-item="{number}"'
-                    + f' aria-label="Unlink #{number}">Unlink</button></span></li>')
+                     + '<span class="link-state">' + state_with_waits_html(linked.item, links) + '</span>')
+        after = number in afters
+        attrs = (' data-linked-closed="true"' if is_closed else '') + (' data-link-after="true"' if after else '')
+        rows.append(f'<li{attrs}>{cells}{link_order_html(number, after)}<span><button type="button"'
+                    + f' data-unlink-item="{number}" aria-label="Unlink #{number}">Unlink</button></span></li>')
+    shown_sequence = sequence_html(entry, sequence if sequence is not None else ItemSequence.of(entry.item, links))
     if not rows:
-        return ''
+        return shown_sequence
     request, token = signed_item_request(entry, secret)
-    return (f'<section class="item-links" data-linked-items><h3>Linked items · {closed} of {len(rows)} closed</h3>'
+    return (shown_sequence
+            + f'<section class="item-links" data-linked-items><h3>Linked items · {closed} of {len(rows)} closed</h3>'
             + f'<ul class="link-table" data-related-to="{json.dumps(entry.item.related_to)}"'
             + f' data-unlink-request="{html.escape(request, quote=True)}" data-unlink-token="{token}">'
             + LINK_TABLE_HEAD + ''.join(rows) + '</ul><p data-unlink-error="" role="status" hidden="hidden"></p></section>')
 
 
-def saved_linked_items_html(entry: ListRecord, secret: str) -> str:
-    return linked_items_html(entry, related_records(entry), secret)
+def single_linked_items_html(entry: ListRecord, secret: str) -> str:
+    """Show the links of one item that the page reads alone."""
+    return linked_items_html(entry, related_records(entry), secret, ListLinks.loaded(entry.keeper))
 
 
 def related_records(entry: ListRecord) -> dict[tuple[Path, int], ListRecord]:
-    if not entry.item.related_to:
+    numbers = linked_numbers(entry.item)
+    if not numbers:
         return {}
     folder = the_list.list_folder_identity(entry.keeper)
     found: dict[tuple[Path, int], ListRecord] = {}
-    for number in dict.fromkeys(entry.item.related_to):
+    for number in numbers:
         try:
             item = the_list.load(entry.keeper, f"L{number}")
         except (OSError, the_list.ListError):
@@ -1443,13 +1584,17 @@ def related_records(entry: ListRecord) -> dict[tuple[Path, int], ListRecord]:
     return found
 
 
-def related_card_version(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord]) -> str:
-    if not entry.item.related_to:
+def related_card_version(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord],
+                         links: ListLinks, sequence: ItemSequence) -> str:
+    numbers = linked_numbers(entry.item)
+    if not numbers and not sequence.steps:
         return ""
     folder = the_list.list_folder_identity(entry.keeper)
-    return repr(tuple((number, target.item.title, target.item.state, target.item.eta, the_list.reached_main(target.item))
-                      for number in entry.item.related_to
-                      if (target := linked_records.get((folder, number))) is not None))
+    afters = the_list.after_numbers(entry.item)
+    return repr((tuple((number, number in afters, target.item.title, target.item.state, target.item.eta,
+                        the_list.reached_main(target.item), waiting_befores(target.item, links))
+                       for number in numbers if (target := linked_records.get((folder, number))) is not None),
+                 sequence.version()))
 
 
 @dataclass(frozen=True)
@@ -2010,7 +2155,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                    parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing,
-                   linked_items=linked_items_html(entry, related_records(entry), secret),
+                   linked_items=single_linked_items_html(entry, secret),
                    changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
                                                     change_answers, names.members),
                    change_keys=changes.keys, change_read=change_read_data(change_answers))
@@ -2083,7 +2228,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               unread_answers: frozenset[the_list.UnreadAnswerId],
               schedule: DisplayedSchedule, mark: TopPriorityMark, routing: the_list.ListQuestionRouting, selected_tags: frozenset[str],
               hidden: bool = False, embedded_detail: bool = False,
-              linked_records: Mapping[tuple[Path, int], ListRecord], changes_html: str = '',
+              linked_records: Mapping[tuple[Path, int], ListRecord], links: ListLinks, changes_html: str = '',
               change_keys: frozenset[str] = NO_CHANGE_KEYS, change_unread: datetime | None = None,
               change_read: str = '',
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()) -> str:
@@ -2148,7 +2293,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attrs += f' data-tags="{tags}"'
         title += '<div class="list-row-tags" data-row-tags>' + ''.join(
             tag_chip(tag.text, "row", pressed=tag.text in selected_tags) for tag in item.tags) + '</div>'
-    state = state_badge(item.state)
+    state = state_with_waits_html(item, links)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
     if open_question:
@@ -2193,14 +2338,15 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     hidden_attr = ' hidden' if hidden else ''
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in keys if key in reviews))
-    version_data = (item, mark, visibility, parked, related_card_version(entry, linked_records), linked_review_versions,
-                    change_read, change_versions)
+    sequence = ItemSequence.of(item, links)
+    version_data = (item, mark, visibility, parked, related_card_version(entry, linked_records, links, sequence),
+                    linked_review_versions, change_read, change_versions)
     card_version = hashlib.sha256(repr(version_data).encode()).hexdigest()[:24]
     body = ''
     if embedded_detail:
         body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label,
                        schedule=schedule, mark=mark, progress=progress, routing=routing,
-                       linked_items=linked_items_html(entry, linked_records, secret),
+                       linked_items=linked_items_html(entry, linked_records, secret, links, sequence),
                        changes_html=changes_html, change_keys=change_keys, change_read=change_read)
     revision = detail_revision(item, body, secret) if body else card_version
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{revision}"'
@@ -2858,7 +3004,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["description"] = the_list.item_description(item)
             state["description_html"] = description_body_html(item)
         if edits_links:
-            state["linked_items_html"] = saved_linked_items_html(ListRecord(keeper, item), form_secret(root))
+            state["linked_items_html"] = single_linked_items_html(ListRecord(keeper, item), form_secret(root))
     except Exception as error:
         print(f"review-links List saved {identity}: {error}", file=sys.stderr)
         return delivery, None
@@ -3560,7 +3706,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
-               for entry in snapshot if entry.item.related_to for number in entry.item.related_to}
+               for entry in snapshot for number in linked_numbers(entry.item)}
+    # A full page holds every row. One shown item reads its folder's After links.
+    folder_links = (ListLinks.of_records(snapshot) if version_item is None
+                    else {the_list.list_folder_identity(version_item.keeper): ListLinks.loaded(version_item.keeper)})
     # One shown item has no full snapshot, so its links read their own rows.
     linked_snapshot = snapshot if version_item is None else [version_item, *linked_rows(version_item)]
     linked_records = {key: entry for entry in linked_snapshot
@@ -3668,6 +3817,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         open_question=open_question, open_ask=open_ask, visibility=visibility,
                         unread_answers=unread_answers, schedule=schedule, mark=mark, routing=routing, selected_tags=selection.tags,
                         hidden=not (visible or linked), linked_records=linked_records,
+                        links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
                         changes_html=(render_item_changes(entry.item, linked_changes, change_browser_view, change_answers,
                                                           members) if version_item is not None else ''),
                         change_keys=change_keys, change_unread=change_unread,
@@ -3686,7 +3836,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 open_question=False, open_ask=False, visibility=the_list.QuestionAttention(), unread_answers=frozenset(),
                 schedule=the_list.NoSchedule.UNSET, mark=TopPriorityMark.HIDDEN, routing=routing,
                 selected_tags=selection.tags, hidden=True,
-                linked_records=linked_records))
+                linked_records=linked_records,
+                links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
     shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
              for chip in ListChip]
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
@@ -4001,13 +4152,47 @@ border-top:1px solid var(--line);overflow-wrap:anywhere}
 .item-links .link-table>li.link-head,.list-changes .link-table>li.link-head{padding-top:0;border-top:0;font-size:11px;
 font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)}
 .link-table .not-yet{color:var(--ink-3)}
-.link-table .link-item>a{font-weight:400}
 .link-table .list-state{font-size:11px;padding:1px 7px}
 .link-table>li>:last-child{justify-self:end}
 [data-unlink-item]{min-height:26px;margin:0;padding:0 8px;border:1px solid var(--line);border-radius:5px;
 background:var(--card);color:var(--ink-3);font:inherit;font-size:12px;cursor:pointer}
 [data-unlink-item]:hover{color:var(--ink);border-color:var(--ink-3)}
 [data-unlink-error]{color:var(--error);font-size:13px}
+.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 104px 92px 64px}
+.link-table .link-state,.sequence-state{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+[data-list-waits]{display:block;font-size:12px;color:var(--ink-3)}
+.link-order{min-height:26px;margin:0;padding:0 6px;border:1px solid var(--line);border-radius:5px;
+background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
+.link-order.after{border-color:var(--accent);color:var(--accent);font-weight:600}
+.link-order:disabled{cursor:default;opacity:.6}
+.item-sequence{margin-block:16px}
+.item-sequence h3>span{font-weight:400}
+.sequence-note{margin:0 0 8px;color:var(--ink-3);font-size:13px}
+.sequence-line{display:flex;align-items:stretch;list-style:none;padding:0;margin:0}
+.sequence-step{position:relative;display:flex;flex-direction:column;gap:6px;flex:1 1 0;min-width:0}
+.sequence-step+.sequence-step{margin-left:18px}
+.sequence-step+.sequence-step::before{content:'›';position:absolute;left:-13px;top:50%;transform:translateY(-50%);
+color:var(--ink-3);font-size:18px}
+.sequence-step.parallel{flex-grow:1.25;padding-left:8px;border-left:2px solid var(--accent)}
+.sequence-step.parallel+.sequence-step::before,.sequence-step+.sequence-step.parallel::before{left:-14px}
+.sequence-parallel{font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-3)}
+.sequence-step>ol{display:flex;flex-direction:column;gap:6px;flex:1;list-style:none;padding:0;margin:0}
+.sequence-item{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;padding:6px 9px;border:1px solid var(--line);
+border-radius:6px;font-size:13px}
+.sequence-step.parallel .sequence-item{flex:none}
+.sequence-item.done{opacity:.45}
+.sequence-item.here{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.sequence-top{display:flex;align-items:center;gap:6px}
+.sequence-top a{color:var(--accent);font-weight:600}
+.sequence-here{margin-left:auto;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
+color:var(--accent)}
+.sequence-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.sequence-item .list-state{font-size:10.5px;padding:0 6px}
+@media(max-width:640px){.sequence-line{flex-direction:column}
+ .sequence-step+.sequence-step{margin:18px 0 0}
+ .sequence-step+.sequence-step::before,.sequence-step.parallel+.sequence-step::before,
+ .sequence-step+.sequence-step.parallel::before{left:50%;top:-16px;transform:translateX(-50%) rotate(90deg)}
+ .item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) auto auto auto}}
 .list-changes{margin-block:16px}
 .list-changes>ul>li>details{margin:0;min-width:0}
 .list-changes summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;
@@ -4034,7 +4219,7 @@ background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:point
 .change-verdicts button:disabled{cursor:default;opacity:.5}
 .change-verdicts [aria-pressed=true][data-change-verdict=works]{color:light-dark(#067847,#34bd91)}
 .change-verdicts [aria-pressed=true][data-change-verdict="not works"]{color:light-dark(#b5222b,#ff747b)}
-@media(pointer:coarse){[data-unlink-item],.change-verdicts button{min-height:44px}}
+@media(pointer:coarse){[data-unlink-item],.link-order,.change-verdicts button{min-height:44px}}
 @media(max-width:640px){.item-links .link-table,.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto auto}
  .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
@@ -5488,10 +5673,15 @@ async function loadListDetail(item,view){
 }
 function replaceListDetail(detail,text,{retainLinkedItems=true}={}){
  const linked=retainLinkedItems ? detail.querySelector('[data-linked-items]') : null;
+ const sequence=retainLinkedItems ? detail.querySelector('[data-sequence]') : null;
  const opened=openLinkedChanges(detail);
  detail.innerHTML=text;
  restoreLinkedChanges(detail,opened);
  if(linked && !detail.querySelector('[data-linked-items]')) detail.querySelector('.list-item-fields')?.after(linked);
+ if(sequence && !detail.querySelector('[data-sequence]')){
+  const place=detail.querySelector('[data-linked-items]');
+  if(place) place.before(sequence); else detail.querySelector('.list-item-fields')?.after(sequence);
+ }
 }
 function renderListDetail(revision,text,{retainLinks=false,view=tableView}={}){
  return (row,detail)=>{
@@ -7881,6 +8071,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError){
   if(typeof result.linked_items_html!=='string') throw new Error('The saved links could not be displayed.');
   saved=true;
   if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
+   detail.querySelector('[data-sequence]')?.remove();
    const current=detail.querySelector('[data-linked-items]');
    const template=document.createElement('template');template.innerHTML=result.linked_items_html;
    if(current) current.replaceWith(...template.content.childNodes);
@@ -7900,7 +8091,8 @@ async function unlinkListItem(button){
  if(!key || linkedItemSaves.has(key)) return;
  const list=section.querySelector('ul'),line=button.closest('li'),number=Number(button.dataset.unlinkItem);
  const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
- const words=JSON.stringify([number,JSON.parse(list.dataset.relatedTo)]);
+ const related=JSON.parse(list.dataset.relatedTo);
+ const words=JSON.stringify(line.dataset.linkAfter==='true' ? [number,related,'after'] : [number,related]);
  const request=freshListRequest(signed.request);
  const heading=section.querySelector('h3'),previous=heading.textContent,error=section.querySelector('[data-unlink-error]');
  error.hidden=true;
@@ -7917,6 +8109,26 @@ async function unlinkListItem(button){
   restore:()=>saveLinkedItem(key,signed,'undo-unlink-item',request,freshListRequest(signed.request)),
   failure:'Could not restore #'+number+'.'});
 }
+async function orderLinkedItem(select){
+ const item=recordFromDetail(select),line=select.closest('li');
+ const key=item?.dataset.key,section=select.closest('[data-linked-items]');
+ const previous=line.dataset.linkAfter==='true' ? 'after' : 'related';
+ if(!key || linkedItemSaves.has(key)){select.value=previous;return;}
+ const list=section.querySelector('ul'),error=section.querySelector('[data-unlink-error]');
+ const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
+ const words=JSON.stringify([Number(select.dataset.linkOrder),select.value]);
+ error.hidden=true;
+ select.disabled=true;
+ const saved=await saveLinkedItem(key,signed,'link-order',words,freshListRequest(signed.request),message=>{
+  select.value=previous;error.textContent=message;error.hidden=false;
+ });
+ if(select.isConnected) select.disabled=false;
+ if(saved && select.isConnected) line.dataset.linkAfter=String(select.value==='after');
+}
+document.addEventListener('change',event=>{
+ const select=event.target instanceof Element && event.target.closest('[data-link-order]');
+ if(select instanceof HTMLSelectElement) void orderLinkedItem(select);
+});
 document.addEventListener('click',event=>{
  if(!(event.target instanceof Element) || !hiddenListControl(event.target)) return;
  event.preventDefault();

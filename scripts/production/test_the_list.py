@@ -249,11 +249,15 @@ class TheListTests(unittest.TestCase):
         middle = self.add("Middle", changes=after(early.number))
         end = self.add("End", changes=after(middle.number, late.number))
         alone = self.add("Alone")
-        items = {item.number: item for item in the_list.records(MORTY.id)}
+        items = the_list.after_links(MORTY.id)
+        self.assertEqual(items[end.number], (middle.number, late.number))
+        self.assertNotIn(alone.number, items)
         steps = ((start.number,), (early.number,), tuple(sorted((middle.number, late.number))), (end.number,))
         self.assertEqual(the_list.sequence_steps(items, late.number), steps)
         self.assertEqual(the_list.sequence_steps(items, start.number), steps)
         self.assertEqual(the_list.sequence_steps(items, alone.number), ())
+        _ = the_list.update(MORTY.id, end.id, {"blocked_by": ()}, source="morty")
+        self.assertNotIn(end.number, the_list.after_links(MORTY.id))
 
     def test_link_order_makes_an_item_wait_and_start_and_refuses_a_circle(self) -> None:
         before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
