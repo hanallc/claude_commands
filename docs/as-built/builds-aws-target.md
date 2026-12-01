@@ -840,7 +840,10 @@ The worker installs no signal handler.
 The ledger records each worker's PID, process start identity, and attempt folder.
 Reconciliation preserves live workers and workers whose identity cannot be read.
 Reconciliation terminates expired attempts and attempts whose recorded worker has ended.
-Each worker reconciles before resuming a saved launch.
+Before a launch, a gate worker starts the `cloud-gate-reconcile` service when a booking is due for cleanup (List 781).
+The worker does not wait for that box to end. Its booking stays in the spending cap until the service confirms the end.
+When the service does not start, the worker prints `The cloud gate reconcile did not start: <error>` and cleans up in its own process.
+Trial workers clean up in their own process before each launch.
 A hard kill without a later start can leave the booking open.
 The ledger continues to estimate its cost for the spending cap.
 The AWS expiry function ends the box.
