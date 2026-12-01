@@ -1245,6 +1245,9 @@ lint_code_key() {
     printf '%s\n' "$hash"
 }
 LINT_LOADED_CODE_KEY="$(lint_code_key)"
+# Read the live runner before invoke.sh: its memory_gate.sh sets BUILD_TARGETS_SCRIPT to the script copy.
+# The script copy has no config/ folder, so a runner in the copy cannot read copies.conf.
+LIVE_BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py}"
 
 # The single bottom layer: run(), lint.conf gating, fmt_cargo, run_nextest,
 # invoke_clippy_fix, invoke_clippy, and sandbox-failure detection come from here.
@@ -1255,7 +1258,6 @@ source "$BUILD_HELPER_ROOT/lint/invoke.sh" || {
 }
 # The queue selects the host before the local hold check.
 LINT_QUEUE_PLACEMENT=1
-LIVE_BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py}"
 BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$BUILD_HELPER_ROOT/build_targets/build_targets.py}"
 LOCAL_RELEASE_WAIT_SCRIPT="${VERIFY_LOCAL_RELEASE_WAIT_SCRIPT:-$BUILD_HELPER_ROOT/direct/local_release_wait.py}"
 STEP_RECORD_SCRIPT="$BUILD_HELPER_ROOT/direct/step_record.py"

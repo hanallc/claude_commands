@@ -330,8 +330,9 @@ class VerifyScriptPinTests(NixFixture):
         invoke = scripts / "lint/invoke.sh"
         _ = invoke.write_text('''if [[ ${1:-} == --prepare-temp ]]; then return 0; fi
 [[ -n "$VERIFY_SCRIPT_PIN" ]] || exit 98
-LIVE_BUILD_TARGETS_SCRIPT="$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py"
+# Like memory_gate.sh: name the script copy before verify.sh can read the live runner.
 BUILD_TARGETS_SCRIPT="$BUILD_HELPER_ROOT/build_targets/build_targets.py"
+[[ "$LIVE_BUILD_TARGETS_SCRIPT" == "$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py" ]] || exit 97
 cat > "$LIVE_BUILD_TARGETS_SCRIPT" <<'PYTHON'
 import os
 from pathlib import Path
