@@ -1380,7 +1380,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         def observe() -> set[staff.StaffId]:
             nonlocal observed_live
             _check_move_deadline()
-            found = {member.id for member in live_members(members, record)}
+            # Read staff now: a moved showrunner document makes the first record's paths stale.
+            latest = staff.snapshot()
+            rows = [latest.by_id(member.id) or member for member in members]
+            found = {member.id for member in live_members(rows, latest)}
             _check_move_deadline()
             observed_live = found
             return found

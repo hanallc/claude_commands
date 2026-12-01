@@ -211,6 +211,14 @@ def read_production(reference: str | staff.StaffRow, record: staff.StaffSnapshot
         raise Refusal(f"cannot read production doc: {error}") from error
 
 
+def current_production(production: Production) -> Production:
+    """Read the production again when its owner's document moved after the first read."""
+    row = staff.snapshot().by_id(production.owner.id)
+    if row is None or row.doc == production.owner.doc:
+        return production
+    return read_production(row)
+
+
 def _showrunner_folder(doc: Path) -> Path:
     # session_staff also reads production documents.
     locate = cast(Callable[[Path], Path], import_module("scripts.production.session_staff").showrunner_folder)
