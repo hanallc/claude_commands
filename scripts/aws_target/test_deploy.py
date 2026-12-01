@@ -5627,8 +5627,11 @@ else: raise AssertionError(args)
     def test_a_live_limit_change_after_preparation_refuses_every_resource(self) -> None:
         subject = self.deployment()
         _ = subject.prepare()
+        self.set_clock(self.now + 60)
+        ledger.CostLedger(self.state).record_inventory(
+            ledger.ResourceInventory(self.now, (ledger.PricedResource('volume', Decimal(300)),), 'fixture'))
         self.replace('daily_limit_usd', '1')
-        with self.assertRaises(deploy.DeploymentRefused):
+        with self.assertRaisesRegex(deploy.DeploymentRefused, 'daily_limit'):
             _ = subject.apply(approve_resources=True)
         self.assertEqual(self.commands(), [])
 
@@ -5831,7 +5834,7 @@ esac
     def test_earlier_day_request_costs_do_not_reduce_the_next_days_reconciled_guard_totals(self) -> None:
         self.text_setting('accounting_zone', 'America/New_York')
         self.costs({'fixed_usd_per_month': '0', 'cost_explorer_read_usd': '0',
-                    'observation_max_age_seconds': '259200', 'limit_reserve_usd': '0', 'daily_limit_usd': '18'})
+                    'observation_max_age_seconds': '259200', 'daily_limit_usd': '18'})
         start = int(datetime(2026, 2, 1, tzinfo=UTC).timestamp())
         end = start + 86400
         self.set_clock(end + 3600)
@@ -5858,7 +5861,7 @@ esac
         self.text_setting('accounting_zone', 'America/New_York')
         self.costs({'fixed_usd_per_month': '0', 'cost_explorer_read_usd': '0',
                     'observation_max_age_seconds': '259200', 'price_max_age_seconds': '259200',
-                    'fallback_usd_per_hour': '1', 'limit_reserve_usd': '0', 'daily_limit_usd': '20'})
+                    'fallback_usd_per_hour': '1', 'daily_limit_usd': '20'})
         start = int(datetime(2026, 2, 1, tzinfo=UTC).timestamp())
         end = start + 86400
         self.set_clock(end)

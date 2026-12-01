@@ -668,7 +668,9 @@ Temporary change images stay outside the Images page and its new mark.
 A page without an items function, or an unavailable page, never shows the icon.
 The console posts `open=<id>` for the page it shows to `/console/news`.
 While the Rebuilds page is open, it posts an empty `open=`, which records no page as seen.
-It posts when it loads, at each page choice, and at each `page_refresh_seconds` interval while the browser tab is visible.
+A window without focus also posts an empty `open=`.
+Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
+It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
@@ -1411,6 +1413,14 @@ The existing question ID rule refuses a reply to a superseded exchange.
 A native answer without the current question ID cannot replace a newer Review question.
 `change_review.py verdict` refuses a verdict while a change is Waiting for an answer.
 These commands retain the existing refusal text and exit 1.
+
+Item 1021: an answer that makes a new List item names it.
+1. Each staff answer command takes `--new-item L<n>`: `the_list.py answer`, `change_page.py answer-question`, `update_registration.py reply`, `images.py answer` and `investigation.py answer`.
+2. The option checks that item L<n> exists and adds the line `New item: L<n>` to the answer text. The line goes with the answer into every store and every filed copy.
+3. An answer whose text says "new item" or "new List item" with no such line is refused: "This answer names a new item. Add --new-item L<number>." The console names "New item window", "New item button" and similar do not count.
+4. The List shows the line under the answer as "New item: #<n> <title>", a link that opens the item card.
+5. The new item shows "From question: #<n> <question> · answered by <name>, <time>" under its description, a link back to the item that holds the question. `the_list.folder_links` finds that answer from the folder index, which rereads only changed rows.
+6. `scripts/production/new_item_answer.py` holds the shared check.
 Each showrunner check uses its delivery attempt as the validation ID.
 Initial and recovered messages include `change_review.py verdict --validation <id>` with the complete answer command.
 The native verdict command refuses a missing, old or completed validation ID under the same rule.
@@ -1776,7 +1786,20 @@ An unconfirmed action keeps the row expanded.
 If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
-`/console/studio.html` reads the numbered List records on each request.
+`/console/studio.html` reads the numbered List records when it renders.
+The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+A read gets the kept page while each of these stays the same:
+- every file and folder that the render opened or listed, by its file stamp before the read;
+- the staff snapshot, the user zone and the Review records object;
+- the page age, which is at most `page_refresh_seconds` from the render start.
+A Python audit hook records the file stamps on the render thread.
+A path that the render only tests for existence gets no stamp, so the age limit bounds that case.
+Otherwise the read renders again, so a read after a write shows the write.
+Two reads of one query share one render.
+A background worker renders a query again before its page expires or after a write.
+It does this for `studio_cache_warm_seconds` after the last read of that query.
+A failed render keeps no page, and the next read tries again.
+The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
 For a new draft, select a producer in **To**.

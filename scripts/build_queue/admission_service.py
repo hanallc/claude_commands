@@ -2544,6 +2544,21 @@ def _holds_scaler_slot(saved: records.SavedPlacementAssignment) -> bool:
     return isinstance(saved.state, placement.CurrentAssignment) and saved.assignment.destination.provider == "scaler"
 
 
+def aws_box_started(request: wire.PlacementRequest, saved: records.SavedPlacementAssignment) -> bool:
+    """An AWS box that pushed its own gate log after the launch permission proves the remote start (List 1027).
+
+    The box log moves the published cloud state past "requesting". A progress file older than the
+    permission belongs to an earlier run of the same caller folder, so it proves nothing.
+    """
+    permission = saved.permission
+    if (saved.assignment.destination.provider != "scaler" or not isinstance(permission, placement.PermissionConsumed)
+            or not isinstance(request.local, wire.LocalAdmissionContext) or not request.local.sidecar):
+        return False
+    current = cloud_progress.read(Path(request.local.sidecar))
+    return (isinstance(current, cloud_progress.CloudProgress) and current.state != "requesting"
+            and current.updated_at >= permission.consumed_at)
+
+
 @dataclass
 class WaitingAdmission:
     request: wire.AdmitRequest | wire.LaunchRequest
@@ -6869,6 +6884,7 @@ done
             if (isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)
                     or isinstance(saved.guest_start, execution_identity.GuestExecution)
                     or isinstance(evidence, execution_identity.ObservedExecution)
+                    or aws_box_started(request, saved)
                     or isinstance(host_evidence, placement.FreshHostEvidence)
                     and any(reference == saved.provider and isinstance(execution, execution_identity.ObservedExecution)
                             for reference, execution in host_evidence.executions)):

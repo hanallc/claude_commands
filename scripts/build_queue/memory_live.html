@@ -1585,9 +1585,8 @@ const awsLimitTips = new Map(), awsPeriodTips = new Map();
 function awsCostTip(id) {
   return awsLimitTips.get(id) ?? awsPeriodTips.get(id) ?? [];
 }
-function awsLimitTip(title, limit, reserve, end) {
-  return [field(title, "", "title"), field("Limit", awsMoney(limit)),
-    field("New work stops at", awsMoney(limit - reserve)), field("Starts again", awsDateTime(end))];
+function awsLimitTip(title, limit, end) {
+  return [field(title, "", "title"), field("Limit", awsMoney(limit)), field("Starts again", awsDateTime(end))];
 }
 function awsTile(label, amount, note, state, limit) {
   return `<div class="aws-total"><div class="aws-total-label"><span>${label}</span>${state ? awsState(state) : ""}</div>
@@ -1625,7 +1624,7 @@ function awsCostTiles(costs, monthTotal, tips) {
   const tileAmount = row => awsMoney(row?.amount_usd == null ? null : awsCents(row.amount_usd), row?.state === "estimate");
   const limit = (id, title, amount, used, reset) => {
     const cents = awsCents(amount);
-    tips.set(id, awsLimitTip(title, cents, awsCents(costs.limits.reserve_usd), reset));
+    tips.set(id, awsLimitTip(title, cents, reset));
     return {id, cents, used};
   };
   const monthNote = Object.keys(AWS_STATES).filter(state => monthTotal.states.has(state)).map(state =>
@@ -2138,7 +2137,9 @@ function stepTooltip(key, data) {
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
-  if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
+  // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
+  const gateJob = typeof row.changes === 'string';
+  if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
   const detail = waiting ? '' : visibleDetail(row);

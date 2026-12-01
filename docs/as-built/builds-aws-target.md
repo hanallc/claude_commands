@@ -1201,7 +1201,7 @@ After a failed send, the next read collects and tries all pending changes again.
 The report's costs pane must call `CostLedger.accrued_cost` for the current day or month to date.
 The function returns `cost`, `limit_count`, and the cost and bill state for each UTC day in the window.
 `cost` is the ledger estimate plus the same complete-day adjustment that the guard uses.
-`limit_count` is the admission guard's value, equal to `cost` plus reserves and headroom.
+`limit_count` is the admission guard's value, equal to `cost` plus reserves.
 The function reports an unavailable limit count when the admission guard cannot calculate it.
 The per-day costs add up to `cost` and include separately named query fees and any rounding adjustment.
 The pane displays a counted bill as “Billed, final” only when the bill sets `provisional` to JSON `false`.

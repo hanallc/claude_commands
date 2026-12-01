@@ -101,7 +101,6 @@ class SpendingConfigurationUnavailable(ValueError):
 class SpendingSettings:
     daily_limit_usd: Decimal
     monthly_limit_usd: Decimal
-    limit_reserve_usd: Decimal
     fallback_usd_per_hour: Decimal
     fixed_usd_per_month: Decimal
     fixed_components: tuple[tuple[str, Decimal], ...]
@@ -170,7 +169,6 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
 
     daily = amount("daily_limit_usd")
     monthly = amount("monthly_limit_usd")
-    reserve = amount("limit_reserve_usd")
     fallback = amount("fallback_usd_per_hour")
     fixed = amount("fixed_usd_per_month")
     components = tuple((key, amount(key)) for key in (
@@ -212,7 +210,7 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
     cost_explorer_change_recipient = live_text('cost_explorer_change_recipient').strip()
     if not cost_explorer_change_recipient or cost_explorer_change_recipient.casefold() == 'user':
         raise SpendingConfigurationUnavailable('cost_explorer_change_recipient must name a session', tuple(limits))
-    return SpendingSettings(daily, monthly, reserve, fallback, max(fixed, sum((cost for _, cost in components), Decimal(0))),
+    return SpendingSettings(daily, monthly, fallback, max(fixed, sum((cost for _, cost in components), Decimal(0))),
                             components, zone, seconds("price_refresh_seconds"), seconds("price_max_age_seconds"),
                             seconds("observation_max_age_seconds"), seconds("cost_explorer_interval_seconds"),
                             explorer, lookback_days, watch_days, unchanged_reads, cost_explorer_change_recipient,

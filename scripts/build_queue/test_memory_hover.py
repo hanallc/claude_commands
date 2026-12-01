@@ -161,7 +161,7 @@ def aws_cost_fixture() -> dict[str, object]:
     return {"zone": "America/New_York", "read_at": int(datetime(2026, 11, 18, 18, 43, tzinfo=UTC).timestamp()),
             "next_read_at": int(datetime(2026, 11, 19, 17, 43, tzinfo=UTC).timestamp()), "read_error": None,
             "price_day": "2026-11-17", "records_start": "2026-11-02", "today": "2026-11-19",
-            "limits": {"day_usd": "35.00", "month_usd": "400.00", "reserve_usd": "3.00"},
+            "limits": {"day_usd": "35.00", "month_usd": "400.00"},
             "days": days, "kept": {"month_usd": "28.20", "items": [
                 {"name": "Hana data disk", "month_usd": "27.20"},
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
@@ -1152,7 +1152,7 @@ class MemoryHoverTests(unittest.TestCase):
 
     def test_unavailable_memory_keeps_the_verify_tooltip_fields(self) -> None:
         verify = {"verb": "final", "step": "nextest", "position": 2, "total": 2, "call": "verify final demo"}
-        row = {"name": "demo nextest", "about": "Checks the workspace targets and runs the selected tests", "changes": "no branch", "verify": verify}
+        row = {"name": "demo nextest", "about": "Checks the workspace targets and runs the selected tests", "changes": "", "verify": verify}
         mac = {**row, "kind": "mac-build", "used": {"kind": "MacMemoryUnavailable"}}
         folder = {"kind": "RecordedRunFolder", "path": "/Users/guest/build/7", "home": "/Users/guest"}
         data = {"walk": [mac, {**mac, "run_folder": folder}],
@@ -1165,7 +1165,7 @@ class MemoryHoverTests(unittest.TestCase):
                 rows = cast(list[dict[str, object]], self.page_expression(f"tooltipRows('{key}', data)", data))
                 self.assertEqual([(row["label"], row["value"]) for row in rows],
                                  [("demo nextest", state), ("", "Checks the workspace targets and runs the selected tests"),
-                                  ("Changes", "no branch"), ("Step", "nextest (2 of 2)"),
+                                  ("Step", "nextest (2 of 2)"),
                                   *location, ("Call", "verify final demo")])
                 self.assertNotIn("unavailable", str(rows))
 
@@ -1540,15 +1540,18 @@ class MemoryHoverTests(unittest.TestCase):
                 fields = [(cell.text, grid[index+1].text) for index, cell in enumerate(grid) if cell.tag == "dt"]
                 self.assertEqual(fields[2:4], [("Changes", "sdlc branch"), ("Showrunner", "builds")])
 
-    def test_a_gate_hover_shows_changes_without_a_caption(self) -> None:
+    def test_a_test_only_gate_hover_shows_its_work_and_no_changes_line(self) -> None:
+        # nate, 12-01 (List 898): a run that only tests shows no Changes line; a merge shows its branch.
         row = {"name": "test all", "queued": True, "used": 1, "reserved": 0, "counted": 1,
-               "unit": "owner not recorded", "changes": "no branch"}
+               "unit": "owner not recorded", "about": "Runs every test module", "changes": ""}
         data = {"read_at": 200, "walk": [row], "waiters": [{**row, "need": 2, "since": 100, "why": "its turn"}]}
         for key in ("row:fixture-run-0", "wait:fixture-wait-0"):
             with self.subTest(key=key):
                 html = str(self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True))
                 grid = ElementTree.fromstring(html)
-                self.assertIn("<dt>Changes</dt><dd>no branch</dd>", html)
+                self.assertIn("<dt>Work</dt><dd>Runs every test module</dd>", html)
+                self.assertNotIn("<dt>Changes</dt>", html)
+                self.assertNotIn("no branch", html)
                 self.assertIsNone(grid.find(".//dd[@class='caption']"))
 
     def test_fixed_final_route_names_natedev_and_its_reason_in_the_tooltip(self) -> None:
@@ -3211,10 +3214,10 @@ process.stdout.write(JSON.stringify(steps));
     def test_aws_cost_hover_uses_the_label_and_value_grid(self) -> None:
         cases = (
             ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:day-limit', data))",
-             [("Daily limit", ""), ("Limit", "$35.00"), ("New work stops at", "$32.00"),
+             [("Daily limit", ""), ("Limit", "$35.00"),
               ("Starts again", "Thu Nov 19, 7:00 PM EST")]),
             ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:month-limit', data))",
-             [("Monthly limit", ""), ("Limit", "$400.00"), ("New work stops at", "$397.00"),
+             [("Monthly limit", ""), ("Limit", "$400.00"),
               ("Starts again", "Mon Nov 30, 7:00 PM EST")]),
             ("(awsPeriodTips.set('day', awsDateRange('Sun Nov 1', awsDate('2026-11-01'),"
              + " awsDate('2026-11-02'))), tooltipHtml('aws-cost:day', data))",
