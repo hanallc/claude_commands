@@ -1351,7 +1351,8 @@ placement_once
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")
                     output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                    expected = 137 if stop == "launcher SIGKILL" else -signal.SIGTERM
+                    # A TERM to copies stops its command, frees the copy and exits 143 (List 1010).
+                    expected = 137 if stop == "launcher SIGKILL" else copies.TERMINATED_EXIT
                     self.assertEqual(process.returncode, expected, output + errors)
                     self.assertTrue(select.select([cargo_exit], [], [], TEST_HANG_GUARD_SECS)[0])
                     self.assertEqual(build_folders.build_folder_state(checkout), "free")

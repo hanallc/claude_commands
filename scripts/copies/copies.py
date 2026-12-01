@@ -2892,7 +2892,16 @@ class RunStop:
     """The TERM state of one copies run and the command child that TERM reaches first."""
 
     child: subprocess.Popen[str] | None = None
+    # True while the command child starts: TERM then waits for the child instead of ending the run.
+    starting: bool = False
     requested: bool = False
+    forwarded: bool = False
+
+    def forward(self) -> None:
+        """Send TERM to the command child once."""
+        if self.child is not None and not self.forwarded:
+            self.forwarded = True
+            self.child.send_signal(signal.SIGTERM)
 
 
 RUN_STOP: ContextVar[RunStop] = ContextVar("run_stop", default=RunStop())
@@ -2908,8 +2917,8 @@ def term_ends_run() -> Generator[None]:
             # A second TERM must not cut the cleanup of the first.
             return
         stop.requested = True
-        if stop.child is not None:
-            stop.child.send_signal(signal.SIGTERM)
+        if stop.child is not None or stop.starting:
+            stop.forward()
             return
         raise RunTerminated
 
@@ -2925,9 +2934,15 @@ def term_ends_run() -> Generator[None]:
 def wait_command_child(start: Callable[[], subprocess.Popen[str]]) -> int:
     """Wait for the command child; after a TERM, end the run once the child has exited."""
     stop = RUN_STOP.get()
-    with cancellation.defer_cleanup_signals():
+    # Start the child with TERM open: a child keeps a blocked signal mask, and bash never opens it again.
+    stop.starting = True
+    try:
         child = start()
         stop.child = child
+    finally:
+        stop.starting = False
+    if stop.requested:
+        stop.forward()
     try:
         status = child.wait()
     except BaseException:
@@ -2940,6 +2955,13 @@ def wait_command_child(start: Callable[[], subprocess.Popen[str]]) -> int:
     if stop.requested:
         raise RunTerminated
     return status
+
+
+def launch_command(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
+                   env: dict[str, str], text: bool) -> subprocess.CompletedProcess[str]:
+    """Run a command that is not the canonical gate; a TERM reaches it before the run ends."""
+    return subprocess.CompletedProcess(arguments, wait_command_child(lambda: subprocess.Popen(
+        arguments, cwd=cwd, pass_fds=pass_fds, env=env, text=text)))
 
 
 def command_tail(command: list[str]) -> list[str]:
@@ -3047,8 +3069,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             child_environment = {**os.environ, **environment}
             _ = child_environment.pop(PREPARED_GATE_FD, None)
             if not first_step.canonical_gate_command(arguments, tree):
-                return subprocess.CompletedProcess(arguments, wait_command_child(lambda: subprocess.Popen(
-                    arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)))
+                return launch_command(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
             return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment)
 
         if isinstance(prepared, AdmittedCommandCopy):
