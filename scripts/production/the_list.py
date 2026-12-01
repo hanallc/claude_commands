@@ -3066,8 +3066,6 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
             if on_read_error is not None:
                 on_read_error(_store(keeper).folder() / f"{row['id']}.md", error)
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
-            if on_read_error is not None:
-                on_read_error(folder(keeper) / f"{row['id']}.md", error)
     return found
 
 
