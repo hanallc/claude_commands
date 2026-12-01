@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 import fcntl
@@ -912,13 +912,21 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             ("no child", {40: table[40]}, programs, False),
             ("parent is not copies.py", table, {**programs, 40: "verify.sh"}, False),
             ("child older than a reused parent pid", {40: table[40], 41: memory_admit.ProcessIdentity(40, "99")},
-             programs, False))
+             programs, False),
+            # A detached run's copies.py keeps its gate shell's PID, so the supervisor watcher is a second child.
+            ("detached watcher beside the gate child", {**table, 44: memory_admit.ProcessIdentity(40, "104")},
+             programs, True),
+            ("detached watcher alone", {40: table[40], 44: memory_admit.ProcessIdentity(40, "104")}, programs, False))
+        def watcher(pid: int, _table: object) -> bool:
+            return pid == 44
+
         for name, processes, shown, offered in cases:
             def program(pid: int, _table: object, shown: dict[int, str] = shown) -> str:
                 return shown.get(pid, "")
 
             with (self.subTest(name),
                   patch.object(kill_action, "live", return_value=True),
+                  patch.object(kill_action, "detached_watcher", side_effect=watcher),
                   patch.object(kill_action, "program", side_effect=program)):
                 route = kill_action.gate_child_route(run, processes)
                 if offered:
@@ -970,7 +978,26 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 self.assertEqual(list(offers), [run.reference])
                 self.assertEqual(offers[run.reference]["step"], "test all")
 
-    def gate_run(self) -> subprocess.Popen[bytes]:
+    def test_the_detached_watcher_is_the_gate_shell_and_nothing_else(self) -> None:
+        # Each shell waits on its own pipe; the cleanup closes the pipe, and the shell ends.
+        def waiting_shell(script: str) -> ManagedProcess[bytes]:
+            read_end, write_end = os.pipe()
+            try:
+                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command"], stdin=read_end))
+            finally:
+                os.close(read_end)
+            self.addCleanup(process.wait, TEST_HANG_GUARD_SECS)
+            self.addCleanup(os.close, write_end)
+            return process
+
+        shell = waiting_shell(detached_runs.COMMAND_GATE)
+        other = waiting_shell("read -r line")
+        processes = memory_admit.process_table(kill_action.PROC)
+        self.assertTrue(kill_action.detached_watcher(shell.pid, processes))
+        self.assertFalse(kill_action.detached_watcher(other.pid, processes))
+        self.assertFalse(kill_action.detached_watcher(shell.pid, {}))
+
+    def gate_run(self) -> ManagedProcess[bytes]:
         """Start a copies.py fixture whose gate.py child waits for TERM; copies.py then ends with 143."""
         folder = self.root / "gate-run"
         folder.mkdir()
@@ -981,13 +1008,12 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             "import subprocess, sys",
             "child = subprocess.Popen([sys.executable, sys.argv[1]])",
             "sys.exit(143 if child.wait() else 0)", "")))
-        # The fixture runs in its own process group, so the cleanup also ends a gate.py child that outlives copies.py.
-        copies = subprocess.Popen([sys.executable, str(copies_script), str(gate_script)], start_new_session=True)
+        # The guardian owns the fixture's session, so its close also ends a gate.py child that outlives copies.py.
+        copies = self.enterContext(launch([sys.executable, str(copies_script), str(gate_script)]))
 
         def end_fixture() -> None:
-            with suppress(ProcessLookupError):
-                os.killpg(copies.pid, signal.SIGKILL)
-            _ = copies.wait()
+            copies.send_group_signal(signal.SIGKILL)
+            _ = copies.wait(TEST_HANG_GUARD_SECS)
 
         self.addCleanup(end_fixture)
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
@@ -1000,7 +1026,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 raise AssertionError("the gate.py fixture did not start")
             time.sleep(0.01)
 
-    def gate_target(self, copies: subprocess.Popen[bytes]) -> kill_action.GateKillTarget:
+    def gate_target(self, copies: ManagedProcess[bytes]) -> kill_action.GateKillTarget:
         processes = memory_admit.process_table(kill_action.PROC)
         run = kill_action.gate_candidate(self.gate_step(LiveBuildRun(copies.pid, processes[copies.pid].start, 0.0)),
                                          "natedev", read_step_names())

@@ -710,6 +710,15 @@ def resolved_target(run: KillCandidate | VerifiedVerifyCall, members: staff.Staf
     return KillTarget(run, route, *notice_recipient(members, caller))
 
 
+def detached_watcher(pid: int, processes: dict[int, memory_admit.ProcessIdentity]) -> bool:
+    """A detached run's copies.py keeps the PID of its gate shell, so the shell's supervisor watcher is its child."""
+    process = processes.get(pid)
+    if process is None:
+        return False
+    arguments = live_process_arguments(PROC / str(pid), process.start)
+    return isinstance(arguments, list) and arguments[1:3] == ["-c", detached_runs.COMMAND_GATE]
+
+
 def gate_child_route(run: GateRunCandidate,
                      processes: dict[int, memory_admit.ProcessIdentity]) -> GateChild | NoStopRoute:
     """Require the live copies.py run with exactly one child, and that child is gate.py."""
@@ -718,7 +727,8 @@ def gate_child_route(run: GateRunCandidate,
     if program(run.row_pid, processes) != "copies.py":
         return NoStopRoute()
     children = [pid for pid, process in processes.items()
-                if process.parent == run.row_pid and int(process.start) >= int(run.row_start)]
+                if process.parent == run.row_pid and int(process.start) >= int(run.row_start)
+                and not detached_watcher(pid, processes)]
     if len(children) != 1 or program(children[0], processes) != "gate.py":
         return NoStopRoute()
     return GateChild(children[0], processes[children[0]].start)
