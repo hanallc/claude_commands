@@ -771,6 +771,8 @@ The timer keeps the `github-warmup` action line when GitHub credentials are cold
 Silence keeps only the newest push on that key and delivers it when silence ends.
 The gate reads `nightly_result_push` and `nightly_result_modules` from `config/gate.conf` at use.
 `nightly_result_push=off` disables all nightly result pushes. The default is `on`.
+Only a run of `main` sends these pushes, for `--nightly` and for the daily type check.
+A run of another branch is a test run: the gate prints that it sent no push, and the production owner still gets each notice.
 `nightly_result_modules=8` limits the failed test modules named before `and N more`.
 A push failure does not change the gate result, marker or showrunner notice.
 The timer script handles notifications for failures before `gate.py` starts.
@@ -798,6 +800,29 @@ When the merge has no producer record, the gate matches the receipt's plan to a 
 When every diagnostic reaches its author and the tests pass, the gate assigns the result to the unit with the most diagnostics.
 Each unit notice shows up to 20 diagnostic lines and counts any omitted lines.
 The gate caps each diagnostic line at 512 bytes.
+
+**Daily type check.** `copies.py basedpyright --repo DIR --production <showrunner> [--branch B]` type checks `origin/B` through the queue. The default branch is `main`.
+It fetches `origin/B` with no credential prompt.
+It runs `./scripts/lib/py scripts/production/gate.py --types-only --merge-branch B --production <showrunner>` in a copy of that commit.
+The copy's own gate script lets the queue place the run on AWS.
+The copy owner is the configured `owner.nightly`.
+`gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
+The job name is the test nightly job.
+The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.
+On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
+The box installs that version with `uv pip install --no-deps` into `type-checker` under the gate state folder and logs the install seconds.
+The wheel's own `node` cannot start on the NixOS box, so a launcher in that folder runs basedpyright with the box `node`.
+A box with no `node` or `sh` installs nothing.
+The AWS result check accepts one type check job only when the request names `type_dirs`.
+Other AWS gate runs check types on natedev, as before.
+When a target returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the target's result.
+A green run sends `nightly.result`, with the tests shown as `not part of this check`.
+A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
+The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
+A run with no result sends `nightly.not_run` and tells the production owner.
+These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
+The gate checks the types-only placement inside the type check, so a refused placement sends the notice once.
+The queue reads the gate job of the `copies.py basedpyright` owner as its gate command, `gate.py --types-only`.
 The notice names the files and gives a `basedpyright` command.
 When the file list exceeds 512 bytes, the notice shows part of the list and gives the command for all of `scripts`.
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.

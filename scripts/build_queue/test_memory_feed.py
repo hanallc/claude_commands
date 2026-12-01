@@ -2549,6 +2549,23 @@ process.stdout.write(JSON.stringify({
             self.assertEqual(row["unit"], "—")
             self.assertTrue(row["name"].startswith("solo: "))
 
+    def test_type_check_verb_names_the_nightly_job_of_its_gate_command(self) -> None:
+        verb = ["python3", "/repo/scripts/copies/copies.py", "basedpyright", "--repo", "/repo", "--production", "builds"]
+        cases = (
+            (verb, StepJob("test-nightly", branch="main")),
+            ([*verb, "--branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
+            # Without a repo, the verb names no gate command.
+            ([*verb[:3], *verb[5:]], OTHER_COMMAND),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            for pid, (command, expected) in enumerate(cases, start=10):
+                with self.subTest(command=command):
+                    (proc / str(pid)).mkdir()
+                    _ = (proc / str(pid) / "cmdline").write_bytes(b"\0".join(part.encode() for part in command) + b"\0")
+                    # The queue checks the gate job of the copies.py owner with this reading.
+                    self.assertEqual(memory_feed.step_job("gate", pid, proc), expected)
+
     def test_gate_rows_name_the_job_from_the_command_arguments(self) -> None:
         gate_command = ["python3", "/repo/scripts/production/gate.py", "--merge-branch", "sdlc"]
         cases = (
@@ -2584,6 +2601,9 @@ process.stdout.write(JSON.stringify({
             (["gate.py", "--tests-only"], StepJob("test-all")),
             (["gate.py", "--tests-only", "--module=a", "--module", "b"], StepJob("test-modules", modules=2)),
             (["gate.py", "--nightly", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
+            # The daily type check keeps the nightly job name.
+            (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--merge-branch", "main"],
+             StepJob("test-nightly", branch="main")),
             (["gate.py", "--promote-only", "--merge-branch", "sdlc"], StepJob("promote", branch="sdlc")),
             (["python3", "-m", "scripts.production.gate", "--tests-only"], StepJob("test-all")),
             (["python3", "-m", "scripts.production.gate", "--tests-only", "--module=a"],

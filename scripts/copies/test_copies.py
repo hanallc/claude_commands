@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
-from typing import ClassVar, TextIO, cast, override
+from typing import ClassVar, TextIO, cast, final, override
 from unittest import mock
 
 from scripts.buildlog.store import host_name
@@ -40,7 +40,7 @@ from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.message import sessions
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.lib import removal_guard
-from scripts.production import staff
+from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 
 
@@ -150,6 +150,71 @@ class RunCopyTests(unittest.TestCase):
                 else:
                     self.assertEqual(targets, [placed])
                     self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+
+
+@final
+class TypeCheckVerbTests(unittest.TestCase):
+    source: Path = Path()
+    commit: str = ""
+
+    @override
+    def setUp(self) -> None:
+        from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = fixture_git_environment(root)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
+        origin, self.source = root / "origin", root / "source"
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = (origin / "README").write_text("fixture\n")
+        _ = commit_repository(origin, "Base", env=environment)
+        _ = subprocess.run(["git", "clone", "-q", str(origin), str(self.source)], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = (origin / "README").write_text("fixture change\n")
+        self.commit = commit_repository(origin, "Change after the clone", env=environment)
+        _ = cast(object, self.enterContext(mock.patch.object(nightly_run, "tell_not_run")))
+
+    def notice(self) -> mock.MagicMock:
+        return cast(mock.MagicMock, nightly_run.tell_not_run)
+
+    def type_check(self, *extra: str) -> int:
+        with redirect_stderr(io.StringIO()):
+            return copies.main(["basedpyright", "--repo", str(self.source), "--production", "sdlc", *extra])
+
+    def test_fetches_the_branch_and_type_checks_it_in_a_copy(self) -> None:
+        with mock.patch.object(copies, "run_copy", return_value=0) as run:
+            self.assertEqual(self.type_check(), 0)
+        args, command, source, merge = cast(
+            tuple[copies.CopyArguments, list[str], copies.CommittedSource, copies.NoMerge], run.call_args.args)
+        self.assertEqual(command, ["./scripts/lib/py", "scripts/production/gate.py", "--types-only",
+                                   "--merge-branch", "main", "--production", "sdlc", "--repo", "{tree}"])
+        self.assertEqual(source, copies.CommittedSource(self.commit))
+        self.assertIs(merge, copies.NO_MERGE)
+        self.assertEqual(args.owner, copies.fallback_owner("nightly"))
+        self.notice().assert_not_called()
+
+    def test_a_red_result_sends_no_second_notice(self) -> None:
+        with mock.patch.object(copies, "run_copy", return_value=1):
+            self.assertEqual(self.type_check(), 1)
+        self.notice().assert_not_called()
+
+    def test_a_run_with_no_result_tells_the_owner(self) -> None:
+        for name, effect, status, reason in (
+                ("fetch", None, 2, "nightly git fetch origin +refs/heads/absent:refs/remotes/origin/absent"),
+                ("refusal", first_step.FirstStepRefused("the queue refused the run"), 2, "the queue refused the run"),
+                ("placement exit", GATE_RESULT_UNKNOWN_STATUS, GATE_RESULT_UNKNOWN_STATUS,
+                 f"The type check ended with exit {GATE_RESULT_UNKNOWN_STATUS}")):
+            self.notice().reset_mock()
+            branch = "absent" if name == "fetch" else "main"
+            with (self.subTest(name=name),
+                  mock.patch.object(copies, "run_copy", side_effect=effect if isinstance(effect, Exception) else None,
+                                    return_value=effect) as run):
+                self.assertEqual(self.type_check("--branch", branch), status)
+                self.assertEqual(run.call_count, int(name != "fetch"))
+                branch_word, production, told = cast(tuple[str, str, str], self.notice().call_args.args)
+                self.assertEqual((branch_word, production), (branch, "sdlc"))
+                self.assertTrue(told.startswith(reason), told)
 
 
 def hold_clone_leases(root: Path, owner: str, session: str, names: tuple[str, ...], ready: int, release: int) -> int:

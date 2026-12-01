@@ -338,7 +338,9 @@ try:
             margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
-            gate = gate_runner.run_suites(repo, full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
+            gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
+                                                                          gate_request.get('type_checker', '')),
+                                        full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
                                         suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
