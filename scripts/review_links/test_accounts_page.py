@@ -2016,6 +2016,31 @@ window.fetch=(url,options)=>{
         producers = roles_table.split(">producers</span>", 1)[1].split("</tr>", 1)[0]
         self.assertNotIn("data-role-counts", producers)
 
+    def test_roles_count_no_workers_when_workers_have_no_capacity(self) -> None:
+        rows = (replace(status_row("claude1"), selected_roles=("units",),
+                        role_counts=(accounts.RoleSessionCounts(2, 3, 0, 0),)),
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",),
+                        role_counts=(accounts.RoleSessionCounts(0, 17, 0, 0),)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=accounts.FirstNextMoveEntries())
+
+        def table(no_workers: bool) -> tuple[str, list[str], list[str]]:
+            with patch.object(quota_state, "no_worker_mode", return_value=no_workers):
+                roles_table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+            workers = roles_table.split(">workers</span>", 1)[1].split("</tr>", 1)[0]
+            total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
+            counts = [re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", row)) for row in (workers, total)]
+            return workers, counts[0], counts[1]
+
+        workers, counts, total = table(False)
+        self.assertIn("codex1", workers)
+        self.assertEqual((counts, total), (["0", "17", "17"], [f'<span class="default">{n}</span>' for n in (2, 20, 22)]))
+        # The 17 leftover Codex processes are not workers when workers have no capacity.
+        workers, counts, total = table(True)
+        self.assertIn('<td class="left"><span class="next-muted">no capacity</span></td>'
+                      + '<td class="left next-cell"><span class="next-muted">—</span></td>', workers)
+        self.assertNotIn("codex1", workers)
+        self.assertEqual((counts, total), (["0", "0", "0"], [f'<span class="default">{n}</span>' for n in (2, 3, 5)]))
+
     def test_roles_count_sorts_rank_the_whole_role(self) -> None:
         rows = (
             replace(status_row("claude1"), selected_roles=("units",),

@@ -945,6 +945,13 @@ def _role_assignment_order(assignment: tuple[str, accounts.BoardRow]) -> tuple[i
     return (-int(total) if total.isdecimal() else 0, label)
 
 
+def _less(spans: list[accounts.BoardSpan], count: int | None) -> list[accounts.BoardSpan]:
+    """The count spans less a count that the row does not show; a count that is not a number stays."""
+    if not count or not spans or not (text := spans[0]["text"]).isdecimal():
+        return spans
+    return [{**spans[0], "text": str(max(int(text) - count, 0))}, *spans[1:]]
+
+
 def _role_counts(row_id: str, assignments: list[tuple[str, accounts.BoardRow]], not_running: str, icon: str,
                  *, show_breakdown: bool) -> str:
     cells: list[str] = []
@@ -1017,13 +1024,30 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
-    not_running = {role: _not_running(role, groups.get(role, []), facts) for role in role_names}
+    # With no worker capacity, leftover Codex processes are not workers: the row and the total count none.
+    no_workers = worker_quota_state.no_worker_mode()
+    counted = {role: [] if no_workers and role == accounts.CODEX_ROLE else groups.get(role, []) for role in role_names}
+    not_running = {role: _not_running(role, counted[role], facts) for role in role_names}
     all_counts = sum((counts for counts, _ in not_running.values()), Counter[str]())
     all_names = {state: [name for _, names in not_running.values() for name in names[state]]
                  for state in NOT_RUNNING_STATES}
     all_text = _not_running_text(all_counts, all_names)
     icon = page_frame.icon_svg("triangle-alert") if all_text else ""
     for role in role_names:
+        if no_workers and role == accounts.CODEX_ROLE:
+            values.append({"role": role.casefold(), "account": None, "next": _next_sort_value("unselected"),
+                           **{key: 0 for key in ROLE_COUNT_COLUMNS}})
+            placements.append([accounts.AccountRowPlacement(index=len(rows), details=True)])
+            role_span = [accounts.board_role_span(role, colors)]
+            color = accounts.account_color(role_span[0].get("color", ""))
+            zero = "".join(_cell("0" + (_not_running_slot(f"role-not-running-{role}", "", icon) if key == "total" else ""),
+                                 "right") for key in ROLE_COUNT_COLUMNS)
+            rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+                        + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
+                                           reading.checked_at, reading.zone), "left busy-cell")
+                        + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
+                        + zero + "</tr>")
+            continue
         assignments = groups.get(role, [])
         selected_assignment = next((item for item in assignments if role in selected[item[0]]), None)
         role_span = (selected_assignment or assignments[0])[1]["cells"]["roles"][:1] if assignments else [
@@ -1071,9 +1095,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             rows.append("<tr>" + _cell("") * 3 + _cell(_spans([account_span]))
                         + _cell(_next_text("none", labels), "left next-cell") + count_cells + "</tr>")
     cells = total["cells"]
+    left_out = groups.get(accounts.CODEX_ROLE, []) if no_workers else []
     rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * 4
-                + "".join(_cell(_spans(cells[key]) + (_not_running_slot("role-not-running-total", all_text, icon)
-                                                      if key == "total" else ""), "right")
+                + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
+                                + (_not_running_slot("role-not-running-total", all_text, icon)
+                                   if key == "total" else ""), "right")
                           for key in ROLE_COUNT_COLUMNS) + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
