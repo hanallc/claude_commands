@@ -1050,7 +1050,13 @@ A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
 Select **None** to send the item to the producer without an assignee.
 The route ends with **bob assigns it** when bob is the producer.
-For a Bug, the route says **bob tracks this bug and assigns it.**
+**Where it goes** shows only the route, with no sentence below it.
+A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** selected and **No mockup**.
+With **Mockup first**, the hint says **You get a picture on the Images page before any build.**
+The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
+`/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
+The text box always shows at least three lines.
+The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 Changing the producer keeps **None** selected.
@@ -1079,7 +1085,7 @@ The Open view shows only Open records.
 Legacy For you Show values select Open.
 The records keep their actions and their totals in /next, footer counts and the status line.
 `ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
-The text filter matches the ID and title.
+The text filter matches the ID and title with the fuzzy rule of the Studio filter.
 The address retains the filters, sort and open item.
 An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
@@ -1090,7 +1096,8 @@ Investigations use a teal microscope icon.
 Proposals use a pink lamp icon.
 Efficiencies use a lime zap icon.
 The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
-The worker records source timestamps before it reads the sources.
+The worker records file timestamps and timestamps for directories it scans before each read.
+Files such as the console's news record do not trigger a build when they share a source's parent directory.
 The background worker checks source timestamps every half second.
 It also checks all stores every thirty seconds.
 A complete update replaces the current snapshot.
@@ -1661,9 +1668,13 @@ The render value's hover text shows the median of at most 10 successful renders.
 
 The Studio shows the numbered List records.
 
-Select a List row to expand its detail below the summary.
-A refresh applies the new data immediately.
-The open row keeps its element through a refresh and takes the new summary, data and detail.
+Select a List row to load and expand its detail below the summary.
+The Studio sends only summaries in the table HTML.
+The row expands with a loading line while the browser requests the detail.
+The row and the linked item overlay use the same single-item read.
+Close and open the row to retry a failed request.
+The open row keeps its element and detail when a refresh has the same detail revision.
+A refresh requests detail for an open item when its card revision changes.
 Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
@@ -1837,6 +1848,11 @@ The server applies the address query filters before the first paint. Python and 
 Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
 For other names, such as sort and dir, the fragment value wins after load.
 Search folds case with a pinned Unicode 15.1 table in `search_fold.py`, the same in Python and the script.
+The filter uses fuzzy search (List 817), with one rule in `fuzzy_search.py` for Python and both page scripts.
+The words match when one text contains them exactly. Otherwise each typed word must be near one word of the row.
+Words break only at ASCII spaces and marks, so Python and the browser split the same words.
+A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
+An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total uses the Needs me chip count.
 A zero-count chip stays visible and dimmed.
@@ -1907,7 +1923,7 @@ The optional `following_runs` field names the run numbers kept by a scoped rule 
 The `exceptions` field stores changes and skips by run number.
 Active deliveries and confirmations use the `run_deliveries` field.
 The page and the dispatcher use `ScheduledSeries.next_run()` to select the pending run from saved progress.
-Herdr upkeep calls `the_list.fire_scheduled`.
+Herdr upkeep starts the `the-list-scheduled` user unit, which calls `the_list.fire_scheduled`.
 The dispatcher reads `scheduled_check` to decide when to load the full record.
 
 For a browser filing, `new_item_draft_id` holds the Scheduled draft ID and its filing claim.
@@ -2215,7 +2231,7 @@ A full snapshot replaces the links that an action response kept, even when the l
 A missing record shows `#N not found`.
 The titled link opens the item.
 A Closed item opens outside the results with its linked items and no actions.
-The snapshot keeps the Closed row summary. The page requests its full details when the row opens.
+The snapshot keeps the Closed row summary. The page requests its detail when the row opens.
 A Closed item does not affect filter counts.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
@@ -2487,8 +2503,8 @@ An older response cannot replace a newer response.
 Phone layouts show each row as a card.
 The List uses the published Review snapshot for rows with all their linked records.
 The List requests the counts strip separately after it renders the rows.
-The same request reads every Review record from disk once for each published snapshot.
-Later requests reuse that read until the snapshot or the staff rows change, also when a linked key has no record.
+The same request reads every Review record from disk if the snapshot lacks a linked record.
+Later requests reuse that read until a Review source, the staff rows or the user zone change, also when a linked key has no record.
 List action responses also read from disk if the snapshot lacks a linked record.
 The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
@@ -2666,6 +2682,22 @@ Review and message links to List items open the Studio.
 The old List path accepts the same POST actions, item-state reads and count reads as the Studio path.
 Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
+
+The counts request reads the Question stores and checks their List handoffs in one pass.
+If that pass fails, the server reads each showrunner separately to keep counts from readable stores.
+The linked updates use the published Review records when their sources still match and they contain every requested key.
+A changed card marks the snapshot as partial until the Review worker publishes a full snapshot.
+Studio uses the disk projection while the snapshot is partial.
+A missing key or stale source uses the full Review projection.
+The server reuses that projection while its files, folders, staff and time zone match.
+The source check tracks store discovery paths, folder aliases, and the exact reply proof for each submitted record.
+Studio caches history from each production checkout's HEAD.
+The source check tracks Git directory links and the attributes that affect the history patches.
+Only the full read can assign an owner to a legacy Question with no recorded owner.
+If a Question or Proposal link is missing, Studio also searches the other refs for that link.
+It remembers which links were missing while the sources of the full read still match.
+An incomplete projection uses the existing disk read and bypasses the cache.
+If a source changes during the read, the server returns the result and checks the sources again on the next request.
 
 Each producer can name one top priority item with the `top_item` List number in its staff row.
 `top_item_revision` identifies the current assignment.
@@ -3299,6 +3331,20 @@ Does not work with text saves `not works: <text>`.
 Send feedback sends the words and transfers the change to the showrunner.
 Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
+
+An open Studio item shows the changes that name the item and have a saved link on it.
+The Changes heading counts Works verdicts as closed.
+The thumbs set or change a verdict without expanding the change.
+A thumb sends the text in **Your words** with the verdict.
+The Studio loads a Review card when the user opens its change row.
+The card shows the change age and an amber **Open** badge.
+The Studio uses a muted title for a change with a **Works** verdict.
+The blue check icon stays visible until the showrunner saves a verdict.
+**Send feedback** saves and sends the words without changing the state of the change or the List item.
+**Ask question** keeps the question and answer with the change.
+The question and answer appear between the Review log and **Your words**.
+A new question keeps the previous answer unread.
+**Mark read** on the List item clears the linked answers that the page showed.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.
