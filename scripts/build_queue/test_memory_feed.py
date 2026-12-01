@@ -3247,7 +3247,7 @@ process.stdout.write(JSON.stringify({
             record = {'profile': profile, 'temporary': os.environ['TMPDIR'], 'allocated': allocated}
             report = Path(os.environ['CHROME_REPORT'])
             report.write_text(json.dumps(record))
-            if os.environ['CHROME_END'] == 'request':
+            if os.environ['CHROME_END'] in ('request', 'hold'):
                 with socket.socket() as server:
                     server.bind(('127.0.0.1', 0))
                     server.listen(1)
@@ -3270,6 +3270,10 @@ process.stdout.write(JSON.stringify({
                         payload = bytes(value ^ mask[index % 4] for index, value in enumerate(stream.read(size)))
                         record['request'] = json.loads(payload)['method']
                         report.write_text(json.dumps(record))
+                        if os.environ['CHROME_END'] == 'hold':
+                            # Chrome holds its answer; the stop comes as the hang guard sends it.
+                            os.kill(os.getppid(), signal.SIGTERM)
+                            stream.read()
                         os.kill(os.getpid(), signal.SIGKILL)
             if os.environ['CHROME_END'] == 'kill':
                 os.kill(os.getpid(), signal.SIGKILL)
@@ -3277,7 +3281,7 @@ process.stdout.write(JSON.stringify({
         """))
         chrome.chmod(0o755)
         proof = self.root / "proof"
-        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ())):
+        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ())):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
@@ -3288,10 +3292,13 @@ process.stdout.write(JSON.stringify({
                 self.assertNotEqual(result.returncode, 0)
                 if ending == 'request':
                     self.assertRegex(result.stderr, "Chrome (closed during a debugger request|debugger connection closed)")
+                elif ending == 'hold':
+                    self.assertIn("page proof stopped: debugger open\nopen DevTools requests: Target.createTarget (",
+                                  result.stderr)
                 else:
                     self.assertIn("Chrome closed before its debugger started", result.stderr)
                 record = cast(dict[str, str], json.loads(report.read_text()))
-                if ending == 'request':
+                if ending in ('request', 'hold'):
                     self.assertEqual(record['request'], 'Target.createTarget')
                 profile, temporary, allocated = (Path(record[key]) for key in ("profile", "temporary", "allocated"))
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
@@ -7112,9 +7119,13 @@ class BuildsPageProofTests(unittest.TestCase):
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
         _ = write_config_fixture(directory / "review_links.conf")
         _ = write_config_fixture(directory / "user_zone.conf")
-        result = run_process_group(command,
-            env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
-            timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        try:
+            result = run_process_group(command,
+                env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
+                timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired as stopped:
+            # The proof names its open DevTools requests on the guard's stop; the failure keeps that text.
+            self.fail(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         verdict = cast(dict[str, object], json.loads(result.stdout.splitlines()[-1]))
         self.assertIs(verdict.get("pass"), True)
