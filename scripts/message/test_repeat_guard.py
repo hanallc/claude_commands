@@ -42,6 +42,7 @@ FIXTURE_LIMITS = guard.Limits(
     window_seconds=1800, repeat_count=3, receiver_rate_count=100,
     max_senders=4096, max_keys=256, preview_characters=240,
     notice_timeout_seconds=15, drain_timeout_seconds=30, notice_max_age_seconds=86400,
+    notice_retry_seconds=900,
 )
 
 
@@ -675,9 +676,25 @@ print(json.dumps(asdict(g._stored_check(Path(sys.argv[1]), g.Attempt('watchdog',
             self.assert_notice(state, notice, limits)
             calls.append(notice.kind)
             return "delivered"
-        guard.drain(self.root, delivered, 4)
-        guard.drain(self.root, delivered, 5)
+        guard.drain(self.root, delivered, 3 + self.limits.notice_retry_seconds)
+        guard.drain(self.root, delivered, 4 + self.limits.notice_retry_seconds)
         self.assertEqual(calls, ["owner", "owner", "owner"])
+
+    def test_a_failed_notice_waits_the_retry_time_before_its_next_attempt(self) -> None:
+        self.prime_outbox()
+        calls: list[float] = []
+        def failed(_state: guard.SenderState, notice: guard.Notice, _limits: guard.Limits) -> guard.NoticeOutcome:
+            calls.append(notice.last)
+            return "failed"
+        # A flooding sender starts a drain with each send, seconds apart.
+        for at in (3, 18, 33, 2 + self.limits.notice_retry_seconds):
+            guard.drain(self.root, failed, at)
+        self.assertEqual(len(calls), 1)
+        guard.drain(self.root, failed, 3 + self.limits.notice_retry_seconds)
+        self.assertEqual(len(calls), 2)
+        state = guard.decode(next(self.root.glob("*.json")).read_text())
+        self.assertEqual([(notice.status, notice.attempted) for notice in state.notices],
+                         [("pending", 3 + self.limits.notice_retry_seconds)])
 
     def test_lost_acknowledgement_retries_the_durable_outbox_with_its_stable_key(self) -> None:
         self.prime_outbox()
@@ -688,6 +705,7 @@ print(json.dumps(asdict(g._stored_check(Path(sys.argv[1]), g.Attempt('watchdog',
             return "unknown"
         guard.drain(self.root, unknown, 3)
         guard.drain(self.root, unknown, 4)
+        guard.drain(self.root, unknown, 3 + self.limits.notice_retry_seconds)
         self.assertEqual(len(keys), 2)
         state = guard.decode(next(self.root.glob("*.json")).read_text())
         self.assertEqual([notice.status for notice in state.notices], ["unknown"])
