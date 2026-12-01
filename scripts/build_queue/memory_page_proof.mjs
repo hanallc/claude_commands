@@ -26,6 +26,7 @@
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
 // Use <output-folder> --running-tip to capture the running step tooltip and its row.
+// Use --handler-tip after the output folder to capture the handler tooltip.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
@@ -92,6 +93,7 @@ const guestTipProof = previousPage === '--guest-tip';
 const runningTipProof = previousPage === '--running-tip';
 const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
+const handlerTipProof = previousPage === '--handler-tip';
 const killShot = previousPage === '--kill-shot';
 const killVerifyShot = previousPage === '--kill-verify-shot';
 const killControlProof = previousPage === '--kill-control';
@@ -100,7 +102,7 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || guestMemoryProof || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+  || guestMemoryProof || runningTipProof || standingProof || handlerTipProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -808,6 +810,45 @@ try {
           fitLabels();
           })()`);
         };
+        if (handlerTipProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          const handlerTooltip = async reading => {
+            servedReading = reading;
+            await navigate('memory_live.html');
+            const proof = await evaluate(`(() => {
+              const mac = latest.walk.find(row => row.kind === 'mac-build');
+              const key = 'row:' + mac.key;
+              const row = document.querySelector('tr[data-tip="' + CSS.escape(key) + '"]');
+              row.scrollIntoView({block:'center'});
+              showTip(key, 0, 0, row);
+              const tip = document.querySelector('#tip');
+              const {left,top,width,height} = tip.getBoundingClientRect();
+              return {text:tip.innerText, width:innerWidth, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+                clip:{x:left+scrollX,y:top+scrollY,width,height,scale:1}};
+            })()`);
+            assert.equal(proof.width, 1440);
+            assert.ok(proof.dark);
+            return proof;
+          };
+          const unknown = await handlerTooltip(readings.handler_tip_unknown);
+          assert.match(unknown.text, /^handler · nextest\n/);
+          assert.doesNotMatch(unknown.text, /(?:^|\n)Showrunner(?:\n|$)/);
+          const sameStep = await handlerTooltip(readings.handler_tip_same_step);
+          assert.match(sameStep.text, /^handler\n/);
+          assert.match(sameStep.text, /\nShowrunner\nrelease\.service\n/);
+          const compound = await handlerTooltip(readings.handler_tip_compound);
+          assert.match(compound.text, /\nShowrunner\nrelease\.service · builds\n/);
+          const proof = await handlerTooltip(readings.handler_tip);
+          assert.match(proof.text, /^handler · Phase 56c pass 2 stage CPU\n/);
+          assert.match(proof.text, /\nShowrunner\ncargo-liner\n/);
+          assert.doesNotMatch(proof.text, /\n(?:Worker|Caller)\n/);
+          assert.doesNotMatch(proof.text, /unregistered session/);
+          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:proof.clip});
+          const output = join(folder, 'handler-tooltip-dark.png');
+          await writeFile(output, Buffer.from(shot.data,'base64'));
+          console.log(JSON.stringify({pass:true,shot:output}));
+          break browserProof;
+        }
         if (awsCostShots) {
           servedReading = liveAwsCostSource ? base : readings.aws_costs;
           await navigate('memory_live.html');
