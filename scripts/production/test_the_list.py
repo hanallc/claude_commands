@@ -3672,9 +3672,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             return the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate").item
 
         def chip(item: the_list.ListItem) -> list_page.ListChip:
-            return list_page.list_chip(item.state, parked=False, open_question=the_list.has_open_question(item),
-                                       unread_delivery=the_list.unread_delivery(item),
-                                       unread_answer=bool(the_list.unread_answer_ids(item)),
+            return list_page.list_chip(item.state, parked=False, unread_answer=bool(the_list.unread_answer_ids(item)),
                                        open_ask=bool(the_list.answerable_asks(item, staff.snapshot())))
         read = go(the_list.mark_read(MORTY.id, self.add().id, source="morty"))
         self.assertNotIsInstance(read.unread_since, datetime)
@@ -3683,7 +3681,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         told = go(the_list.load(MORTY.id, told.id))
         self.assertTrue(any(isinstance(change.what, the_list.PageFeedback) for change in told.log))
         self.assertNotIsInstance(told.unread_since, datetime)
-        self.assertEqual(chip(told), list_page.ListChip.WORKING)
+        self.assertEqual(chip(told), list_page.ListChip.NEW)
         answered = the_list.mark_read(MORTY.id, self.add().id, source="morty")
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = the_list.ask_question(MORTY.id, answered.id, the_list.PageRequest("ask", "question", "Ready?"), status)
@@ -3693,12 +3691,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.open_asks(answered), ())
         self.assertIsInstance(answered.unread_since, datetime)
         self.assertEqual(the_list.unread_answer_ids(answered), frozenset({"Q1"}))
-        self.assertEqual(chip(answered), list_page.ListChip.ANSWERS)
+        self.assertEqual(chip(answered), list_page.ListChip.NEEDS_ME)
         updated = the_list.mark_read(MORTY.id, self.add().id, source="morty")
         _ = the_list.update(MORTY.id, updated.id, {"latest_status": "The gate passed."}, source="morty")
         updated = go(the_list.load(MORTY.id, updated.id))
         self.assertIsInstance(updated.unread_since, datetime)
-        self.assertEqual(chip(updated), list_page.ListChip.WORKING)
+        self.assertEqual(chip(updated), list_page.ListChip.NEW)
 
     def read_with_go_asks(self, state: the_list.ItemState, *targets: staff.StaffId) -> tuple[the_list.ListItem, tuple[the_list.Ask, ...]]:
         """Add a read item in this state with one open Go ask for each target."""
@@ -3738,9 +3736,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIsInstance(the_list.load(MORTY.id, item.id).unread_since, datetime)
         again = the_list.give_go(MORTY.id, item.id, second.ask_id, "1" * 32, source="nate").item
         self.assertEqual((again.state, again.unread_since), (the_list.ItemState.WORKING, the_list.NoTimestamp.UNSET))
-        chip = list_page.list_chip(again.state, parked=False, open_question=the_list.has_open_question(again),
-                                   unread_delivery=the_list.unread_delivery(again),
-                                   unread_answer=bool(the_list.unread_answer_ids(again)),
+        chip = list_page.list_chip(again.state, parked=False, unread_answer=bool(the_list.unread_answer_ids(again)),
                                    open_ask=bool(the_list.answerable_asks(again, staff.snapshot())))
         self.assertEqual(chip, list_page.ListChip.WORKING)
 
@@ -4578,7 +4574,6 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(state["item_state"], the_list.ItemState.NEEDS_ME.value)
         self.assertEqual(state.get("unread_answer"), "false")
         self.assertIs(list_page.list_chip(saved.state, parked=state["parked"] == "true",
-                                          open_question=state["open_question"] == "true",
                                           unread_answer=state.get("unread_answer") == "true"),
                       list_page.ListChip.NEEDS_ME)
         self.assertEqual(the_list.feedback_requests(saved), the_list.feedback_requests(answered))
@@ -4905,14 +4900,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
             unread = the_list.unread_answer_ids(saved)
             self.assertEqual(unread, answers)
             self.assertIs(list_page.list_chip(saved.state, parked=the_list.parking_active(saved.parked_until, START),
-                                              open_question=the_list.has_open_question(saved),
                                               unread_answer=bool(unread)), chip)
 
         for until in (the_list.ParkUntilDelivered.DELIVERED, START + timedelta(days=1)):
             with self.subTest(until=until):
                 item = self.add(changes={"state": the_list.ItemState.WORKING})
                 answer(item.id, "Q1", START)
-                check(item.id, {"Q1"}, list_page.ListChip.ANSWERS)
+                check(item.id, {"Q1"}, list_page.ListChip.NEEDS_ME)
                 with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
                     _ = the_list.park(MORTY.id, item.id, until, source="nate")
                 check(item.id, set(), list_page.ListChip.PARKED)

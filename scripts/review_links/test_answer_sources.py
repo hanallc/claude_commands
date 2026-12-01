@@ -399,9 +399,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(item.native_question, the_list.NativeQuestionItem(
             the_list.QuestionItemKind.FROM_NATE, f"submission/question/{request}"))
         self.assertIs(item.state, the_list.ItemState.WORKING)
-        self.assertIs(list_page.list_chip(item.state, parked=False, open_question=the_list.has_open_question(item),
-                                          open_followup=the_list.has_open_followup(item), question_item=True),
-                      list_page.ListChip.PRODUCER_ANSWERING)
+        self.assertIs(list_page.list_chip(item.state, parked=False, question_item=True), list_page.ListChip.WORKING)
         self.assertTrue(review_items.on_list(self.review_card(card)))
         before = self.files()
         self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
@@ -2141,7 +2139,7 @@ class AnswerSourceTests(unittest.TestCase):
         answered = the_list.load(KEEPER.id, item.id)
         self.assertIs(answered.state, the_list.ItemState.ANSWERED)
         self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
-        page = list_page.render(self.review, include_counts=False, query="show=answers")
+        page = list_page.render(self.review, include_counts=False, query="show=needs-me")
         self.assertIn(b'data-question-read', page)
         detail = list_page.render_item_detail(self.review, list_page.ListRecord(KEEPER.id, answered),
             status=change_page.DeliveryStatus(self.review), review_records=list_page.LinkedReviewRead.FROM_DISK)

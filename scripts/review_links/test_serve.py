@@ -11038,7 +11038,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_studio_inline_team_question_uses_the_review_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(row.item.number)])
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [str(row.item.number)])
         studio = self.request(studio_page.PAGE_PATH)
         self.assertNotIn(b'>Answer question</a>', studio.body)
         detail = self.studio_detail(row.keeper, row.item)
@@ -11061,7 +11061,7 @@ addEventListener('DOMContentLoaded', async () => {
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(status, 200, answer)
         self.assert_studio_question_message(send, row, "Use the wide layout.")
-        self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
         stored = the_list.load(row.keeper, row.item.id)
         self.assertEqual(stored.state, the_list.ItemState.WORKING)
         exchange, = stored.filed_exchanges
@@ -11091,7 +11091,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 200, reply)
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
             self.assert_studio_question_message(send, row, "Wait for the desktop check.")
-            self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
+            self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
             item = the_list.load(row.keeper, row.item.id)
             self.assertEqual(item.parked_until, later)
             self.assertIn("Later: Wait for the desktop check.", [entry.what for entry in item.log])
@@ -11745,7 +11745,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index}",
                                                     "--text", "Use the wide layout."]), 0)
 
-    def test_studio_followup_keeps_two_replies_unread_under_producer_answering(self) -> None:
+    def test_studio_followup_keeps_two_replies_unread_under_working(self) -> None:
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
         item = self.working_studio_question(keeper.id, owner.id)
@@ -11764,11 +11764,11 @@ addEventListener('DOMContentLoaded', async () => {
             change_page.deliver(the_list.ask_question(keeper.id, item.id, followup, status), status)
         pending = the_list.load(keeper.id, item.id)
         self.assertEqual(the_list.unread_answer_ids(pending), {"Q1", "Q2"})
-        self.assertEqual(self.list_filter_markup("?show=answers")[0], [])
-        self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
-        visible, chips = self.list_filter_markup("?show=producer-answering")
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        visible, chips = self.list_filter_markup("?show=working")
         self.assertEqual(visible, [str(item.number)])
-        self.assertEqual(chips["show", "producer-answering"], ("true", "1"))
+        self.assertEqual(chips["show", "working"], ("true", "1"))
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
         self.assertTrue(the_list.has_open_followup(read))
@@ -11795,7 +11795,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index + 1}", "--text", answer]), 0)
                 answered = the_list.load(keeper.id, item.id)
                 self.assertIs(answered.state, the_list.ItemState.ANSWERED)
-                self.assertEqual(self.list_filter_markup("?show=answers")[0], [str(item.number)])
+                self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [str(item.number)])
                 if index + 1 == len(questions):
                     break
                 route = the_list.ListQuestionRouting(staff.snapshot()).followup_receiver(keeper.id, answered.producer)
@@ -11816,9 +11816,9 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
                 status, _, saved = self.held_http("GET", endpoint)
                 self.assertEqual((status, saved.get("open_followup")), (200, "true"), saved)
-                self.assertEqual(self.list_filter_markup("?show=answers")[0], [])
-                self.assertEqual(self.list_filter_markup("?show=questions")[0], [])
-                self.assertEqual(self.list_filter_markup("?show=producer-answering")[0], [str(item.number)])
+                self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+                self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+                self.assertEqual(self.list_filter_markup("?show=working")[0], [str(item.number)])
                 self.assertEqual(send.call_args.args[0], owner.id)
             self.assertEqual(send.call_count, 3)
         saved_item, = the_list.records(keeper.id)
@@ -11888,7 +11888,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(current.native_question, item.native_question)
         answer, = the_list.unread_answer_ids(current)
         self.assertEqual(answer, the_list.ReturnedAnswerId(f"submission/question/{question.request_id}", "followup:1"))
-        page = self.request(f"{studio_page.PAGE_PATH}?show=answers")
+        page = self.request(f"{studio_page.PAGE_PATH}?show=needs-me")
         self.assertEqual(page.status, 200, page.body)
         summary = re.search(rb'<tbody data-list-item[^>]*data-state="Working"[^>]*>', page.body)
         assert summary is not None

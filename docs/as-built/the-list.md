@@ -13,11 +13,11 @@ A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
 Ask a follow-up uses the same route and names its recipient on the button.
-An open follow-up puts the item under Producer answering.
+An open follow-up puts the item under Working.
 
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.
-Needs me shows those instructions with **Works** and **Not fixed**.
+The Delivered chip shows those instructions with **Works** and **Not fixed**.
 **Works** sets Closed with the closing words `Works` and writes the fixed Done status.
 How is the repair instruction. When is the time the item became Delivered. Proof is the time nate pressed Works.
 A record from before item 941 reads Repaired as Delivered and Done as Closed at its last update.

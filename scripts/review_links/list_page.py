@@ -16,7 +16,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
-from itertools import product
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
@@ -128,42 +127,39 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
 
 
 class ListChip(StrEnum):
+    """Item 941: one Show chip for each state, and Parked for the hidden items."""
+
     ALL = "all"
-    NEEDS_ME = "needs-me"
-    QUESTIONS = "questions"
-    ANSWERS = "answers"
-    PRODUCER_ANSWERING = "producer-answering"
+    NEW = "new"
     WORKING = "working"
+    NEEDS_ME = "needs-me"
     BLOCKED = "blocked"
+    PAUSED = "paused"
+    DELIVERED = "delivered"
     PARKED = "parked"
-    SCHEDULED = "scheduled"
 
     @property
     def label(self) -> str:
         return self.value.replace("-", " ").capitalize()
 
 
-QUEUE_BY_STATE = {
-    the_list.ItemState.NEW: question_path.Queue.WORKING,
-    the_list.ItemState.WORKING: question_path.Queue.WORKING,
-    the_list.ItemState.ANSWERED: question_path.Queue.NEEDS_ME,
-    the_list.ItemState.BLOCKED: question_path.Queue.BLOCKED,
-    the_list.ItemState.NEEDS_ME: question_path.Queue.NEEDS_ME,
-    the_list.ItemState.DELIVERED: question_path.Queue.NEEDS_ME,
-    the_list.ItemState.PAUSED: question_path.Queue.BLOCKED,
-    the_list.ItemState.CLOSED: question_path.Queue.CLOSED,
+# Answered waits for nate to read the answer. A Scheduled task waits for its start.
+CHIP_BY_STATE = {
+    the_list.ItemState.NEW: ListChip.NEW,
+    the_list.ItemState.WORKING: ListChip.WORKING,
+    the_list.ItemState.ANSWERED: ListChip.NEEDS_ME,
+    the_list.ItemState.SCHEDULED: ListChip.WORKING,
+    the_list.ItemState.BLOCKED: ListChip.BLOCKED,
+    the_list.ItemState.NEEDS_ME: ListChip.NEEDS_ME,
+    the_list.ItemState.DELIVERED: ListChip.DELIVERED,
+    the_list.ItemState.PAUSED: ListChip.PAUSED,
+    the_list.ItemState.CLOSED: ListChip.ALL,
 }
-
-CHIP_BY_QUEUE = {
-    question_path.Queue.NEEDS_ME: ListChip.NEEDS_ME,
-    question_path.Queue.WAITING_FOR_ANSWER: ListChip.PRODUCER_ANSWERING,
-    question_path.Queue.LATER: ListChip.PARKED,
-    question_path.Queue.WORKING: ListChip.WORKING,
-    question_path.Queue.BLOCKED: ListChip.BLOCKED,
-    question_path.Queue.DONE: ListChip.ALL,
-    question_path.Queue.CLOSED: ListChip.ALL,
-}
-
+# Old links can name a Show chip that the model removed.
+RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.NEEDS_ME,
+                 "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
+                 "morty-answering": ListChip.WORKING, "scheduled": ListChip.WORKING,
+                 "done": ListChip.ALL, "closed": ListChip.ALL}
 
 FILTER_FIELDS = {"type": "itemType", "show": "chip", "owner": "owner", "producer": "producer"}
 FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
@@ -199,65 +195,33 @@ class SearchText(NamedTuple):
 
 def show_aliases() -> dict[str, dict[str, ListChip]]:
     aliases: dict[str, dict[str, ListChip]] = {}
-    for show in ("", "*", "open", "done", "closed", RETIRED_UNREAD_SHOW, *ListChip):
+    for show in ("", "*", "open", RETIRED_UNREAD_SHOW, *ListChip, *RETIRED_SHOWS):
         states = {"Closed": ListChip.ALL}
         if show in ("", "open", ListChip.ALL, RETIRED_UNREAD_SHOW):
-            states.update({state.value: CHIP_BY_QUEUE[queue] for state, queue in QUEUE_BY_STATE.items()})
-        if show in ("done", "closed", RETIRED_UNREAD_SHOW):
+            states.update({state.value: chip for state, chip in CHIP_BY_STATE.items()})
+        if show == RETIRED_UNREAD_SHOW:
             states[""] = ListChip.ALL
+        if show in RETIRED_SHOWS:
+            states[""] = RETIRED_SHOWS[show]
         aliases[show] = states
-    for show in ("waiting-answer", "morty-answering"):
-        aliases[show] = {"Closed": ListChip.ALL, "": ListChip.PRODUCER_ANSWERING}
     return aliases
 
 
 SHOW_ALIASES = show_aliases()
 
 
-def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
-              unread_delivery: bool = False, unread_answer: bool = False, open_ask: bool = False,
-              report: bool = False, question_item: bool = False, open_followup: bool = False,
-              waiting_for_answer: bool = True, unread_change: bool = False) -> ListChip:
-    """Find the one status chip for this item."""
-    if unread_change and state is not the_list.ItemState.CLOSED:
-        return ListChip.NEEDS_ME if parked else ListChip.ANSWERS
-    open_question = state is not the_list.ItemState.CLOSED and (open_question or open_followup)
-    if open_question and not parked and (open_followup or waiting_for_answer
-                                         and not (unread_answer or open_ask or unread_delivery)):
-        return ListChip.PRODUCER_ANSWERING
-    if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
-        return ListChip.ANSWERS
-    if unread_answer and not parked and state is not the_list.ItemState.CLOSED:
-        return ListChip.ANSWERS
-    if open_question and parked and not (unread_answer or open_ask):
-        return ListChip.PARKED
-    if state is the_list.ItemState.SCHEDULED:
-        return ListChip.SCHEDULED
-    if report and state is the_list.ItemState.DELIVERED:
+def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
+              question_item: bool = False, open_followup: bool = False) -> ListChip:
+    """Find the one Show chip. Needs me holds what waits for nate, Parked the hidden items, else the state."""
+    if state is the_list.ItemState.CLOSED:
+        # A closed question stays in view until nate reads its answer.
+        return ListChip.NEEDS_ME if question_item and unread_answer else ListChip.ALL
+    if open_followup and not parked:
+        # The producer has the next move: an answer to nate's follow-up.
+        return ListChip.WORKING
+    if unread_answer or open_ask:
         return ListChip.NEEDS_ME
-    if question_item and not parked:
-        if state is the_list.ItemState.NEEDS_ME:
-            return ListChip.QUESTIONS
-        if state is the_list.ItemState.WORKING:
-            return ListChip.WORKING
-    queue = question_path.queue(QUEUE_BY_STATE[state], unread_answer=unread_answer or open_ask, later=parked,
-                                unread_delivery=unread_delivery, waiting_for_answer=open_question)
-    return CHIP_BY_QUEUE[queue]
-
-
-def list_chip_script() -> str:
-    """Give the browser the same chip outcomes for local row changes."""
-    chips = list(ListChip)
-    # Keep the flags in the order used by chipFor.
-    outcomes = {
-        state: [chips.index(list_chip(state, parked=parked, open_question=question, unread_delivery=delivery,
-                                      unread_answer=answer, open_ask=ask, report=report, question_item=native,
-                                      waiting_for_answer=waiting, open_followup=followup))
-                for native, report, ask, answer, delivery, question, waiting, followup, parked
-                in product((False, True), repeat=9)]
-        for state in the_list.ItemState
-    }
-    return f'const chipsByState={json.dumps(outcomes, separators=(",", ":"))};'
+    return ListChip.PARKED if parked else CHIP_BY_STATE[state]
 
 
 class ListRecord(NamedTuple):
@@ -3564,14 +3528,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         unread_answers = list_answer_ids(entry.item, change_keys)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         asked_after_park = parked and the_list.asked_after_park(entry.item)
-        chip = list_chip(entry.item.state, parked=parked and not asked_after_park, open_question=open_question,
-                         open_ask=open_ask,
-                         open_followup=the_list.has_open_followup(entry.item),
-                         waiting_for_answer=isinstance(visibility, the_list.WaitingForAnswer),
-                         report=isinstance(entry.item.report, the_list.ListReport),
+        chip = list_chip(entry.item.state, parked=parked and not asked_after_park,
+                         unread_answer=bool(unread_answers) or change_unread is not None, open_ask=open_ask,
                          question_item=the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY,
-                         unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers),
-                         unread_change=change_unread is not None)
+                         open_followup=the_list.has_open_followup(entry.item))
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  normalize_search_text(request_search_words(entry.item)))
@@ -4464,9 +4424,10 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + list_chip_script() + TAG_SCRIPT + '''
+''' + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
 const shows=''' + json.dumps(list(ListChip)) + r''';
+const chipByState=''' + json.dumps({state.value: chip.value for state, chip in CHIP_BY_STATE.items()}) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
 const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
 const staffFilters=''' + json.dumps(STAFF_FILTERS) + r''';
@@ -4496,14 +4457,13 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.unreadChange==='true' && data.state!=='Closed') return isParked(data) ? 'needs-me' : 'answers';
+ if(data.state==='Closed') return questionNeedsRead(data) ? 'needs-me' : undefined;
+ const parked=isParked(data) && data.askedAfterPark!=='true';
+ if(data.openFollowup==='true' && !parked) return 'working';
  const native=data.questionItem!==undefined;
  const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
- const index=256*native+128*Boolean(data.report)+64*(data.openAsk==='true')+32*unreadAnswer+
-  16*(data.unreadDelivery==='true')+8*(data.openQuestion==='true')+4*(data.waitingForAnswer==='true')+
-  2*(data.openFollowup==='true')+Number(isParked(data) && data.askedAfterPark!=='true');
- const chip=shows[chipsByState[data.state]?.[index]];
- if(data.state!=='Closed' || chip==='answers') return chip;
+ if(unreadAnswer || data.openAsk==='true' || data.unreadChange==='true') return 'needs-me';
+ return parked ? 'parked' : chipByState[data.state];
 };
 let content=document.querySelector('[data-list]');
 function hiddenListControl(control){
