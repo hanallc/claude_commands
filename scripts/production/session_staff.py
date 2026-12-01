@@ -1018,6 +1018,12 @@ def process_pid(unit: LabeledSession) -> int:
     return unit.claude.pid if isinstance(unit.claude, LiveClaude) else 0
 
 
+def thread_anomaly(unit: LabeledSession) -> str:
+    """Name the read that failed, so the next report shows the cause."""
+    reason = f" ({unit.claude.reason})" if isinstance(unit.claude, ClaudeUnknown) and unit.claude.reason else ""
+    return f"{holder_text(unit)}: cannot read its thread{reason}; staff status may be incomplete"
+
+
 def holder_text(unit: LabeledSession) -> str:
     """Identify the observed process, including uncertain holders."""
     if isinstance(unit.process, ObservedProcess):
@@ -1248,8 +1254,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
             if not unproved:
                 stopped = isinstance(unit.claude, ClaudeNotRunning)
                 if candidates and not stopped:
-                    report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                                   pid=process_pid(unit))
+                    report_anomaly(thread_anomaly(unit), pid=process_pid(unit))
                 if len(candidates) != 1:
                     continue
                 if not stopped:
@@ -1288,8 +1293,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
                                pid=process_pid(unit), check_identity=False,
                                exited_pid=herdr.exited_process_pid(unit.claude.reason) or 0)
             elif process_pid(unit):
-                report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                               pid=process_pid(unit), check_identity=False)
+                report_anomaly(thread_anomaly(unit), pid=process_pid(unit), check_identity=False)
     units: dict[str, dict[str, LabeledSession]] = {}
     for production_name, production in found.items():
         units[production_name] = {}
