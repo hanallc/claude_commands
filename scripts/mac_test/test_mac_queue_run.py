@@ -1,7 +1,8 @@
 """Exercise placement return and SSH routing with executable stand-ins."""
 from __future__ import annotations
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process, run as managed_run
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 import io
 import json
@@ -233,16 +234,15 @@ def run_in_process(command: list[str], environment: dict[str, str]) -> subproces
     return subprocess.CompletedProcess(command, status, output[0], output[1])
 
 
-def end_queue_fixture(process: subprocess.Popen[str] | subprocess.Popen[bytes], caller: BinaryIO,
-                      *, queue_group: bool = False) -> None:
-    """Close the caller pipe so the queue can stop and reap its watcher."""
+def end_queue_fixture(process: ManagedProcess[str] | ManagedProcess[bytes] | subprocess.Popen[str] | subprocess.Popen[bytes],
+                      caller: BinaryIO) -> None:
+    """Close the caller pipe so the queue can stop and reap its watcher; a managed queue loses its whole group."""
     caller.close()
     try:
         _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
     except subprocess.TimeoutExpired:
-        if queue_group:
-            with suppress(ProcessLookupError):
-                send_process_group(process.pid, signal.SIGKILL)
+        if isinstance(process, ManagedProcess):
+            process.send_group_signal(signal.SIGKILL)
         else:
             process.kill()
         _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -280,6 +280,12 @@ class QueueRunTests(unittest.TestCase):
         return [sys.executable, "-m", "scripts.mac_test.mac_queue_run", "--what", "camera shot", "--kind", kind,
                 "--package", "hana", "--worktree", str(root), "--cwd", "/Mac scratch/checkout", "--",
                 "/bin/zsh", "-c", "cargo build -p hana; printf '%s' 'quoted value'"]
+
+    def command_with_caller_pipe(self, root: Path) -> list[str]:
+        """Move the input pipe to the descriptor the queue passes to its watcher."""
+        command = self.command(root)
+        command[3:3] = ["--caller-fd", "3"]
+        return ["sh", "-c", 'exec 3<&0 0</dev/null; exec "$@"', "queue-fixture", *command]
 
     def events(self, root: Path) -> list[list[str]]:
         return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
@@ -683,8 +689,8 @@ with Path(sys.argv[2]).open() as lock:
         command.extend((sys.executable, "-c", work, str(started), str(group), str(workdir)))
         with ExitStack() as floor:
             self.assertTrue(floor.enter_context(sweep.mac_floor_mirror_leases({mirror})))
-            with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  bufsize=0, start_new_session=True) as process:
+            with launch_process(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                bufsize=0) as process:
                 try:
                     assert process.stdout is not None
                     stdout = cast(BinaryIO, process.stdout)
@@ -698,7 +704,7 @@ with Path(sys.argv[2]).open() as lock:
                     self.assertEqual(process.returncode, 0, output.decode())
                 finally:
                     if process.poll() is None:
-                        send_process_group(process.pid, signal.SIGKILL)
+                        process.send_group_signal(signal.SIGKILL)
         self.assertTrue(started.is_file())
 
     def test_a_cwd_outside_the_mirror_does_not_wait_for_the_worktrees_lease(self) -> None:
@@ -810,14 +816,13 @@ with Path(sys.argv[2]).open() as lock:
             reader, writer = os.pipe()
             os.close(writer)
             try:
-                command = self.command(root)
-                command[3:3] = ["--caller-fd", str(reader)]
-                result = subprocess.run(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                with launch_process(self.command_with_caller_pipe(root), env=environment, stdin=reader, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True) as queue:
+                    output, errors = queue.communicate(timeout=TEST_HANG_GUARD_SECS)
             finally:
                 os.close(reader)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("caller watch did not start", result.stderr)
+            self.assertEqual(queue.returncode, 2, output + errors)
+            self.assertIn("caller watch did not start", errors)
             self.assertFalse((root / "events").exists())
 
     def test_caller_watch_ends_a_watcher_without_a_complete_ready_line(self) -> None:
@@ -839,8 +844,7 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                     command = [sys.executable, "-c", queue_program, str(watcher), "--caller-fd", str(reader),
                                *self.command(root)[3:]]
                     # The watcher holds stderr open until it ends. Keep its caller pipe open.
-                    result = subprocess.run(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                    result = managed_run(command, env=environment, pass_fds=(reader,), timeout=TEST_HANG_GUARD_SECS)
                 finally:
                     os.close(reader)
                     os.close(writer)
@@ -857,8 +861,8 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                 with os.fdopen(writer, "wb") as caller:
                     command = [sys.executable, str(queue_with_ready_event(root)), "--caller-fd", str(reader),
                                *self.command(root)[3:]]
-                    queue = subprocess.Popen(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    queue = self.enterContext(launch_process(command, env=environment, pass_fds=(reader,),
+                                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
                     assert queue.stdout is not None and queue.stderr is not None
                     queue_output = cast(TextIO, queue.stdout)
                     try:
@@ -879,7 +883,7 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                                 os.kill(watchers[0], signal.SIGKILL)
                             output, errors = queue.communicate(timeout=10)
                     finally:
-                        end_queue_fixture(queue, caller, queue_group=True)
+                        end_queue_fixture(queue, caller)
                 self.assertEqual(queue.returncode, -signal.SIGTERM, output + errors)
                 self.assertIn("caller watch ended unexpectedly", errors)
                 self.assertEqual([event[0] for event in self.events(root)], ["place-step", "cancel-placement"])
@@ -910,9 +914,9 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
 """
             reader, writer = os.pipe()
             try:
-                with subprocess.Popen([sys.executable, "-c", queue_program, str(watcher), str(reader)],
-                                      env=environment, start_new_session=True, pass_fds=(reader,),
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as queue:
+                with launch_process([sys.executable, "-c", queue_program, str(watcher), str(reader)],
+                                    env=environment, pass_fds=(reader,),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as queue:
                     try:
                         assert queue.stderr is not None
                         self.assertTrue(select.select([queue.stderr], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -1489,8 +1493,8 @@ print('mac_gate_cleaned')
             with self.subTest(waiting=waiting, signum=signum), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 environment = {**queue_fixture(root), "FAKE_QUEUE_WAIT": "1" if waiting else "0", "FAKE_SSH_HOLD": "1"}
-                with subprocess.Popen(self.command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      text=True, env=environment, start_new_session=True) as process:
+                with launch_process(self.command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=environment) as process:
                     try:
                         if waiting:
                             wait_until((root / "waiting").exists, root, processes=(process,))
@@ -1553,8 +1557,8 @@ print('mac_gate_cleaned')
                             + f" || print ended > {root}/order; kill -TERM $(<{root}/app)")
                 wrapper = mac_transport.remote_wrapper(work, on_close, 20).replace("/bin/zsh", zsh)
                 # Its own session stands in for the SSH session on the Mac.
-                with subprocess.Popen([zsh, "-c", wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      text=True, start_new_session=True) as process:
+                with launch_process([zsh, "-c", wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True) as process:
                     try:
                         assert process.stdout is not None and process.stdin is not None
                         self.assertEqual(process.stdout.readline(), f"mac_group={process.pid}\n")

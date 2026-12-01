@@ -45,6 +45,7 @@ from scripts.lib import atomic_file, build_folders, conf, copy_record, removal_g
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
+from scripts.lib.process_supervisor import launch
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state, floor_claims, mac_test
@@ -8609,9 +8610,8 @@ with (mock.patch.object(sweep, "__file__", __file__),
                 master_stream = terminal.enter_context(os.fdopen(master, "rb"))
                 transport = None
                 if mode == "transport killed":
-                    transport = terminal.enter_context(subprocess.Popen(
-                        [sys.executable, "-c", "import os; os.read(0, 1)"], stdin=subprocess.PIPE,
-                        pass_fds=(master,), start_new_session=True))
+                    transport = terminal.enter_context(launch(
+                        [sys.executable, "-c", "import os; os.read(0, 1)"], stdin=subprocess.PIPE, pass_fds=(master,)))
                     master_stream.close()
                 waiting_for_lock = mode.startswith("retry")
                 barrier_path = lock if waiting_for_lock else base / "scan.lock"
