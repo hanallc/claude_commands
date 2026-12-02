@@ -110,6 +110,7 @@ class ReportKind(StrEnum):
     QUESTION = "Question"
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
+    TASK = "Task"
 
 
 class ListDecision(StrEnum):
@@ -145,7 +146,8 @@ class NoItemType(Enum):
 TYPE_BY_REPORT = {ReportKind.BUG: ItemType.BUG, ReportKind.ENHANCEMENT: ItemType.ENHANCEMENT,
                   ReportKind.INVESTIGATION: ItemType.INVESTIGATION, ReportKind.CHANGE: ItemType.BUG,
                   ReportKind.VALIDATION: ItemType.TASK, ReportKind.QUESTION: ItemType.QUESTION,
-                  ReportKind.PROPOSAL: ItemType.PROPOSAL, ReportKind.EFFICIENCY: ItemType.PROPOSAL}
+                  ReportKind.PROPOSAL: ItemType.PROPOSAL, ReportKind.EFFICIENCY: ItemType.PROPOSAL,
+                  ReportKind.TASK: ItemType.TASK}
 
 
 class NoReportScope(StrEnum):
@@ -4368,6 +4370,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
             return ReportKind.BUG
         case investigation.InvestigationPurpose.ENHANCEMENT:
             return ReportKind.ENHANCEMENT
+        case investigation.InvestigationPurpose.TASK:
+            return ReportKind.TASK
         case investigation.InvestigationPurpose.LIST_INVESTIGATION:
             return ReportKind.INVESTIGATION
         case investigation.InvestigationPurpose.INVESTIGATE:
@@ -5965,12 +5969,38 @@ def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
             continue
         if (follower.state is ItemState.BLOCKED and len(befores) == len(follower.blocked_by)
                 and all(_done_before(keeper, before) for before in befores)):
-            _ = _change(keeper, follower.id, _start_follower, FieldChange("Updated", {"state": ItemState.WORKING}),
-                        FOLLOW_SOURCE)
+            started = _change(keeper, follower.id, _start_follower,
+                              FieldChange("Updated", {"state": ItemState.WORKING}), FOLLOW_SOURCE)
+            if (isinstance(started, SavedEdit) and started.before.state is ItemState.BLOCKED
+                    and started.item.state is ItemState.WORKING):
+                _notify_started_follower(keeper, started.item, befores)
 
 
 def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
     return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
+
+
+def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Iterable[int]) -> None:
+    """List 1114, nate Dec 1: "notify". The owner gets one message when its waiting item starts."""
+    if isinstance(item.owner, UnassignedOwner):
+        return
+
+    def before_text(number: int) -> str:
+        try:
+            return f"item {number} ({load(keeper, f'L{number}').title})"
+        except (OSError, ListError):
+            return f"item {number}"
+
+    try:
+        owner = staff.snapshot().by_id(item.owner)
+        if owner is None:
+            raise ListError("the owner has no staff row")
+        done = ", ".join(before_text(number) for number in sorted(befores))
+        _send_assignment_notice(owner, f"Item {item.number} can start: {item.title}\n"
+                                + f"The items before it are done: {done}. The item is Working now.")
+    except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        details = " ".join(str(error).splitlines())
+        print(f"the_list: {item.id} started. The notice to its owner {item.owner} failed. {details}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -8330,6 +8360,11 @@ def _cli_state(value: str) -> str:
     return ItemState.SCHEDULED.value if value == "scheduled" else value
 
 
+# List 1114: nate, Dec 1: "tasks should be able to have anyone as their owner". The Studio already takes these kinds.
+OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
+OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
+
+
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
@@ -8346,8 +8381,8 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
             changes["owner"] = UnassignedOwner(owner_id)
         else:
             owner = members.by_id(staff.StaffId(owner_id))
-            if owner is None or owner.kind != "showrunner":
-                raise ListError("owner must name a showrunner staff id")
+            if owner is None or owner.kind not in OWNER_KINDS:
+                raise ListError(OWNER_REFUSAL)
             changes["owner"] = owner.id
     producer = options.get("producer")
     if isinstance(producer, str):
@@ -8454,9 +8489,11 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
         unsent = "The producer and showrunner notices were" if notify_producer else "The showrunner notice was"
         raise ListError(f"{item.id} was saved. {unsent} not sent. {error}") from error
     producer = next((row for row in staff.active(members, "producer") if row.id == item.producer), None)
-    owner = next((row for row in staff.active(members, "showrunner") if row.id == item.owner), None)
+    owner = next((row for kind in ("showrunner", "unit") for row in staff.active(members, kind) if row.id == item.owner),
+                 None)
     producer_owner = any(row.id == item.owner for row in staff.active(members, "producer"))
-    showrunner = f"Its showrunner is {owner.name}." if owner is not None else "The item has no assigned showrunner."
+    showrunner = ("The item has no assigned showrunner." if owner is None
+                  else f"Its showrunner is {owner.name}." if owner.kind == "showrunner" else f"Its owner is {owner.name}.")
     item_text = f"item {item.number}: {item.title}"
     options = PRODUCER_SCHEDULE_UPDATE_OPTIONS if item.state is ItemState.SCHEDULED else _PRODUCER_UPDATE_OPTIONS
     update_options = ", ".join(f"`{option}`" for option in options)
@@ -8480,7 +8517,7 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
                     raise ListError(_NO_CURRENT_PRODUCER_ROW)
                 if isinstance(reference, UnassignedOwner):
                     raise ListError("the item has no assigned showrunner")
-                raise ListError("the owner has no current showrunner staff row")
+                raise ListError("the owner has no current showrunner or unit staff row")
             _send_assignment_notice(recipient, message)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
@@ -8691,7 +8728,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
                                           + "Working as live, not proved yet")
         if name in ("add", "update"):
             _ = command.add_argument("--title", required=name == "add")
-            _ = command.add_argument("--owner", required=name == "add")
+            _ = command.add_argument("--owner", required=name == "add", help="a showrunner, unit or producer staff ID")
             _ = command.add_argument("--producer")
             for key in ("unit", "next-check", "eta", "next-step", "latest-status", "evidence", "add-evidence", "done-when"):
                 _ = command.add_argument("--" + key)
@@ -9009,7 +9046,7 @@ def main(argv: list[str] | None = None) -> int:
                 changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
             owner = changes.get("owner")
             if owner is None:
-                raise ListError("owner must name a showrunner staff id")
+                raise ListError(OWNER_REFUSAL)
             schedule_edits = _cli_schedule_edits(args)
             if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
                 if changes.get("state") is not ItemState.SCHEDULED:

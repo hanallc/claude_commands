@@ -236,8 +236,27 @@ class TheListTests(unittest.TestCase):
         moved = the_list.load(MORTY.id, one.id).log[-1]
         self.assertEqual((moved.source, moved.what), (the_list.FOLLOW_SOURCE,
                                                        the_list.FieldChange("Updated", {"state": working})))
+        self.assertEqual(self.notices, [(RUNNER.id, f"Item {one.number} can start: Waits for the first\n"
+                                         + f"The items before it are done: item {first.number} (First item). "
+                                         + "The item is Working now.")])
+        self.notices.clear()
         _ = the_list.close(MORTY.id, second.id, "Not needed.", source="morty")
         self.assertEqual(states(), (working, working, blocked))
+        self.assertEqual(self.notices, [(RUNNER.id, f"Item {both.number} can start: Waits for both\n"
+                                         + f"The items before it are done: item {first.number} (First item), "
+                                         + f"item {second.number} (Second item). The item is Working now.")])
+
+    def test_a_failed_start_notice_keeps_the_started_item(self) -> None:
+        first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
+        follower = self.add("Waits", changes={"state": the_list.ItemState.BLOCKED, "blocked_by": (
+            the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        errors = io.StringIO()
+        with (patch.object(the_list, "_send_assignment_notice", side_effect=OSError("no delivery")),
+              redirect_stderr(errors)):
+            _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
+        self.assertIs(the_list.load(MORTY.id, follower.id).state, the_list.ItemState.WORKING)
+        self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
+                         + "failed. no delivery\n")
 
     def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
         def after(*numbers: int) -> the_list.ItemChanges:
@@ -2569,20 +2588,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id])
         self.assertIn("The item has no assigned showrunner.", self.notices[0][1])
 
-    def test_assignment_refuses_notice_to_an_owner_without_a_current_showrunner_row(self) -> None:
+    def test_assignment_refuses_notice_to_an_owner_without_a_current_staff_row(self) -> None:
         missing = staff.StaffId("4bd6593c-bd3b-4de7-ae06-bd5186db2f4a")
-        for owner in (OWNER.id, missing):
-            with self.subTest(owner=owner):
-                item = the_list.add(MORTY.id, "Build plan", owner=owner, source="morty", changes={})
-                self.notices.clear()
-                result, output, error = self.command(
-                    "update", "--id", item.id, "--producer", "dwight", "--source", "morty")
-                self.assertEqual((result, output), (1, ""))
-                self.assertEqual(error, f"the_list: {item.id} was saved. The showrunner notice to {owner} failed. "
-                                 + "the owner has no current showrunner staff row\n")
-                self.assertEqual(the_list.load(MORTY.id, item.id).producer, OTHER.id)
-                self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id])
-                self.assertIn("The item has no assigned showrunner.", self.notices[0][1])
+        item = the_list.add(MORTY.id, "Build plan", owner=missing, source="morty", changes={})
+        self.notices.clear()
+        result, output, error = self.command("update", "--id", item.id, "--producer", "dwight", "--source", "morty")
+        self.assertEqual((result, output), (1, ""))
+        self.assertEqual(error, f"the_list: {item.id} was saved. The showrunner notice to {missing} failed. "
+                         + "the owner has no current showrunner or unit staff row\n")
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, OTHER.id)
+        self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id])
+        self.assertIn("The item has no assigned showrunner.", self.notices[0][1])
+
+    def test_a_task_takes_a_unit_or_a_producer_as_owner(self) -> None:
+        unit = self.command("add", "--item-type", "Task", "--title", "Unit task", "--owner", OWNER.id,
+                            "--producer", "dwight", "--source", "morty")
+        self.assertEqual(unit[:2], (0, "L1\n"))
+        self.assertEqual(the_list.load(MORTY.id, "L1").owner, OWNER.id)
+        self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id, OWNER.id])
+        self.assertIn(f"Its owner is {OWNER.name}.", self.notices[0][1])
+        self.notices.clear()
+        self.assertEqual(self.command("update", "--id", "L1", "--owner", MORTY.id, "--source", "morty"), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, "L1").owner, MORTY.id)
+        self.assertEqual(self.notices, [])
 
     def test_producer_lists_only_its_items_from_mortys_store(self) -> None:
         own = self.add("Dwight's item", changes={"producer": OTHER.id})
@@ -2760,8 +2788,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_producer_update_rejects_an_invalid_owner(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
-            self.assertEqual(self.command("update", "--id", item.id, "--owner", OWNER.id),
-                             (1, "", "the_list: owner must name a showrunner staff id\n"))
+            self.assertEqual(self.command("update", "--id", item.id, "--owner", "4bd6593c-bd3b-4de7-ae06-bd5186db2f4a"),
+                             (1, "", "the_list: owner must name a showrunner, unit or producer staff id\n"))
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
     def test_producer_scoped_update_cannot_reassign_an_item(self) -> None:
@@ -4380,7 +4408,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     the_list.ReportKind.VALIDATION: the_list.ItemType.TASK,
                     the_list.ReportKind.QUESTION: the_list.ItemType.QUESTION,
                     the_list.ReportKind.PROPOSAL: the_list.ItemType.PROPOSAL,
-                    the_list.ReportKind.EFFICIENCY: the_list.ItemType.PROPOSAL}
+                    the_list.ReportKind.EFFICIENCY: the_list.ItemType.PROPOSAL,
+                    the_list.ReportKind.TASK: the_list.ItemType.TASK}
         self.assertEqual(set(expected), set(the_list.ReportKind))
         for kind, shown in expected.items():
             report = the_list.ListReport(kind, "key", "words")
@@ -5669,7 +5698,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     _ = the_list.load(MORTY.id, item.id)
                 _ = path.write_text(before)
         for args in (("add", "--item-type", "Task", "--title", "Bad\ntitle", "--owner", RUNNER.id, "--source", "nate"),
-                     ("add", "--item-type", "Task", "--title", "Title", "--owner", OWNER.id, "--source", "nate"),
+                     ("add", "--item-type", "Task", "--title", "Title", "--owner", "4bd6593c-bd3b-4de7-ae06-bd5186db2f4a", "--source", "nate"),
                      ("add", "--item-type", "Task", "--title", "Title", "--owner", RUNNER.id, "--number", "1", "--source", "nate"),
                      ("add", "--item-type", "Task", "--title", "Title", "--owner", RUNNER.id, "--producer", RUNNER.id, "--source", "nate"),
                      ("update", "--id", "L1", "--producer", "show", "--source", "morty"),
