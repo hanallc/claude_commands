@@ -36,7 +36,7 @@ from scripts.lib import unit_runs
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 
 
 from scripts.production import showrunners, staff
@@ -3032,6 +3032,19 @@ runpy.run_path(str(script), run_name='__main__')
         self.process_rows.append(f"999999 {claude_pid} bash scripts/agents/agent_bg.sh <defunct>")
         _ = self.tick(START + 300)
         self.assertEqual(len(self.sent()), 2)
+
+    def test_process_descendants_stop_at_a_repeated_pid(self) -> None:
+        director = self.unit_one_pid
+        worker = stall_watch.Process(director + 1, director, "bash running")
+        for cycle in (
+            stall_watch.Process(director, director, "claude"),
+            stall_watch.Process(director, worker.pid, "claude"),
+        ):
+            with self.subTest(parent=cycle.parent):
+                # Bound this in-memory scan even when a regression repeats the cycle.
+                guard = LauncherHangGuard("stall-watch process scan", wall_monotonic() - TEST_HANG_GUARD_SECS + 2)
+                with guard.protect():
+                    self.assertEqual(stall_watch.descendants(director, [cycle, worker]), [worker])
 
     def test_subagent_activity_counts_without_a_parent_transcript(self) -> None:
         _ = self.tick(START)
