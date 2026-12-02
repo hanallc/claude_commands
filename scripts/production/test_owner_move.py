@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import override
+from unittest.mock import patch
+
+from scripts.console_text.test_support import accepting_console_text
+from scripts.production import owner_move, producer_map, staff, the_list
+from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
+
+MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
+                       current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
+# A showrunner with a unit of the same name as OWNER: the item's own showrunner wins.
+FAR = staff.StaffRow(staff.StaffId("9b0f3a52-6f4c-4c55-9a43-0f1f3d1c2b7e"), "showrunner", "far", staff.StaffRoot(),
+                   current_session=staff.StaffId("5d6e7f80-91a2-4b3c-8d4e-5f6a7b8c9d0e"))
+FAR_UNIT = staff.StaffRow(staff.StaffId("c3a1e0d4-2b5f-4e8a-9d71-6a5b4c3d2e1f"), "unit", "example",
+                          staff.ReportsTo(FAR.id), current_session=staff.StaffId("6e7f8091-a2b3-4c4d-9e5f-6a7b8c9d0e1f"),
+                          unit_type=staff.UnitDetails("direct"))
+MEMBERS = staff.StaffSnapshot((MORTY, RUNNER, OWNER, OTHER, FAR, FAR_UNIT))
+
+
+class OwnerMoveTests(unittest.TestCase):
+    folder: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staff_file = root / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in MEMBERS.rows]}))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(root), "STAFF_FILE": str(staff_file),
+                                                  "SHOWRUNNER_STATE_DIR": str(root / "state"),
+                                                  "CLAUDE_CODE_SESSION_ID": MORTY.current_session}))
+        _ = os.environ.pop("CONF_DIR", None)
+        config = root / ".claude/config/the_list.conf"
+        config.parent.mkdir(parents=True)
+        _ = config.with_name("console.conf").write_text(f"page.list.owner={MORTY.id}\n")
+        _ = config.write_text("# whole: 1..\nmax_chars.latest_status=80\n# whole: 1..\nmax_chars.next_step=72\n")
+        _ = self.enterContext(patch.object(the_list, "now", return_value=datetime(2026, 12, 1, 20, tzinfo=UTC)))
+        self.enterContext(accepting_console_text())
+        _ = self.enterContext(patch.object(the_list, "_send_assignment_notice"))
+        self.folder = root / "lists"
+
+    def add(self, title: str, *, owner: staff.StaffId = RUNNER.id, unit: str = "",
+            state: the_list.ItemState = the_list.ItemState.NEW) -> the_list.ListItem:
+        return the_list.add(MORTY.id, title, owner=owner, source="nate", changes={"unit": unit, "state": state})
+
+    def test_the_unit_field_sets_the_owner_and_a_new_item_goes_to_queued(self) -> None:
+        moved = self.add("Moved", unit="example")
+        working = self.add("Working", unit="example.", state=the_list.ItemState.WORKING)
+        kept = self.add("Kept")
+        unknown = self.add("Unknown", unit="no such unit")
+        _ = self.add("A unit item", owner=OWNER.id)
+        rows = {row.item.id: (row.owner, row.state, row.note)
+                for row in owner_move.owner_proposals(the_list.records(MORTY.id), MEMBERS)}
+        self.assertEqual(rows, {
+            moved.id: (OWNER, the_list.ItemState.QUEUED, ""),
+            working.id: (OWNER, the_list.ItemState.WORKING, ""),
+            kept.id: (RUNNER, the_list.ItemState.NEW, ""),
+            unknown.id: (RUNNER, the_list.ItemState.NEW, "unit field 'no such unit' names no active unit")})
+
+    def test_the_producer_list_reads_the_map_of_the_owner_after_the_move(self) -> None:
+        agrees = self.add("Agrees", unit="example")
+        disagrees = self.add("Disagrees")
+
+        def lookup(identity: staff.StaffId, _members: staff.StaffSnapshot) -> producer_map.MappedProducer | producer_map.NoProducer:
+            if identity == OWNER.id:
+                return producer_map.MappedProducer(MORTY, OWNER)
+            return producer_map.NO_ROW
+
+        items = the_list.records(MORTY.id)
+        mismatches = owner_move.producer_mismatches(items, owner_move.owner_proposals(items, MEMBERS), MEMBERS, lookup)
+        self.assertEqual([(row.item.id, row.owner, row.mapped) for row in mismatches],
+                         [(disagrees.id, RUNNER, "the map has no producer for this owner")])
+        self.assertNotIn(agrees.id, [row.item.id for row in mismatches])
+
+    def test_the_dry_run_writes_one_list_for_each_showrunner_and_changes_no_record(self) -> None:
+        item = self.add("A title | with a pipe", unit="example")
+        before = (Path(os.environ["SHOWRUNNER_STATE_DIR"]) / MORTY.id / "list" / f"{item.id}.md").read_text()
+        summary = owner_move.dry_run(the_list.records(MORTY.id), MEMBERS, self.folder,
+                                     lambda _identity, _members: producer_map.MappedProducer(MORTY, OWNER))
+        self.assertEqual(summary, "show: 1 items, 1 to another owner, 0 with a note\n"
+                         + "producer field and map disagree: 0 items\n")
+        self.assertIn(f"| {item.id} | example | Queued | New | A title / with a pipe |  |",
+                      (self.folder / "show.md").read_text())
+        self.assertEqual((Path(os.environ["SHOWRUNNER_STATE_DIR"]) / MORTY.id / "list" / f"{item.id}.md").read_text(),
+                         before)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

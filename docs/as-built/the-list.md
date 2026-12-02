@@ -146,6 +146,18 @@ Any staff session can run the queue commands. The item log names the caller.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
 
+### Owner move (dry run)
+
+`scripts/production/owner_move.py --out <folder>` reads the List and changes no record (List 1103 Phase 3).
+It writes `<showrunner>.md` for each showrunner that owns open items.
+- Each row proposes an owner: the member that the unit field names, else the showrunner.
+- A unit of the item's own showrunner wins over a unit of the same name elsewhere.
+- A unit field that names no single unit or showrunner keeps the showrunner and gets a note.
+- A New item with a new owner goes to Queued. A Working item stays Working. Other states stay until the marks phase.
+
+It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
+Each showrunner corrects its Owner and State cells. morty settles the producer rows.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
