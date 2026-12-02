@@ -4417,14 +4417,14 @@ class SwapInReadingsTests(unittest.TestCase):
                 room = gate.inputs_room(snapshot.inputs, snapshot.policy)
                 assert isinstance(room, records.MemoryRoom)
                 self.assertEqual(room.agent_swap_demand, records.GIB)
-                self.assertEqual(room.cap, 16 * records.GIB)
+                self.assertEqual(room.build_cap_bytes(0), 16 * records.GIB)
                 _ = (root / "meminfo").write_text("MemAvailable: 10485760 kB\nMemTotal: 67108864 kB\n"
                                                    + "SwapTotal: 16777216 kB\nSwapFree: 8388608 kB\n")
                 with mock.patch.object(time, "monotonic", return_value=101):
                     current = reader.host()
                 room = gate.memory_room(current, (), policy)
                 assert isinstance(room, records.MemoryRoom)
-                self.assertEqual(room.cap, 6 * records.GIB)
+                self.assertEqual(room.build_cap_bytes(0), 6 * records.GIB)
 
     def test_system_readings_refuse_missing_and_unreadable_vmstat(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -9075,7 +9075,7 @@ class CiSliceAdmissionTests(unittest.TestCase):
                 self.assertEqual(room.available, 60 * GIB)
                 self.assertEqual(room.used, run_bytes * GIB)
                 self.assertEqual(room.ci_use, ci_bytes * GIB)
-                self.assertEqual(room.cap, (60 + ci_bytes + run_bytes - 3) * GIB)
+                self.assertEqual(room.build_cap_bytes(0), (60 + ci_bytes + run_bytes - 3) * GIB)
 
     def test_missing_ci_limit_does_not_block_grants_or_cleanup(self) -> None:
         with AdmissionFixture() as fixture:
@@ -11107,6 +11107,10 @@ class ServiceTests(unittest.TestCase):
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             granted = only_admitted(fixture.server.handle_request(request))
             fixture.scoped_peak(granted)
+            # The grant stages a source refusal clear for the alert thread. Its end changes the saved outbox,
+            # so let it end and save before the count; under load it can end inside the release.
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+            fixture.server.persist()
             fixture.fault.seen.clear()
             self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("release-saves", granted.reservation, 0)),
                              [wire.Ok()])

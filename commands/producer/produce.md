@@ -109,10 +109,11 @@ For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-st
 Run an `update` command from a List message as it is.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
 A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
-Only a Working item goes to Needs me, Blocked or Paused.
-For Needs me, give `--needs-me-sentence` with one sentence on what nate does.
-For Blocked, give `--blocked-by N:Delivered` for each item it waits for.
-It goes back to Working when each one is Delivered or Closed. Other condition words keep it Blocked.
+Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
+A mark keeps the state and queue place of a New, Queued or Working item.
+For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
+For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
+An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.

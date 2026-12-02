@@ -4803,6 +4803,26 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
+        with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
+            folder = Path(directory)
+            request: dict[str, object] = {'mode': 'targeted-test'}
+            cloud_gate.save(folder / 'request.json', request)
+            worker = mock.Mock(side_effect=AssertionError('The worker must make no AWS call'))
+            stop_error = 'The fixture controller did not stop'
+
+            def service(_command: Sequence[str]) -> int:
+                self.assertEqual(cloud_gate.execute_gate_worker(folder, worker), 0)
+                raise process_stop.GateControllerStopFailed(stop_error)
+
+            with self.assertRaisesRegex(GateRefused, cloud_gate.NO_SCALER_RESULT):
+                _ = cloud_gate.run_service(folder, folder, request, ('fixture-service',), service, ledger.CostLedger(folder))
+            reason = "The tested commit sends the run word 'targeted-test', which main does not read. Merge main first."
+            self.assertEqual(errors.getvalue().splitlines(), [reason, stop_error])
+            self.assertEqual(cloud_gate.read(folder / 'outcome.json'),
+                             {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+            worker.assert_not_called()
+
     def test_assigned_route_preserves_a_verdict_with_open_settlement(self) -> None:
         assignment = aws_gate_assignment().assignment
         claim = placement.assigned_claim_reference(assignment)
@@ -5680,7 +5700,7 @@ print('200', end='')
                 before = len(self.fallback_rows())
                 outcome = cloud_gate.run(self.repo, full=True, mode=mode, module_time_limit_s=1800, service=service)
                 reason = cloud_gate.old_candidate_reason(mode)
-                self.assertEqual(outcome, cloud_gate.CloudDeclined(reason))
+                self.assertEqual(outcome, cloud_gate.CloudRunWordRefused(reason))
                 service.assert_not_called()
                 rows = self.fallback_rows()
                 self.assertEqual(len(rows), before + 1)
@@ -5694,7 +5714,7 @@ print('200', end='')
         with (mock.patch.object(cloud_gate, 'accepts_suite_mode', return_value=False),
               mock.patch.object(gate_source, 'archive', wraps=gate_source.archive) as archive):
             result = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=service)
-        self.assertIsInstance(result, cloud_gate.CloudDeclined)
+        self.assertIsInstance(result, cloud_gate.CloudRunWordRefused)
         archive.assert_not_called()
         service.assert_not_called()
 
@@ -7752,8 +7772,9 @@ print('200', end='')
                   mock.patch.object(gate, 'run_suites') as local, redirect_stdout(StringIO())):
                 before = len(self.fallback_rows())
                 reason = cloud_gate.old_candidate_reason(mode)
-                with self.assertRaisesRegex(GateRefused, reason):
+                with self.assertRaisesRegex(GateRefused, reason) as refused:
                     _ = gate.run_gate_suites(self.repo, full=True, mode=mode, target=target)
+                self.assertNotIsInstance(refused.exception, gate.AwsGateTookNoRun)
                 local.assert_not_called()
                 service.assert_not_called()
                 report.assert_called_once()
@@ -7761,7 +7782,7 @@ print('200', end='')
                 self.assertEqual(sent.claim, claim)
                 self.assertIsInstance(sent.path, placement.DispatchPathSettled)
                 self.assertIsInstance(sent.evidence, execution_identity.ExecutionNotStarted)
-                self.assertEqual(sent.outcome, placement.PrelaunchRefused(f'AWS gate took no run. {reason}'))
+                self.assertEqual(sent.outcome, placement.AttemptCancelled(reason))
                 journal = gate_dispatch.GateDispatchJournal(binding.journal).read()
                 self.assertEqual(journal.state, 'no launch')
                 self.assertEqual(journal.folders, ())

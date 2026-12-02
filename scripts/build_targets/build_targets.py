@@ -79,12 +79,14 @@ class CliArguments(argparse.Namespace):
         self.no_probe: bool = False
         self.mac_only: bool = False
         self.remote_kinds_file: str = ""
+        self.natedev_followup_file: str = ""
         self.session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION
         self.claim_identity_file: str = ""
         self.claim_id: str = ""
         self.episode: str = ""
         self.attempt: str = ""
         self.assignment_file: str = ""
+        self.settings: str = ""
         self.result_file: str = ""
         self.box_type: str = ""
         self.region: str = ""
@@ -147,6 +149,11 @@ def parser() -> argparse.ArgumentParser:
     _ = commands.add_parser("submitting-session")
     source = commands.add_parser("source-key")
     _ = source.add_argument("--repo-root", required=True)
+    coverage = commands.add_parser("natedev-coverage")
+    _ = coverage.add_argument("--assignment-file", required=True)
+    _ = coverage.add_argument("--settings", required=True)
+    _ = coverage.add_argument("--repo-root", required=True)
+    _ = coverage.add_argument("--package", default="")
     backoff = commands.add_parser("probe-backoff")
     _ = backoff.add_argument("--target", required=True)
     _ = backoff.add_argument("--no-probe", action="store_true")
@@ -161,6 +168,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--target", default="")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
+    _ = eligible.add_argument("--natedev-followup-file", default="")
     _ = eligible.add_argument("--new-step", action="store_true")
     _ = eligible.add_argument("--probe-marks-file", default="")
     register = commands.add_parser("register-local")
@@ -570,6 +578,56 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     return placement.PlacementCandidate(destination, policy, settings)
 
 
+def natedev_followup_targets(constraints: placement.PlacementConstraints, targets: Mapping[str, LocalTarget | SshTarget],
+                            repo_root: Path, package: str) -> list[str]:
+    """List the Mac targets whose compile step also needs a Linux compile."""
+    from scripts.build_queue import placement
+    from scripts.mac_test import eligibility
+
+    names: list[str] = []
+    for candidate in constraints.candidates:
+        destination = candidate.destination
+        target = targets.get(destination.target)
+        if (not isinstance(target, SshTarget) or target.platform != "macos"
+                or not isinstance(candidate.eligibility, placement.AllowedHost)
+                or not isinstance(destination.scope, claim_state.RepositoryScope)):
+            continue
+        repository = eligibility.KnownRepository(destination.scope.name)
+        excluded = eligibility.linux_only_packages(conf.read(target.settings), repository)
+        if isinstance(excluded, set) and excluded and eligibility.has_linux_only(repo_root, package, excluded):
+            names.append(target.name)
+    return names
+
+
+def command_natedev_coverage(args: CliArguments) -> int:
+    """Read the assigned Mac's current Linux-only policy after its pass."""
+    from scripts.build_queue import admission_wire
+    from scripts.mac_test import eligibility
+
+    try:
+        saved = admission_wire.read_assignment(Path(args.assignment_file))
+        if not isinstance(saved, admission_wire.Assignment):
+            raise ValueError("expected a Mac assignment")
+        assignment = saved.assignment
+        scope = assignment.destination.scope
+        if assignment.destination.provider != "mac" or not isinstance(scope, claim_state.RepositoryScope):
+            raise ValueError("expected a Mac assignment for the repository")
+        config = conf.read(Path(args.settings))
+        key = f"linux_only.{scope.name}"
+        if not isinstance(config.settings, dict) or config.effective_key(key) not in config.settings:
+            raise ValueError(f"{config.source}: cannot read {key}")
+        excluded = config.value(key, eligibility.comma_values, allow_blank=True, recover_invalid=False)
+        if excluded and eligibility.has_linux_only(Path(args.repo_root), args.package, excluded):
+            source = assignment.source_key
+            print(f"required {source.key}" if isinstance(source, execution_identity.SourceKeyKnown) else "required")
+        else:
+            print("not-required")
+    except (OSError, ValueError, admission_wire.AdmissionUnavailable) as error:
+        print(f"build targets: cannot check Linux-only package coverage after the Mac pass: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def command_constraints(args: CliArguments) -> int:
     """Print fixed candidates without probing or selecting a host."""
     from scripts.mac_test import eligibility
@@ -588,15 +646,28 @@ def command_constraints(args: CliArguments) -> int:
     session = claim_state.submitting_session(args.session)
     routing = LocalRequired(args.local_reason) if args.local_reason else ANY_ELIGIBLE_TARGET
     selection = Pinned(args.target or "mac") if args.target or args.mac_only else ROUTED
-    rule = step_routing_rule(cast(StepKind, args.kind), routing, selection)
-    constraints = fixed_placement_constraints(Path(args.repo_root).resolve(), args.package,
-        cast(StepKind, args.kind), (), session, execution_identity.SourceKeyUnavailable("source is not submitted yet"), routing, selection)
-    print("any_target" if isinstance(rule, AnyTarget) else f"natedev_only {rule.reason}")
+    kind = cast(StepKind, args.kind)
+    rule = step_routing_rule(kind, routing, selection)
     selected_name = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
+    repo_root = Path(args.repo_root).resolve()
+    source = execution_identity.SourceKeyUnavailable("source is not submitted yet")
     shown: set[str] = set()
     with conf.report_key_changes():
         targets = {target.name: target for target in read_targets(
             selected=selected_name, purpose=RegistryRead.PLACEMENT)}
+        followup: list[str] = []
+        inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
+                            and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
+        constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection)
+        if inspect_followup:
+            try:
+                followup = natedev_followup_targets(constraints, targets, repo_root, args.package)
+            except (OSError, ValueError, conf.Unusable) as error:
+                print(f"build targets: cannot check Linux-only package coverage: {error}", file=sys.stderr)
+                return 2
+    if args.natedev_followup_file:
+        write_text_atomic(Path(args.natedev_followup_file), "".join(f"{name}\n" for name in followup))
+    print("any_target" if isinstance(rule, AnyTarget) else f"natedev_only {rule.reason}")
     for candidate in constraints.candidates:
         destination = candidate.destination
         if destination.target in shown:
@@ -1903,6 +1974,8 @@ def main() -> int:
 
             print(treekey.tree_key(args.repo_root) or "")
             return 0
+        if args.command == "natedev-coverage":
+            return command_natedev_coverage(args)
         if args.command == "submitting-session":
             print(claim_state.session_id(claim_state.submitting_session(args.session)))
             return 0
