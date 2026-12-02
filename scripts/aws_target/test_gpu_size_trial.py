@@ -32,11 +32,13 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
+from scripts.build_queue import execution_identity, placement
 from scripts.build_targets import build_targets
 from scripts.lib import conf
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment
+from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -722,6 +724,44 @@ elif name == 'cargo':
                         self.assertFalse((run / name).exists())
                     for name in ('junit.xml', 'samples/test.json', 'nextest.log'):
                         self.assertTrue((run / name).is_file())
+
+    def test_preparation_receives_the_held_provider_claim(self) -> None:
+        class PreparationReached(Exception):
+            pass
+
+        override_fixture_settings(conf.path('cloud_gate'),
+            'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
+        scope = claim_state.RepositoryScope('hana', 'https://github.com/hanallc/hana')
+        episode, attempt = 'episode', 'attempt'
+        claim_id = execution_identity.assigned_claim_id(episode, attempt)
+        reference = placement.ProviderClaimReference('ssh', 'hana-gpu', scope, claim_id, episode, attempt)
+        launch = trial.AssignedHanaGpuLaunch(reference, lambda: self.fail('The GPU service started during preparation'))
+        self.assertEqual(launch.trial, reference.claim_id)
+        request = trial.HanaGpuRequest(('--test', 'fixture'), ('g6.2xlarge',))
+        folder = trial.trial_root() / 'comparison'
+        cases = (
+            ('size comparison', lambda: trial.prepare(self.root, 'HEAD', folder), placement.NoProviderClaim()),
+            ('assigned nextest', lambda: trial.run_nextest(self.root, 'HEAD', request, launch=launch), reference),
+            ('standalone nextest', lambda: trial.run_nextest(self.root, 'HEAD', request), placement.NoProviderClaim()),
+        )
+
+        with (mock.patch.object(trial, 'checked', return_value='a' * 40),
+              mock.patch.object(trial, 'export_source', return_value=self.root),
+              mock.patch.object(trial, 'preflight', return_value={}),
+              mock.patch.object(gate.BuildHoldWait, 'wait_until_free')):
+            for name, run, expected in cases:
+                with (self.subTest(name=name),
+                      mock.patch.object(trial, 'preparation_place', create=True,
+                                        side_effect=PreparationReached) as preparation):
+                    with self.assertRaises(PreparationReached):
+                        _ = run()
+                    preparation.assert_called_once()
+                    assert preparation.call_args is not None
+                    held_place = cast(object, preparation.call_args.kwargs['held_place'])
+                    if isinstance(expected, placement.ProviderClaimReference):
+                        self.assertIs(held_place, expected)
+                    else:
+                        self.assertEqual(held_place, expected)
 
     def test_prepare_stops_before_build_when_hold_refuses(self) -> None:
         outside = self.root / 'outside'

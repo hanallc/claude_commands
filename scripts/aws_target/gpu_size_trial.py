@@ -36,6 +36,7 @@ from scripts.aws_target.config import SpendingSettings, gate_deployment, read_se
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
+from scripts.build_queue import placement
 from scripts.build_targets import target_config
 from scripts.lib import conf, process_stop
 from scripts.production import gate
@@ -670,11 +671,12 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
 
 def prepare(repo: Path, commit: str, folder: Path) -> None:
     with new_trial(folder):
-        prepare_locked(repo, commit, folder)
+        prepare_locked(repo, commit, folder, held_place=placement.NoProviderClaim())
 
 
 def prepare_locked(repo: Path, commit: str, folder: Path,
-                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON) -> None:
+                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON, *,
+                   held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> None:
     """Check external tools, then admit the local preparation worker."""
     folder = host_trial_folder(folder)
     log = folder / 'prepare.log'
@@ -697,7 +699,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
         write_json(folder / 'request.json', request)
         hold = gate.BuildHoldWait()
         hold.wait_until_free()
-        with gate.gate_reservation(repo, folder, hold, mode=gate.SuiteMode.TARGETED) as place:
+        with preparation_place(repo, source, hold, held_place=held_place) as place:
             hold.wait_until_free()
             command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
             with log.open('wb') as output:
@@ -2177,8 +2179,12 @@ def online_main(arguments: Sequence[str]) -> int:
 
 @dataclass(frozen=True)
 class AssignedHanaGpuLaunch:
-    trial: str
+    held_place: placement.ProviderClaimReference
     before_service: Callable[[], None]
+
+    @property
+    def trial(self) -> str:
+        return self.held_place.claim_id
 
 
 @dataclass(frozen=True)
@@ -2195,7 +2201,8 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False):
         with redirect_stdout(sys.stderr):
-            prepare_locked(repo, commit, folder, request)
+            held_place = launch.held_place if isinstance(launch, AssignedHanaGpuLaunch) else placement.NoProviderClaim()
+            prepare_locked(repo, commit, folder, request, held_place=held_place)
 
         def remove_unstarted_inputs() -> None:
             if (folder / 'online.json').exists():
