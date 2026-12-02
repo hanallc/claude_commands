@@ -1933,7 +1933,7 @@ If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
 `/console/studio.html` reads the numbered List records when it renders.
-The live console keeps rendered pages and their gzip copies for up to 96 queries (`studio_cache.py`).
+The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
 This limit includes the start query, which stays in the cache.
 When the cache is full, a new query drops the other query with the oldest read.
 A later read of the dropped query renders a new page.

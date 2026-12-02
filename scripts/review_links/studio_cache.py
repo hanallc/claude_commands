@@ -219,9 +219,10 @@ class _QuerySlot:
 # The query of the Studio page that opens without filters.
 START_QUERY = ""
 
-# The Dec 2 journal peaked at 83 distinct read queries in a rolling hour.
-# Keep space for that peak, the start query and 12 more queries.
-MAX_QUERY_SLOTS = 96
+# A slot lives studio_cache_warm_minutes (5) after its last read, and each change renders every slot again.
+# Real use on Dec 2 (03:22-11:30, test queries x= left out) peaked at 2 queries in a 5-minute window,
+# with the start query. 8 keeps that peak with room, and caps a change at 8 renders (about 3 s CPU).
+MAX_QUERY_SLOTS = 8
 
 
 def clock_seconds() -> float:
