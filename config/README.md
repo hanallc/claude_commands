@@ -84,11 +84,36 @@ Recovery prefers a value that also passes the current setting's limit.
 With no usable value, it raises `conf.Unusable`.
 `ConfigRead.origin(key, convert)` distinguishes a usable live value, a recovered value and an unavailable value without a warning.
 
+`conf.py` splits and trims lines with ASCII whitespace, as `conf.sh` does.
+It removes the text from a `#` that follows white space, so a value cannot hold ` #`.
+A `<key>.<short-host>` row uses the limit line directly above it.
+
+In a hook, an alert or a `finally` path, catch `conf.Unusable` at use, so the other results still go out.
+`conf.diagnostics(report=False)` collects the warnings of a read for the caller to print.
+
+A limit that guards saved or accepted work reads `ConfigRead.whole_upper_bound(key)`.
+That is the upper bound of the key's `# whole:` line, and it recovers like the value.
+A new request reads the live value.
+A key whose value goes to a file seek or read converts with `conf.file_byte_count`, which refuses a value above `sys.maxsize`.
+
 `/tune` and `/zone` make an approved value live on both machines at once.
 They do not push. The row waits for main: the next merge push adds it under
 the main push lock that the merge holds, and pulls main on the Mac. When no
 merge runs, the notes timer adds it. Main never moves under a running merge
 because of a Save.
+
+## Checks
+
+`scripts/lib/test_config_form.py` checks the rules above on `git ls-files config/` and on the code under `scripts/`.
+It checks the row format, the key form, section lines, comments and limits, and blank lines.
+It finds a config read outside the one reader and a `*_CONFIG` or `*_CONFIG_FILE` environment variable.
+It finds a module-level number literal with a tunable name, such as `MAX_*` or `*_BYTES`.
+It reports a `.json` or `.lock` file in `config/` that Git does not track.
+The typed allow lists are in `scripts/lib/config_form_exceptions_test_support.py`.
+Each row states its reason and its lifetime. The test fails on a stale row.
+
+`scripts/production/fixture_conf_keys.py` lists the config key reads that a branch breaks.
+It refuses a branch that removes a key that the same source on main still reads.
 
 ## accounts.conf
 
@@ -635,7 +660,7 @@ A corrupt or unreadable ledger refuses spending and remains unchanged.
 `notification_recipient` selects the showrunner through the existing message interface.
 `notification_timeout_s` bounds each delivery attempt.
 Each limit event stores a pending or delivered state.
-The guard sends pending events after releasing the ledger lock.
+The guard, a refused gate booking and a refused Hana start send pending events after releasing the ledger lock.
 Each pending event stores its retry deadline and delivery owner.
 `notification_retry_s=300` sets the minimum interval between delivery attempts.
 A separate delivery lock prevents concurrent sends.

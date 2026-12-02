@@ -5,15 +5,20 @@ from html import escape
 
 
 def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, step: Decimal,
-           value: Decimal, live: Decimal, decimals: int, live_note: str = "") -> str:
-    """Render the choice and the current setting on the same scale."""
+           value: Decimal, live: Decimal, decimals: int, unit: str = "", live_note: str = "") -> str:
+    """Render the choice and the current setting on the same scale.
+
+    A unit such as "s" or "days" follows each shown value after a space.
+    """
     identity = escape(identity)
-    chosen = f"{value:.{decimals}f}"
-    current = f"{live:.{decimals}f}" + (f", {live_note}" if live_note else "")
+    suffix = f" {unit}" if unit else ""
+    chosen = f"{value:.{decimals}f}{suffix}"
+    current = f"{live:.{decimals}f}{suffix}" + (f", {live_note}" if live_note else "")
     fill = _position(value, minimum, maximum)
     mark = _position(live, minimum, maximum)
     return (
-        f'<div id="{identity}" class="setting-slider" data-decimals="{decimals}" data-live="{live:f}" '
+        f'<div id="{identity}" class="setting-slider" data-decimals="{decimals}" data-unit="{escape(unit)}" '
+        f'data-live="{live:f}" '
         f'style="--setting-fill:{fill};--setting-live:{mark}">'
         f'<label for="{identity}-value">{escape(label)}</label>'
         f'<output for="{identity}-value" data-slider-value>{chosen}</output>'
@@ -106,8 +111,9 @@ const pageSettingControls=(()=>{
   const output=root.querySelector('[data-slider-value]');
   const now=root.querySelector('.setting-slider-now');
   const min=Number(input.min),max=Number(input.max),decimals=Number(root.dataset.decimals);
+  const suffix=root.dataset.unit ? ' '+root.dataset.unit : '';
   let live=Number(root.dataset.live);
-  const format=value=>Number(value).toFixed(decimals);
+  const format=value=>Number(value).toFixed(decimals)+suffix;
   const position=value=>Math.min(100,Math.max(0,(value-min)/(max-min)*100))+'%';
   function draw(){
    const value=input.valueAsNumber;

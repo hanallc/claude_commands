@@ -31,7 +31,7 @@ from enum import Enum
 from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Lock, local
+from threading import Barrier, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
@@ -58,6 +58,7 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from scripts.usage import agents_log
 from scripts.herdr import herdr, pane_launch
+from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, session_records, sessions
@@ -5428,7 +5429,7 @@ class StopResumeTests(unittest.TestCase):
         self.detach.assert_called()
 
     def test_resume_prepares_the_transcript_cursor_before_launch(self) -> None:
-        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
+        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / worktree_links.project_folder(Path(self.entry["cwd"])) / f"{self.entry['session_id']}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"type":"assistant","message":{"content":"old context"}}\n')
         before = path.stat().st_size
@@ -5656,6 +5657,32 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_called_once()
         command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
         self.assertEqual(command[command.index("resume") + 1], str(new / "crates"))
+
+    def test_saved_launch_resume_moves_the_conversation_to_the_moved_folder_project(self) -> None:
+        from scripts.worktree import worktrees
+
+        old = self.root / "old checkout"
+        new = self.root / "new checkout"
+        (old / "crates").mkdir(parents=True)
+        self.entry["cwd"] = str(old / "crates")
+        pane_record.write("agents", self.entry)
+        identity = self.entry["session_id"]
+        earlier = self.root / ".claude3" / "projects" / worktree_links.project_folder(old / "crates")
+        earlier.mkdir(parents=True)
+        for transcript in (self.root / ".claude3" / "projects").glob(f"*/{identity}.jsonl"):
+            _ = transcript.rename(earlier / transcript.name)
+        folder_identity = worktrees.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktrees.WorktreeMove(old, new, "origin", "alpha", "test", worktrees.MoveOutput.LIVE_UNIT)
+        journal = worktrees.MoveJournal(move, folder_identity, folder_identity, "", Path(".git"), (),
+                                        worktrees.MoveStage.FINISHED)
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktrees")}):
+            worktrees.write_move(journal)
+            result = stop_resume.resume("alpha", why="account move")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        destination = self.root / ".claude3" / "projects" / worktree_links.project_folder(new / "crates")
+        self.assertTrue((destination / f"{identity}.jsonl").is_file())
+        self.assertFalse((earlier / f"{identity}.jsonl").exists())
 
     def test_resume_uses_the_saved_folder_with_an_incomplete_move_record(self) -> None:
         from scripts.worktree import worktrees
@@ -7182,6 +7209,9 @@ class StopResumeTests(unittest.TestCase):
 REAL_PREPARE_MOVE = stop_resume._prepare_move  # pyright: ignore[reportPrivateUsage]
 REAL_MOVE_NOW = stop_resume._move_now  # pyright: ignore[reportPrivateUsage]
 REAL_HUNG_ROW_HOLDER = stop_resume._hung_row_holder  # pyright: ignore[reportPrivateUsage]
+# A slow step waits for the deadline to end the holders. Under a load of 60 that takes more than 5 s.
+# This bound only stops a test that hangs; the deadline under test stays 0.5 s.
+HOLDER_END_WAIT_SECONDS = 120
 
 
 @final
@@ -7382,6 +7412,10 @@ class MoveNowTests(unittest.TestCase):
         process.mkdir(parents=True, exist_ok=True)
         _ = (process / "stat").write_text(f"{pid} (bash) S 1 " + "0 " * 17 + start + "\n")
         _ = (process / "environ").write_bytes(f"CLAUDE_CODE_SESSION_ID={session}\0".encode())
+
+    def join_before_cleanup(self, worker: Thread) -> None:
+        """The thread ends while HOME is the fixture; a late write never reaches the live move files."""
+        self.addCleanup(lambda: worker.join() if worker.ident is not None else None)
 
     def hold_row(self, session: str = "alpha") -> ExitStack:
         holder = ExitStack()
@@ -7739,13 +7773,13 @@ with operation as activity, ExitStack() as locks:
                     check_presence: bool) -> object:
             if row.session == "free" and slow_step == "prepare":
                 starting.set()
-                self.assertTrue(escalated.wait(5))
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
             return REAL_PREPARE_MOVE(row, target, record, check_presence=check_presence)
 
         def start(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
             if selected == ["free"] and slow_step == "start":
                 starting.set()
-                self.assertTrue(escalated.wait(5))
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
             self.moved.append(selected)
             return [self.up(name, target) for name in selected]
 
@@ -8096,7 +8130,7 @@ finally:
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_move_by_hand_takes_the_row_of_an_automatic_move(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         for target in ("claude3", "claude4"):
             with self.subTest(target=target):
@@ -8113,6 +8147,7 @@ finally:
                         worker = Thread(target=lambda: hand.append(
                             stop_resume.move_sessions(["alpha"], target, why="by hand", user_command=True)))
                         workers.append(worker)
+                        self.join_before_cleanup(worker)
                         worker.start()
                         limit = time.monotonic() + 10
                         while moves.read_latest_request("alpha") == automatic and time.monotonic() < limit:
@@ -8360,7 +8395,7 @@ finally:
         return hooks
 
     def test_hand_moves_take_the_row_in_arrival_order(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         _ = self.moves_remove_their_requests()
         holder = self.hold_row()
@@ -8369,6 +8404,7 @@ finally:
         newer: list[list[stop_resume.MoveResult]] = []
         worker = Thread(target=lambda: newer.append(
             stop_resume.move_sessions(["alpha"], "claude4", why="second", user_command=True)), daemon=True)
+        self.join_before_cleanup(worker)
 
         def poll(_seconds: float) -> None:
             if current_thread() is main_thread():

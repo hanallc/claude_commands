@@ -1546,6 +1546,36 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                          'time': self.now - 9000 + count * 6, 'result': 'launched'})
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
+    def test_a_type_with_few_runs_of_the_kind_takes_the_next_run(self) -> None:
+        worker, variants = self.steering_fixture()
+        override_fixture_settings(self.root / 'cloud_gate.conf', '# whole: 0..100\nmin_runs_per_type=5')
+        # The 16 CPU type is the cheapest, and the window has only 16 CPU runs.
+        self.variant_prices(variants, {(row.region, row.instance_type, row.zone): rate for row in variants
+            for size, rate in (('m7a.4xlarge', '.1'), ('c7a.8xlarge', '.3')) if row.instance_type == size})
+        small = [('m7a.4xlarge', 'us-east-2', 600)] * 5
+        self.gate_history(small)
+        with redirect_stdout(StringIO()) as output:
+            ranked = worker.rank_variants(variants, 'gate')
+        self.assertEqual((ranked[0].instance_type, ranked[1].instance_type), ('c7a.8xlarge', 'c7a.8xlarge'))
+        self.assertEqual(ranked[-2:], [row for row in variants if row.instance_type == 'm7a.4xlarge'
+                                       and row.region == 'us-west-2'])
+        self.assertIn('Cloud gate places this run on c7a.8xlarge: it has 0 finished gate runs in run_cost_days; '
+                      + 'min_runs_per_type=5.', output.getvalue())
+        # A run outside the daily limit keeps the price order.
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(worker.rank_variants(variants, 'gate', outside_daily_limit=True)[0].instance_type,
+                             'm7a.4xlarge')
+        self.assertNotIn('places this run', output.getvalue())
+        # Gate runs do not count for another kind: no type has a test-affected run, so price decides.
+        with redirect_stdout(StringIO()):
+            self.assertEqual(worker.rank_variants(variants, 'test-affected')[0].instance_type, 'm7a.4xlarge')
+        # Each type at the minimum returns to the price order.
+        large = [(size, 'us-east-2', 600) for size in ('c7a.8xlarge', 'm7a.8xlarge') for _ in range(5)]
+        self.gate_history(small + large)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(worker.rank_variants(variants, 'gate')[0].instance_type, 'm7a.4xlarge')
+        self.assertNotIn('places this run', output.getvalue())
+
     def test_a_type_and_region_above_max_gate_minutes_is_not_tried(self) -> None:
         worker, variants = self.steering_fixture()
         first, second, third = conf.read(self.root / 'cloud_gate.conf').words('instance_types')
@@ -3844,6 +3874,42 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         for query in self.fake.commands:
             self.assertEqual(query[query.index('--filters') + 1], 'Name=tag:GateAttempt,Values=orphan')
 
+    def service_cleanup_worker(self) -> cloud_gate.GateWorker:
+        worker = self.worker_with_pending_gate()
+        worker.launch_cleanup = cloud_gate.SERVICE_CLEANUP
+        self.fake.has_instance = False
+        return worker
+
+    def test_service_cleanup_starts_the_reconcile_service_and_does_not_wait(self) -> None:
+        worker = self.service_cleanup_worker()
+        self.advance(8 * 3600)
+        with (mock.patch.object(cloud_gate, 'process_start', return_value=Gone()),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as start):
+            worker.start_reconcile()
+        command = cast(list[str], start.call_args.args[0])
+        self.assertIn('--no-block', command)
+        self.assertEqual(command[command.index('--reconcile'):command.index('--reconcile') + 5],
+                         ['--reconcile', '--directory', str(self.book.directory), '--settings', str(self.settings)])
+        self.assertEqual(start.call_args.kwargs, {'existing_unit': 'cloud-gate-reconcile'})
+        self.assertEqual(self.fake.commands, [])
+        self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
+
+    def test_service_cleanup_cleans_in_process_when_the_service_does_not_start(self) -> None:
+        worker = self.service_cleanup_worker()
+        self.advance(8 * 3600)
+        with (mock.patch.object(cloud_gate, 'process_start', return_value=Gone()),
+              mock.patch.object(cloud_gate, 'start_reconcile_service', side_effect=OSError('No user session')),
+              redirect_stderr(StringIO()) as stderr):
+            worker.start_reconcile()
+        self.assertEqual(stderr.getvalue(), 'The cloud gate reconcile did not start: No user session\n')
+        self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(int(self.now)))
+
+    def test_service_cleanup_starts_nothing_without_a_due_cleanup(self) -> None:
+        worker = self.service_cleanup_worker()
+        with mock.patch.object(cloud_gate, 'start_reconcile_service', side_effect=AssertionError('started')):
+            worker.start_reconcile()
+        self.assertEqual(self.fake.commands, [])
+
     def test_expired_pending_gate_with_terminated_instance_stops_charging(self) -> None:
         worker = self.worker_with_pending_gate()
         self.fake.state = 'terminated'
@@ -5751,8 +5817,12 @@ print('200', end='')
         for lost_log, expected in cases.items():
             with self.subTest(lost_log=lost_log):
                 fixture = self.retry_fixture()
-                outcome, folders, _ = fixture.run_spot_route(1, lost_log=lost_log)
+                with mock.patch('builtins.print', wraps=print) as printed:
+                    outcome, folders, _ = fixture.run_spot_route(1, lost_log=lost_log)
                 assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
+                # bob, Dec 1 (List 1062): the log names the retry and the count of kept passes.
+                self.assertIn(mock.call(f'AWS ended a box; its passes were kept: {2 - len(expected)} modules.',
+                                        flush=True), printed.call_args_list)
                 request = cloud_gate.read(folders[1] / 'request.json')
                 self.assertEqual(request['modules'], expected)
                 lost = list(ledger.rows(request, cloud_gate.LOST_BOXES))

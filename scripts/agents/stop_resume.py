@@ -1989,6 +1989,12 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         entry["session_id"] = identity
         entry["cwd"] = str(worktrees.moved_launch_folder(Path(entry["cwd"])))
         entry["environment"] = names.environment(entry)
+        if kind == "claude":
+            from scripts.worktree import worktree_links
+
+            placed = worktree_links.place_conversation(identity, Path(entry["cwd"]))
+            if isinstance(placed, worktree_links.ConversationKept):
+                print(f"{identity}: conversation anomaly: file kept in place: {placed.reason}", file=sys.stderr)
 
         source = pane_launch.config_home(entry, record=names.tab_record)
         source_label = ""
@@ -2956,7 +2962,8 @@ def _write_move_progress(batch: MoveBatch, session: str, result: MoveResult | mo
                 reason = "No saved session was found."
                 failure_kind = moves.MoveFailureKind.NO_SAVED_SESSION
             elif isinstance(result, moves.MoveWaitingForRow):
-                reason = "Another operation held this row."
+                reason = moves.ROW_HELD_REASON
+                failure_kind = moves.MoveFailureKind.ROW_HELD
             else:
                 reason = result.reason
                 failure_kind = moves.refusal_failure_kind(reason)

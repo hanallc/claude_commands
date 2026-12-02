@@ -12,8 +12,9 @@ import signal
 import subprocess
 import unittest
 from typing import NamedTuple, cast, final, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import record as build_record
 from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, staff
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
@@ -89,12 +90,12 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
         _ = self.git("push", "origin", "beta-branch", cwd=self.other)
         return checkpoint
 
-    def land_batch(self, lines: list[str]) -> subprocess.CompletedProcess[str]:
+    def land_batch(self, lines: list[str], *arguments: str) -> subprocess.CompletedProcess[str]:
         batch = self.root / "batch.txt"
         _ = batch.write_text("\n".join(lines) + "\n", encoding="utf-8")
         pushed = shlex.quote(str(self.state / "pushed-refs"))
         self.executable(self.origin / "hooks/post-receive", f"#!/bin/sh\nexec cat >> {pushed}\n")
-        return self.invoke(["--production", "example", "--batch", str(batch)])
+        return self.invoke(["--production", "example", "--batch", str(batch), *arguments])
 
     def assert_landed(self, start: str, checkpoints: list[str]) -> list[str]:
         tip = self.git("rev-parse", "HEAD")
@@ -1006,6 +1007,28 @@ raise SystemExit(1)
         fresh = self.land_batch([self.batch_line("beta", "2", beta)])
         self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
         self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), beta)
+
+    def test_outside_daily_limit_words_reach_the_batch_gate(self) -> None:
+        """The one gate of a batch takes nate's words (List 1095)."""
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
+                            + "--checkout . --tests-only`")
+        words = "nate: linus merge runs may break the cap"
+        alpha = self.checkpoint(content="alpha batch change\n")
+        beta = self.beta_checkpoint("src/beta.txt", "beta batch change\n")
+        gates: list[list[str]] = []
+
+        def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            gates.append(command[command.index("--") + 1:])
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.object(checkpoint_gate, "subprocess", Mock(run=run)):
+            result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)],
+                                     OUTSIDE_DAILY_LIMIT_FLAG, words)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), beta)
+        self.assertEqual(gates, [["python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
+                                  OUTSIDE_DAILY_LIMIT_FLAG, words]])
+        self.assertEqual(command_daily_limit(gates[0]), OutsideDailyLimit(words))
 
     def test_unpushed_merges_without_a_batch_record_require_a_reset(self) -> None:
         published = self.git("rev-parse", "HEAD")
