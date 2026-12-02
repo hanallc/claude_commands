@@ -15,8 +15,12 @@ import unittest
 from unittest import mock
 from typing import ClassVar, cast, override
 
+from scripts.agents.remote import local_machine
 from scripts.copies import copies, copy_guard, shell_syntax
+from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.production import staff
 from scripts.production.cli_fixture import ImmutableGitSeed
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
 
 @dataclass(frozen=True)
@@ -452,15 +456,8 @@ class CopyGuardTests(unittest.TestCase):
     def test_original_worktree_helper_is_allowed_but_bare_worktree_add_is_refused(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
         helper = scripts / "worktree/make_worktree.sh"
-        workspace = self.root / "workspace"
-        checkout = workspace / "origin/original/work"
-        config = self.root / "config"
-        config.mkdir()
-        _ = (config / "build_folders.conf").write_text(
-            f"roots.workspace={workspace}\nroots.build={self.root / 'build'}\n"
-            + "# range: 0..1\nlocks.probe_wait_seconds=0.05\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
-        copies_config = config / "copies.conf"
-        _ = copies_config.write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
+        configuration = private_copy_config(self.root)
+        checkout = self.root / "workspaces/origin/original/work"
         repository = self.root / "rust/origin"
         repository.parent.mkdir()
         _ = self.repo.rename(repository)
@@ -475,11 +472,15 @@ class CopyGuardTests(unittest.TestCase):
         }))
         self.assertIn("copies.py run", refusal)
         self.assertIn("worktrees.py make <repo> <unit> <short-name>", refusal)
-        result = subprocess.run(request,
-                                cwd=repository, text=True, capture_output=True, timeout=10, check=False,
-                                env={**os.environ, "HOME": str(self.root), "CONF_DIR": str(config),
-                                     "STAFF_FILE": str(self.root / "staff.json"),
-                                     "WORKTREES_STATE_DIR": str(self.root / "worktree state")})
+        with (mock.patch.dict(os.environ, configuration.environment),
+              mock.patch.dict(os.environ, {"HOME": str(self.root),
+                                           "WORKTREES_STATE_DIR": str(self.root / "worktree state")}),
+              isolated_staff_file(self.root / "staff.json", {})):
+            showrunner = fixture_member("showrunner", name="fixture")
+            _ = fixture_member("unit", name="original", parent=showrunner.id,
+                               worktree=staff.PresentWorktree(local_machine(), repository))
+            result = subprocess.run(request, cwd=repository, text=True,
+                                    capture_output=True, timeout=10, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         branch = subprocess.run(["git", "-C", str(checkout), "branch", "--show-current"],
                                 text=True, capture_output=True, timeout=10, check=True).stdout.strip()
