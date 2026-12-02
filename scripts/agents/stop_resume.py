@@ -19,6 +19,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from collections.abc import Callable, Collection, Generator, Mapping
@@ -117,6 +118,140 @@ class PendingProducerOpening:
 
     def confirm(self, identity: str) -> None:
         producer_creation.write_record(self.path, {**self.creation, "opening_confirmed": identity})
+
+
+def _director_opening_path(row: StaffRow) -> Path:
+    return shutdown_state_root() / "code-mode-openings" / f"{row.id}.json"
+
+
+def pending_director_opening(row: StaffRow) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery:
+    if not isinstance(row.code_mode, staff.CodeMode):
+        return code_mode.DirectorOpeningDelivery.COMPLETE
+    path = _director_opening_path(row)
+    try:
+        fields = herdr.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
+    except FileNotFoundError:
+        return code_mode.DirectorOpeningDelivery.COMPLETE
+    session = staff.native_id(herdr.json_text(fields.get("session"), str(path)))
+    source = staff.native_id(herdr.json_text(fields.get("source"), str(path)))
+    if row.current_session not in {source, session}:
+        return code_mode.DirectorOpeningDelivery.COMPLETE
+    source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane = code_mode.NoTakeoverSourcePane.CURRENT
+    if "source_pane" in fields:
+        pane = herdr.json_object(fields["source_pane"], str(path))
+        source_pane = code_mode.TakeoverSourcePane(
+            herdr.json_text(pane.get("server"), str(path)), herdr.json_text(pane.get("pane"), str(path)),
+            herdr.json_text(pane.get("terminal"), str(path)), herdr.json_text(pane.get("written_at"), str(path)))
+    return code_mode.PendingDirectorOpening(
+        path, session, Path(herdr.json_text(fields.get("home"), str(path))), herdr.json_text(fields.get("text"), str(path)),
+        datetime.fromisoformat(herdr.json_text(fields.get("since"), str(path))), source, source_pane)
+
+
+def takeover_source_pane(publication: pane_launch.LaunchPublication | None
+                         ) -> code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane:
+    if publication is not None:
+        server, pane = publication.path.stem, publication.entry["pane_id"]
+        try:
+            observed = herdr.Herdr(server).pane_row(pane)
+            if not isinstance(observed, herdr.NoPane) and isinstance(terminal := observed.get("terminal_id"), str) and terminal:
+                return code_mode.TakeoverSourcePane(server, pane, terminal, publication.entry["written_at"])
+        except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+            pass
+    return code_mode.NoTakeoverSourcePane.CURRENT
+
+
+def _unit_takeover_opening(row: StaffRow, record: StaffSnapshot, folder: Path) -> str:
+    from scripts.production import unit_config
+
+    command = staff.unit_command(row)
+    parent = record.parent_of(row)
+    production = f" in production {parent.name}" if parent is not None else ""
+    worktree = row.worktree.path if isinstance(row.worktree, staff.PresentWorktree) else folder
+    config = unit_config.read(worktree, cleanup=False)
+    if isinstance(config, unit_config.UnitConfig) and isinstance(config.plan, unit_config.PlanFile):
+        return f"You are the {row.name} unit director{production}. Run {command} {worktree / config.plan.path}."
+    command_file = command.removeprefix("/").replace(":", "/")
+    return f"You are the {row.name} unit director{production}. Read ~/.claude/commands/{command_file}.md."
+
+
+def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: Path, switch: code_mode.CodeModeSwitch, *,
+                      source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
+                      code_mode.NoTakeoverSourcePane.CURRENT) -> herdr.OpeningPrompt:
+    """Bind the new session before sending its role opening."""
+    if row.kind == "unit":
+        opening = _unit_takeover_opening(row, record, folder)
+    elif row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc):
+        opening = f"/showrunner:produce {row.doc.path} resume"
+    else:
+        raise ValueError(f"{row.name}: the staff row has no director opening")
+    run = str(row.run.path) if isinstance(row.run, staff.OpenRun) else "none"
+    text = (f"{opening}\nTake over session {row.current_session}. Transcript {switch.transcript}. Run folder {run}. "
+            "Continue as after compaction. Follow ~/.claude/docs/direct/restart_takeover.md.")
+    since = datetime.now(timezone.utc)
+    path = _director_opening_path(row)
+
+    def publish(transcript: herdr.SessionTranscript) -> None:
+        identity = staff.native_id(transcript.session_id)
+        if identity == row.current_session:
+            raise ValueError("Claude returned the old conversation ID")
+        fields: dict[str, object] = {"session": identity, "source": row.current_session,
+                                     "home": str(transcript.config_dir), "text": text, "since": since.isoformat()}
+        if isinstance(source_pane, code_mode.TakeoverSourcePane):
+            fields["source_pane"] = asdict(source_pane)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+        admitted = staff.update_current_session(row.current_session, identity,
+                                                home=staff.SessionHome(transcript.config_dir.absolute()))
+        _ = pane_launch.staff_admitted(admitted)
+
+    return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
+
+
+class DirectorTakeoverCursor(herdr.TranscriptCursor):
+    @override
+    def allows_resend(self) -> bool:
+        return isinstance(self.readability, herdr.TranscriptReadable)
+
+
+def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOpening, live: herdr.LiveConversation,
+                             client: herdr.Herdr) -> str:
+    """Prove takeover delivery in the new session's pane."""
+    for pid in live.pids:
+        place = herdr.herdr_place_of(pid)
+        if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
+            continue
+        if row.current_session != pending.session:
+            admitted = staff.update_current_session(row.current_session, pending.session,
+                                                    home=staff.SessionHome(pending.home.absolute()))
+            _ = pane_launch.staff_admitted(admitted)
+        transcript = herdr.SessionTranscript(pending.home, pending.session)
+        cursor = DirectorTakeoverCursor(transcript, pending.since)
+        text = script_prompt(pending.text)
+        if isinstance(cursor.submitted_prompt(text), herdr.PromptSubmitted):
+            return place.pane
+        if isinstance(cursor.readability, herdr.TranscriptUnreadable):
+            raise OSError(f"{pending.session}: the takeover transcript is unreadable")
+        composer = client.composer(place.pane)
+        draft = isinstance(composer, herdr.ComposerInput) and bool(composer.text.strip())
+        if draft and isinstance(composer, herdr.ComposerInput) and not composer.matches(text):
+            raise OSError(f"{pending.session}: the pane contains other input")
+        opening = herdr.OpeningPrompt(pending.text, transcript, cursor=cursor, may_type=not draft, resend_once=not draft)
+        proof = _submit_fresh_opening(client, place.pane, opening, pending.since,
+                                      f"opening prompt of {row.name}: not confirmed")
+        if isinstance(proof, herdr.PromptNotSubmitted):
+            raise OSError(proof.reason)
+        return place.pane
+    raise OSError(f"{row.name}: no proved pane for the pending takeover prompt")
+
+
+def _submit_fresh_opening(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt,
+                          since: datetime, work: str) -> herdr.PromptSubmitOutcome:
+    start_seconds = conf.read("shutdown").number("start_seconds")
+    began = monotonic()
+    proof = client.submit_opening_prompt(pane, opening, since, int(start_seconds * 1000))
+    if isinstance(proof, herdr.PromptNotSubmitted):
+        _record_start_spent(start_seconds, start_seconds, began, work)
+    return proof
 
 
 @dataclass(frozen=True)
@@ -498,14 +633,10 @@ def _confirm_producer_opening(request: ProducerFirstStart, opening: PendingProdu
                 raise ValueError("a resend requires a malformed Codex rollout line")
             if not resend and isinstance(cursor.readability, UnprovedCodexRollout):
                 raise OSError(reason(cursor.readability))
-            start_seconds = conf.read("shutdown").number("start_seconds")
-            began = monotonic()
-            proof = client.submit_opening_prompt(pending.pane, herdr.OpeningPrompt(
-                text, transcript, cursor=cursor, resend_once=resend),
-                opening.since, int(start_seconds * 1000))
+            proof = _submit_fresh_opening(client, pending.pane, herdr.OpeningPrompt(
+                text, transcript, cursor=cursor, resend_once=resend), opening.since,
+                f"opening prompt of producer {request.name}: not confirmed")
             if isinstance(proof, herdr.PromptNotSubmitted):
-                _record_start_spent(start_seconds, start_seconds, began,
-                                    f"opening prompt of producer {request.name}: not confirmed")
                 state = cursor.readability
                 raise OSError(reason(state) if isinstance(state, UnprovedCodexRollout) and not resend else proof.reason)
         _write_producer_reservation(request, replace(pending, opening=ConfirmedProducerOpening(identity)))
@@ -1844,7 +1975,7 @@ def _resume(session: str, *, why: str = "resumed by name", to: str | None = None
     result = _resume_from_names(session, names, why=why, to=to, requester=requester, keep_workers=keep_workers, client=client)
     if isinstance(result, ClaudeUp) and not keep_workers:
         members = [row for row in names.tab_record.rows
-                   if row.current_session == result.session_id or row.id == session or row.name == session]
+                   if row.current_session in (result.session_id, session) or row.id == session or row.name == session]
         if len(members) == 1:
             member = members[0]
             with staff.row_operation(str(member.id)):
@@ -1977,6 +2108,52 @@ def _enrolled_showrunner_worker(row: staff.StaffRow, record: staff.StaffSnapshot
     return isinstance(enrolled_worker_owner(owner), EnrolledPaths)
 
 
+class ResumeInPane(Enum):
+    CURRENT = "use the existing pane resume"
+
+
+def _takeover_pending(row: StaffRow | None) -> bool:
+    return row is not None and not _move_resume.get() and isinstance(
+        pending_director_opening(row), code_mode.PendingDirectorOpening)
+
+
+def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_launch.NativePaneLaunch | None,
+                            client: herdr.Herdr, kind: Literal["claude", "codex"], *,
+                            to: str, configuration: models_registry.LaunchModelConfiguration | None,
+                            keep_workers: bool, pending: bool, began: float) -> ResumeResult | ResumeInPane:
+    identity = row.current_session
+    switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
+    if not _move_resume.get() and kind == "claude" and isinstance(row.code_mode, staff.CodeMode) and not pending:
+        home = pane_launch.config_home(entry, record=record) if entry is not None else row.home
+        reading = code_mode.switch_for(row, home)
+        if isinstance(reading, code_mode.TranscriptUnavailable):
+            return ResumeFailed(identity, " ".join(reading.reason.splitlines()))
+        switch = reading
+    replacing = isinstance(switch, code_mode.CodeModeSwitch) or pending
+    if entry is not None and not replacing and not _enrolled_showrunner_worker(row, record):
+        return ResumeInPane.CURRENT
+    from scripts.agents import restart
+
+    start_row = (restart.start_row if configuration is None
+                 else partial(restart.start_row, configuration=configuration))
+    if isinstance(switch, code_mode.CodeModeSwitch):
+        start_row = partial(start_row, source_switch=switch)
+    if keep_workers:
+        pane = start_row(row, record, client, target_account=to,
+                         worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
+    else:
+        pane = start_row(row, record, client, target_account=to)
+    if replacing or (isinstance(row.code_mode, staff.CodeMode) and _move_resume.get()):
+        current = staff.by_id(row.id)
+        if current is None:
+            return ResumeFailed(identity, f"{row.name}: the new session binding is unavailable")
+        identity = current.current_session
+    result = running_on_account(identity, pane, kind=kind)
+    if isinstance(result, ClaudeUp):
+        return replace(result, elapsed_seconds=monotonic() - began, start_state=ClaudeStartState.STARTED)
+    return ResumeFailed(identity, "session did not start") if isinstance(result, sessions.SessionNotLive) else result
+
+
 def _resume_once(session: str, *, why: str, to: str | None = None, requester: str = "",
                  names: LaunchNames, keep_workers: bool = False,
                  client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> ResumeResult:
@@ -2060,12 +2237,14 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         else:
             kind = pane_launch.current_kind(row) if row is not None else "claude"
         pane_id = tab.pane_id if isinstance(tab, herdr.TabSession) else ""
+        pending = _takeover_pending(row)
         running = running_on_account(identity, pane_id, kind=kind)
-        if not isinstance(running, sessions.SessionNotLive):
+        if not isinstance(running, sessions.SessionNotLive) and not pending:
             if row is not None and isinstance(running, ClaudeUp) and isinstance(running.pid, int) and running.account != "unknown account":
                 member_account.repair_home(row, kind, running.pid)
             return running
-        if row is not None and row.kind == "unit" and (parent := names.tab_record.parent_of(row)) is not None:
+        if (row is not None and row.kind == "unit" and not pending
+                and (parent := names.tab_record.parent_of(row)) is not None):
             from scripts.production import unit_lookup
 
             match _unit_resume_owner(parent.name, row, names.tab_record):
@@ -2080,20 +2259,11 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             return ResumeFailed(identity, "no-worker mode keeps Codex workers stopped")
         if row is None and entry is None:
             return SessionNotFound(session)
-        if row is not None and (entry is None or _enrolled_showrunner_worker(row, names.tab_record)):
-            from scripts.agents import restart
-
-            start_row = (restart.start_row if configuration is None
-                         else partial(restart.start_row, configuration=configuration))
-            if keep_workers:
-                pane = start_row(row, names.tab_record, client, target_account=to or "",
-                                 worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
-            else:
-                pane = start_row(row, names.tab_record, client, target_account=to or "")
-            result = running_on_account(identity, pane, kind=kind)
-            if isinstance(result, ClaudeUp):
-                return replace(result, elapsed_seconds=monotonic() - began, start_state=ClaudeStartState.STARTED)
-            return ResumeFailed(identity, "session did not start") if isinstance(result, sessions.SessionNotLive) else result
+        if row is not None:
+            result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
+                configuration=configuration, keep_workers=keep_workers, pending=pending, began=began)
+            if not isinstance(result, ResumeInPane):
+                return result
         assert entry is not None
         from scripts.worktree import worktrees
 
@@ -2282,7 +2452,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 move.process = started
             return ClaudeUp(identity, tab.pane_id, label, monotonic() - began, copied_from, pid=started.pid)
         return ClaudeUp(identity, tab.pane_id, label, monotonic() - began, copied_from)
-    except (OSError, ValueError, ProductionPathsError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, staff.StaffRefused, ProductionPathsError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         if original is not None and attempt_pane:
             try:
                 cleanup_client = herdr.Herdr(herdr.shared_session())
