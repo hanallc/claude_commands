@@ -1611,7 +1611,11 @@ class ProcessController:
         environment: Mapping[str, str] | None = None,
         errors: str = "strict",
     ) -> CapturedCommandResult:
-        """A signal inside subprocess.Popen, before it returns, can leave the child running."""
+        """Run one child and capture its output.
+
+        Known limit: a signal inside subprocess.Popen, or before its handle is assigned, can leave
+        the child running. A second signal while the launch guard reaps the child can do the same.
+        """
         if arguments[0] == "rsync":
             stall_option: tuple[str, ...] = ()
             if self.rsync_stall_limit is RsyncStallLimit.CONFIGURED:
