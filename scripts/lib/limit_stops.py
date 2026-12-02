@@ -4,7 +4,7 @@
 A caller at a limit calls `record` with the limit, its value and the work it stopped.
 The line holds the time with its zone, the machine, the limit, the value, the work and a count.
 It holds no email, token or file content. A failed write prints one anomaly line and never
-changes what the caller does.
+changes what the caller does. A test run that reaches the live record gets LiveRecordInTest.
 
 Usage: limit_stops.py --since 2026-12-01T09:00   the stops of each workstation since then
        limit_stops.py --since ... --here --json  the stops in this machine's record, as JSON lines
@@ -19,6 +19,7 @@ except FileNotFoundError:
 import argparse
 import json
 import os
+import pwd
 import shlex
 import sys
 from collections.abc import Iterator
@@ -64,10 +65,25 @@ class StopLine(TypedDict):
     count: int
 
 
+class LiveRecordInTest(AssertionError):
+    """A test run reaches the live record of this machine."""
+
+
+def _account_home() -> Path:
+    """The home folder of this account, which a test cannot change with HOME."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 def record_path() -> Path:
-    """This machine's record, under the XDG state folder."""
+    """This machine's record, under the XDG state folder; a test run gets a refusal for the live record."""
+    from scripts.lib import build_folders
+
     state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
-    return Path(state) / RECORD_NAME
+    path = Path(state) / RECORD_NAME
+    if (build_folders.active_test_run_folder() is not None
+            and path.resolve() == (_account_home() / ".local/state" / RECORD_NAME).resolve()):
+        raise LiveRecordInTest(f"{path}: a test run reaches the live stop record. Give the test its own XDG_STATE_HOME.")
+    return path
 
 
 def _this_machine() -> str:
