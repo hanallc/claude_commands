@@ -116,7 +116,7 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 class PlacementStatusTests(unittest.TestCase):
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:
-        from scripts.build_queue.test_place_take import mac_step, unit_request, wait_in_line
+        from scripts.build_queue.test_place_take import mac_step, replacing, unit_request, wait_in_line
         from scripts.build_queue.placement_test_support import local_candidate
 
         fixture.free(0)
@@ -125,7 +125,8 @@ class PlacementStatusTests(unittest.TestCase):
         old = replace(old, constraints=replace(old.constraints, candidates=(local_candidate(fixture),)))
         self.assertIsInstance(fixture.server.handle_request(old)[0], wire.PlacementWait)
         fixture.clock.advance(1)
-        wait_in_line(fixture, unit_request(fixture, fixture.run_owner()))
+        assert isinstance(old.run, wire.RunIdentity)
+        wait_in_line(fixture, replacing(unit_request(fixture, fixture.run_owner()), old.run))
         self.assertNotIn(old.episode, fixture.server.placement_requests)
         return old
 
@@ -1894,6 +1895,34 @@ class GuestPlacementProbeTests(unittest.TestCase):
         reply, = fixture.connect(request).replies()
         assert isinstance(reply, wire.PlacementWait), reply
         return reply.eligibility[0].eligibility
+
+    def test_a_hung_mac_linux_worker_does_not_block_close_past_half_the_watchdog(self) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class HungEvidenceWorker(ManualEvidenceWorker):
+            """Stay in a probe that never returns, as a hung SSH read does."""
+
+            @override
+            def _read(self) -> None:
+                _ = release.wait()
+
+        fixture, request = self.waiting_guest()
+        # waiting_guest sets the manual worker; the guest worker starts at the first placement read.
+        _ = self.enterContext(mock.patch.object(service, "HostEvidenceWorker", HungEvidenceWorker))
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        self.assertTrue(worker.thread.is_alive())
+        with mock.patch.dict(os.environ, {"WATCHDOG_USEC": "400000"}), redirect_stderr(io.StringIO()) as journal:
+            started = time.monotonic()
+            fixture.server.close()
+            seconds = time.monotonic() - started
+        self.assertLess(seconds, 2)
+        self.assertTrue(worker.thread.is_alive())
+        self.assertIn(f"memory admission: {worker.thread.name} did not end within half the watchdog interval; close continues",
+                      journal.getvalue())
 
     def test_fast_refusal_keeps_natedev_after_backoff(self) -> None:
         from scripts.build_targets import mac_linux
@@ -13589,13 +13618,16 @@ class RunPlaceTests(unittest.TestCase):
     def test_replacement_keeps_the_head_move_and_its_follower(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
 
-        def unit_step(fixture: PlacementFixture, routed: bool) -> wire.AdmitRequest | wire.PlacementRequest:
+        def unit_step(fixture: PlacementFixture, routed: bool,
+                      replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.AdmitRequest | wire.PlacementRequest:
             if routed:
                 request = placement_request(fixture)
-                return replace(request, identity=replace(request.identity, unit="unit-board", job=StepJob("test-affected")),
+                return replace(request, identity=replace(request.identity, unit="unit-board", job=StepJob("test-affected"),
+                                                         replaces=replaces),
                                constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
             direct = fixture.request(run=fixture.run_owner())
-            return replace(direct, identity=replace(direct.identity, unit="unit-board", job=StepJob("test-affected")))
+            return replace(direct, identity=replace(direct.identity, unit="unit-board", job=StepJob("test-affected"),
+                                                    replaces=replaces))
 
         for routed in (False, True):
             with self.subTest(routed=routed), PlacementFixture() as fixture:
@@ -13626,7 +13658,8 @@ class RunPlaceTests(unittest.TestCase):
                 pins = fixture.server.queue_pins
 
                 fixture.clock.advance(1)
-                new = unit_step(fixture, routed)
+                assert isinstance(old.run, wire.RunIdentity)
+                new = unit_step(fixture, routed, (old.run,))
                 self.assertIsInstance(fixture.server.handle_request(new)[0], wait_type)
                 self.assertEqual(fixture.queue_pids(), [new.owner.pid, follower.owner.pid,
                                                         *(request.owner.pid for request in before)])
@@ -13643,7 +13676,8 @@ class RunPlaceTests(unittest.TestCase):
             fixture.clock.advance(10)
             run = fixture.run_owner()
             new = fixture.request(run=run, step="gate")
-            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job))
+            assert isinstance(old.run, wire.RunIdentity)
+            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job, replaces=(old.run,)))
             peer = fixture.connect(new)
             self.assertIsInstance(peer.replies()[0], wire.Wait)
             row = fixture.server.waiters[new.episode].row
@@ -16014,3 +16048,51 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                     self.assertEqual(trace.test_samples, ())
                 else:
                     self.assertEqual(files, [])
+
+
+class ServiceReloadTest(unittest.TestCase):
+    """A producer or a showrunner reloads the service in place through the socket (List 1066)."""
+
+    PRODUCER: staff.StaffRow = staff.StaffRow(staff.StaffId("bob-id"), "producer", "bob", staff.StaffRoot(),
+                              current_session=staff.StaffId("bob-session"))
+    UNIT: staff.StaffRow = staff.StaffRow(staff.StaffId("queue-id"), "unit", "queue", staff.ReportsTo(staff.StaffId("bob-id")),
+                          current_session=staff.StaffId("queue-session"), unit_type=staff.UnitDetails("direct"))
+
+    def reload(self, session: str, words: str, *, uid: int | None = None) -> tuple[AdmissionFixture, list[wire.Reply], str, list[str]]:
+        fixture = self.enterContext(AdmissionFixture())
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot",
+                                                return_value=staff.StaffSnapshot((self.PRODUCER, self.UNIT))))
+        if uid is not None:
+            _ = self.enterContext(fixture.peer_account(uid))
+        fixture.server.inherited_listener = True
+        notices: list[str] = []
+        with mock.patch.object(service, "_notify", side_effect=notices.append), redirect_stderr(io.StringIO()) as journal:
+            replies = fixture.connect(wire.ServiceReloadRequest("reload-1", session, words)).replies()
+        return fixture, replies, journal.getvalue(), notices
+
+    def test_a_producer_reload_answers_ok_then_reloads_in_place(self) -> None:
+        fixture, replies, journal, notices = self.reload("bob-session", "AWS reads stuck since 10:56")
+        self.assertEqual(replies, [wire.Ok()])
+        self.assertTrue(fixture.server.stopped)
+        self.assertTrue(fixture.server.replace_in_place)
+        self.assertIn("memory admission: reload requested by bob (bob-id): AWS reads stuck since 10:56", journal)
+        self.assertIn("memory admission: will reload as bob requested", journal)
+        self.assertEqual(fixture.server.reload_cause, "requested by bob: AWS reads stuck since 10:56")
+        reload_notice, = [notice for notice in notices if notice.startswith("RELOADING=")]
+        self.assertRegex(reload_notice, r"^RELOADING=1\nMONOTONIC_USEC=\d+$")
+
+    def test_a_unit_reload_is_refused(self) -> None:
+        fixture, replies, journal, _ = self.reload("queue-session", "AWS reads stuck")
+        self.assertEqual(replies, [wire.Refused(service.RELOAD_REFUSAL)])
+        self.assertFalse(fixture.server.stopped)
+        self.assertNotIn("reload requested", journal)
+
+    def test_a_reload_without_words_is_refused(self) -> None:
+        fixture, replies, _, _ = self.reload("bob-session", "  ")
+        self.assertEqual(replies, [wire.Refused("a reload needs the reason in words; the service did not reload")])
+        self.assertFalse(fixture.server.stopped)
+
+    def test_a_reload_from_another_account_is_refused(self) -> None:
+        fixture, replies, _, _ = self.reload("bob-session", "AWS reads stuck", uid=os.getuid() + 10000)
+        self.assertEqual(replies, [wire.Refused("a service reload requires the service account")])
+        self.assertFalse(fixture.server.stopped)

@@ -520,13 +520,16 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
                    local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
 
 
-def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> PlacementEnd:
+def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
+                       team_hint: admission_client.TeamRunsHint | admission_client.NoTeamRunsHint
+                       = admission_client.NO_TEAM_RUNS_HINT) -> PlacementEnd:
     """Send the placement request until the queue gives it a machine or ends its episode.
 
     An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
-    gives no machine, and an error, cancel the episode with cancel_reason.
+    gives no machine, and an error, cancel the episode with cancel_reason. A first-step wait names the
+    other waiting runs of its unit through team_hint.
     """
-    output = admission_client.WaitOutput()
+    output = admission_client.WaitOutput(team_hint=team_hint)
     try:
         with admission_client.placement_acquisition():
             while True:
@@ -817,9 +820,36 @@ def shell_wait(args: ShellArguments) -> int:
                 pass
 
 
+WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:start, as the submit reply prints it"
+
+
+def withdraw(argv: list[str]) -> int:
+    """Remove one waiting run of the caller's unit from the line (List 590)."""
+    run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
+    if isinstance(run, wire.NoRun):
+        print(WITHDRAW_USAGE, file=sys.stderr)
+        return 2
+    try:
+        unit = admission_client.step_identity("withdraw", os.getcwd()).unit
+        if not unit:
+            print("Refused: this folder belongs to no unit, so it has no runs to withdraw.", file=sys.stderr)
+            return 2
+        answer = admission_client.withdraw_run(run, unit)
+    except (wire.AdmissionUnavailable, OSError, ValueError) as error:
+        print(f"Refused: {error}.", file=sys.stderr)
+        return 2
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    print(f"Withdrawn: run {argv[0]} of {unit} left the line.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run a program in its queue place, or serve a shell step's admit, launch or release."""
+    """Run a program in its queue place, withdraw a waiting run, or serve a shell step's admit, launch or release."""
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["withdraw"]:
+        return withdraw(argv[1:])
     # A run that loaded queue_place.py before this change still calls these actions.
     if argv[:1] in (["--program-start"], ["--scope-start"]):
         return startup.main(argv)
