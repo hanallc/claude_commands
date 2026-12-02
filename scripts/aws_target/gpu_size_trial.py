@@ -37,7 +37,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                            daily_limit_scope)
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
-from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
+from scripts.build_queue import admission_records, admission_wire, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
 from scripts.build_targets import target_config
@@ -676,15 +676,14 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
 
 def prepare(repo: Path, commit: str, folder: Path) -> None:
     with new_trial(folder):
-        prepare_locked(repo, commit, folder, held_place=placement.NoProviderClaim())
+        prepare_locked(repo, commit, folder)
 
 
 @contextmanager
-def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait, *,
-                      held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> Generator[QueuePlace]:
+def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Generator[QueuePlace]:
     """Hold the natedev place of the preparation: a build row of the trial repository, sized from earlier trials.
 
-    A run that holds a live place on another target passes it in `held_place`, so the step skips the natedev line.
+    When this process holds a live Hana GPU claim, the queue service starts the step at once.
     """
     name = repository.repo_name(str(repo))
     if name is None:
@@ -698,16 +697,14 @@ def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait, *,
     try:
         with queue_place('build', source, sizing=sizing, row=RepositoryProgramRow(name),
                          before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
-                         trace_sampling=admission_wire.ProcessTreeTraceSampling(),
-                         held_place=held_place) as place:
+                         trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
             yield place
     except QueuePlaceRefused as error:
         raise GateRefused(str(error)) from error
 
 
 def prepare_locked(repo: Path, commit: str, folder: Path,
-                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON, *,
-                   held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> None:
+                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON) -> None:
     """Check external tools, then admit the local preparation worker."""
     folder = host_trial_folder(folder)
     log = folder / 'prepare.log'
@@ -730,7 +727,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
         write_json(folder / 'request.json', request)
         hold = gate.BuildHoldWait()
         hold.wait_until_free()
-        with preparation_place(repo, source, hold, held_place=held_place) as place:
+        with preparation_place(repo, source, hold) as place:
             hold.wait_until_free()
             command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
             with log.open('wb') as output:
@@ -1683,10 +1680,12 @@ class GpuTrialWorker:
             used += vcpus
         return max(Decimal(0), quota - used)
 
-    def require_no_open_booking(self, *, current_attempt: str = '') -> None:
-        if any(row.attempt != current_attempt and ledger.gate_is_open(row)
+    def require_no_open_gpu_trial(self, *, current_attempt: str = '') -> None:
+        # The Hana GPU queue slot limits concurrent runs. available_gpu_vcpus reads the GPU Spot quota.
+        if any(isinstance(row.trial, ledger.GateTrialBudget)
+               and row.attempt != current_attempt and ledger.gate_is_open(row)
                for row in self.gates.book.read_snapshot().gate_reservations):
-            raise ValueError('An earlier AWS gate booking remains open. Complete cleanup for that run, then retry.')
+            raise ValueError('An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.')
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
                              lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
@@ -1940,7 +1939,7 @@ class GpuTrialWorker:
                 raise ValueError('The trial already has bookings; resume its original trial folder')
             root_gib = cloud_gate.settings().whole('gpu_size_trial_root_gib')
             if isinstance(mode, HanaGpuRequest):
-                self.require_no_open_booking()
+                self.require_no_open_gpu_trial()
                 limits = hana_nextest_limits(mode)
                 prices = {size: cap for size, cap in limits.spot_max_usd_per_hour.items() if size in allowed_types}
                 if not prices:
@@ -2100,7 +2099,7 @@ class GpuTrialWorker:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
                     if isinstance(self.price_zone(regional, size, maximum, (subnet,)), str):
                         raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
-                    self.require_no_open_booking(current_attempt=attempt)
+                    self.require_no_open_gpu_trial(current_attempt=attempt)
                     gate_settings = cloud_gate.settings()
                     poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
                     extra_cost = gpu_box_extra_cost(gate_settings, conf.read(self.gates.settings_path), region,
@@ -2210,12 +2209,8 @@ def online_main(arguments: Sequence[str]) -> int:
 
 @dataclass(frozen=True)
 class AssignedHanaGpuLaunch:
-    held_place: placement.ProviderClaimReference
+    trial: str
     before_service: Callable[[], None]
-
-    @property
-    def trial(self) -> str:
-        return self.held_place.claim_id
 
 
 @dataclass(frozen=True)
@@ -2245,8 +2240,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False):
         with redirect_stdout(sys.stderr):
-            held_place = launch.held_place if isinstance(launch, AssignedHanaGpuLaunch) else placement.NoProviderClaim()
-            prepare_locked(repo, commit, folder, request, held_place=held_place)
+            prepare_locked(repo, commit, folder, request)
 
         def remove_unstarted_inputs() -> None:
             if (folder / 'online.json').exists():

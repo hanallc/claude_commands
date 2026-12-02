@@ -680,7 +680,7 @@ On Linux, the parent initializes `BUILDLOG_RUN` once. Each step inherits it and 
 Both list forms keep the queue place during checkout, including for `doc`.
 The `doc` step acquires its own checkout and uses ordinary memory admission.
 It releases its grant without a memory handoff.
-The repository's Verify run limit exempts the `doc` step.
+The `doc` step counts in the repository's Verify run limit like each other step.
 A busy Mac leaves a mend step at its existing queue rank for the next placement.
 The Cargo token report uses the existing `wait_s` field to locate the end of the token wait.
 The `admission_wait_s` field totals the waits for memory, routing, holds, and the Cargo token.
