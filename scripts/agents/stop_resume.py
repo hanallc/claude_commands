@@ -2113,7 +2113,7 @@ class ResumeInPane(Enum):
 
 
 def _takeover_pending(row: StaffRow | None) -> bool:
-    return row is not None and not _move_resume.get() and isinstance(
+    return row is not None and isinstance(_move_resume.get(), ResumeOutsideMove) and isinstance(
         pending_director_opening(row), code_mode.PendingDirectorOpening)
 
 
@@ -2123,7 +2123,8 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                             keep_workers: bool, pending: bool, began: float) -> ResumeResult | ResumeInPane:
     identity = row.current_session
     switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
-    if not _move_resume.get() and kind == "claude" and isinstance(row.code_mode, staff.CodeMode) and not pending:
+    if (isinstance(_move_resume.get(), ResumeOutsideMove) and kind == "claude"
+            and isinstance(row.code_mode, staff.CodeMode) and not pending):
         home = pane_launch.config_home(entry, record=record) if entry is not None else row.home
         reading = code_mode.switch_for(row, home)
         if isinstance(reading, code_mode.TranscriptUnavailable):
@@ -2143,7 +2144,7 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                          worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
     else:
         pane = start_row(row, record, client, target_account=to)
-    if replacing or (isinstance(row.code_mode, staff.CodeMode) and _move_resume.get()):
+    if replacing or (isinstance(row.code_mode, staff.CodeMode) and isinstance(_move_resume.get(), MoveResume)):
         current = staff.by_id(row.id)
         if current is None:
             return ResumeFailed(identity, f"{row.name}: the new session binding is unavailable")
