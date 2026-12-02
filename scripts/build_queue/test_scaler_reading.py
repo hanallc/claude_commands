@@ -216,6 +216,37 @@ class ScalerChildTests(unittest.TestCase):
         self.assertEqual([seconds for seconds in answer_seconds if seconds >= VIEW_ANSWER_SECONDS], [])
         self.assertIn(placement.AllowedHost(), readings)
 
+    def test_an_aws_reading_stuck_in_the_pipe_read_does_not_block_the_service_close(self) -> None:
+        from scripts.build_queue.admission_test_support import AdmissionFixture
+
+        child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
+        failures: list[ScalerReadingFailed] = []
+
+        def read_stuck() -> None:
+            try:
+                # The fake provider never answers a run outside the daily limit.
+                _ = child.read(SuiteMode.GATE, OutsideDailyLimit("nate: test"))
+            except ScalerReadingFailed as error:
+                failures.append(error)
+
+        with AdmissionFixture() as fixture:
+            fixture.server.scaler_reader = child
+            reader = threading.Thread(target=read_stuck, name="placement-evidence-aws", daemon=True)
+            reader.start()
+            deadline = time.monotonic() + READING_CPU_SECONDS * 10
+            while child.availability.process is None or not child.availability.lock.locked():
+                self.assertLess(time.monotonic(), deadline, "the AWS reading did not start")
+                time.sleep(0.01)
+            process = child.availability.process
+            started = time.monotonic()
+            fixture.server.close()
+            seconds = time.monotonic() - started
+            reader.join(timeout=READING_CPU_SECONDS * 10)
+        self.assertLess(seconds, READING_CPU_SECONDS * 10)
+        self.assertFalse(reader.is_alive())
+        self.assertIsNotNone(process.poll())
+        self.assertEqual(len(failures), 1)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

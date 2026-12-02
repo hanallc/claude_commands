@@ -4539,21 +4539,29 @@ class StopResumeTests(unittest.TestCase):
             holder = ExitStack()
             _ = holder.enter_context(staff.slot_operation(moves.native_row_key(identity), "alpha", join=False))
 
-            def operation_ends(_seconds: float) -> None:
+            waits: list[float] = []
+
+            def operation_ends(deadline: float) -> bool:
+                # Under load a later pass can find the row lock busy for a moment and wait again.
+                waits.append(deadline)
+                if len(waits) > 1:
+                    time.sleep(0.05)
+                    return time.monotonic() < deadline
                 # The move by hand claims the busy row before it waits, so the older handoff cannot win.
                 claim = moves.read_latest_request(identity)
                 assert isinstance(claim, moves.LatestMoveRequest)
                 self.assertNotEqual(claim, latest)
                 self.assertEqual(claim.target, "claude3")
                 holder.close()
+                return True
 
             # alpha is on claude3, so the busy move skips the quota check, the same as on a free row.
             # Only the batch checks the target, before it resumes the stopped session.
-            with (patch("scripts.agents.stop_resume.time.sleep", side_effect=operation_ends) as waited,
+            with (patch.object(stop_resume, "_await_row_operation", side_effect=operation_ends),
                   patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
                       accounts.NamedAccount("claude3", self.root / ".claude3"))) as checked):
                 moved = accounts.move("alpha", "claude3")
-            waited.assert_called_once()
+            self.assertTrue(waits)
             checked.assert_called_once()
             # The fixture has no live process for alpha, so the move by hand resumes it on claude3.
             self.assertEqual(moved, accounts.MoveStarted(
@@ -7316,6 +7324,32 @@ class MoveNowTests(unittest.TestCase):
         assert isinstance(failure, moves.MemberMoveFailed)
         self.assertEqual((failure.target, failure.reason), ("claude3", "Fixture start failed."))
         self.assertFalse(final.active)
+
+    def test_move_progress_marks_each_member_stopped_before_any_start(self) -> None:
+        from threading import Lock
+
+        at_start: list[moves.MoveProgress] = []
+        first = Lock()
+
+        def resume(identity: str, target: str, *_args: object) -> stop_resume.ResumeResult:
+            with first:
+                if not at_start:
+                    at_start.extend(moves.read_move_progress())
+            return self.up(identity, target)
+
+        with (patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3"))),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning),
+              patch.object(stop_resume, "_resume_move", new=resume)):
+            self.assertEqual(stop_resume.move_sessions(["beta", "alpha"], "claude3", why="fixture", cause="auto"),
+                             [self.up("beta"), self.up("alpha")])
+        active, = at_start
+        states = [row.state for row in active.members]
+        self.assertEqual([isinstance(state, moves.MemberMoving) and state.stopped for state in states], [True, True])
+        final, = moves.read_move_progress()
+        self.assertEqual([type(row.state) for row in final.members], [moves.MemberMoved, moves.MemberMoved])
 
     def test_failed_member_write_does_not_stop_the_move_and_the_end_keeps_the_result(self) -> None:
         already = stop_resume.ClaudeUp("alpha", "w1:p1", "claude3", start_state=ClaudeStartState.ALREADY_RUNNING)

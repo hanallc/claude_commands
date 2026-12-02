@@ -418,21 +418,40 @@ def _read_folder_history(doc: Path, *, review_scan: bool, history_scope: History
     return _read_folder_log(doc.parent, doc.name, doc, review_scan=review_scan, history_scope=history_scope)
 
 
+class GitHistoryUnreadable(OSError):
+    """Git cannot read the history of a document. The fault belongs to the repository, not the document."""
+    def __init__(self, doc: Path, repository: Path, detail: str) -> None:
+        super().__init__(f"Cannot read folder history for {doc}: {detail}")
+        self.repository: Path = repository
+        self.detail: str = detail
+
+
+_BAD_REF = re.compile(r"^fatal: bad object (refs/\S+)$", re.MULTILINE)
+
+
 def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool,
                      history_scope: HistoryScope) -> tuple[Path, ...] | None:
     git_options = ["--no-replace-objects"] if history_scope is HistoryScope.CHECKOUT else []
-    revision = ["--ignore-missing", "HEAD"] if history_scope is HistoryScope.CHECKOUT else ["--all"]
+    excluded: list[str] = []
     with review_scan_input(repository, enabled=review_scan):
-        try:
-            result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
-                                     *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
-                                     "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise OSError(f"Cannot read folder history for {doc}: {error}") from error
-        if result.returncode != 0:
+        while True:
+            revision = (["--ignore-missing", "HEAD"] if history_scope is HistoryScope.CHECKOUT
+                        else [*(f"--exclude={ref}" for ref in excluded), "--all"])
+            try:
+                result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
+                                         *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
+                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise GitHistoryUnreadable(doc, repository, str(error)) from error
+            if result.returncode == 0:
+                break
             if "not a git repository" in result.stderr:
                 return None
-            raise OSError(f"Cannot read folder history for {doc}: {result.stderr.strip()}")
+            # A ref to a missing object, as in a Git cleanup, has no history to read, so the read skips it.
+            bad = _BAD_REF.search(result.stderr)
+            if history_scope is HistoryScope.CHECKOUT or bad is None or bad[1] in excluded:
+                raise GitHistoryUnreadable(doc, repository, result.stderr.strip())
+            excluded.append(bad[1])
     prefix = f"- **{PROPOSALS_FIELD}:**"
     folders: list[Path] = []
     with review_scan_input(doc, enabled=review_scan):
@@ -998,6 +1017,39 @@ def shared_record_headers() -> Generator[None]:
             _save_headers(cache.entries)
 
 
+@dataclass(frozen=True)
+class _FolderMemo:
+    root: Path
+    folders: dict[tuple[str, str], Path]
+    identities: dict[Path, Path]
+
+
+_folder_memo: ContextVar[_FolderMemo | None] = ContextVar("_folder_memo", default=None)
+
+
+@contextmanager
+def shared_record_folders() -> Generator[None]:
+    """Read the state root and each record folder once in the scope (List 713).
+
+    The Studio page asks for List folders about 4,300 times in each render. A staff move shows on the next render.
+    """
+    token = _folder_memo.set(_FolderMemo(state_root(), {}, {}))
+    try:
+        yield
+    finally:
+        _folder_memo.reset(token)
+
+
+def folder_identity(folder: Path) -> Path:
+    """Return the folder with its links resolved, once for each folder in a shared scope."""
+    memo = _folder_memo.get()
+    if memo is None:
+        return folder.resolve()
+    if (identity := memo.identities.get(folder)) is None:
+        identity = memo.identities[folder] = folder.resolve()
+    return identity
+
+
 def _selected_fields(fields: dict[str, list[str]], keys: frozenset[str]) -> dict[str, list[str]]:
     """Copy the fields, so that a caller that changes its result does not change the saved header."""
     return {key: list(values) for key, values in fields.items() if not keys or key in keys}
@@ -1409,9 +1461,15 @@ class NumberedRecords:
         return re.fullmatch(re.escape(self.prefix) + r"[1-9][0-9]*", identity) is not None
 
     def folder(self) -> Path:
+        memo = _folder_memo.get()
+        if memo is not None and (saved := memo.folders.get((self.owner, self.collection))) is not None:
+            return saved
         if not self.owner or Path(self.owner).name != self.owner or self.owner in (".", ".."):
             raise self.error_type("invalid owner staff id")
-        return state_root() / self.owner / self.collection
+        folder = (state_root() if memo is None else memo.root) / self.owner / self.collection
+        if memo is not None:
+            memo.folders[(self.owner, self.collection)] = folder
+        return folder
 
     def path(self, identity: str) -> Path:
         if not self.valid_id(identity):

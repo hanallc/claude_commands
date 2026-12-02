@@ -152,6 +152,8 @@ It also holds the last observed end for each machine and account, plus the key a
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
+Each attempt is `renewed`, `failed` or `refused`. `refused` means the launch check refused the probe: credit use is off and no weekly usage is left. Only `failed` gives the /login step and the blocked-move "Log in by hand" line.
+With a `refused` attempt and an expired or missing token, `renewal_waits_for_reset` makes the row reading current: no problem line, no `*` on the read time, and `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
 Cached peer dates remain current evidence until the next successful peer read replaces them.
@@ -459,6 +461,8 @@ Each member has an independent result.
 The group command prints moved, pending, and failed members by staff name.
 A retry of the selected destination reuses the group transition ID.
 The refusal watcher skips members whose staff rows are busy.
+An automatic move does not wait for a busy row; that member's move fails at once.
+The next refusal pass after the row is free moves that member to the group account.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
 Each new move request records a `scope` of `group` or `session`.
@@ -599,6 +603,7 @@ More stops at one time slowed the Herdr reads past each stop deadline, and then 
 The stop keeps each staff row and Codex thread, ends each open pass as canceled and closes only the pane.
 A closed worker gets a stop only when one of its runs has an open pass.
 The stop reads each run of a parent once for all its closed workers, and reads only the dispatch links of those workers.
+Its open-pass checks use the same run reads and the staff record of the pass, so a pass reads about 36 MB, not 416 MB.
 A pass over 818 closed workers with no open pass took 1 s of CPU; a read per worker took 68 s.
 An unreadable run of one parent makes only the closed workers of that parent faults.
 While the flag stays on, the quota pass starts `worker_capacity.py stop --repeat` every `no_worker_stop_repeat_minutes` (`config/accounts.conf`).
@@ -696,6 +701,8 @@ A live detached run never holds an account move.
 The move stops and resumes its worker on the target account, even when the worker is idle.
 The preview and resume text name each run, its result record, its log, and the command that reads them.
 The detached run continues and delivers its result through the worker's stable staff ID.
+A unit director's or showrunner's typed `copies.py run` and `verify.sh` calls detach in the same way (List 1079).
+A move keeps those runs and their queue places, and the results reach the resumed session through its staff ID.
 The normal delivery route uses the current session or its holder.
 The new-assignment check still refuses a worker with a live run.
 The preview prints `kept open: <reason>;` before its resume text.
@@ -843,6 +850,8 @@ The Accounts table shows the account, weekly quota, hourly rate, run-out time, r
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
+It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
 The scan excludes processes that no longer exist or belong to another user.
 For an unreadable process, the scan uses the executable link to identify Claude or another program.
@@ -1002,6 +1011,7 @@ A board line of a selected Claude group carries its account and group.
 The Accounts table shows each next move beside its role.
 Sorting keeps each next move with its role.
 A selected Claude group shows its first target, or `none`, and an arrow button opens its move dialog.
+A reset entry adds a muted `at reset`; the hover text gives the reset time.
 A selected Codex workers line shows its first target, or `auto`, without a button.
 While it shows `auto`, each spare Codex line also shows `auto`; together these lines are the codex pair.
 `background.codex-pair` in `config/statusline.conf` tints the pair rows on the Accounts page.
@@ -1009,8 +1019,9 @@ Other assignments show a minus icon.
 `StatusReading.first_next_moves` contains each group's first entry or the reason the read failed.
 One queue read supplies those entries and the upcoming list for the text and JSON status output.
 The first entries are unavailable off the role-map host.
-The dialog reads the target, threshold, and quota measure from the group's first queued entry.
+The dialog reads the target, threshold, and quota measure, or the reset time, from the group's first queued entry.
 Save keeps the hold mode, fallback accounts, and queue position.
+A reset save sets a fixed hold of 0 and removes the fallback accounts.
 A change to the target, percent, or measure gives the rule a new ID.
 A change to the group, target, percent, or measure makes an old timer ineligible.
 The timer records these settings, the source account, and the selection ID.
@@ -1022,16 +1033,35 @@ The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
 Use `accounts.py next add <group> <percent> <account> --measure fable` for a Fable threshold.
 The text list shows the measure only for a Fable entry.
+A reset entry stores `at_reset`, an ISO 8601 time with a zone, and moves when the target's weekly quota resets.
+It has percent 0, the all-models measure, a fixed hold of 0 and no fallback accounts. Workers entries cannot use it.
+The text list and the watcher lines show its trigger as `<target> reset <time>` in the user's zone.
+The watcher does not start the move before that time.
+After it, the target must have more than 0% left of all models; a group with Fable models also needs Fable room.
+The watcher reads the target again after a passed reset, as for a percent entry.
+A blocked reset entry stays queued, and each pass tries it again with no limit.
+The move gives `<target> reset` as its reason.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
 If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
-**Move now** starts the hand group move. The click leaves the next-move log unchanged.
+The **now** choice starts the hand group move and leaves the next-move log unchanged.
 The page checks active moves before launch.
 The role-map authority takes the same group claim for console, terminal, and watcher selections.
 A move on the authority keeps the claim while it requests its members.
 The authority also takes the claim when it receives a selection from the Mac.
 The claim covers the selection change on natedev. The Mac member requests run after the claim ends.
-A busy claim refuses a hand move with **Another move is in progress. Try again when it ends.**
-The Moves card shows this message for a refused console request.
+Each claim holder writes its name into the lock file: `the quota check` for the quota pass, `a move` for all others.
+A hand move refuses with **Another move is in progress. Try again when it ends.** when a move holds the claim, or a console or hand move of the group is active.
+When the quota check holds the claim and no move is active, the hand move waits with no time limit, then starts.
+A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
+While it waits, its progress record has one request row in the `waiting` state with the holder's name.
+The Moves card shows **Now: Waits for the quota check to end.** for that row.
+The record goes when the wait ends; the move then writes its own record.
+A hand move from the Mac sends its selection to natedev, which cannot wait inside the ssh call.
+For a `by hand` selection, natedev refuses with **The quota check holds the group. The move tries again when it ends.** when the quota check holds the claim and no move is active.
+The Mac move then writes its own `waiting` record, prints `<group>: waits for the quota check to end.`, and sends the selection again.
+`role_map_busy_retry_seconds` in `config/accounts.conf` sets the pause between tries (1 second). The tries have no limit.
+Any other refusal from natedev gives the Mac move the **Another move is in progress** refusal.
+The Moves card shows the refusal message for a refused console request.
 A watcher keeps its pending rule or refusal and tries again on its next pass.
 The watcher compares the account and transition under the claim before it writes a group decision.
 The claim does not yet cover inherited selections, member request admission, or the reset refresh.
