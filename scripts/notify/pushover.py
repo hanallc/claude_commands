@@ -57,6 +57,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import ClassVar, NotRequired, TypedDict, cast
 
+from scripts.alerts import registry, switch
 from scripts.lib import conf
 from scripts.message import session_send
 from scripts.notify import review
@@ -484,6 +485,13 @@ def refuse(source: str, priority: str, title: str, message: str, reason: str) ->
     return 2
 
 
+def _switched_off_reason(text_id: str) -> str:
+    number = registry.NIXOS_ALERT_NUMBERS.get(text_id)
+    if number is not None and not switch.allowed(number):
+        return f"the Alerts page switched alert {number} off"
+    return ""
+
+
 def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -> int:
     if "--text-id" not in argv:
         print("pushover: " + push_texts.TEMPLATE_REQUIRED, file=sys.stderr)
@@ -501,6 +509,9 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
     if not arguments["text_id"]:
         print("pushover: " + push_texts.TEMPLATE_REQUIRED, file=sys.stderr)
         return 2
+    if reason := _switched_off_reason(arguments["text_id"]):
+        print(f"pushover: skipped: {reason}")
+        return 0
     priority = arguments["priority"]
     source = arguments["source"] if arguments["source"] is not None else parent_source()
     title = arguments["title"][:TITLE_MAX]
@@ -788,17 +799,17 @@ def refresh_paid_credit_action(push: silence.KeptPush, account: str, action: Use
 
 
 def post_kept(push: silence.KeptPush, keys_file: Path = KEYS_FILE, post: Post = http_post) -> int:
-    """Drop settled requests and retired alerts before posting kept pushes."""
+    """Check if each kept push still qualifies before posting it."""
     reference = push.get("reference", push_reference.NO_REFERENCE)
     text_id = push["text_id"]
-    reason = ""
+    reason = _switched_off_reason(text_id)
     confirmed_open = False
     identity = silence.push_identity(push)
     title = push["title"]
     action, body, session = read_notification(push["message"], push.get("header"))
-    if text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
+    if not reason and text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
         reason = f"retired template {text_id}"
-    else:
+    elif not reason:
         if text_id == RESTART_FAILED_TEXT_ID and (
                 title == "Claude coding work remains stopped"
                 or (isinstance(action, ActionRequired) and "/agents restart " in action.text)):
