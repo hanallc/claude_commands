@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -21,7 +22,7 @@ from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
 from scripts.herdr import herdr, worker_panes
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import unit_runs
+from scripts.lib import file_lock, unit_runs
 from scripts.production import staff, session_staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id,
@@ -108,6 +109,77 @@ class SingleSessionMoveNoticeTests(unittest.TestCase):
             result = accounts.move("personal-session", "claude3", dry_run=True)
         self.assertEqual(result, accounts.MoveDryRun("personal-session", (
             "personal-session: would resume on claude3 if its saved tab is local",)))
+
+
+class GroupMoveLockTests(unittest.TestCase):
+    """A move by hand waits for the quota check and refuses only when a move runs."""
+
+    @override
+    def setUp(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(scratch_account_home(home, {}, clear=True)))
+        _ = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def hand_wait(self) -> moves.HandMoveWait:
+        return moves.HandMoveWait("units", "claude3", moves.MoveInitiator.CONSOLE)
+
+    def wait_for_record(self) -> moves.MoveProgress:
+        for _ in range(500):
+            if records := moves.read_move_progress():
+                return records[0]
+            _ = threading.Event().wait(0.01)
+        self.fail("The move by hand wrote no waiting record.")
+
+    def test_a_move_by_hand_waits_for_the_quota_check_and_then_starts(self) -> None:
+        def hand() -> tuple[file_lock.LockResult, str]:
+            with moves.group_move_lock("units", wait=self.hand_wait()) as claim:
+                return claim, moves.group_lock_holder("units")
+
+        with ThreadPoolExecutor(1) as pool:
+            with moves.group_move_lock("units", moves.GroupLockHolder.QUOTA_CHECK) as quota:
+                self.assertIs(quota, file_lock.LockResult.ACQUIRED)
+                self.assertEqual(moves.group_lock_holder("units"), "the quota check")
+                started = pool.submit(hand)
+                record = self.wait_for_record()
+                self.assertFalse(started.done())
+            claim, holder = started.result(timeout=10)
+        self.assertEqual((record.group, record.target, record.initiator), ("units", "claude3", moves.MoveInitiator.CONSOLE))
+        self.assertTrue(record.active)
+        row, = record.members
+        self.assertIs(row.kind, moves.MoveMemberKind.REQUEST)
+        assert isinstance(row.state, moves.MemberWaiting)
+        self.assertEqual(row.state.holder, "the quota check")
+        self.assertIs(claim, file_lock.LockResult.ACQUIRED)
+        self.assertEqual(holder, "a move")
+        self.assertEqual(moves.read_move_progress(), ())
+        self.assertEqual(moves.group_lock_holder("units"), moves.UNKNOWN_LOCK_HOLDER)
+
+    def test_a_move_by_hand_refuses_at_once_when_a_move_holds_the_lock(self) -> None:
+        with moves.group_move_lock("units") as first:
+            self.assertIs(first, file_lock.LockResult.ACQUIRED)
+            with moves.group_move_lock("units", wait=self.hand_wait()) as second:
+                self.assertIs(second, file_lock.LockResult.BUSY)
+        self.assertEqual(moves.read_move_progress(), ())
+
+    def test_a_move_by_hand_refuses_when_a_console_move_runs_during_the_quota_check(self) -> None:
+        now = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember("unit", "unit"), moves.MoveQueued())
+        running = moves.MoveProgress("b" * 32, "units", "claude2", "", moves.MoveInitiator.CONSOLE, now, (member,))
+        moves.write_move_progress(moves.TrackedMove(running, moves.own_claim_owner(), now))
+        with moves.group_move_lock("units", moves.GroupLockHolder.QUOTA_CHECK):
+            with moves.group_move_lock("units", wait=self.hand_wait()) as claim:
+                self.assertIs(claim, file_lock.LockResult.BUSY)
+        self.assertEqual([record.batch_id for record in moves.read_move_progress()], ["b" * 32])
+
+    def test_a_waiting_record_of_an_ended_process_reads_as_failed(self) -> None:
+        now = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
+                                          moves.MemberWaiting(now, "the quota check", "claude3"), moves.MoveMemberKind.REQUEST)
+        progress = moves.MoveProgress("c" * 32, "units", "claude3", "", moves.MoveInitiator.CONSOLE, now, (member,))
+        moves.write_move_progress(moves.TrackedMove(progress, moves.ClaimOwner(2 ** 22 + 1, "1"), now))
+        record, = moves.read_move_progress()
+        self.assertFalse(record.active)
+        self.assertIsInstance(record.members[0].state, moves.MemberMoveFailed)
 
 
 class MoveJournalTests(unittest.TestCase):

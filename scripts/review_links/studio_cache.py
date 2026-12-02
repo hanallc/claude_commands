@@ -118,6 +118,9 @@ class StudioPageCache:
     interval: float = 1.0
     # The live console renders the start query when it starts; a fixture server renders only the queries it reads.
     warm_start: bool = True
+    # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
+    report: Callable[[str], None] | None = field(default=None, kw_only=True)
+    _renders: int = field(default=0, init=False)
     _slots: dict[str, _QuerySlot] = field(default_factory=dict, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
@@ -132,20 +135,23 @@ class StudioPageCache:
         self._thread.start()
 
     def close(self) -> None:
+        """Stop the worker and wait for a render in progress, so that no render reads after the server closes."""
         self._stop.set()
+        if self._thread.ident is not None:
+            self._thread.join(5)
 
     def read(self, query: str) -> StudioPage:
         """Return a current page. A write to a file that the render read makes the next read render again."""
         with self._lock:
             self._slots.setdefault(query, _QuerySlot(time.monotonic())).read_at = time.monotonic()
-        return self._page(query)
+        return self._page(query, "read")
 
     def current(self, page: StudioPage) -> bool:
         """A page is current while its inputs and the stamps of the files it read stay the same."""
         return page.inputs.same(self.inputs()) and all(
             record_store.file_stamp(path) == stamp for path, stamp in page.stamps.items())
 
-    def _page(self, query: str) -> StudioPage:
+    def _page(self, query: str, cause: str) -> StudioPage:
         """Serve a current page, wait for a render in progress, or render. Each page is checked once.
 
         A background render of a current page does not hold back a read: the read gets the kept page.
@@ -171,7 +177,7 @@ class StudioPageCache:
                 if claimed:
                     slot.rendering = owned
             if claimed:
-                return self._publish(slot, query, owned)
+                return self._publish(slot, query, owned, cause)
 
     def _render_again(self, query: str, page: StudioPage) -> None:
         """Render a current page again for its clock text. Reads get the kept page until the new page is ready."""
@@ -181,16 +187,24 @@ class StudioPageCache:
             if slot is None or slot.page is not page or slot.rendering is not None:
                 return
             slot.rendering = owned
-        _ = self._publish(slot, query, owned)
+        _ = self._publish(slot, query, owned, "clock")
 
-    def _publish(self, slot: _QuerySlot, query: str, owned: Future[StudioPage]) -> StudioPage:
+    def _publish(self, slot: _QuerySlot, query: str, owned: Future[StudioPage], cause: str) -> StudioPage:
         try:
             inputs = self.inputs()
-            started = time.monotonic()
+            started, cpu = time.monotonic(), time.thread_time()
             with recorded_reads() as stamps:
                 body = self.build(query)
             page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), inputs, stamps,
                               started, time.monotonic() - started)
+            if self.report is not None:
+                cpu_seconds = time.thread_time() - cpu
+                with self._lock:
+                    self._renders += 1
+                    count = self._renders
+                shown = repr(query) if query else "the start query"
+                seconds = page.render_seconds
+                self.report(f"Studio render {count} of {shown}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
         except BaseException as error:
             with self._lock:
                 slot.rendering = None
@@ -206,7 +220,7 @@ class StudioPageCache:
         """Render the start query, then render each recently read query again after a write or at its clock age."""
         last_failure = ''
         first = self.warm_start
-        while first or not self._stop.wait(self.interval):
+        while not self._stop.is_set() and (first or not self._stop.wait(self.interval)):
             try:
                 if first:
                     first = False
@@ -242,9 +256,9 @@ class StudioPageCache:
                 # A failed start render tries again at the clock age, not on each pass.
                 if time.monotonic() - self._start_tried >= clock:
                     self._start_tried = time.monotonic()
-                    _ = self._page(query)
+                    _ = self._page(query, "start")
             elif not self.current(page):
-                _ = self._page(query)
+                _ = self._page(query, "change")
             # Start early enough that the new page is ready when the kept page reaches its clock age.
             elif time.monotonic() - page.rendered_at + page.render_seconds + self.interval > clock:
                 self._render_again(query, page)
