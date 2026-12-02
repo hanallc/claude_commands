@@ -22,7 +22,7 @@ from scripts.herdr import herdr, pane_launch
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
-from scripts.agents import pane_record, remote, stop_resume
+from scripts.agents import code_mode, pane_record, remote, stop_resume
 from scripts.whoami.account import named_account_environment
 
 
@@ -218,21 +218,46 @@ def restore(path: Path) -> int:
         result = stop_resume.stop(source.current_session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
-        _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
-                                                                 source.showrunner_log))
+        restored = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
+                                                                        source.showrunner_log))
         for identity in cast(list[str], fields["directors"]):
             _ = staff.move(staff.StaffId(identity), staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
-        environment = entry["environment"].copy()
+        environment = code_mode.launch_environment(restored.code_mode, entry["environment"])
         if isinstance(source.home, staff.SessionHome):
             environment.update(named_account_environment(source.home.path))
-        outcome = herdr.launch_agent(herdr.shared_session(), source.name, entry["name"] or source.name,
-                                     entry["cwd"], environment, "claude", pane_record.resume_arguments(entry),
-                                     herdr.NoOpeningPrompt(), 90_000, agent=source.name)
+        record = staff.StaffSnapshot((restored,))
+        arguments = pane_record.resume_arguments(entry, record=record)
+        opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = herdr.NoOpeningPrompt()
+        takeover = False
+        if isinstance(restored.code_mode, staff.CodeMode):
+            selected_home = pane_launch.config_home(entry, record=record)
+            home = selected_home.path if isinstance(selected_home, staff.SessionHome) else code_mode.launch_settings_file(environment).parent
+            transcript = herdr.SessionTranscript(home, restored.current_session)
+            role = herdr.OpeningPrompt(f"/showrunner:produce {source.doc.path} resume", transcript)
+            try:
+                switched = stop_resume.resumed_director_opening(restored.code_mode, record, Path(entry["cwd"]), role, transcript)
+            except code_mode.CodeModeRefused as error:
+                print(str(error), file=sys.stderr)
+                return 1
+            if isinstance(switched.transcript, herdr.SessionTranscript) and not switched.transcript.session_id:
+                takeover = True
+                opening = switched
+                arguments = [*code_mode.fresh_arguments(arguments),
+                             *code_mode.launch_form(restored.code_mode, restored.name, remote_control=False).arguments]
+        with herdr.caller_reports_code_mode_refusal():
+            outcome = herdr.launch_agent(herdr.shared_session(), source.name, entry["name"] or source.name,
+                                         entry["cwd"], environment, "claude", arguments, opening, 90_000, agent=source.name)
         started = outcome if isinstance(outcome, herdr.nix_env.Refused) else outcome.outcome
         if isinstance(started, (herdr.nix_env.Refused, herdr.PromptNotSubmitted)):
             print(started.reason, file=sys.stderr)
             return 1
+        if takeover:
+            assert isinstance(outcome, herdr.AgentLaunched)
+            if not isinstance(started, herdr.PromptSubmitted) or started.publication_error is not None:
+                print(f"{source.name}: takeover not confirmed", file=sys.stderr)
+                return 1
+            stop_resume.confirm_resumed_director_opening(record, restored.current_session, outcome)
         path.unlink()
     return 0
 

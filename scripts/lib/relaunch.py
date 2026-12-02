@@ -20,7 +20,7 @@ from threading import Lock, Thread
 from typing import NotRequired, TypedDict, cast
 
 from scripts.production import staff
-from scripts.agents import pane_record
+from scripts.agents import code_mode, pane_record
 from scripts.agents.launch_names import LaunchNames
 from scripts.lib import session_folder
 from scripts.lib.agent_program import resolve_program
@@ -45,11 +45,16 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
     place = herdr.HerdrPlace(environment.get("HERDR_SESSION", "default"),
                             environment.get("HERDR_PANE_ID", ""))
     entry = pane_record.matching_launch(place, identity)
-    if entry is None:
-        return argv, environment
-    restored = {**environment, **LaunchNames.read().environment(entry)}
-    restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
-    if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
+    names = LaunchNames.read()
+    resume_row = names.tab_record.by_member_reference(identity)
+    restored = environment
+    if entry is not None:
+        restored = {**environment, **names.environment(entry)}
+        restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
+    if resume_row is not None:
+        arguments, restored = code_mode.apply_resume_form(resume_row, argv[1:], restored)
+        argv = [argv[0], *arguments]
+    if entry is not None and not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
         workers: ResumeWorkers | WorkersHeld = NO_WORKERS
         row: staff.StaffRow | None = None
         try:
@@ -158,12 +163,17 @@ def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str
         argv = [program, *argv[1:]]
     if argv and Path(argv[0]).name == "claude":
         argv = [argv[0], *claude_arguments(argv[1:], environment)]
+        code_mode.ensure_launch(environment)
     return argv, environment
 
 
 def run(argv: list[str]) -> int:
     """Run a child on this terminal, then consume a restart or wait under a hold."""
-    argv, environment = child_launch(argv, dict(os.environ))
+    try:
+        argv, environment = child_launch(argv, dict(os.environ))
+    except code_mode.CodeModeRefused as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
     environment = agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"})
     launch: SimpleQueue[bool] = SimpleQueue()
     finished = Lock()

@@ -274,6 +274,41 @@ class NativeClaudeUnitTests(StaffTestCase):
         self.assertNotIn("STAFF_ID", backend.environment)
         self.assertFalse(any(key.startswith("SHOWRUNNER_") for key in backend.environment))
 
+    def test_code_mode_resume_takes_over_the_ordinary_unit_and_binds_before_the_prompt(self) -> None:
+        from scripts.accounts.accounts import NamedAccount
+        from scripts.agents import code_mode, stop_resume
+
+        document = self.production("demo")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
+        runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        row = fixture_member("unit", name="alpha", parent=runner.id)
+        row = staff.set_code_mode(row.id)
+        account = self.root / "claude-account"
+        transcript = account / "projects" / "fixture" / f"{row.current_session}.jsonl"
+        ordinary = '{"type":"repl-mode","replMode":false}\n'
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(ordinary)
+        replacement = fixture_runtime_id("unit-takeover")
+        backend = ClaudeBackendFixture(replacement, account)
+        request = add_unit.UnitLaunch(
+            production=read_production(runner.name), branch="alpha", worktree=self.root,
+            plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
+            session=add_unit.ResumedSession(row.current_session, self.root), timeout=5,
+            code_mode=row.code_mode, identity=add_unit.UnitIdentity(row.name, row.name))
+        with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch) as launch):
+            outcome = add_unit.launch_session(request, add_unit.DirectorAgent("fixture", add_unit.DefaultEffort()),
+                "/unit:direct plan.md", NamedAccount("claude1", account))
+        self.assertIsInstance(outcome, herdr.PromptSubmitted)
+        self.assertNotIn("--resume", backend.arguments)
+        self.assertNotIn("--remote-control", backend.arguments)
+        opening = cast(herdr.OpeningPrompt, launch.call_args.kwargs["opening"])
+        self.assertIn(f"/unit:direct plan.md\nTake over session {row.current_session}. Transcript {transcript}.", opening.text)
+        current = backend.before_opening.by_id(row.id)
+        assert current is not None
+        self.assertEqual(current.current_session, replacement)
+        self.assertEqual(transcript.read_text(), ordinary)
+        self.assertIs(stop_resume.pending_director_opening(current), code_mode.DirectorOpeningDelivery.COMPLETE)
+
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
@@ -1066,7 +1101,12 @@ class AddUnitLaunchTests(AddUnitTestCase):
         arguments = self.agent_arguments()
         self.assertNotIn("--remote-control", arguments)
         self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--settings", '{"disableAgentView": true}'])
-        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        environment = self.pane_environment()
+        self.assertEqual(environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        settings = Path(environment["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+        saved = cast(dict[str, object], json.loads(settings.read_text()))
+        self.assertIs(saved["codeModeCaveatsAcceptedV1"], True)
+        self.assertIs(saved["codeModeAutoModeCaveatAcceptedV1"], True)
         with patch.dict(os.environ, self.env):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         self.assertEqual(row.code_mode, staff.CodeMode())

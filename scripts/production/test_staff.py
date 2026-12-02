@@ -1489,26 +1489,29 @@ class StaffTests(StaffCommandTestCase):
 
     def test_promote_and_demote_preserve_the_unit_identity(self) -> None:
         parent = fixture_member("showrunner", name="sdlc")
-        location = staff.PresentWorktree("natedev", self.root / "models")
-        unit = fixture_member("unit", name="models", parent=parent.id, worktree=location)
         document = staff.LiveDoc("natedev", self.root / "child-production.md")
-        for machine in ("natedev", "mac"):
-            with self.subTest(machine=machine), self.machine(machine):
-                promoted = staff.promote_unit(unit.id, name=unit.name, parent=parent.id, doc=document)
-                self.assertEqual(promoted, replace(unit, kind="showrunner", unit_type=staff.NotUnit(),
-                                                   worktree=staff.WORKTREE_UNFILLED, doc=document))
-                child = fixture_member("unit", name="child-" + machine, parent=promoted.id)
-                retained = fixture_member("worker", name="worker-" + machine, parent=promoted.id)
-                destination = staff.UnitRole(unit.name, parent.id, location)
-                demoted = staff.change_director(unit.id, destination)
-                self.assertEqual(demoted, unit)
-                self.assertEqual(staff.by_id(child.id), replace(child, parent=staff.ReportsTo(parent.id)))
-                self.assertEqual(staff.by_id(retained.id), retained)
-                unchanged = self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns
-                self.assertEqual(staff.change_director(unit.id, destination), unit)
-                self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), unchanged)
-                self.assert_refused(lambda: staff.change_director(retained.id, destination))
-                self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), unchanged)
+        for name, code_mode in (("models", False), ("code-models", True)):
+            location = staff.PresentWorktree("natedev", self.root / name)
+            unit = fixture_member("unit", name=name, parent=parent.id, worktree=location)
+            if code_mode:
+                unit = staff.set_code_mode(unit.id)
+            for machine in ("natedev", "mac"):
+                with self.subTest(machine=machine, code_mode=code_mode), self.machine(machine):
+                    promoted = staff.promote_unit(unit.id, name=unit.name, parent=parent.id, doc=document)
+                    self.assertEqual(promoted, replace(unit, kind="showrunner", unit_type=staff.NotUnit(),
+                                                       worktree=staff.WORKTREE_UNFILLED, doc=document))
+                    child = fixture_member("unit", name=f"{name}-child-{machine}", parent=promoted.id)
+                    retained = fixture_member("worker", name="worker-" + machine, parent=promoted.id)
+                    destination = staff.UnitRole(unit.name, parent.id, location)
+                    demoted = staff.change_director(unit.id, destination)
+                    self.assertEqual(demoted, unit)
+                    self.assertEqual(staff.by_id(child.id), replace(child, parent=staff.ReportsTo(parent.id)))
+                    self.assertEqual(staff.by_id(retained.id), retained)
+                    unchanged = self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns
+                    self.assertEqual(staff.change_director(unit.id, destination), unit)
+                    self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), unchanged)
+                    self.assert_refused(lambda: staff.change_director(retained.id, destination))
+                    self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), unchanged)
 
     def test_admission_publishes_identity_and_location_once_without_a_setter_window(self) -> None:
         runner = fixture_member("showrunner", name="sdlc")

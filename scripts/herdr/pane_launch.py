@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from scripts.production.session_labels import StaffLabels
 
 from scripts.message import sessions
+from scripts.agents.code_mode import CODE_MODE_ENV as CODE_MODE_ENV
 from scripts.herdr.place import HerdrPlace
 from scripts.herdr import herdr_types
 from scripts.lib.probe_session import PROBE_ENV
@@ -29,7 +30,6 @@ from scripts.production import staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
 BERTH_SESSION_ENV = "CARGO_BERTH_SESSION_ID"
-CODE_MODE_ENV = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"
 KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", BERTH_SESSION_ENV, PROBE_ENV, CODE_MODE_ENV})
 # Claude flags whose value the resume repeats; every other argument stays out of the record.
 NAME_FLAGS = frozenset({"-n", "--name"})

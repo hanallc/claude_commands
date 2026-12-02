@@ -117,12 +117,86 @@ def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+class ClaudeConfigLockRefused(OSError):
+    """The Claude settings file could not be locked."""
+
+
+def _remove_idle_claude_config_lock(lock: Path, stale_seconds: float) -> bool:
+    """Remove a stale directory or an empty legacy file without a flock holder."""
+    try:
+        original = lock.lstat()
+        if stat.S_ISDIR(original.st_mode):
+            if time.time_ns() - original.st_mtime_ns <= stale_seconds * 1_000_000_000:
+                return False
+            current = lock.lstat()
+            if not os.path.samestat(original, current) or current.st_mtime_ns != original.st_mtime_ns:
+                return False
+            try:
+                lock.rmdir()
+            except NotADirectoryError:
+                return False
+            return True
+        if not stat.S_ISREG(original.st_mode) or original.st_size != 0:
+            raise ClaudeConfigLockRefused(f"{lock}: expected a lock directory or an empty legacy lock file")
+        try:
+            if device_key(lock) in held_flock_keys():
+                return False
+        except FileNotFoundError:
+            # macOS has no kernel lock table at /proc/locks.
+            pass
+        descriptor = os.open(lock, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = lock.lstat()
+            if os.path.samestat(original, current) and os.path.samestat(current, os.fstat(descriptor)):
+                if current.st_size != 0:
+                    raise ClaudeConfigLockRefused(f"{lock}: the legacy lock file contains data")
+                lock.unlink()
+                return True
+        finally:
+            os.close(descriptor)
+    except FileNotFoundError:
+        return True
+    except (BlockingIOError, IsADirectoryError):
+        return False
+    return False
+
+
 @contextmanager
 def claude_config_lock(path: Path) -> Generator[None]:
-    """Wait for the kernel lock until the current holder releases it."""
-    with path.with_name(path.name + ".lock").open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    """Hold Claude's directory lock while an operation reads or writes its settings."""
+    from scripts.lib import waits
+
+    lock = path.with_name(path.name + ".lock")
+    wait_seconds = waits.read(waits.WaitKind.LOCK).seconds
+    deadline = time.monotonic() + wait_seconds
+    try:
+        while True:
+            try:
+                lock.mkdir()
+                break
+            except FileExistsError:
+                # Claude refreshes locks every 5 s and treats them as stale after 10 s. The waits.conf lock.seconds limit protects live locks.
+                if _remove_idle_claude_config_lock(lock, wait_seconds):
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(LOCK_RETRY_SECONDS, remaining))
+                if time.monotonic() >= deadline:
+                    raise ClaudeConfigLockRefused(f"{path}: timed out waiting for the Claude settings lock") from None
+        acquired = lock.lstat()
+    except ClaudeConfigLockRefused:
+        raise
+    except OSError as error:
+        raise ClaudeConfigLockRefused(f"{path}: cannot take the Claude settings lock: {error}") from error
+    try:
         yield
+    finally:
+        try:
+            if os.path.samestat(acquired, lock.lstat()):
+                lock.rmdir()
+        except FileNotFoundError:
+            pass
 
 
 def device_key(path: str | Path) -> str:

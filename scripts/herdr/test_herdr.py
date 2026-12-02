@@ -3445,6 +3445,34 @@ class LaunchDestinationTests(StaffTestCase):
             publication=herdr.LaunchPublicationTiming.AFTER_FORK_CHECKS,
             claude_pane=herdr.ClaudePaneLaunch(session_folder.FolderOwner.UNSTAFFED, "fork-terminal"))
 
+    def test_retained_shell_clears_code_mode_before_exporting_the_selected_mode(self) -> None:
+        from scripts.agents import code_mode
+
+        account = self.root / "account"
+        account.mkdir()
+        _ = (account / ".claude.json").write_text("{}")
+        client = herdr.Herdr("agents")
+        mode = code_mode.CODE_MODE_ENV
+        with (patch.object(herdr, "trust_claude_launch"),
+              patch.object(client, "panes", return_value=[]),
+              patch.object(client, "run_in_pane") as shell,
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+            for selected in ({mode: "1"}, {}):
+                prepared = herdr.PreparedAgentEnvironment(self.root, {"CLAUDE_CONFIG_DIR": str(account), **selected})
+                _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("w1:p1", ""), prepared,
+                    "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker", client=client)
+        enabled, disabled = [cast(list[str], call.args[1]) for call in shell.call_args_list]
+        _, unset, export = enabled[1].rsplit(" && ", 2)
+        self.assertIn(mode, shlex.split(unset))
+        self.assertIn(f"{mode}=1", shlex.split(export))
+        _, unset, export = disabled[1].rsplit(" && ", 2)
+        self.assertIn(mode, shlex.split(unset))
+        self.assertFalse(any(argument.startswith(f"{mode}=") for argument in shlex.split(export)))
+        show_mode = f'printf "%s\\n" "${{{mode}-unset}}"'
+        command = "\n".join((shlex.join(enabled), show_mode, shlex.join(disabled), show_mode))
+        result = subprocess.run([BASH_BINARY, "-c", command], env={}, text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["1", "unset"])
+
     def test_failed_fork_closes_only_its_terminal_on_the_source_server(self) -> None:
         client = herdr.Herdr("private")
         source = "w1:p1"
@@ -3800,25 +3828,55 @@ with open({str(published)!r}, 'w') as output:
                 self.assertEqual(session_folder.read_record(folder), record)
 
     def test_failed_claude_trust_write_prints_one_anomaly_and_does_not_start(self) -> None:
-        account = self.root / "broken-account"
+        from scripts.lib import file_lock, waits
+
+        limit = waits.read(waits.WaitKind.LOCK).seconds
+        for conflict, reason in (("invalid-json", "JSON"), ("held-lock", "timed out waiting")):
+            with self.subTest(conflict=conflict):
+                account = self.root / conflict
+                account.mkdir()
+                target = account / ".claude.json"
+                write_text_atomic(target, "invalid JSON" if conflict == "invalid-json" else "{}")
+                if conflict == "held-lock":
+                    (account / ".claude.json.lock").mkdir()
+                wall_now = time.time_ns()
+                readings = iter((0.0, 0.0, limit))
+                clock = SimpleNamespace(monotonic=lambda: next(readings), time_ns=lambda: wall_now, sleep=Mock())
+                prepared = herdr.PreparedAgentEnvironment(self.root, {"CLAUDE_CONFIG_DIR": str(account)})
+                with (patch.object(herdr, "open_tab", return_value="worker-pane") as opened,
+                      patch.object(herdr, "start_agent") as started,
+                      patch.object(file_lock, "time", clock),
+                      redirect_stderr(io.StringIO()) as errors):
+                    result = herdr.launch_prepared_agent("agents", herdr.NewTab("workers", "worker"),
+                        prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
+                self.assertIsInstance(result.outcome, herdr.ClaudeTrustNotWritten)
+                started.assert_not_called()
+                opened.assert_not_called()
+                lines = errors.getvalue().splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertIn("trust anomaly", lines[0])
+                self.assertIn(str(self.root), lines[0])
+                self.assertIn(str(target), lines[0])
+                self.assertIn(reason, lines[0])
+
+    def test_failed_code_mode_preparation_prints_one_refusal_and_does_not_start(self) -> None:
+        from scripts.agents import code_mode
+
+        account = self.root / "account\nname"
         account.mkdir()
-        target = account / ".claude.json"
-        write_text_atomic(target, "invalid JSON")
-        prepared = herdr.PreparedAgentEnvironment(self.root, {"CLAUDE_CONFIG_DIR": str(account)})
-        with (patch.object(herdr, "open_tab", return_value="worker-pane") as opened,
-              patch.object(herdr, "start_agent") as started,
+        prepared = herdr.PreparedAgentEnvironment(self.root, {
+            "CLAUDE_CONFIG_DIR": str(account), code_mode.CODE_MODE_ENV: "1",
+        })
+        with (patch.object(herdr, "trust_claude_launch") as trust,
+              patch.object(herdr, "open_tab") as opened,
               redirect_stderr(io.StringIO()) as errors):
             result = herdr.launch_prepared_agent("agents", herdr.NewTab("workers", "worker"),
                 prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        self.assertIsInstance(result.outcome, herdr.ClaudeTrustNotWritten)
-        started.assert_not_called()
+        trust.assert_not_called()
         opened.assert_not_called()
-        lines = errors.getvalue().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("trust anomaly", lines[0])
-        self.assertIn(str(self.root), lines[0])
-        self.assertIn(str(target), lines[0])
-        self.assertIn("JSON", lines[0])
+        assert isinstance(result.outcome, herdr.ClaudeTrustNotWritten)
+        self.assertIn("cannot prepare Code Mode", result.outcome.reason)
+        self.assertEqual(errors.getvalue().splitlines(), [result.outcome.reason])
 
     def test_pane_launch_waits_for_shell_cleanup_before_sending_the_command(self) -> None:
         client = herdr.Herdr("agents")
@@ -5470,7 +5528,7 @@ class HerdrTests(unittest.TestCase):
         copy_session_modules(message)
         _ = shutil.copytree(Path(herdr.__file__).resolve().parents[1] / "lib", isolated.parent / "lib", dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "test_*"))
-        for relative in ("agents/remote.py", "agents/worker_lifecycle.py", "message/session_send.py",
+        for relative in ("agents/code_mode.py", "agents/remote.py", "agents/worker_lifecycle.py", "message/session_send.py",
                          "production/production_doc.py", "production/production_names.py",
                          "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
             destination = isolated.parent / relative

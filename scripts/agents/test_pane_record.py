@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from inspect import signature
 from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest import mock
@@ -203,6 +204,19 @@ class PaneRecordTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--plugin-dir") + 1],
                          str(self.root / "work/shared/postmaster"))
         self.assertEqual(entry.get("plugin_directories"), [str(self.root / "work/shared/postmaster")])
+
+    def test_both_resume_argument_builders_default_to_no_code_mode(self) -> None:
+        build = pane_record.claude_conversation_arguments
+        self.assertIsInstance(cast(object, signature(build).parameters["mode"].default), staff.NoCodeMode)
+
+        entry = pane_record.launch("w1:p2", "saved-session", str(self.root), {},
+                                   ["claude", "--remote-control", "saved-name"])
+        with mock.patch.object(pane_record, "claude_conversation_arguments", wraps=build) as resume:
+            arguments = pane_record.configured_resume_arguments(entry, "saved-session", "current-name",
+                LaunchSettings("claude", "current-model", "max", ""), configuration=NO_WINDOWS)
+        assert resume.call_args is not None
+        self.assertIsInstance(cast(object, resume.call_args.kwargs["mode"]), staff.NoCodeMode)
+        self.assertIn("--remote-control", arguments)
 
     def test_resume_translates_a_saved_plugin_directory(self) -> None:
         from scripts.worktree import worktree_records
@@ -540,16 +554,20 @@ class PaneRecordTests(unittest.TestCase):
                 self.assertEqual((path.read_bytes(), record_path.read_bytes(), record_path.stat().st_mtime_ns), before)
 
     def test_writers_remove_a_legacy_staff_id_and_keep_account_evidence(self) -> None:
-        entry = pane_record.launch("w1:p2", "saved-session", "/work", {}, ["claude", "-n", "saved"])
-        entry["environment"] = {"STAFF_ID": "parent", "ENABLE_TOOL_SEARCH": "true"}
-        with (mock.patch.object(pane_record, "RECORD_DIR", self.records),
-              mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
-            pane_record.write("agents", entry)
-            self.assertEqual(pane_record.read("agents")["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
-            pane_record.save("agents", {"w1:p2": entry})
-            self.assertEqual(pane_record.read("agents")["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
-            self.assertEqual(pane_launch.config_home(pane_record.read("agents")["w1:p2"]), pane_launch.config_home(entry))
-        self.assertEqual(entry["environment"]["STAFF_ID"], "parent")
+        for code_mode in ({}, {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}):
+            with self.subTest(code_mode=code_mode):
+                environment = {"ENABLE_TOOL_SEARCH": "true", **code_mode}
+                entry = pane_record.launch("w1:p2", "saved-session", "/work", environment, ["claude", "-n", "saved"])
+                entry["environment"]["STAFF_ID"] = "parent"
+                with (mock.patch.object(pane_record, "RECORD_DIR", self.records),
+                      mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
+                    pane_record.write("agents", entry)
+                    self.assertEqual(pane_record.read("agents")["w1:p2"]["environment"], environment)
+                    pane_record.save("agents", {"w1:p2": entry})
+                    stored = pane_record.read("agents")["w1:p2"]
+                    self.assertEqual(stored["environment"], environment)
+                    self.assertEqual(pane_launch.config_home(stored), pane_launch.config_home(entry))
+                self.assertEqual(entry["environment"]["STAFF_ID"], "parent")
 
     def test_worker_resume_uses_the_typed_parent_for_its_folder(self) -> None:
         from scripts.agents import launch_names, session_types

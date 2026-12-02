@@ -2,7 +2,7 @@
 """Start a lower production's showrunner in a named herdr session, attached to this showrunner's production.
 
 Usage: add_showrunner.py --production <child staff name> [--model <id> --effort <level>]
-                         [--doc <path> [--log <relative path>]] [--resume <session id> --cwd <dir> [--account <label> | --config-dir <dir>]] [--check]
+                         [--doc <path> [--log <relative path>]] [--resume <session id> --cwd <dir> [--account <label> | --config-dir <dir>]] [--code-mode] [--check]
 
 The parent showrunner runs it. The session is named for the child's staff name and starts in the child's
 checkout with `/showrunner:produce <doc>`, or `/showrunner:produce <doc> resume` with --resume. It
@@ -36,12 +36,13 @@ from typing import TYPE_CHECKING, cast
 from scripts.production import completion_receipt, session_staff, staff
 from scripts.herdr import herdr_types
 from scripts.lib import models_registry
+from scripts.agents import code_mode
 from scripts.agents.remote import local_machine
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
 
 from scripts.production import showrunners
 from scripts.production import showrunner_tree
-from scripts.production.production_doc import DefaultShowrunnerLog, LegacyProduction, ProductionDocument, Refusal, read_new_production, read_production
+from scripts.production.production_doc import DefaultShowrunnerLog, LegacyProduction, Production, ProductionDocument, Refusal, read_new_production, read_production
 from scripts.herdr import herdr, pane_launch
 
 if TYPE_CHECKING:
@@ -197,11 +198,17 @@ def account_for_launch(child: ProductionDocument, resume: str | None, target: st
         raise Refusal(str(error)) from error
 
 
+def opening_prompt(doc: Path, *, resuming: bool) -> str:
+    return f"/showrunner:produce {doc}" + (" resume" if resuming else "")
+
+
 def launch(child: ProductionDocument, model: str, effort: str, resume: str | None, cwd: Path, selected: ClaudeLaunchAccount,
            *, identity: ShowrunnerLaunch | NewShowrunnerLaunch = NEW_SHOWRUNNER_LAUNCH,
            before_prompt: Callable[[herdr.SessionTranscript], object] | None = None,
-           configuration: models_registry.LaunchModelConfiguration | None = None) -> herdr.PromptSubmitOutcome:
+           configuration: models_registry.LaunchModelConfiguration | None = None,
+           enable_code_mode: bool = False) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
+    from scripts.agents import stop_resume
     from scripts.message import sessions
     from scripts.whoami.account import named_account_environment
 
@@ -211,7 +218,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
         and sessions.latest_transcript(transcript.session_id, transcript.config_dir / "projects") is not None)
     if not resuming:
         transcript = herdr.SessionTranscript(selected.dir, "")
-    prompt = f"/showrunner:produce {child.doc}" + (" resume" if resuming else "")
+    prompt = opening_prompt(child.doc, resuming=resuming)
     arguments = ["--model", model, "--effort", effort]
     if resuming:
         arguments.extend(["--resume", session_id])
@@ -219,20 +226,35 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 
     name = LaunchNames.read().name(session_id, child.name)
     configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
-    arguments.extend(["--remote-control", name, "-n", name,
+    mode = (staff.CodeMode() if enable_code_mode else
+            child.owner.code_mode if isinstance(child, Production) else staff.NoCodeMode())
+    form = code_mode.launch_form(mode, name, name_first=False)
+    arguments.extend([*form.arguments,
                       *models_registry.compact_window_arguments("showrunner", configuration=configuration),
                       "--settings", '{"disableAgentView": true}'])
-    environment = {"ENABLE_TOOL_SEARCH": "true"}
+    environment = {"ENABLE_TOOL_SEARCH": "true", **form.environment}
     environment.update(named_account_environment(selected.dir))
+
+    def publish(observed: herdr.SessionTranscript) -> None:
+        row = ensure_staff_showrunner(child, runtime_id=observed.session_id)
+        if enable_code_mode:
+            _ = staff.set_code_mode(row.id)
+
+    record = staff.initial_snapshot()
+    opening = stop_resume.resumed_director_opening(mode, record, cwd, herdr.OpeningPrompt(
+        prompt, transcript, before_prompt if before_prompt is not None else publish), transcript)
+    takeover = resuming and isinstance(opening.transcript, herdr.SessionTranscript) and not opening.transcript.session_id
+    if takeover:
+        arguments = [*code_mode.fresh_arguments(arguments), *form.arguments]
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)
     launched = herdr.launch_agent(host, child.name, name, str(cwd),
         configuration.environment(environment), kind="claude", agent=name, agent_arguments=arguments,
-        opening=herdr.OpeningPrompt(prompt, transcript,
-            before_prompt if before_prompt is not None else
-            lambda observed: ensure_staff_showrunner(child, runtime_id=observed.session_id)), timeout_ms=90_000)
+        opening=opening, timeout_ms=90_000)
     if isinstance(launched, herdr.nix_env.Refused):
         raise herdr_types.HerdrFailure(launched.reason)
+    if takeover:
+        stop_resume.confirm_resumed_director_opening(record, session_id, launched)
     outcome = launched.outcome
     return (outcome if isinstance(outcome, (herdr.PromptSubmitted, herdr.PromptNotSubmitted))
             else herdr.PromptNotSubmitted("launcher supplied no submit proof"))
@@ -272,8 +294,11 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--account", default="", help="with --resume: retained or selected account")
     _ = parser.add_argument("--config-dir", default="", help="with --resume: retained config directory")
     _ = parser.add_argument("--cwd", type=Path, help="with --resume: the directory that session ran in")
+    _ = parser.add_argument("--code-mode", action="store_true",
+                            help="start and resume this showrunner in Code Mode without Remote Control")
     _ = parser.add_argument("--check", action="store_true", help="run every refusal and start nothing")
     args = parser.parse_args(argv)
+    enable_code_mode = cast(bool, args.code_mode)
     resume = cast(str | None, args.resume)
     cwd = cast(Path | None, args.cwd)
     if (resume is None) != (cwd is None):
@@ -378,14 +403,16 @@ def _main(argv: list[str]) -> int:
                        "showrunner_log": child.log_binding.path.as_posix()})
         completion_receipt.write_receipt(path, owner, fields)
         try:
-            _ = ensure_staff_showrunner(child, caller, runtime_id=native)
+            row = ensure_staff_showrunner(child, caller, runtime_id=native)
+            if enable_code_mode:
+                _ = staff.set_code_mode(row.id)
         finally:
             admitted = staff.initial_snapshot().by_current_session(native)
             if admitted is not None:
                 _ = finish_publication(completion_receipt.OwnedReceipt(admitted, fields))
     try:
         if isinstance(place, herdr.HerdrPlace):
-            prompt = f"/showrunner:produce {child.doc}" + (" resume" if resume else "")
+            prompt = opening_prompt(child.doc, resuming=bool(resume))
             transcript = herdr.SessionTranscript(identity.config_dir, identity.session_id)
             outcome = herdr.submitted_prompt(transcript, prompt, identity.started_at)
             published(transcript)
@@ -394,7 +421,8 @@ def _main(argv: list[str]) -> int:
                     place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
             outcome = launch(child, model, effort, resume, where, selected,
-                             identity=identity, before_prompt=published, configuration=configuration)
+                             identity=identity, before_prompt=published, configuration=configuration,
+                             enable_code_mode=enable_code_mode)
     except herdr.AgentNotReady as error:
         print(f"add_showrunner: the session is not ready:\n{error.screen}", file=sys.stderr)
         return SESSION_NOT_READY

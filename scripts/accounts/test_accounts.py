@@ -179,7 +179,8 @@ class AccountsConfigurationTests(unittest.TestCase):
                 configured = account_config.values()
                 typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts}
                 readers: dict[str, set[str]] = {key: {"value"} for key in typed_parsers}
-                sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py")]
+                sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py"),
+                           Path(file_lock.__file__)]
                 for source in sources:
                     if source.name.startswith("test_"):
                         continue
@@ -3210,9 +3211,14 @@ class AccountsTests(unittest.TestCase):
     def test_exec_supervises_only_an_unsupervised_terminal(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
         self.login_directory("claude3", "unit@example.invalid")
-        for tty, supervised in ((True, False), (True, True), (False, False)):
-            with self.subTest(tty=tty, supervised=supervised):
+        configuration = accounts.account_dir("claude3") / ".claude.json"
+        original = configuration.read_bytes()
+        for tty, supervised, code_mode in ((True, False, False), (True, True, False),
+                                           (False, False, False), (False, False, True)):
+            with self.subTest(tty=tty, supervised=supervised, code_mode=code_mode):
                 environment = {**os.environ, "PRESERVED_MARKER": "keep"}
+                if code_mode:
+                    environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
                 if supervised:
                     environment["RELAUNCH_SUPERVISED"] = "1"
                 else:
@@ -3232,6 +3238,13 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual(child_environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude3")))
                 self.assertEqual(child_environment["PRESERVED_MARKER"], "keep")
                 launch.assert_called_once()
+                if code_mode:
+                    self.assertEqual(child_environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+                    settings = cast(dict[str, object], json.loads(configuration.read_text()))
+                    self.assertIs(settings["codeModeCaveatsAcceptedV1"], True)
+                    self.assertIs(settings["codeModeAutoModeCaveatAcceptedV1"], True)
+                else:
+                    self.assertEqual(configuration.read_bytes(), original)
 
     def test_exec_reports_an_unavailable_claude_executable_with_exit_two(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
@@ -3919,23 +3932,32 @@ class AccountsTests(unittest.TestCase):
 
     def assert_trust_locks_free(self, paths: tuple[Path, ...]) -> None:
         for path in paths:
-            lock_path = path.with_name(path.name + ".lock")
-            if lock_path.exists():
-                with lock_path.open("a") as lock:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(path.with_name(path.name + ".lock").exists())
 
-    def start_trust_writer(self, path: Path) -> subprocess.Popen[str]:
+    def start_trust_writer(self, path: Path, *, legacy: bool = False) -> subprocess.Popen[str]:
         """An independent lock-respecting save, with only scratch config paths."""
         script = '''
-import fcntl, json, os, sys
+import fcntl, json, os, sys, time
+from contextlib import ExitStack
 from pathlib import Path
 path = Path(sys.argv[1])
-with path.with_name(path.name + ".lock").open("a") as lock:
-    try:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("blocked", flush=True)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+lock = path.with_name(path.name + ".lock")
+with ExitStack() as cleanup:
+    if sys.argv[2] == "legacy":
+        stream = cleanup.enter_context(lock.open("a"))
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+    else:
+        reported = False
+        while True:
+            try:
+                lock.mkdir()
+                break
+            except FileExistsError:
+                if not reported:
+                    print("blocked", flush=True)
+                    reported = True
+                time.sleep(0.01)
+        cleanup.callback(lock.rmdir)
     print("acquired", flush=True)
     sys.stdin.readline()
     current = json.loads(path.read_text())
@@ -3945,7 +3967,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
     temporary.chmod(path.stat().st_mode)
     os.replace(temporary, path)
 '''
-        process = subprocess.Popen([sys.executable, "-c", script, str(path)],
+        process = subprocess.Popen([sys.executable, "-c", script, str(path), "legacy" if legacy else "directory"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
 
@@ -3989,23 +4011,23 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         writer = self.start_trust_writer(paths[0])
         assert writer.stdout is not None and writer.stdin is not None
         self.assertEqual(writer.stdout.readline(), "acquired\n")
-        flock = fcntl.flock
+        sleep = time.sleep
         lock_path = paths[0].with_name(paths[0].name + ".lock")
-        waits: list[int] = []
+        releases: list[Path] = []
 
-        def release_holder(descriptor: int, operation: int) -> None:
-            if os.fstat(descriptor).st_ino == lock_path.stat().st_ino:
-                self.assertEqual(operation, fcntl.LOCK_EX)
-                waits.append(descriptor)
+        def release_holder(seconds: float) -> None:
+            if not releases:
+                self.assertTrue(lock_path.is_dir())
+                releases.append(lock_path)
                 assert writer.stdin is not None
                 _ = writer.stdin.write("save\n")
                 writer.stdin.flush()
-            flock(descriptor, operation)
+            sleep(seconds)
 
-        with patch.object(fcntl, "flock", side_effect=release_holder):
+        with patch.object(time, "sleep", side_effect=release_holder):
             code, _output, error = self.run_cli("trust")
         self.assertEqual(code, 0, error)
-        self.assertEqual(len(waits), 1)
+        self.assertEqual(releases, [lock_path])
         stdout, stderr = writer.communicate(timeout=5)
         self.assertEqual((writer.returncode, stdout, stderr), (0, "", ""))
         final = accounts.read_json_object(paths[0])
@@ -4014,7 +4036,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_trust_acquires_the_kernel_lock_after_the_holder_dies(self) -> None:
         paths = self.write_trust_fixture()
-        writer = self.start_trust_writer(paths[0])
+        writer = self.start_trust_writer(paths[0], legacy=True)
         assert writer.stdout is not None
         self.assertEqual(writer.stdout.readline(), "acquired\n")
         writer.kill()
@@ -4036,18 +4058,20 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.write_main_config()
         write_account_settings(self.trust_config)
         no_folders = self.trust_config.read_bytes()
-        flock = fcntl.flock
+        lock_config = file_lock.claude_config_lock
         for arguments in (("trust",), ("setup", "claude2")):
             with self.subTest(arguments=arguments):
                 write_account_settings(self.trust_config, folders=("~/worktrees",))
 
-                def change_settings_after_validation(descriptor: int, operation: int) -> None:
+                @contextmanager
+                def change_settings_after_validation(path: Path) -> Generator[None]:
                     read_settings.assert_called_once_with()
                     _ = self.trust_config.write_bytes(no_folders)
-                    flock(descriptor, operation)
+                    with lock_config(path):
+                        yield
 
                 with (patch.object(accounts, "trust_configuration", wraps=accounts.trust_configuration) as read_settings,
-                      patch.object(fcntl, "flock", side_effect=change_settings_after_validation)):
+                      patch.object(file_lock, "claude_config_lock", side_effect=change_settings_after_validation)):
                     code, _output, error = self.run_cli(*arguments)
                 self.assertEqual(code, 0, error)
                 read_settings.assert_called_once_with()
@@ -4071,9 +4095,10 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
         def assert_lock_held(path: Path) -> None:
             self.assertIn(path, held)
-            with path.with_name(path.name + ".lock").open("a") as contender:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = path.with_name(path.name + ".lock")
+            self.assertTrue(lock.is_dir())
+            with self.assertRaises(FileExistsError):
+                lock.mkdir()
 
         @contextmanager
         def prepare_under_lock(path: Path, content: str | bytes, *, mode: int) -> Generator[Path]:
@@ -4297,7 +4322,8 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                     assert isinstance(result, accounts.FolderTrustFailed)
                     self.assertEqual(len(result.reasons), 1)
                     self.assertIn(str(blocked), result.reasons[0])
-                    self.assertIn("PermissionError", result.reasons[0])
+                    self.assertIn("ClaudeConfigLockRefused", result.reasons[0])
+                    self.assertIn("Permission denied", result.reasons[0])
                     self.assertEqual(blocked.read_bytes(), before)
                     for path in (paths[0], paths[2]):
                         projects = cast(dict[str, object], accounts.read_json_object(path)["projects"])

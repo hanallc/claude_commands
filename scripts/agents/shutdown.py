@@ -1120,7 +1120,10 @@ def main(argv: list[str] | None = None) -> int:
                                        to_branch=options.to_branch or "")
         if options.command == "retire":
             return _retire_member(options)
-        if options.command in ("pause", "exit", "resume"):
+        if options.command == "resume":
+            with herdr.caller_reports_code_mode_refusal():
+                return _lifecycle(options)
+        if options.command in ("pause", "exit"):
             return _lifecycle(options)
         return _stop_session(options)
     except herdr.RebootLockBusy as error:

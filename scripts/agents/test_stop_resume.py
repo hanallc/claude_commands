@@ -1465,12 +1465,23 @@ class StopResumeTests(unittest.TestCase):
 
     def test_resume_uses_the_group_account_unless_the_target_is_explicit(self) -> None:
         identity = staff.StaffId(self.entry["session_id"])
-        for kind in ("unit", "showrunner", "producer", "missing"):
+        transcript = self.root / ".claude3" / "projects" / "fixture" / f"{identity}.jsonl"
+        cases: tuple[tuple[Literal["unit", "showrunner", "producer", "missing"], staff.CodeMode | staff.NoCodeMode], ...] = (
+            ("unit", staff.NoCodeMode()), ("showrunner", staff.NoCodeMode()),
+            ("producer", staff.NoCodeMode()), ("missing", staff.NoCodeMode()),
+            ("unit", staff.CodeMode()), ("showrunner", staff.CodeMode()),
+        )
+        for kind, mode in cases:
             for target in (None, "claude3"):
-                with self.subTest(kind=kind, target=target):
+                with self.subTest(kind=kind, mode=mode, target=target):
                     pane_record.save("agents", {self.entry["pane_id"]: self.entry})
+                    if isinstance(mode, staff.CodeMode):
+                        atomic_file.write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
                     row = staff.StaffRow(identity, "producer" if kind == "missing" else kind, "alpha",
-                                         staff.STAFF_ROOT, current_session=identity, worktree=staff.PresentWorktree(remote.local_machine(), self.root), unit_type=staff.UnitDetails("direct") if kind == "unit" else staff.NotUnit())
+                                         staff.STAFF_ROOT, current_session=identity,
+                                         worktree=staff.PresentWorktree(remote.local_machine(), self.root),
+                                         unit_type=staff.UnitDetails("direct") if kind == "unit" else staff.NotUnit(),
+                                         code_mode=mode)
                     expected = target or "claude4"
                     rows = () if kind == "missing" else (row,)
                     with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
@@ -1478,7 +1489,15 @@ class StopResumeTests(unittest.TestCase):
                               "claude4", self.root / ".claude4")) as selection,
                           patch.object(stop_resume, "_start_session", return_value=sessions.LiveSessionProcess(456)) as start):
                         result = stop_resume.resume(str(identity), to=target)
-                    self.assertIsInstance(result, stop_resume.ClaudeUp)
+                        self.assertIsInstance(result, stop_resume.ClaudeUp)
+                        if isinstance(mode, staff.CodeMode):
+                            self.assertTrue(self.entry["remote_control"])
+                            tab = herdr.TabSession("w1:p2", "alpha", "w1", identity)
+                            resumed_entry = cast(pane_launch.NativePaneLaunch, start.call_args.args[1])
+                            command = stop_resume._pane_command(tab, resumed_entry, expected)  # pyright: ignore[reportPrivateUsage]
+                            self.assertIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1", command)
+                            self.assertNotIn("--remote-control", command)
+                            self.assertEqual(command[command.index("-n") + 1], "alpha")
                     assert isinstance(result, stop_resume.ClaudeUp)
                     self.assertEqual(result.account, expected)
                     self.assertEqual(start.call_args.args[2], expected)
@@ -4884,6 +4903,37 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(stop_resume.main(["retry"]), 0)
         self.assertIn("session that no longer exists", output.getvalue())
         stopped.assert_not_called()
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_retry_keeps_the_move_until_the_replacement_takeover_is_confirmed(self) -> None:
+        from scripts.agents import code_mode
+        from scripts.production.staff_test_support import fixture_runtime_id
+
+        row = fixture_member("showrunner", name="code-runner")
+        row = staff.set_code_mode(row.id)
+        stale = row.current_session
+        fresh = staff.native_id(fixture_runtime_id("move-takeover"))
+        selected = self.root / ".claude4"
+        request = moves.LatestMoveRequest("a" * 32, "claude4")
+        moves.write_latest_request(stale, request, name=row.name)
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, selected,
+            code_mode.CodeModeSwitch(self.root / "old.jsonl"), role_opening="Resume the showrunner.")
+        _ = opening.before_prompt(herdr.SessionTranscript(selected, fresh))
+        observed = stop_resume.ClaudeUp(fresh, "w1:p2", "claude4")
+        with (patch.object(stop_resume, "_read_move_source",
+                           return_value=stop_resume.LiveMoveSource(observed, 456, "fixture-start")) as read,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(stop_resume.main(["result"]), 0)
+            self.assertIn("code-runner: claude4", output.getvalue())
+            self.assertEqual(moves.read_latest_request(stale), request)
+            read.assert_not_called()
+            current = staff.by_id(row.id)
+            assert current is not None
+            pending = stop_resume.pending_director_opening(current)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+            pending.confirm()
+            self.assertEqual(stop_resume.main(["result"]), 0)
+            self.assertEqual(read.call_args.args[1], fresh)
         self.assertEqual(moves.pending_move_requests(), ())
 
     def test_latest_request_wins_in_either_child_execution_order(self) -> None:

@@ -25,7 +25,7 @@ from scripts.production import production_log, staff, unit_lookup, staff_sources
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
-from scripts.agents import pane_record, remote
+from scripts.agents import code_mode, pane_record, remote
 from scripts.lib import autocompact, build_folders, git_exclude, git_files, models_registry
 from scripts.worktree import worktree_records, worktrees
 
@@ -414,12 +414,16 @@ def launch_request(args: argparse.Namespace, *,
                     and worktree_records.registered_checkout(worktree, production.checkout, legacy_branch))):
             branch = legacy_branch
     unit_type = requested_type or "direct"
+    mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
     if isinstance(member, staff_sources.MemberFound):
         if not isinstance(member.row.unit_type, staff.UnitDetails):
             raise Refusal(f"unit {name}: staff has no unit details")
         if requested_type is not None and requested_type != member.row.unit_type.value:
             raise Refusal(f"unit {name}: explicit unit_type conflicts with staff")
         unit_type = member.row.unit_type.value
+        mode = member.row.code_mode
+    if getattr(args, "code_mode", False):
+        mode = staff.CodeMode()
     return RequestedUnitLaunch(
         production=production,
         requested_name=name,
@@ -432,7 +436,7 @@ def launch_request(args: argparse.Namespace, *,
         timeout=timeout,
         responsibilities=tuple(cast(list[str], getattr(args, "responsibility", None) or [])),
         unit_type=unit_type,
-        code_mode=staff.CodeMode() if getattr(args, "code_mode", False) else staff.NoCodeMode(),
+        code_mode=mode,
     )
 
 
@@ -685,8 +689,9 @@ def require_stopped_session(handoff: RunningSessionHandoff) -> None:
         raise Refusal(f"cannot attach {handoff.session_id}: processes still run after shutdown; pids found: {pids}")
 
 
-def attached_pid(handoff: RunningSessionHandoff) -> int:
-    processes = sessions.session_processes(handoff.session_id)
+def attached_pid(handoff: RunningSessionHandoff, *, replacement: str = "") -> int:
+    identity = replacement or handoff.session_id
+    processes = sessions.session_processes(identity)
     if isinstance(processes, sessions.SessionLivenessUnknown):
         raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: {processes.reason}")
     if len(processes.pids) != 1 or handoff.pid in processes.pids:
@@ -695,17 +700,20 @@ def attached_pid(handoff: RunningSessionHandoff) -> int:
     return processes.pids[0]
 
 
-def finish_attach(handoff: StoppedSessionHandoff,
-                  selected: ClaudeLaunchAccount, outcome: herdr.PromptSubmitOutcome, timeout: float) -> int:
+def finish_attach(handoff: StoppedSessionHandoff, selected: ClaudeLaunchAccount,
+                  outcome: herdr.PromptSubmitOutcome, timeout: float, *, replacement: str = "") -> int:
     del selected
     from scripts.agents import restart
 
     if isinstance(outcome, herdr.PromptNotSubmitted):
         raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: {outcome.reason}")
-    confirmed = restart.wait_for_confirmation(frozenset({handoff.session_id}), timeout)
-    if handoff.session_id not in confirmed.live_ids:
+    identity = replacement or handoff.session_id
+    if replacement and not isinstance(sessions.session_liveness(handoff.session_id), sessions.SessionNotLive):
+        raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: the source session must remain stopped")
+    confirmed = restart.wait_for_confirmation(frozenset({identity}), timeout)
+    if identity not in confirmed.live_ids:
         raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: session did not return")
-    return attached_pid(handoff.source)
+    return attached_pid(handoff.source, replacement=replacement) if replacement else attached_pid(handoff.source)
 
 
 def write_stub(request: UnitLaunch) -> None:
@@ -789,40 +797,44 @@ def ensure_worktree(request: UnitLaunch) -> None:
             _ = git(production, "config", key, production.merge_branch)
 
 
-def prompt_for(request: UnitLaunch) -> str:
-    production = request.production
-    doc = str(production.doc)
-    command = staff.unit_command(request.unit_type)
+def _unit_opening(unit: str, production: str, doc: Path, worktree: Path, branch: str,
+                  unit_type: staff.UnitType, plan: PlanGiven | BriefGiven | Standby, *, resuming: bool) -> str:
+    command = staff.unit_command(unit_type)
     # The showrunner's address is written nowhere: a unit looks it up, since a restart changes it.
     # It is the session on this machine, so no other session of the same name can be meant.
     showrunner = ("the showrunner, whose `SendMessage` address `~/.claude/scripts/lib/py "
-                  f"~/.claude/scripts/production/showrunners.py address {production.name}` prints (look it up "
+                  f"~/.claude/scripts/production/showrunners.py address {production}` prints (look it up "
                   "before each message: it changes when the showrunner restarts)")
-    if isinstance(request.plan, Standby):
-        kept = " You are permanent: wrap never retires you." if request.plan.permanent else ""
-        place = (f" Work only in your worktree {request.worktree}, branch {request.branch}. "
+    if isinstance(plan, Standby):
+        kept = " You are permanent: wrap never retires you." if plan.permanent else ""
+        place = (f" Work only in your worktree {worktree}, branch {branch}. "
                  + "Do nothing until the showrunner sends you work.")
-        prompt = (f"You are {request.identity.unit} in production {production.name} (doc {doc}), under "
+        prompt = (f"You are {unit} in production {production} (doc {doc}), under "
                   f"{showrunner}, on standby.{kept}{place}")
-        if request.unit_type != "direct":
+        if unit_type != "direct":
             prompt += f" Load {command} before waiting for orders."
         return prompt
-    plan = request.plan_path.as_posix()
-    if isinstance(request.session, ResumedSession):
-        plan = str(request.worktree / request.plan_path)
-        identity = (f"You are now {request.identity.unit} in production {production.name} (doc {doc}), under "
-                    f"{showrunner}. Work only in your worktree {request.worktree}, "
-                    f"branch {request.branch}, and name in every Work Order the worktree and branch "
+    path = plan.path if isinstance(plan, PlanGiven) else plan.stub
+    if resuming:
+        identity = (f"You are now {unit} in production {production} (doc {doc}), under "
+                    f"{showrunner}. Work only in your worktree {worktree}, "
+                    f"branch {branch}, and name in every Work Order the worktree and branch "
                     "git reports at dispatch.")
-        return f"{identity} Run {command} {plan}."
-    if isinstance(request.plan, PlanGiven):
-        return f"{command} {plan}"
-    return (f"You are {request.identity.unit} in production {production.name} (doc {doc}), under "
-            f"{showrunner}. Work only in your worktree {request.worktree}, "
-            f"branch {request.branch}, and name in every Work Order the worktree and branch git reports "
-            f"at dispatch. Your plan {plan} holds only the "
+        return f"{identity} Run {command} {worktree / path}."
+    if isinstance(plan, PlanGiven):
+        return f"{command} {path}"
+    return (f"You are {unit} in production {production} (doc {doc}), under "
+            f"{showrunner}. Work only in your worktree {worktree}, "
+            f"branch {branch}, and name in every Work Order the worktree and branch git reports "
+            f"at dispatch. Your plan {path} holds only the "
             f"user's words. Write the full phased plan there, send it to the showrunner, and wait for its "
-            f"approval before you run {command} {plan}.")
+            f"approval before you run {command} {path}.")
+
+
+def prompt_for(request: UnitLaunch) -> str:
+    return _unit_opening(request.identity.unit, request.production.name, request.production.doc,
+                         request.worktree, request.branch, request.unit_type, request.plan,
+                         resuming=isinstance(request.session, ResumedSession))
 
 
 def attach_hint(request: UnitLaunch) -> str:
@@ -853,6 +865,7 @@ def launch_session(
 ) -> herdr.PromptSubmitOutcome:
     """Start Claude in a tab of the shared herdr session, carrying its session labels."""
     from scripts.accounts import accounts
+    from scripts.agents import stop_resume
     from scripts.agents.launch_names import LaunchNames
     from scripts.whoami.account import named_account_environment
 
@@ -883,13 +896,11 @@ def launch_session(
         "unit", configuration=configuration, unit_window=autocompact_window))
     environment = configuration.environment(environment)
     saved_name = request.identity.session
-    session_name = LaunchNames.read().name(session_id, saved_name)
-    if isinstance(request.code_mode, staff.CodeMode):
-        # Code Mode has no remote control, so the session keeps only its name.
-        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
-    else:
-        arguments.extend(["--remote-control", session_name])
-    arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
+    names = LaunchNames.read()
+    session_name = names.name(session_id, saved_name)
+    form = code_mode.launch_form(request.code_mode, session_name, name_first=False)
+    environment.update(form.environment)
+    arguments.extend([*form.arguments, "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
     pending = opening_record(request.production, request.unit_id)
     pending.parent.mkdir(parents=True, exist_ok=True)
@@ -897,24 +908,32 @@ def launch_session(
         write_text_atomic(pending, json.dumps({
             "session_id": transcript.session_id,
             "unit_type": request.unit_type,
-            "prompt": prompt, "launched_at": datetime.now(UTC).isoformat(),
+            "prompt": opening.text, "launched_at": datetime.now(UTC).isoformat(),
         }) + "\n")
         row = ensure_staff_unit(request.production, request.unit_id,
             worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
             runtime_id=transcript.session_id, unit_type=request.unit_type)
         if isinstance(request.code_mode, staff.CodeMode):
             _ = staff.set_code_mode(row.id)
+    transcript = herdr.SessionTranscript(selected.dir, session_id)
+    opening = stop_resume.resumed_director_opening(request.code_mode, names.tab_record, request.session_cwd,
+        herdr.OpeningPrompt(prompt, transcript, published), transcript)
+    takeover = session_id and isinstance(opening.transcript, herdr.SessionTranscript) and not opening.transcript.session_id
+    if takeover:
+        arguments = [*code_mode.fresh_arguments(arguments), *form.arguments]
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
     launched = herdr.launch_agent(host, production.name,
         session_name, str(request.session_cwd), environment, kind="claude", agent=host_session_name(request),
-        agent_arguments=arguments, opening=herdr.OpeningPrompt(prompt, herdr.SessionTranscript(selected.dir, session_id), published),
+        agent_arguments=arguments, opening=opening,
         timeout_ms=timeout_ms)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     outcome = launched.outcome
     if isinstance(outcome, herdr.PromptSubmitted) and outcome.publication_error is None:
+        if takeover:
+            stop_resume.confirm_resumed_director_opening(names.tab_record, session_id, launched)
         pending.unlink(missing_ok=True)
     return outcome if isinstance(outcome, (herdr.PromptSubmitted, herdr.PromptNotSubmitted)) else herdr.PromptNotSubmitted("launcher returned no submit proof")
 
@@ -1390,7 +1409,7 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
     _ = parser.add_argument("--code-mode", action="store_true",
-                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
+                            help="start and resume this unit in Code Mode without Remote Control")
     args = parser.parse_args(argv)
     staff.validate_unit_name_for_write(cast(str, args.name))
     try:
@@ -1504,7 +1523,13 @@ def _main(argv: list[str]) -> int:
                 raise RuntimeError(f"{request.identity.unit}: opening prompt not submitted: {outcome.reason}"
                                    + close_unsent_session(request, outcome))
             if isinstance(handoff, StoppedSessionHandoff):
-                pid = finish_attach(handoff, unit_account, outcome, request.timeout)
+                replacement = ""
+                if isinstance(request.code_mode, staff.CodeMode):
+                    admitted = checked_unit_member(request.production, request.unit_id, staff.initial_snapshot())
+                    if isinstance(admitted, staff_sources.MemberFound) and admitted.row.current_session != handoff.session_id:
+                        replacement = admitted.row.current_session
+                pid = (finish_attach(handoff, unit_account, outcome, request.timeout, replacement=replacement)
+                       if replacement else finish_attach(handoff, unit_account, outcome, request.timeout))
                 record(request)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0

@@ -182,6 +182,10 @@ def _launch(verb: str, arguments: list[str]) -> int:
         if candidate not in taken)
     if verb == "resume":
         owner = record.by_member_reference(options.session_id)
+        mode = code_mode.resume_mode(owner, options.session_id, pane_environment, config_dir)
+        pane_environment = code_mode.launch_environment(mode, pane_environment)
+        if isinstance(mode, staff.CodeMode):
+            claude_arguments = code_mode.without_remote_control(claude_arguments)
         prepared = herdr.prepare_session_environment(options.session_id, str(folder), pane_environment,
                                                      frozenset(unset_variables))
         if isinstance(prepared, herdr.nix_env.Refused):
@@ -214,7 +218,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
                 reading = code_mode.switch_for(owner, home)
                 if isinstance(reading, code_mode.TranscriptUnavailable):
-                    raise OSError(" ".join(reading.reason.splitlines()))
+                    raise OSError(" ".join(str(reading).splitlines()))
                 switch = reading
                 environment = code_mode.launch_environment(owner.code_mode, prepared.env)
                 prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
@@ -231,10 +235,12 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 publication = pane_record.publication_for_session(owner.current_session, record=record)
                 source = stop_resume.takeover_source_pane(publication)
                 opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch, source_pane=source)
-                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=False))
+                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=False).arguments)
                 destination = herdr.NewTab(herdr.row_workspace(owner, record, name), name)
                 launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude", claude_arguments,
                     opening, 90_000, agent=owner.current_session, agent_name=name)
+                if isinstance(launched.outcome, herdr.ClaudeTrustNotWritten):
+                    return 1
                 if not isinstance(launched.outcome, herdr.PromptSubmitted) or launched.outcome.publication_error is not None:
                     outcome = launched.outcome
                     reason = outcome.reason if isinstance(outcome, herdr.PromptNotSubmitted) else "takeover not confirmed"
@@ -257,9 +263,18 @@ def _launch(verb: str, arguments: list[str]) -> int:
     if isinstance(launched, herdr.nix_env.Refused):
         raise herdr_types.HerdrFailure(launched.reason)
     pane, outcome = launched.pane, launched.outcome
+    if isinstance(outcome, herdr.ClaudeTrustNotWritten):
+        return 1
+    if isinstance(outcome, (herdr.PromptNotSubmitted, herdr.PromptSubmitted)) and outcome.publication_error is not None:
+        return 1
+    if verb == "resume" and isinstance(outcome, herdr.PromptNotSubmitted) and not isinstance(opening, herdr.OpeningPrompt):
+        print(outcome.reason, file=sys.stderr)
+        return 1
     if isinstance(opening, herdr.OpeningPrompt) and not isinstance(outcome, herdr.PromptSubmitted):
         reason = outcome.reason if isinstance(outcome, herdr.PromptNotSubmitted) else "launcher supplied no submit proof"
         print(f"herdr_sessions: {name}: opening prompt not submitted: {reason}", file=sys.stderr)
+        if verb == "resume":
+            return 1
     if verb == "start" or options.attach:
         _attach(pane)
     return 0

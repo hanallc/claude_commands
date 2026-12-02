@@ -77,6 +77,7 @@ PREPARE_SESSION_ENVIRONMENT = herdr.prepare_session_environment
 
 
 READ_CONFIG = conf.read
+SESSION_LAUNCH = restart.session_launch
 ENUMERATE_RUNNING_SESSIONS = session_records.enumerate_running_sessions
 
 
@@ -1488,7 +1489,13 @@ class RestartTests(RestartTestCase):
         if row.kind == "producer":
             expected.extend(("--remote-control", row.name, "--model", "opus", "--effort", "max",
                              "--settings", '{"disableAgentView": true}'))
-        self.assertEqual(arguments, expected)
+        if isinstance(row.code_mode, staff.CodeMode):
+            self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+            self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
+            self.assertNotIn("--remote-control", arguments)
+            self.assertEqual(_prepared.env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        else:
+            self.assertEqual(arguments, expected)
         if isinstance(_opening, herdr.OpeningPrompt):
             self.assertIn(row.kind, ("unit", "showrunner"))
             self.assertIn("Continue where you stopped.", _opening.text)
@@ -5428,6 +5435,83 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                                       [row.name for row in self.rows] if not only else [marked.name])
                 self.assertEqual(errors.getvalue(), "")
                 self.assertNotIn(str(marked.id), shutdown_record.read())
+
+    def test_restart_and_stop_all_restore_a_code_mode_unit(self) -> None:
+        self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
+        record = staff.StaffSnapshot(self.rows)
+        identities = [str(row.id) for row in self.rows]
+        marked = self.rows[0]
+        assert isinstance(marked.home, staff.SessionHome)
+        transcript = (marked.home.path / "projects" / worktree_links.project_folder(self.root)
+                      / f"{marked.current_session}.jsonl")
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
+
+        def prepare(_session: str, cwd: str, environment: dict[str, str],
+                    _unset: frozenset[str]) -> herdr.PreparedAgentEnvironment:
+            return herdr.PreparedAgentEnvironment(Path(cwd), environment)
+
+        def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
+            if identity == marked.current_session:
+                return SESSION_LAUNCH(identity, name)
+            return self.session_launch(identity, name)
+
+        for command in ("restart --all", "stop --all", "restart --only"):
+            with self.subTest(command=command):
+                self.launches.clear()
+                self.stops.clear()
+                self.running = {str(row.current_session) for row in self.rows}
+                only = (str(marked.id),) if command == "restart --only" else ()
+                with (patch.object(staff, "initial_snapshot", return_value=record),
+                      patch.object(herdr, "prepare_session_environment", side_effect=prepare),
+                      patch.object(restart, "session_launch", side_effect=session_launch),
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                    if command == "stop --all":
+                        self.assertEqual(shutdown.main(["stop", "--all"]), 0)
+                        self.assertCountEqual(shutdown_record.read(), identities)
+                        self.assertEqual(self.launches, [])
+                    if only:
+                        self.running.remove(str(marked.current_session))
+                        shutdown_record.save(list(only))
+                    self.assertEqual(restart.restart(stop_all=command == "restart --all", only=only), 0)
+                self.assertEqual(errors.getvalue(), "")
+                self.assertCountEqual(self.stops, [] if only else identities)
+                self.assertCountEqual([name for name, _ in self.launches],
+                                      [marked.name] if only else [row.name for row in self.rows],
+                                      output.getvalue())
+                self.assertEqual(shutdown_record.read(), [])
+
+    def test_bulk_restart_reports_one_code_mode_refusal_and_starts_the_other_rows(self) -> None:
+        self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
+        record = staff.StaffSnapshot(self.rows)
+        marked = self.rows[0]
+        assert isinstance(marked.home, staff.SessionHome)
+        transcript = (marked.home.path / "projects" / worktree_links.project_folder(self.root)
+                      / f"{marked.current_session}.jsonl")
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
+        refusal = "fixture-account: cannot prepare Code Mode: Claude settings lock is held"
+        attempted: list[str] = []
+
+        def launch(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
+                   prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                   opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
+                   reported_unknown: str, codex: herdr.CodexConversations | herdr.CodexLaunchRead,
+                   client: herdr.Herdr | herdr.LaunchClientSource) -> herdr.AgentLaunched:
+            if agent == marked.name:
+                attempted.append(agent)
+                return herdr.AgentLaunched("", herdr.ClaudeCodeModeNotPrepared(refusal))
+            return self.launch(name, destination, prepared, kind, arguments, opening, timeout,
+                               agent=agent, reported_unknown=reported_unknown, codex=codex, client=client)
+
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(restart.restart(stop_all=True), 1)
+        combined = output.getvalue() + errors.getvalue()
+        self.assertEqual(combined.count(refusal), 1)
+        self.assertNotIn("Could not write the account trust record", combined)
+        self.assertEqual(attempted, [marked.name])
+        self.assertCountEqual([name for name, _ in self.launches], [row.name for row in self.rows[1:]])
+        self.assertEqual(shutdown_record.read(), [marked.id])
 
     def test_socketless_running_sessions_restart_or_print_and_unassigned_sessions_print_once(self) -> None:
         for row in self.rows:

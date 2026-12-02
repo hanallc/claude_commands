@@ -61,17 +61,43 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         _ = staff.update_current_session(owner.current_session, current)
         _ = staff.rename(owner.id, "row-name")
         _ = fixture_member("showrunner", name="demo", runtime_id=fixture_runtime_id("decoy-showrunner"))
-        with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
-              herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
-            resumed = read_production("row-name")
-            self.assertEqual(resumed.log, self.root / binding.path)
-            _ = add_showrunner.launch(resumed, "fixture", "high", current,
-                                      self.root, accounts.NamedAccount("claude1", self.root))
-        arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
-        self.assertEqual(arguments[arguments.index("-n") + 1], "row-name")
-        self.assertEqual(arguments[arguments.index("--remote-control") + 1], "row-name")
-        self.assertEqual(launch.call_args.args[2], "row-name")
-        self.assertNotIn("STAFF_ID", cast(dict[str, str], launch.call_args.args[4]))
+        _ = (self.root / ".claude.json").write_text("{}")
+        transcript = self.root / "projects" / "fixture" / f"{current}.jsonl"
+        for marked, pin in ((False, False), (True, True), (True, False)):
+            with self.subTest(marked=marked, pin=pin):
+                if marked:
+                    _ = staff.set_code_mode(owner.id)
+                    write_text_atomic(transcript, json.dumps({"type": "repl-mode", "replMode": pin}) + "\n")
+                replacement = fixture_runtime_id("renamed-showrunner-takeover")
+                backend = ClaudeBackendFixture(replacement, self.root)
+                takeover = marked and not pin
+                with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent",
+                      side_effect=backend.launch if takeover else None, return_value=
+                      herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
+                    resumed = read_production("row-name")
+                    self.assertEqual(resumed.log, self.root / binding.path)
+                    _ = add_showrunner.launch(resumed, "fixture", "high", current,
+                                              self.root, accounts.NamedAccount("claude1", self.root))
+                arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
+                environment = cast(dict[str, str], launch.call_args.args[4])
+                self.assertEqual(arguments[arguments.index("-n") + 1], "row-name")
+                if marked:
+                    self.assertNotIn("--remote-control", arguments)
+                    self.assertEqual(environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+                else:
+                    self.assertEqual(arguments[arguments.index("--remote-control") + 1], "row-name")
+                self.assertEqual(launch.call_args.args[2], "row-name")
+                self.assertNotIn("STAFF_ID", environment)
+                if takeover:
+                    self.assertNotIn("--resume", arguments)
+                    opening = cast(herdr.OpeningPrompt, launch.call_args.kwargs["opening"])
+                    self.assertIn(f"/showrunner:produce {document} resume", opening.text)
+                    self.assertIn(f"Take over session {current}. Transcript {transcript}.", opening.text)
+                    bound = backend.before_opening.by_id(owner.id)
+                    assert bound is not None
+                    self.assertEqual(bound.current_session, replacement)
+                else:
+                    self.assertEqual(arguments[arguments.index("--resume") + 1], current)
 
     def test_fresh_showrunner_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
@@ -624,6 +650,25 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             "--remote-control", "kid", "-n", "kid", "--settings", '{"disableAgentView": true}'])
         self.assertEqual([row for row in calls if row[2:4] == ["agent", "prompt"]], [[
             "--session", "agents", "agent", "prompt", "w1:p1", f"/showrunner:produce {self.doc('kid')}"]])
+
+    def test_code_mode_showrunner_starts_without_remote_control(self) -> None:
+        directory = self.named_account()
+        self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
+        result = self.run_command("kid", "--code-mode")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        arguments, = self.claude_arguments()
+        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(arguments[arguments.index("-n") + 1], "kid")
+        opened = self.opened()
+        environment = dict(value.split("=", 1) for flag, value in zip(opened, opened[1:]) if flag == "--env")
+        self.assertEqual(environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(directory))
+        owner = staff.by_path("kid")
+        assert owner is not None
+        self.assertEqual(owner.code_mode, staff.CodeMode())
+        settings = cast(dict[str, object], json.loads((directory / ".claude.json").read_text()))
+        self.assertIs(settings["codeModeCaveatsAcceptedV1"], True)
+        self.assertIs(settings["codeModeAutoModeCaveatAcceptedV1"], True)
 
     def test_resume_refuses_an_unreadable_registry(self) -> None:
         _ = self.doc("kid")

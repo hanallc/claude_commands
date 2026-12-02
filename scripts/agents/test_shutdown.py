@@ -601,6 +601,39 @@ class PauseWorkersTests(StaffTestCase):
 
 
 class ProductionResumeTests(StaffTestCase):
+    def test_resume_prints_the_code_mode_refusal_once(self) -> None:
+        from scripts.agents import code_mode
+        from scripts.production.staff_test_support import fixture_session
+
+        director = fixture_member("showrunner", name="production")
+        fixture_session(director.current_session, staff.ClaudeBackend())
+        _ = staff.set_code_mode(director.id)
+        account = self.root / "account"
+        account.mkdir()
+        prepared = herdr.PreparedAgentEnvironment(self.root, {
+            "CLAUDE_CONFIG_DIR": str(account), code_mode.CODE_MODE_ENV: "1",
+        })
+
+        def start(*_args: object, **_kwargs: object) -> str:
+            launch = herdr.launch_prepared_agent("agents", herdr.NewTab("workers", director.name),
+                prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent=director.name)
+            assert isinstance(launch.outcome, herdr.ClaudeTrustNotWritten)
+            self.assertIsInstance(launch.outcome, herdr.ClaudeCodeModeNotPrepared)
+            raise code_mode.CodeModeRefused(launch.outcome.reason)
+
+        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
+              patch.object(stop_resume, "_tab_of", return_value=stop_resume.SessionNotFound(director.current_session)),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(code_mode, "switch_for", return_value=code_mode.ResumeConversation.CURRENT),
+              patch.object(restart, "start_row", side_effect=start),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["resume", str(director.id)]), 1)
+
+        lines = errors.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"{account}: cannot prepare Code Mode:", lines[0])
+
     def test_resume_recovers_a_saved_continuation_before_the_active_path(self) -> None:
         director = local_unit("selected", fixture_member("showrunner", name="production").id)
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")

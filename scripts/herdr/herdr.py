@@ -52,7 +52,7 @@ from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never
 
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
-from scripts.agents import worker_lifecycle
+from scripts.agents import code_mode, worker_lifecycle
 from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
@@ -419,6 +419,11 @@ class ClaudeStartupUnconfirmed(PromptNotSubmitted):
 @dataclass(frozen=True)
 class ClaudeTrustNotWritten(AgentNotStarted):
     """The launch cannot start because the target account trust write failed."""
+
+
+@dataclass(frozen=True)
+class ClaudeCodeModeNotPrepared(ClaudeTrustNotWritten):
+    """The launch cannot start because Code Mode preparation failed."""
 
 
 @dataclass(frozen=True)
@@ -1027,9 +1032,12 @@ class UnreadableTrustFile:
     folder: Path
     account_file: Path
     error_class: str
+    lock_refusal: str = ""
 
     @override
     def __str__(self) -> str:
+        if self.lock_refusal:
+            return self.lock_refusal
         return f"cannot read {self.account_file} to check Claude trust ({self.error_class})"
 
 
@@ -4623,6 +4631,8 @@ def _write_claude_trust(folder: Path, target: Path, project_key: Path) -> Truste
             if target.exists():
                 target.chmod(0o600)
             write_text_atomic(target, json.dumps(settings, indent=2), new_file_mode=0o600)
+    except file_lock.ClaudeConfigLockRefused as error:
+        return UnreadableTrustFile(folder, target, type(error).__name__, str(error))
     except (OSError, UnicodeError, ValueError) as error:
         return UnreadableTrustFile(folder, target, type(error).__name__)
     return Trusted(folder, target, project_key)
@@ -4648,7 +4658,8 @@ def trust_claude_launch(folder: Path, config_dir: Path | ClaudeTrustFile) -> Non
     else:
         if isinstance(result, Trusted):
             return
-        reason = f"{folder}: trust anomaly: {target}: {result.error_class}"
+        reason = (f"{folder}: trust anomaly: {result.lock_refusal}" if result.lock_refusal else
+                  f"{folder}: trust anomaly: {target}: {result.error_class}")
     reason = " ".join(reason.splitlines())
     raise HerdrFailure(reason)
 
@@ -7247,6 +7258,11 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
+    mode_key = code_mode.CODE_MODE_ENV
+    if mode_key in environment and mode_key not in unset_environment:
+        launch_environment[mode_key] = environment[mode_key]
+    else:
+        _ = launch_environment.pop(mode_key, None)
     return PreparedAgentEnvironment(directory, launch_environment,
                                     unset_environment | (os.environ.keys() - launch_environment.keys()))
 
@@ -7303,6 +7319,19 @@ def _resume_prompt_failure(outcome: PromptNotSubmitted, pane: str) -> PromptNotS
     return replace(outcome, reason=f"{outcome.reason}; {advice} Pane: {pane}.")
 
 
+_caller_reports_code_mode_refusal: ContextVar[bool] = ContextVar("caller_reports_code_mode_refusal", default=False)
+
+
+@contextmanager
+def caller_reports_code_mode_refusal() -> Generator[None]:
+    """Give the caller responsibility to print a Code Mode refusal."""
+    token = _caller_reports_code_mode_refusal.set(True)
+    try:
+        yield
+    finally:
+        _caller_reports_code_mode_refusal.reset(token)
+
+
 def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane | ExistingPane, prepared: PreparedAgentEnvironment,
                           kind: str, agent_arguments: list[str], opening: OpeningPrompt | NoOpeningPrompt,
                           timeout_ms: int, *, agent: str, reported_unknown: str = "",
@@ -7333,6 +7362,13 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             model_environment = (configuration.environment(prepared.env)
                                  if isinstance(configuration, models_registry.LaunchModelConfiguration) else prepared.env)
             agent_arguments = models_registry.claude_arguments(agent_arguments, model_environment)
+        try:
+            code_mode.ensure_launch(prepared.env)
+        except code_mode.CodeModeRefused as error:
+            reason = " ".join(str(error).splitlines())
+            if not _caller_reports_code_mode_refusal.get():
+                print(reason, file=sys.stderr)
+            return AgentLaunched("", ClaudeCodeModeNotPrepared(reason))
         try:
             home = Path(prepared.env.get("HOME") or Path.home())
             configured = prepared.env.get("CLAUDE_CONFIG_DIR")
@@ -7413,7 +7449,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             removals = (prepared.unset_environment | {
                 "STAFF_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
                 "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
-                pane_launch.CLAUDE_FORK_NAME_ENV,
+                pane_launch.CLAUDE_FORK_NAME_ENV, code_mode.CODE_MODE_ENV,
             }) - {"TERM", "COLORTERM"}
             script += ("for legacy_label in $(env); do case $legacy_label in SHOWRUNNER_*=*) "
                       'unset "${legacy_label%%=*}";; esac; done; '

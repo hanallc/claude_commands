@@ -74,13 +74,30 @@ class UnitResumeCommandTests(StaffTestCase):
             runtime_id=fixture_runtime_id("merges"), unit_type="merge")
         fixture_session(row.current_session, staff.ClaudeBackend())
         row = staff.rename(row.id, "renamed")
-        entry = pane_record.launch("w1:p2", str(row.current_session), str(self.root), {}, ["claude"])
-        environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2"}
-        with (patch.object(pane_record, "matching_launch", return_value=entry),
-              patch.object(worker, "resume_workers", return_value=ResumeWorkers())):
-            arguments, _ = relaunch.restored_launch(["claude", "--resume", str(row.current_session)], environment)
-        self.assertIn("/unit:merge", arguments[-1])
-        self.assertNotIn("/unit:direct", arguments[-1])
+        account = self.root / "account"
+        account.mkdir()
+        _ = (account / ".claude.json").write_text("{}")
+        plain_arguments = ["claude", "--resume", str(row.current_session)]
+        marked_arguments = [*plain_arguments, "--remote-control", "merges"]
+        environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2",
+                       "CLAUDE_CONFIG_DIR": str(account)}
+        for marked, saved_arguments in ((False, plain_arguments), (True, marked_arguments)):
+            with self.subTest(marked=marked):
+                if marked:
+                    _ = staff.set_code_mode(row.id)
+                entry = pane_record.launch("w1:p2", str(row.current_session), str(self.root), {}, saved_arguments)
+                with (patch.object(pane_record, "matching_launch", return_value=entry),
+                      patch.object(worker, "resume_workers", return_value=ResumeWorkers())):
+                    arguments, restored = relaunch.restored_launch(saved_arguments, environment)
+                self.assertIn("/unit:merge", arguments[-1])
+                self.assertNotIn("/unit:direct", arguments[-1])
+                if marked:
+                    self.assertEqual(restored["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+                    self.assertNotIn("--remote-control", arguments)
+                    self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
+                else:
+                    self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", restored)
+                    self.assertEqual(arguments[:-1], saved_arguments)
 
     def test_relaunch_in_no_worker_mode_gives_the_notice_and_no_worker_lines(self) -> None:
         from scripts.agents import pane_record

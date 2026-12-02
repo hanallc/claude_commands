@@ -100,8 +100,6 @@ def launch_for_session(session_id: str) -> PaneLaunch | None:
 
 def publication_for_session(session_id: str, *, record: staff.StaffSnapshot | None = None) -> pane_launch.LaunchPublication | None:
     """Keep the source file and exact publication for a conversation."""
-    from scripts.production import staff
-
     owner = (staff.initial_snapshot() if record is None else record).by_current_session(session_id)
     reference = owner.id if owner is not None else session_id
     return pane_launch.newest_publication(record_directory(), (reference, session_id))
@@ -109,8 +107,6 @@ def publication_for_session(session_id: str, *, record: staff.StaffSnapshot | No
 
 def resume_launch(entry: PaneLaunch) -> pane_launch.CurrentLaunch:
     """Resolve a retained member reference to its current conversation for resume."""
-    from scripts.production import staff
-
     return pane_launch.current_launch(entry, staff.initial_snapshot())
 
 
@@ -236,8 +232,6 @@ def _no_claude_role_fallback() -> ClaudeResumeSettings:
 def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = None, *,
                           configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
     """Give the `--autocompact` option for a Claude launch of the staff member that owns `session_id`."""
-    from scripts.production import staff
-
     owner = (staff.initial_snapshot() if record is None else record).by_member_reference(session_id)
     if owner is None or owner.kind == "session":
         return []
@@ -300,6 +294,7 @@ def resume_arguments(entry: PaneLaunch, *,
                              compact_window=member_compact_window(current["session_id"], record, configuration=configuration))
 
 
+
 def _resume_arguments(entry: pane_launch.NativePaneLaunch, *,
                       claude_settings: ClaudeResumeSettings = NO_CLAUDE_RESUME_SETTINGS,
                       mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME,
@@ -326,7 +321,8 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
     arguments = ["--resume", session]
     if fork:
         arguments.append("--fork-session")
-    arguments.extend(code_mode.launch_form(mode, name, remote_control=remote_control))
+    form = code_mode.launch_form(mode, name, remote_control=remote_control)
+    arguments.extend(form.arguments)
     arguments.extend(settings.arguments())
     arguments.extend(compact_window)
     for directory in plugins:
@@ -401,8 +397,6 @@ def matching_launch(place: herdr.HerdrPlace, session_id: str) -> PaneLaunch | No
     retained = pane_launch.matching_launch(entries, place, session_id)
     if retained is None:
         return None
-    from scripts.production import staff
-
     owner = staff.initial_snapshot().by_current_session(session_id)
     if owner is None:
         return retained
@@ -416,8 +410,6 @@ def end(session: str, pane_id: str, session_id: str, *, record: "staff.StaffSnap
 
 def _set_ended(session: str, pane_id: str, session_id: str, ended: bool,
                record: "staff.StaffSnapshot | None") -> None:
-    from scripts.production import staff
-
     record = staff.initial_snapshot() if record is None else record
     owner = record.by_current_session(session_id)
     stale = record.by_id(staff.StaffId(session_id))
@@ -442,8 +434,6 @@ def _set_ended(session: str, pane_id: str, session_id: str, ended: bool,
 
 def forget_unit(unit_id: str) -> list[str]:
     """Drop every entry of a unit's director, in each session's record; a rename relaunches it in a new pane."""
-    from scripts.production import staff
-
     record = staff.snapshot()
     owner = record.by_member_reference(unit_id)
     if owner is None or owner.kind != "unit":

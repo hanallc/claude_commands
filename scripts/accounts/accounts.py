@@ -51,6 +51,7 @@ from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_folder, transcripts  # noqa: E402
+from scripts.lib.claude_flags import RESUME_FLAGS, parse_claude_flags  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -60,6 +61,7 @@ from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
 from scripts.accounts import refusals  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
+from scripts.agents import code_mode  # noqa: E402
 from scripts.accounts.refusals import (  # noqa: E402
     KnownReset as KnownReset, NoResetKnown as NoResetKnown,
     ReadingWindow as ReadingWindow, NoWindow as NoWindow, FreshReading as FreshReading,
@@ -1011,18 +1013,10 @@ def _trust_file(home: Path, path: Path, configuration: TrustConfiguration) -> bo
     return _change_trust_file(home, path, lambda source: with_trusted_folders(source, configuration.folders))
 
 
-@dataclass(frozen=True)
-class AccountTrustFile:
-    """The trust file and account home used for locked publication."""
-
-    label: str
-    home: Path
-    path: Path
-
-
-def _account_trust_files() -> list[AccountTrustFile]:
+def claude_settings_files() -> list[code_mode.ClaudeSettingsFile]:
+    """List local Claude settings files without reading account identity."""
     homes = [NamedAccount("~/.claude", main_config_dir()), *_existing_named_accounts()]
-    return [AccountTrustFile(home.label, home.dir,
+    return [code_mode.ClaudeSettingsFile(home.label, home.dir,
                             accounts_home() / ".claude.json" if home.dir == main_config_dir()
                             else home.dir / ".claude.json") for home in homes]
 
@@ -1032,7 +1026,7 @@ def source_has_claude_trust(source: Path) -> bool:
     from scripts.herdr import herdr
 
     try:
-        files = _account_trust_files()
+        files = claude_settings_files()
     except (OSError, ValueError) as error:
         print(f"accounts: anomaly: cannot list trust files ({type(error).__name__})", file=sys.stderr)
         return False
@@ -1067,7 +1061,7 @@ def set_claude_folder_trust(folder: Path, *, trusted: bool) -> FolderTrustComple
     """Set folder trust in each existing account file and return all failures."""
     try:
         key = str(folder.resolve())
-        files = _account_trust_files()
+        files = claude_settings_files()
     except (OSError, ValueError) as error:
         return FolderTrustFailed((f"accounts: anomaly: cannot prepare folder trust ({type(error).__name__}): {error}",))
     change = with_trusted_folders if trusted else without_project_entries
@@ -1087,7 +1081,7 @@ def trust_accounts() -> int:
     """Apply configured trust to each home independently without inspecting identity."""
     configuration = trust_configuration()
     failures = False
-    for account_file in _account_trust_files():
+    for account_file in claude_settings_files():
         try:
             changed = _trust_file(account_file.home, account_file.path, configuration)
             state = "updated" if changed else "unchanged"
@@ -1790,13 +1784,14 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         if probe:
             raise AccountsError("accounts: --probe is only supported for Claude accounts")
         return _exec_codex_account(label, arguments, account_config=account_config)
+    identity = parse_claude_flags(arguments).value(RESUME_FLAGS)
     if label == "claude":
         check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
         prepared = PreparedAccount({}, frozenset({
             "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
         }))
     else:
-        prepared = prepare_claude_launch(label, resume="--resume" in arguments)
+        prepared = prepare_claude_launch(label, resume=bool(identity))
     environment = launch_shell_environment(Path.cwd())
     for name in prepared.remove:
         _ = environment.pop(name, None)
@@ -1810,6 +1805,16 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         environment[PROBE_ENV] = "1"
         for name in NATIVE_ID_MARKS:
             _ = environment.pop(name, None)
+    elif identity:
+        from scripts.agents.launch_names import LaunchNames
+
+        row = LaunchNames.read().tab_record.by_member_reference(identity)
+        if row is not None:
+            arguments, environment = code_mode.apply_resume_form(row, arguments, environment)
+    try:
+        code_mode.ensure_launch(environment)
+    except code_mode.CodeModeRefused as error:
+        raise AccountsError(str(error)) from error
     program = _launch_program("claude", environment)
     if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
         _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
@@ -4415,8 +4420,7 @@ def mcp_repair(label: str, server: str) -> None:
     """Match one server's effective project settings to the shared baseline."""
     directory = account_dir(label)
     config_file = directory / ".claude.json"
-    with (directory / ".mcp-repair.lock").open("a") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with file_lock.claude_config_lock(config_file):
         inspection = _inspect_mcp_configuration(directory)
         for fault in (*inspection.baseline_problems, *inspection.account_problems):
             raise AccountsError(f"accounts: cannot read MCP configuration {fault.path}: {fault.reason}")

@@ -1109,21 +1109,33 @@ class StandaloneLaunchTests(unittest.TestCase):
 
     def test_resume_keeps_the_model_when_the_unit_window_is_unavailable(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
+        marked = unit_membership("sdlc", "code-window")
+        marked = staff.set_code_mode(marked.id)
+        directory = self.numbered_account()
+        transcript = directory / "projects" / "fixture" / f"{marked.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        for readable in (True, False):
-            with self.subTest(readable=readable):
+        for member, readable in ((unit, True), (marked, True), (unit, False)):
+            with self.subTest(member=member.name, readable=readable):
                 self.destination()
                 self.log.unlink(missing_ok=True)
                 self.launches.clear()
                 if not readable:
                     registry.unlink()
                     registry.mkdir()
-                code, errors = self.call("resume", "resume-window", "--session-id", unit.current_session,
-                                         "--cwd", str(self.root), "--", "--model", "native-model")
+                named_account = ("--config-dir", str(directory)) if member == marked else ()
+                remote_control = ("--remote-control", "old name") if member == marked else ()
+                code, errors = self.call("resume", member.name, "--session-id", member.current_session,
+                                         "--cwd", str(self.root), *named_account,
+                                         "--", "--model", "native-model", *remote_control)
                 self.assertEqual(code, 0, errors)
                 start, = self.agent_starts()
                 self.assertEqual(start,
-                    ["--model", "native-model", "--resume", unit.current_session, "-n", "resume-window"])
+                    ["--model", "native-model", "--resume", member.current_session, "-n", member.name])
+                if member == marked:
+                    workspace, = [command for command in self.commands() if command[2:4] == ["workspace", "create"]]
+                    self.assertIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1", workspace)
                 if readable:
                     self.assertEqual(errors, "")
                 else:
@@ -1151,7 +1163,7 @@ class StandaloneLaunchTests(unittest.TestCase):
              unit.current_session, "-n", "resume-window"])
 
     def test_resume_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
-        from scripts.agents import code_mode
+        from scripts.agents import code_mode, stop_resume
 
         account = self.numbered_account()
         document = self.root / "production.md"
@@ -1164,7 +1176,8 @@ class StandaloneLaunchTests(unittest.TestCase):
         old = marked.current_session
         fresh = staff.native_id(fixture_runtime_id("code-mode-takeover-session"))
         transcript = account / "projects" / "fixture" / f"{old}.jsonl"
-        original = '{"type":"user","message":{"role":"user","content":"Previous work"}}\n'
+        original = ('{"type":"user","message":{"role":"user","content":"Previous work"}}\n'
+                    '{"type":"repl-mode","replMode":false}\n')
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, original)
         self.destination()
@@ -1195,6 +1208,7 @@ class StandaloneLaunchTests(unittest.TestCase):
                                "--config-dir", str(account), "--", "--remote-control", "old name")
             self.assertEqual(result, (0, ""))
         started.assert_called_once()
+        self.assertIs(stop_resume.pending_director_opening(marked), code_mode.DirectorOpeningDelivery.COMPLETE)
         self.assertEqual(transcript.read_text(), original)
 
     def test_resume_uses_the_same_snapshot_for_the_window_and_model(self) -> None:

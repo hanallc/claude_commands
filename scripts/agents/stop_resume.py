@@ -124,6 +124,27 @@ def _director_opening_path(row: StaffRow) -> Path:
     return shutdown_state_root() / "code-mode-openings" / f"{row.id}.json"
 
 
+def _move_member_path(session: str, request_id: str) -> Path:
+    key = moves.native_row_key(f"{session}\n{request_id}")
+    return shutdown_state_root() / "code-mode-move-members" / key
+
+
+def _remember_move_member(row: StaffRow) -> None:
+    request = moves.read_latest_request(row.current_session)
+    if isinstance(request, moves.LatestMoveRequest):
+        path = _move_member_path(row.current_session, request.request_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, row.id + "\n", new_file_mode=0o600)
+
+
+def _retained_move_member(session: str, request: moves.LatestMoveRequest) -> staff.StaffId | None:
+    path = _move_member_path(session, request.request_id)
+    try:
+        return staff.native_id(path.read_text(encoding="utf-8").strip())
+    except FileNotFoundError:
+        return None
+
+
 def pending_director_opening(row: StaffRow) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery:
     if not isinstance(row.code_mode, staff.CodeMode):
         return code_mode.DirectorOpeningDelivery.COMPLETE
@@ -176,17 +197,17 @@ def _unit_takeover_opening(row: StaffRow, record: StaffSnapshot, folder: Path) -
 
 def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: Path, switch: code_mode.CodeModeSwitch, *,
                       source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
-                      code_mode.NoTakeoverSourcePane.CURRENT) -> herdr.OpeningPrompt:
+                      code_mode.NoTakeoverSourcePane.CURRENT, role_opening: str = "") -> herdr.OpeningPrompt:
     """Bind the new session before sending its role opening."""
-    if row.kind == "unit":
+    if role_opening:
+        opening = role_opening
+    elif row.kind == "unit":
         opening = _unit_takeover_opening(row, record, folder)
     elif row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc):
         opening = f"/showrunner:produce {row.doc.path} resume"
     else:
         raise ValueError(f"{row.name}: the staff row has no director opening")
-    run = str(row.run.path) if isinstance(row.run, staff.OpenRun) else "none"
-    text = (f"{opening}\nTake over session {row.current_session}. Transcript {switch.transcript}. Run folder {run}. "
-            "Continue as after compaction. Follow ~/.claude/docs/direct/restart_takeover.md.")
+    text = f"{opening}\n{code_mode.takeover_line(row.current_session, switch, row.run)}"
     since = datetime.now(timezone.utc)
     path = _director_opening_path(row)
 
@@ -200,11 +221,53 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
             fields["source_pane"] = asdict(source_pane)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+        _remember_move_member(row)
         admitted = staff.update_current_session(row.current_session, identity,
                                                 home=staff.SessionHome(transcript.config_dir.absolute()))
         _ = pane_launch.staff_admitted(admitted)
 
     return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
+
+
+def resumed_director_opening(mode: staff.CodeMode | staff.NoCodeMode, record: StaffSnapshot, folder: Path,
+                             opening: herdr.OpeningPrompt, transcript: herdr.SessionTranscript) -> herdr.OpeningPrompt:
+    """Use the takeover opening when the saved conversation uses ordinary tools."""
+    if not isinstance(mode, staff.CodeMode) or not transcript.session_id:
+        return opening
+    row = record.by_current_session(transcript.session_id)
+    source = row.home if row is not None and isinstance(row.home, staff.SessionHome) else staff.SessionHome(transcript.config_dir)
+    switch = (code_mode.switch_for(replace(row, code_mode=mode), source) if row is not None
+              else code_mode.switch_for_transcript(transcript.session_id, source))
+    if isinstance(switch, code_mode.TranscriptUnavailable):
+        raise code_mode.CodeModeRefused(" ".join(str(switch).splitlines()))
+    if isinstance(switch, code_mode.ResumeConversation):
+        return opening
+    if row is None:
+        text = f"{opening.text}\n{code_mode.takeover_line(transcript.session_id, switch, staff.NoRun())}"
+        return replace(opening, text=text, transcript=herdr.SessionTranscript(transcript.config_dir, ""))
+    marked = replace(row, code_mode=mode)
+    if isinstance(pending_director_opening(marked), code_mode.PendingDirectorOpening):
+        raise code_mode.CodeModeRefused(f"{row.name}: use agents resume to complete the pending takeover")
+    takeover = code_mode_opening(marked, record, folder, transcript.config_dir, switch, role_opening=opening.text)
+
+    def publish(observed: herdr.SessionTranscript) -> None:
+        if isinstance(row.code_mode, staff.NoCodeMode):
+            _ = staff.set_code_mode(row.id)
+        _ = takeover.before_prompt(observed)
+        _ = opening.before_prompt(observed)
+
+    return replace(takeover, before_prompt=publish)
+
+
+def confirm_resumed_director_opening(record: StaffSnapshot, source: str, backend: herdr.AgentLaunched) -> None:
+    """Clear the pending takeover after Herdr confirms the opening prompt."""
+    if not isinstance(backend.outcome, herdr.PromptSubmitted) or backend.outcome.publication_error is not None:
+        return
+    old = record.by_current_session(source)
+    if old is not None and (row := staff.by_id(old.id)) is not None:
+        pending = pending_director_opening(row)
+        if isinstance(pending, code_mode.PendingDirectorOpening):
+            pending.confirm()
 
 
 class DirectorTakeoverCursor(herdr.TranscriptCursor):
@@ -221,6 +284,7 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
             continue
         if row.current_session != pending.session:
+            _remember_move_member(row)
             admitted = staff.update_current_session(row.current_session, pending.session,
                                                     home=staff.SessionHome(pending.home.absolute()))
             _ = pane_launch.staff_admitted(admitted)
@@ -2113,7 +2177,7 @@ class ResumeInPane(Enum):
 
 
 def _takeover_pending(row: StaffRow | None) -> bool:
-    return row is not None and not _move_resume.get() and isinstance(
+    return row is not None and isinstance(
         pending_director_opening(row), code_mode.PendingDirectorOpening)
 
 
@@ -2123,11 +2187,11 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                             keep_workers: bool, pending: bool, began: float) -> ResumeResult | ResumeInPane:
     identity = row.current_session
     switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
-    if not _move_resume.get() and kind == "claude" and isinstance(row.code_mode, staff.CodeMode) and not pending:
+    if kind == "claude" and isinstance(row.code_mode, staff.CodeMode) and not pending:
         home = pane_launch.config_home(entry, record=record) if entry is not None else row.home
         reading = code_mode.switch_for(row, home)
         if isinstance(reading, code_mode.TranscriptUnavailable):
-            return ResumeFailed(identity, " ".join(reading.reason.splitlines()))
+            return ResumeFailed(identity, " ".join(str(reading).splitlines()))
         switch = reading
     replacing = isinstance(switch, code_mode.CodeModeSwitch) or pending
     if entry is not None and not replacing and not _enrolled_showrunner_worker(row, record):
@@ -2143,7 +2207,7 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                          worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
     else:
         pane = start_row(row, record, client, target_account=to)
-    if replacing or (isinstance(row.code_mode, staff.CodeMode) and _move_resume.get()):
+    if replacing:
         current = staff.by_id(row.id)
         if current is None:
             return ResumeFailed(identity, f"{row.name}: the new session binding is unavailable")
@@ -3530,6 +3594,10 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
 
 def _prepare_move(row: LockedMoveRow, account: str, record: StaffSnapshot, *, check_presence: bool
                   ) -> MoveStopTarget | ClaudeUp | StopFailed | SessionNotFound:
+    if _takeover_pending(row.member.staff_row(record)):
+        resumed = _resume_move(row.identity, account, "", "retry account move", monotonic(),
+                               herdr.Herdr(herdr.shared_session()), _move_batch.get().deadline)
+        return StopFailed(row.identity, resumed.reason) if isinstance(resumed, ResumeFailed) else resumed
     source = _read_move_source(row.member, row.identity, record, check_presence=check_presence)
     if isinstance(source, (StopFailed, SessionNotFound)):
         return source
@@ -3562,12 +3630,14 @@ def _warn_moves(plans: Mapping[str, MoveStopTarget], target: str, why: str, seco
 def _remove_latest_move(identity: str, request_id: str) -> None:
     try:
         moves.remove_latest_request(identity, request_id)
+        _move_member_path(identity, request_id).unlink(missing_ok=True)
     except (OSError, ValueError) as error:
         print(f"shutdown: could not remove the latest move request: {error}", file=sys.stderr)
 
 
 def _claim_move_request(row: LockedMoveRow, batch: MoveBatch, target: str, *, new: bool) -> bool:
     claim = _move_claim(batch, target)
+    replaced = ""
     try:
         with moves.claim_lock():
             current = moves.read_latest_request(row.identity)
@@ -3581,11 +3651,22 @@ def _claim_move_request(row: LockedMoveRow, batch: MoveBatch, target: str, *, ne
                 superseded = (isinstance(current, moves.LatestMoveRequest) and moves.claim_is_live(current)
                               or moves.hand_move_ahead(row.identity, batch.request_id) is not None)
             else:
-                superseded = (isinstance(retry, moves.PendingMoveRequest)
-                              and (retry.member.reference != row.identity or current != retry.request))
+                superseded = False
+                if isinstance(retry, moves.PendingMoveRequest):
+                    source = retry.member.reference
+                    if source == row.identity:
+                        superseded = current != retry.request
+                    else:
+                        owner = _retained_move_member(source, retry.request)
+                        superseded = (owner != row.member.reference or not isinstance(current, moves.NoLatestMoveRequest)
+                                      or moves.read_latest_request(source) != retry.request)
+                        if not superseded:
+                            replaced = source
             if new and not superseded:
                 name = retry.member.name if isinstance(retry, moves.PendingMoveRequest) else row.member.name
                 moves.write_latest_request(row.identity, claim, name=name)
+        if replaced and isinstance(retry, moves.PendingMoveRequest):
+            _remove_latest_move(replaced, retry.request.request_id)
         if superseded:
             batch.results[row.session] = moves.MoveSuperseded(row.identity)
             row.lock.close()
@@ -4251,19 +4332,26 @@ def _pending_destination(destination: str, request: moves.LatestMoveRequest | Le
 def _reconcile_move(identity: str, name: str, destination: str, request: moves.LatestMoveRequest | LegacyMoveReport
                      ) -> MoveStillPending | ClaudeUp | SessionNotFound | StopFailed:
     try:
-        with staff.session_operation(identity, native_key=moves.native_row_key(identity)) as record:
+        retained = _retained_move_member(identity, request) if isinstance(request, moves.LatestMoveRequest) else None
+        previous = staff.by_id(retained) if retained is not None else None
+        native = previous.current_session if previous is not None else identity
+        with staff.session_operation(native, native_key=moves.native_row_key(native)) as record:
             if isinstance(request, moves.LatestMoveRequest) and moves.read_latest_request(identity) != request:
                 return moves.MoveSuperseded(identity)
             pending = _pending_destination(destination, request)
-            owner = record.by_current_session(identity)
+            owner = record.by_current_session(native)
+            if retained is not None and (owner is None or owner.id != retained):
+                return StopFailed(identity, "the move owner changed while acquiring its row")
             member = (_staff_move_member(owner.id, record) if owner is not None
                       else ResolvedMoveMember(pane_launch.NativeLaunchReference(identity), name))
-            source = _read_move_source(member, identity, record, check_presence=True)
+            if owner is not None and _takeover_pending(owner):
+                return pending
+            source = _read_move_source(member, native, record, check_presence=True)
             if isinstance(source, StopFailed):
                 return source
             if isinstance(source, SessionNotFound) or isinstance(source, LiveMoveSource) and source.session.account == pending.account:
                 if isinstance(request, moves.LatestMoveRequest):
-                    moves.remove_latest_request(identity, request.request_id)
+                    _remove_latest_move(identity, request.request_id)
                 return source if isinstance(source, SessionNotFound) else source.session
             return pending
     except staff.StaffRefused as error:
@@ -4314,7 +4402,8 @@ def _pending_move_command(command: str, request_id: str) -> int:
             if not announced:
                 print("The retry starts a new move request.")
                 announced = True
-            result, = move_sessions([identity], state.account, why="retry account move", request=request, intent=state.intent,
+            retained = _retained_move_member(identity, request.request)
+            result, = move_sessions([retained or identity], state.account, why="retry account move", request=request, intent=state.intent,
                                     user_command=True)
             code |= _print_retry_result(result)
 
