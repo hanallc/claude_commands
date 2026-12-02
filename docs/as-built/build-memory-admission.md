@@ -180,7 +180,7 @@ On the build page, a cloud row with a module counter draws the local rows' progr
 Small text under the line shows the module count and failed modules.
 The page omits the state `running` and shows any other state first.
 A waiting row shows `cloud` in the # column and its slot wait text.
-Its machine and vCPU cells stay blank.
+Its machine cell stays blank, and the waiting table has no vCPU column.
 When no step waits, the build page's queue summary hover shows `AWS: N of M slots in use`.
 Missing progress and module counts have explicit display states.
 `cloud_gate_stale_pushes=3` sets the update age threshold in `config/build_admission.conf`.
@@ -337,7 +337,10 @@ The cell shows the unconfirmed state next to the icon. A confirmed row shows the
 The tooltip shows `Runs on` and `Targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
+A step tooltip with program memory charts is as wide as its longest text line, up to 36rem (List 1086).
+The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
+The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
+The tooltip has no `Program memory` line; `Past run` starts the chart group.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
 The guest reads the gate process tree's RSS every five seconds.
@@ -348,7 +351,7 @@ The service publishes confirmed guest memory only for the current attempt and on
 The feed also checks the sample age on natedev before it writes a new or retained reading.
 The page displays the memory reading from the feed.
 The Builds page shows the guest's measured memory in the same bar as a Mac run.
-The guest tooltip shows Uses, Reading age, and In queue cap.
+The guest tooltip shows Reading age and In queue cap `no`. The row memory bar shows the use (List 1086).
 When the guest has no fresh sample, the memory column shows the row's Stage word, such as `testing`, or nothing when the stage is unknown (List 913).
 Every row with no memory sample follows the same rule, and its tooltip title shows the run state. No Builds page row cell says unavailable. The Mac reading row with no reading yet keeps its tooltip status `Mac reading is old · age unavailable`.
 The guest uses the same progress bar as other runs when it has a counter.
@@ -375,8 +378,9 @@ The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
+The record also keeps the box CPU: the newest `cpu_busy_percent` and the mean of all samples. The feed puts them in `cpu_share` (List 1024).
 The memory column shows the used bar in the same form as a Mac or guest row. Before the first log push, it shows the row's Stage word, or nothing when the stage is unknown.
-The tooltip shows `Runs on`, `Targets`, and Uses, Reading age and In queue cap `no`.
+The tooltip shows `Runs on`, `Targets`, Reading age and In queue cap `no`. The row memory bar shows the use (List 1086).
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
@@ -2561,7 +2565,7 @@ The row shows **Stopping** while the run record shows an accepted stop is pendin
 The page checks results at `page_refresh_seconds` intervals.
 The result stays visible outside the table when the row leaves.
 The page shows finished results for two refresh intervals.
-Gate, merge, remote, CI, service, and unowned rows show the unavailable tip on the PID.
+Gate, merge, remote, CI, service, and unowned rows show the unavailable tip on the Kill cell.
 The targeted gate cleanup reaps module leaders and has no confirmation for all descendants.
 
 ## Invariants
@@ -2851,12 +2855,27 @@ The Builds page uses the same staff colors in the row and its hover.
 Rows without a unit show their plain name and leave the small text and `Step` empty.
 The small text is empty when the showrunner is the same name as the unit.
 `Step` shows the step only when the feed's `title.unit` names a unit. When the step text is the unit, the feed sends an empty `title.unit`, so `Step` stays empty and the unit does not show twice.
-`queueRowLabels` gives the row start, the small text, and the `Step` and `Verify` cells from one place.
-For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Pid`, `Machine`, `vCPU`, and `Tokens`.
-The waiting table uses `#` and `Waiting`, and omits `Tokens`.
-The headers and values for `Done`, `Dur`, `Pid`, `vCPU`, and `Tokens` align to the right.
+`queueRowLabels` gives the row start, the small text, the `Step` cell and the step command from one place.
+For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `vCPU`, `CPU`, and `Tokens`, then the Kill control at the row end (List 1076).
+The table has no `Verify` column (List 1093).
+The `Machine` header shows a server icon. Its `title` and `aria-label` are `Machine` (List 1080).
+The `Machine` icons of running and waiting rows have the same box: a 7% ink background and a 16% ink ring.
+In a running row, the `Stage` value uses the stage color: blue for `building` and orange for `testing`.
+The `Done` value goes from 30% of the stage color at 0% done to the full stage color at 100% done.
+The `Dur` value is green under 20 minutes, yellow from 20 to 40 minutes and red from 40 minutes. The red is full at 60 minutes or more.
+`runningRowLook` sets these colors as `data-stage`, `--done-mix` and `--dur-h`, `--dur-s` and `--dur-l`. Light mode makes `Dur` darker by `--dur-shift`.
+The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (List 1060).
+The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
-The waiting `vCPU` cell spans the `Tokens` slot, and the page shifts its value under the running `vCPU` column.
+The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
+A running `Machine` cell is one icon wide, so `vCPU` sits close to `Machine`.
+`CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
+A value under 10 shows one decimal; a larger value shows a whole percent.
+- A natedev step shows the change in its CPU seconds since the previous feed read, over all natedev CPUs.
+  The feed keeps one sample for each step in `StepCpuReadings`, so the first read of a step shows `—`.
+- An AWS row shows the box busy percent of the newest timeline sample, and `avg N%` under it.
+  The mean covers every timeline sample in the pushed box log. `cloud_gate.log_box_use` reads both into the `cpu` field of the remote use record.
+- Mac and Mac Linux rows show `—`. Those machines send no CPU reading yet (List 1043).
 The table has no `Unit` or `Slot` column.
 The Disks page reads its own drive and session data.
 On 2026-11-23, Nate asked again for the Unit column to go because the row start shows the unit.
@@ -2913,7 +2932,17 @@ The `.machine` rules in `memory_live.html` are the one machine color map. `confi
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so the hover words `Mac` and `AWS` match their machines.
 The queued heading row has no bar. When the walk has room to the right of the table, the table moves right until the heading shows in full. The label column does not get wider for the heading. The `--queue-heading-gap` CSS property holds the gap between the heading and the table, and `fitWalkDetails` reads it. With no room, the heading ends in an ellipsis and its hover gives the full text.
-`Verify` shows the Rust verify verb when the feed records a Verify call.
+A `Step` cell with a recorded command has the tooltip key `call:<row key>` (List 1093).
+The feed sends the command in parts as `command`: `program`, `verb`, `packages`, `options` and `lists`.
+`memory_feed.command_parts` makes the parts. `--filter`, `--module` and `--skip` values, and the values of a repeated flag, go to `lists`.
+A repeated flag with no value shows once as `<flag> ×<count>`. After `--`, list options still go to `lists`.
+`callTooltipHtml` shows the step and its state, then a `Command` section with `Program`, `Verb`, `Package` and `Current step`.
+Then it shows each option: a flag with no value is a `Flag` line, and a word with no flag is an `Argument` line.
+Each list shows as its own section, such as `Filters 5 tests`. Names with a shared start show under that start, and the other names follow.
+The Step cell tooltip is the one place that shows the call; the row tooltip has no `Call` line (List 1086).
+A recorded Verify call that `shlex` cannot split splits at spaces, so its Step cell still has the tooltip.
+The running row tooltip has no `Uses`, `+ Build reserved` or `= In queue cap` lines. The row memory bar shows the use and the reserve (List 1086).
+The stage line of a row tooltip ends with the share done, such as `Building 830 of 843 units · 98.5%`. There is no separate `Done` line.
 `Step` shows the feed's `title.step`, which uses the build step names from `config/build_steps.conf`.
 The hover shows the starting session under `Caller` and the running row's detail under `Detail`.
 The first line of the name, the progress bar, and the first line of each column share one center line.
@@ -2940,7 +2969,7 @@ A pane still too narrow for the chart and the table scrolls the Running and Queu
 The card never scrolls down, and its axis labels fit their 16 px row.
 The fit measures and places the table half the cap line plus a gap after the cap.
 The gap starts at 12 px and can decrease to 4 px before the card needs to scroll.
-The label column is as wide as the widest row title or small line, running or waiting, with the reorder handle space of its row. The Free row also counts.
+The label column is as wide as the widest row title or small line, running or waiting, with the reorder handle space of its row.
 When the queue shows reorder handles, every waiting row keeps the handle space, so the title of a fixed row lines up with the others.
 A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives the full text.
 A small line under a title shows the showrunner, the repository, or a waiting note. The line stays on one line and ends in an ellipsis when space is short.
@@ -2950,7 +2979,7 @@ Each larger layout must fit the minimum chart width and preserve the Step width.
 The Machine column reserves one icon per machine family and space for the last badge.
 This fits a gate wait with natedev, mac-linux, and hana-aws.
 The chart, the top bar and the axis start one even gap after the label column.
-The table room row is empty and only keeps the rows aligned.
+The Waiting title row shows the free room as a bar and a `Free <amount>` label at the bar end (List 1092). There is no separate room row.
 `memory_page_proof.mjs` fails when the table leaves the chart's side, a Stage or Step cell is cut, or the label column is wider than its labels.
 It also fails when a `Machine` icon has no machine color, or the `mac-linux` icon does not show the `mac` color.
 It checks the queued rows at 1440 px, at 900 px, and in a tight pane at 800 px.
@@ -2981,7 +3010,7 @@ At 1440 px and at 900 px, dark, it fails when one of these is false:
 `test_memory_feed.PageTextTests.test_the_page_and_its_fixtures_use_only_configured_job_names` fails when `memory_live.html`, the page fixtures or the page tests show the retired job name "merge gate". Job names come from `config/build_steps.conf`.
 The red cap line in the Running chart stops at each line of chart text that it would cross, so no text shows on it.
 `cutCapLine` draws the line as parts after the bar labels are placed; text clipped by an ellipsis does not count.
-`memory_page_proof.mjs` fails when chart text shows on the cap line or the table room row shows text.
+`memory_page_proof.mjs` fails when chart text shows on the cap line, a room row shows, or the Waiting title row has no `Free <amount>` label.
 The Mac reader reads process data and cargo tile registrations in one SSH call per refresh.
 It uses cargo tile's `/tmp/cargo-tile/<uid>/state/pids` records and their named log files.
 A v3 registration must match the current boot, process start time, uid, PID, and generation.
