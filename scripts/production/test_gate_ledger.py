@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
-from scripts.production import gate, land_runs
+from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -491,13 +491,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                                             sorted(self.suites))
         with mock.patch.dict(os.environ, self.environment):
             with mock.patch.dict(os.environ, {"HOME": str(self.state / "default-home")}):
-                old = Path.home() / ".local/state/merge-gate"
-                old.mkdir(parents=True)
                 _ = os.environ.pop("GATE_PASSED_DIR", None)
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = ledger.path
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = gate.push_record_path(self.checkout, "checkpoint", "fixture")
                 os.environ["GATE_PASSED_DIR"] = str(self.state / "explicit-passes")
                 self.assertEqual(ledger.path, self.state / "explicit-passes/passed-trees.jsonl")
                 self.assertEqual(gate.push_record_path(self.checkout, "checkpoint", "fixture").parent,

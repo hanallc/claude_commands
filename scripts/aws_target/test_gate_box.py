@@ -38,7 +38,7 @@ class GateBoxTests(unittest.TestCase):
     def test_old_candidate_reads_both_wire_modes_from_its_commit(self) -> None:
         repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = gate.checked_git(repo, 'init', '-q')
-        runner = repo / 'scripts/production/merge_gate.py'
+        runner = repo / 'scripts/production/gate.py'
         runner.parent.mkdir(parents=True)
         _ = runner.write_text('''from enum import Enum
 
@@ -50,10 +50,16 @@ class SuiteMode(Enum):
         _ = gate.checked_git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
                              'commit', '-qm', 'Add the old gate layout')
         candidate = gate.checked_git(repo, 'rev-parse', 'HEAD')
-        runner.unlink()
+        # A commit with only the old runner name is not a gate candidate.
+        _ = gate.checked_git(repo, 'mv', 'scripts/production/gate.py', 'scripts/production/merge_gate.py')
+        _ = gate.checked_git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                             'commit', '-qm', 'Use the old runner name')
+        old_name = gate.checked_git(repo, 'rev-parse', 'HEAD')
+        runner.parent.joinpath('merge_gate.py').unlink()
         for mode in gate.SuiteMode:
             with self.subTest(mode=mode):
                 self.assertTrue(cloud_gate.accepts_suite_mode(repo, candidate, mode))
+                self.assertFalse(cloud_gate.accepts_suite_mode(repo, old_name, mode))
 
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()

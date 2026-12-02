@@ -130,8 +130,6 @@ OPEN_FILES = frozenset((
     "scripts/notify/silence.py",
     "scripts/production/fake_ssh.py",
     "scripts/production/gate.py",
-    "scripts/production/gate_rename_deploy/deploy_gate_rename.py",
-    "scripts/production/gate_rename_deploy/move_gate_state.py",
     "scripts/production/hand_made.py",
     "scripts/production/hand_made_guest.py",
     "scripts/production/hand_made_mac.py",

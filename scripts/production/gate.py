@@ -2776,8 +2776,6 @@ def live_state_refusal(tree: Path, target: str) -> str:
     """Check that the target code can read live state."""
     settings = tree / "config" / "gate.conf"
     if not settings.exists():
-        settings = tree / "config" / "merge_gate.conf"
-    if not settings.exists():
         return ""
     # A target tree from before these checks names none.
     config = conf.read(settings)
