@@ -1015,7 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
             row = record.by_id(identity)
             parent = record.parent_of(row) if row is not None else None
             if row is None or row.kind != "unit" or parent is None or parent.kind != "showrunner" or parent.id != owner:
-                raise RetirementBeforeRemoval("The unit or its showrunner changed before the List move.")
+                raise RetirementBeforeRemoval("The unit or its showrunner changed before the item and review row moves.")
             retirement_move_list_items(identity, owner)
             return 0
         except (RetirementBeforeRemoval, *RETIREMENT_IO_ERRORS) as error:
@@ -2932,17 +2932,21 @@ def retired_record_retry(row: staff.StaffRow, record: staff.StaffSnapshot) -> Re
 
 
 def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) -> None:
-    """Move the retiring unit's items on the machine that holds the List."""
+    """Move the retiring unit's List items and change-review rows on natedev."""
     if sys.platform == "darwin":
         status, output = run_remote(["_retire-list-owner", previous, owner])
         if status:
-            raise RetirementBeforeRemoval(output.strip() or "Cannot move the unit's List items on natedev.")
+            raise RetirementBeforeRemoval(output.strip() or "Cannot move the unit's List items and review rows on natedev.")
         return
-    from scripts.production import the_list
+    from scripts.production import change_review, the_list
 
     for entry in the_list.scan_list_records():
         if entry.item.owner == previous:
             _ = the_list.move_owner(entry.keeper, entry.item.id, previous, owner, source=producer_lifecycle.RETIRE_SOURCE)
+    try:
+        _ = change_review.move_producer(previous, owner, write=True)
+    except (change_review.ChangeReviewError, OSError, ValueError) as error:
+        raise RetirementBeforeRemoval(str(error)) from error
 
 
 def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
