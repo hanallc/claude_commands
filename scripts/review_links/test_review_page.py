@@ -3028,6 +3028,143 @@ function installCardTransport(view){
         self.assertIn(current, cache.get().records)
         self.assertIn(key, cache.get().records)
 
+    def prepare_list_handoff(self, *changes: str) -> staff.StaffId:
+        keeper = fixture_member('producer', name='morty').id
+        seed = the_list.add(keeper, 'Keep the existing List open', owner=self.fixture.unit.id,
+                            source='test', changes={})
+        with patch.object(change_review, '_commit'):
+            for change in changes:
+                change_review.record_review_log(self.fixture.review_list, change, f'moved to List item {seed.number + 1}',
+                                                self.fixture.production)
+        return keeper
+
+    def file_list_handoff(self, keeper: staff.StaffId) -> Path:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, 'page-owner/C1', 'Check the moved change.')
+        saved = the_list.file_report(keeper, report, 'Check the moved change', owner=self.fixture.unit.id,
+                                     producer=keeper, unit='', source='test')
+        return the_list.folder(keeper) / f'L{saved.number}.md'
+
+    def test_snapshot_worker_updates_review_for_new_changed_and_removed_list_handoffs(self) -> None:
+        keeper = self.prepare_list_handoff('C1', 'C2')
+        reported = threading.Event()
+        reports: list[str] = []
+
+        def report(line: str) -> None:
+            reports.append(line)
+            reported.set()
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02, report=report)
+        self.addCleanup(cache.close)
+        build = review_page.build_snapshot
+        previous = cache.get()
+        self.assertIn('page-owner/C1', {entry['key'] for entry in previous.entries})
+        cache.start()
+        path = the_list.folder(keeper) / 'L2.md'
+
+        def change_handoff() -> None:
+            atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
+
+        updates = (('new', lambda: self.file_list_handoff(keeper), {'page-owner/C2', 'page-owner/C3'}),
+                   ('changed', change_handoff, {'page-owner/C1', 'page-owner/C3'}),
+                   ('removed', path.unlink, {'page-owner/C1', 'page-owner/C2', 'page-owner/C3'}))
+        with patch.object(review_page, 'build_snapshot', wraps=build) as full:
+            for operation, write, visible in updates:
+                with self.subTest(operation=operation):
+                    reported.clear()
+                    _ = write()
+                    self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+                    cache.synchronize()
+                    current = cache.get()
+                    self.assertIn('(list handoffs:', reports[-1])
+                    full.assert_not_called()
+                    expected = build(self.root)
+                    self.assertEqual(current.version, expected.version)
+                    self.assertNotEqual(current.version, previous.version)
+                    self.assertEqual(current.records, expected.records)
+                    self.assertEqual(current.entries, expected.entries)
+                    self.assertIs(current.assets, previous.assets)
+                    self.assertEqual(current.assets, expected.assets)
+                    self.assertIs(current.records['page-owner/C3'], previous.records['page-owner/C3'])
+                    self.assertEqual({entry['key'] for entry in current.entries}, visible)
+                    self.assertEqual(json.loads(current.index_response())['index'],
+                                     json.loads(expected.index_response())['index'])
+                    previous = current
+
+    def test_snapshot_worker_rebuilds_after_a_mixed_or_failed_list_read(self) -> None:
+        keeper = self.prepare_list_handoff('C1')
+        reported = threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
+                                                report=lambda _line: reported.set())
+        self.addCleanup(cache.close)
+        path = self.file_list_handoff(keeper)
+        key = self.question('A second source changed?')
+        with (patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as full,
+              patch.object(review_page, 'refresh_list_handoffs', side_effect=OSError('Fixture handoff read failed.')) as cheap):
+            cache.start()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            cheap.assert_not_called()
+            full.assert_called_once_with(self.root)
+            self.assertIn(key, cache.get().records)
+            self.assertNotIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
+
+            full.reset_mock()
+            reported.clear()
+            path.unlink()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            cheap.assert_called()
+            full.assert_called()
+            self.assertIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
+
+    def assert_list_scan_failure_rebuilds_snapshot(self, *, unreadable_folder: bool) -> None:
+        keeper = self.prepare_list_handoff('C1')
+        path = self.file_list_handoff(keeper)
+        reported = threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
+                                                report=lambda _line: reported.set())
+        self.addCleanup(cache.close)
+        previous = cache.get()
+        self.assertEqual(previous.notices, ())
+        self.assertNotIn('page-owner/C1', {entry['key'] for entry in previous.entries})
+        index = the_list.handoff_index_path()
+        good_index = index.read_bytes()
+        iterdir = Path.iterdir
+
+        def read_folder(folder: Path) -> Iterator[Path]:
+            if unreadable_folder and folder == path.parent:
+                raise PermissionError('The fixture List folder is unreadable.')
+            return iterdir(folder)
+
+        if unreadable_folder:
+            (path.parent / 'changed').touch()
+        else:
+            atomic_file.write_bytes_atomic(path, b'This List record has no frontmatter.')
+        failed = path.parent if unreadable_folder else path
+        with (patch.object(Path, 'iterdir', autospec=True, side_effect=read_folder),
+              patch.object(review_save_bug, 'file_source_failure') as file_bug,
+              patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as full,
+              self.assertLogs(review_page.__name__, level='WARNING') as log):
+            cache.start()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            cache.close()
+            full.assert_called_once_with(self.root)
+        current = cache.get()
+        self.assertIn(f'Could not load {failed}.', current.notices)
+        self.assertIn('page-owner/C2', current.records)
+        file_bug.assert_called_once()
+        self.assertEqual(index.read_bytes(), good_index)
+        line, = log.output
+        self.assertIn('Review List handoff update (', line)
+        self.assertIn('A List handoff source could not be read.', line)
+
+    def test_snapshot_worker_reports_an_unreadable_list_folder_after_index_rebuild(self) -> None:
+        self.assert_list_scan_failure_rebuilds_snapshot(unreadable_folder=True)
+
+    def test_snapshot_worker_reports_an_unreadable_list_row_after_index_rebuild(self) -> None:
+        self.assert_list_scan_failure_rebuilds_snapshot(unreadable_folder=False)
+
     def test_snapshot_worker_keeps_the_snapshot_when_moved_sources_read_the_same(self) -> None:
         doc = self.fixture.production
         self.enterContext(patch.dict(os.environ, fixture_git_environment(doc.parent), clear=True))

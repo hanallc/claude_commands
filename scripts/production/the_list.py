@@ -3218,9 +3218,10 @@ def _read_handoff_index() -> HandoffIndex | None:
     return _decoded_handoff_index(text)
 
 
-def _scanned_handoff_index() -> HandoffIndex:
+def _scanned_handoff_index(*, on_read_error: Callable[[Path, Exception], None]) -> HandoffIndex:
     rows: dict[str, HandoffIndexRow] = {}
-    for entry in display_list_records(include_closed=True):
+    # A source collector makes the folder reader report errors that Path.glob skips.
+    for entry in display_list_records(include_closed=True, sources=[], on_read_error=on_read_error):
         if (row := _handoff_row(entry.keeper, entry.item)) is not None:
             rows[_handoff_key(entry.keeper, entry.item.id)] = row
     return {"version": HANDOFF_INDEX_VERSION, "rows": rows}
@@ -3237,28 +3238,34 @@ def _write_handoff_index(index: HandoffIndex) -> None:
     write_bytes_atomic(path, text.encode())
 
 
-def _rebuilt_handoff_index() -> HandoffIndex:
+def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]]) -> HandoffIndex:
     # Stamp before the scan: a write during the scan then shows as a changed stamp at the next read.
     stamps = _list_folder_stamps()
-    index = _scanned_handoff_index()
-    _write_handoff_index(index)
-    _write_handoff_stamps(stamps)
+    index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)))
+    if not failures:
+        _write_handoff_index(index)
+        _write_handoff_stamps(stamps)
     return index
 
 
-def _current_handoff_index() -> HandoffIndex:
+def _current_handoff_index(on_read_error: Callable[[Path, Exception], None]) -> HandoffIndex:
     index = _read_handoff_index()
     if index is None:
         # The first List save writes the index. A render that made the file would change the watched state
         # folder and expire its own cache.
-        return _scanned_handoff_index()
+        return _scanned_handoff_index(on_read_error=on_read_error)
     if _read_handoff_stamps() == _list_folder_stamps():
         return index
+    failures: list[tuple[Path, Exception]] = []
     with exclusive(_handoff_index_lock()):
         index = _read_handoff_index()
         if index is not None and _read_handoff_stamps() == _list_folder_stamps():
             return index
-        return _rebuilt_handoff_index()
+        index = _rebuilt_handoff_index(failures)
+    # A callback can file a List bug that needs the same lock.
+    for path, error in failures:
+        on_read_error(path, error)
+    return index
 
 
 def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None:
@@ -3273,7 +3280,7 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
     with exclusive(_handoff_index_lock()):
         index, stamps = _read_handoff_index(), _read_handoff_stamps()
         if index is None or stamps is None:
-            _ = _rebuilt_handoff_index()
+            _ = _rebuilt_handoff_index([])
             return
         rows = dict(index["rows"])
         if row is None:
@@ -3290,23 +3297,27 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
     """Read only the List rows whose filed exchange or report key is in keys.
 
     The status line reads and watches the one index file, not every List row (List 391).
-    on_read_error gets the path of each row that cannot be read, so a caller does not keep a result without it.
+    on_read_error gets the path of each folder or row that cannot be read.
     """
     if sources is not None:
         sources.append(handoff_index_path())
     if not record_store.saved_path_exists(record_store.state_root()):
         return []
+
+    def report_read_error(path: Path, error: Exception) -> None:
+        if on_read_error is not None:
+            on_read_error(path, error)
+
     wanted = set(keys)
     found: list[ScannedListRow] = []
-    for row in _current_handoff_index()["rows"].values():
+    for row in _current_handoff_index(report_read_error)["rows"].values():
         if wanted.isdisjoint(row["exchange_keys"]) and wanted.isdisjoint(row["report_keys"]):
             continue
         keeper = staff.StaffId(row["keeper"])
         try:
             found.append(ScannedListRow(keeper, load(keeper, row["id"], sources=sources)))
         except (OSError, ListError) as error:
-            if on_read_error is not None:
-                on_read_error(_store(keeper).folder() / f"{row['id']}.md", error)
+            report_read_error(_store(keeper).folder() / f"{row['id']}.md", error)
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
     return found
 

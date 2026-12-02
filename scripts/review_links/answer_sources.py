@@ -7,7 +7,7 @@ import json
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -2193,7 +2193,8 @@ def file_saved_picture(root: Path, identity: str) -> None:
 
 def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.ScannedListRow],
                   handoff: review_items.FiledReviewExchange | review_items.NoFiledReviewExchange,
-                  sources: list[Path] | None) -> investigation.ListDestination | investigation.NoListDestination:
+                  sources: list[Path] | None, *,
+                  strict: bool = False) -> investigation.ListDestination | investigation.NoListDestination:
     absent = investigation.NoListDestination.ABSENT
     source = item.source
     if isinstance(source, review_items.InvestigationSource):
@@ -2204,11 +2205,15 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.S
         kind = the_list.investigation_report_kind(record)
         if not isinstance(kind, the_list.ReportKind):
             kind = the_list.ReportKind.BUG if record.kind is investigation.InvestigationKind.BUG else the_list.ReportKind.INVESTIGATION
+        identity = f"L{destination.number}"
         try:
+            folder = the_list.folder(destination.keeper)
             if sources is not None:
-                sources.append(the_list.folder(destination.keeper))
-            row = the_list.load(destination.keeper, f"L{destination.number}", sources=sources)
+                sources.append(folder)
+            row = the_list.load(destination.keeper, identity, sources=sources)
         except (OSError, ValueError):
+            if strict and record_store.saved_path_exists(the_list.folder(destination.keeper) / f"{identity}.md"):
+                raise
             return absent
         report = row.report
         if not (isinstance(report, the_list.ListReport) and report.kind is kind
@@ -2249,68 +2254,109 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.S
     return matches[0] if len(matches) == 1 else absent
 
 
+@dataclass(frozen=True)
+class ReviewHandoffRows:
+    """The List rows that can hold exchanges or reports for one Review card."""
+    exchanges: tuple[the_list.ScannedListRow, ...] = ()
+    reports: tuple[the_list.ScannedListRow, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReviewHandoffKeys:
+    """The saved keys that can link each Review card to a List row."""
+    exchanges: dict[str, str]
+    reports: dict[str, tuple[str, ...]]
+
+    @classmethod
+    def from_items(cls, items: list[review_items.ReviewItem], sources: list[Path] | None) -> ReviewHandoffKeys:
+        exchanges = {item.key: _review_source_key(item, sources)
+                     for item in items if item.type in _REVIEW_SOURCE_KINDS}
+        reports = {item.key: ((item.key, source.record.submission_scope)
+                             if isinstance(source := item.source, review_items.InvestigationSource)
+                             and source.record.submission_scope else (item.key,))
+                   for item in items}
+        return cls(exchanges, reports)
+
+    def read(self, sources: list[Path] | None) -> dict[str, ReviewHandoffRows]:
+        """Use the handoff index to read the List rows that match these keys."""
+        if not self.exchanges:
+            return {}
+        exchange_keys = set(self.exchanges.values())
+        wanted = exchange_keys.union(*(keys for keys in self.reports.values()))
+        exchanges: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
+        reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
+        failures = sources if isinstance(sources, review_items.ReviewSourceStamps) else None
+        rows = the_list.handoff_list_records(wanted, sources=sources, on_read_error=(
+            (lambda path, error: failures.skipped(path, '', error)) if failures is not None else None))
+        for row in sorted(rows, key=lambda entry: the_list.order(entry.item)):
+            for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
+                exchanges[key].append(row)
+            if isinstance(report := row.item.report, the_list.ListReport):
+                reports[report.evidence_key].append(row)
+                if report.submission_scope:
+                    reports[report.submission_scope].append(row)
+        matched: dict[str, ReviewHandoffRows] = {}
+        for key, report_keys in self.reports.items():
+            filed = tuple(exchanges.get(self.exchanges.get(key, ""), ()))
+            candidates = tuple(row for report_key in report_keys for row in reports.get(report_key, ()))
+            if filed or candidates:
+                matched[key] = ReviewHandoffRows(filed, candidates)
+        return matched
+
+
+def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHandoffRows,
+                         zone: ZoneInfo, members: staff.StaffSnapshot, sources: list[Path] | None,
+                         *, strict: bool = False) -> review_items.ReviewItem:
+    """Verify the List exchanges and reports that can change one Review card."""
+    handoff = review_items.NoFiledReviewExchange.ABSENT
+    if rows.exchanges:
+        with (nullcontext() if strict else review_items.after_store_write(item.key)):
+            saved_history: list[list_exchange.FiledExchange] = []
+            destinations: list[tuple[investigation.ListDestination, tuple[list_exchange.FiledExchange, ...]]] = []
+            for entry in rows.exchanges:
+                destination = entry.destination
+                saved = tuple(exchange for exchange in entry.item.filed_exchanges if exchange.source_key == key)
+                saved_history.extend(saved)
+                with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
+                                               skip=(OSError, ValueError)):
+                    confirmed = the_list.confirmed_exchanges(key, destination, saved, sources=sources)
+                    if confirmed:
+                        destinations.append((destination, tuple(exchange for exchange in saved if exchange in confirmed)))
+            if len(destinations) == 1:
+                destination, confirmed_rows = destinations[0]
+                with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
+                                               skip=(OSError, ValueError)):
+                    pending = the_list.pending_exchanges(key, sources=sources)
+                    history = the_list.combine_exchange_history(tuple(saved_history), pending)
+                    verifier = ExchangeVerifier(item, zone, members, history)
+                    handoff = verifier.review_handoff(item, key, destination, confirmed_rows)
+    if review_items.pending_list_move(item) is investigation.NoListMove.ABSENT:
+        moved = _moved_report(item, rows.reports, handoff, sources, strict=strict)
+    else:
+        moved = investigation.NoListDestination.ABSENT
+        if isinstance(handoff, review_items.FiledReviewExchange):
+            handoff = replace(handoff, hides_card=False)
+    if handoff == item.exchange_handoff and moved == item.moved_report:
+        return item
+    return replace(item, exchange_handoff=handoff, moved_report=moved)
+
+
 def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, *,
                           sources: list[Path] | None = None,
                           members: staff.StaffSnapshot | None = None) -> list[review_items.ReviewItem]:
     """Verify moved reports and exchange receipts before hiding Review cards."""
-    keys = {item.key: _review_source_key(item, sources) for item in items if item.type in _REVIEW_SOURCE_KINDS}
-    if not keys:
+    keys = ReviewHandoffKeys.from_items(items, sources)
+    if not keys.exchanges:
         return items
-    members = staff.snapshot() if members is None else members
-    by_key = set(keys.values())
-    index: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
-    reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
-    failures = sources if isinstance(sources, review_items.ReviewSourceStamps) else None
-    wanted = {*by_key, *(item.key for item in items),
-              *(source.record.submission_scope for item in items
-                if isinstance(source := item.source, review_items.InvestigationSource) and source.record.submission_scope)}
-    entries = the_list.handoff_list_records(wanted, sources=sources, on_read_error=(
-        (lambda path, error: failures.skipped(path, '', error)) if failures is not None else None))
-    for entry in sorted(entries, key=lambda row: the_list.order(row.item)):
-        for key in {exchange.source_key for exchange in entry.item.filed_exchanges} & by_key:
-            index[key].append(entry)
-        if isinstance(report := entry.item.report, the_list.ListReport):
-            reports[report.evidence_key].append(entry)
-            if report.submission_scope:
-                reports[report.submission_scope].append(entry)
-    projected: list[review_items.ReviewItem] = []
-    for item in items:
-        handoff = review_items.NoFiledReviewExchange.ABSENT
-        key = keys.get(item.key, "")
-        filed = index.get(key, ())
-        if filed:
-            with review_items.after_store_write(item.key):
-                saved_history: list[list_exchange.FiledExchange] = []
-                destinations: list[tuple[investigation.ListDestination, tuple[list_exchange.FiledExchange, ...]]] = []
-                for entry in filed:
-                    destination = investigation.ListDestination(entry.keeper, entry.item.number)
-                    saved = tuple(exchange for exchange in entry.item.filed_exchanges if exchange.source_key == key)
-                    saved_history.extend(saved)
-                    with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                                   skip=(OSError, ValueError)):
-                        confirmed = the_list.confirmed_exchanges(key, destination, saved, sources=sources)
-                        if confirmed:
-                            destinations.append((destination, tuple(exchange for exchange in saved if exchange in confirmed)))
-                if len(destinations) == 1:
-                    destination, confirmed_rows = destinations[0]
-                    with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                                   skip=(OSError, ValueError)):
-                        pending = the_list.pending_exchanges(key, sources=sources)
-                        history = the_list.combine_exchange_history(tuple(saved_history), pending)
-                        verifier = ExchangeVerifier(item, zone, members, history)
-                        handoff = verifier.review_handoff(item, key, destination, confirmed_rows)
-        if review_items.pending_list_move(item) is investigation.NoListMove.ABSENT:
-            candidates = reports.get(item.key, ())
-            if isinstance(source := item.source, review_items.InvestigationSource) and source.record.submission_scope:
-                candidates = (*candidates, *reports.get(source.record.submission_scope, ()))
-            moved = _moved_report(item, candidates, handoff, sources)
-        else:
-            moved = investigation.NoListDestination.ABSENT
-            if isinstance(handoff, review_items.FiledReviewExchange):
-                handoff = replace(handoff, hides_card=False)
-        projected.append(replace(item, exchange_handoff=handoff, moved_report=moved)
-                         if handoff != item.exchange_handoff or moved != item.moved_report else item)
-    return projected
+    return project_review_handoffs(items, keys, keys.read(sources), zone,
+                                   staff.snapshot() if members is None else members, sources)
+
+
+def project_review_handoffs(items: list[review_items.ReviewItem], keys: ReviewHandoffKeys,
+                            rows: dict[str, ReviewHandoffRows], zone: ZoneInfo, members: staff.StaffSnapshot,
+                            sources: list[Path] | None) -> list[review_items.ReviewItem]:
+    return [apply_review_handoff(item, keys.exchanges.get(item.key, ''), rows.get(item.key, ReviewHandoffRows()),
+                                 zone, members, sources) for item in items]
 
 
 def _unresolved_lines(inventory: ExchangeInventory) -> Iterator[str]:

@@ -3471,8 +3471,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             _ = the_list.file_change_verdict_report(plain.id, "runner/C12", "Check the gap.", title=plain.title)
         rows = the_list.handoff_list_records({"runner/C12"})
         self.assertEqual([row.item.id for row in rows], [plain.id], "an unrecorded write must cause a rebuild")
-        scanned = json.dumps(the_list._scanned_handoff_index(), ensure_ascii=False, indent=1,  # pyright: ignore[reportPrivateUsage]
-                             sort_keys=True) + "\n"
+        report_read_error = Mock()
+        scan = the_list._scanned_handoff_index(on_read_error=report_read_error)  # pyright: ignore[reportPrivateUsage]
+        report_read_error.assert_not_called()
+        scanned = json.dumps(scan, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
         self.assertEqual(index.read_text(encoding="utf-8"), scanned)
         index.unlink()
         self.assertEqual([row.item.id for row in the_list.handoff_list_records({"runner/C11", "runner/C12"})],

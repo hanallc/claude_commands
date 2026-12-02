@@ -12,9 +12,10 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast, override
@@ -62,6 +63,51 @@ class ListPageTests(ListPageFixture):
             self.assertIs(self.chrome(), replacement)
 
         close.assert_called_once_with()
+
+    def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
+        item = self.studio_team_question()
+        source, = item.filed_exchanges
+        query = urlencode({'body': source.source_key, 'view': 'studio-inline', 'item': f'{MORTY.id}/{item.id}'})
+        root = self.root / 'reviews'
+        published = threading.Event()
+
+        def report(line: str) -> None:
+            if '(list handoffs:' in line:
+                published.set()
+
+        with (patch.object(serve, 'loaded_module_stamps', return_value={}),
+              patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
+              patch.object(change_page, 'recover_pending'), patch.object(list_page, 'recover_pending'),
+              started_review_server(('127.0.0.1', 0), root, initialize_review=True) as server):
+            worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+            worker.start()
+            try:
+                server.review_cache.synchronize()
+                with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                    row = f'data-key="{MORTY.id}/{item.id}"'.encode()
+                    connection.request('GET', studio_page.PAGE_PATH)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(row, reply.read())
+                    connection.request('GET', review_page.PAGE_PATH + '?' + query)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(b'Which layout should the Review page use?', reply.read())
+                    with patch.object(server.review_cache, 'report', report):
+                        (the_list.folder(MORTY.id) / f'{item.id}.md').unlink()
+                        self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+                        server.review_cache.synchronize()
+                    connection.request('GET', studio_page.PAGE_PATH)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 200)
+                    self.assertNotIn(row, reply.read())
+                    connection.request('GET', review_page.PAGE_PATH + '?' + query)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 404)
+                    self.assertIn(b'This question is no longer open.', reply.read())
+            finally:
+                server.shutdown()
+                worker.join(TEST_HANG_GUARD_SECS)
 
     def test_review_links_use_the_card_body_for_every_state(self) -> None:
         source = review_items.ProposalLedgerSource(self.root / "proposals.md")
