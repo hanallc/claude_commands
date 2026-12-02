@@ -495,7 +495,7 @@ The installed account file supplies these settings:
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
-These include `instance_types`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
+These include `instance_types.default`, `instance_types.allowed_for_testing`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and one 8-vCPU Hana box.
@@ -1019,7 +1019,7 @@ Capacity refusals and unsupported types select the next variant.
 After all regions refuse, a normal gate can use natedev.
 All regions use the same daily and monthly spend caps.
 
-`deploy.py up --workload merge-gates --approve-resources` updates the home stack and the regional gate stack.
+`deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.
 The regional stack uses the default VPC and contains only gate network, launch, policy, and expiry resources.
 The deployment resolves the pinned image by its Name and owner in each region.

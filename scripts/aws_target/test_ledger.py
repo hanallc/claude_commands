@@ -1788,6 +1788,34 @@ class LedgerTests(CostFixture):
         self.assertEqual(notice.estimate_usd, accrued.limit_count)
         self.assertEqual(accrued.limit_count, Decimal('7.03'))
 
+    def test_spend_days_give_the_card_parts(self) -> None:
+        """List 1023: bill machine time by usage type, the bill so far of an unsettled day, and the booked rest."""
+        first = instant('2026-01-01T00:00:00+00:00')
+        second = first + 86400
+        third = second + 86400
+        now = third + 3600
+        self.running(first)
+        self.observe(first + 4 * 3600, 'stopped')
+        self.observe(second, 'running')
+        self.observe(second + 3 * 3600, 'stopped')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation(
+                'open', third, third + 3 * 3600, Decimal(1), Decimal(0), ledger.GateRunning('open'), region='us-east-2'))
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-01', now, first, second, Decimal(2), Decimal(0),
+            Decimal(0), (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('1.5')),
+                         ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal('.5')))))
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-02', now, second, third, Decimal(5), Decimal(0),
+            Decimal(0), (ledger.UsageTypeCost('USE2-BoxUsage:m7a.8xlarge', Decimal(4)),), provisional=False))
+
+        days = {day.day: day for day in self.book.spend_days(config.read_settings(self.settings), now)}
+        billed, unsettled, today = days['2026-01-01'], days['2026-01-02'], days['2026-01-03']
+        self.assertEqual((billed.source, billed.parts.machine, billed.bill_so_far), ('AWS bill', Decimal('1.5'), None))
+        self.assertNotEqual(unsettled.source, 'AWS bill')
+        self.assertEqual(unsettled.bill_so_far, ledger.BillSoFar(Decimal(5), Decimal(4)))
+        # The open gate ran one hour of three at 1 USD an hour.
+        self.assertEqual((today.parts.machine, today.parts.booked, today.parts.booked_outside),
+                         (Decimal(1), Decimal(2), Decimal(0)))
+
     def test_accrued_cost_estimates_a_day_with_a_damaged_charge_file(self) -> None:
         start = self.start
         now = start + 3600

@@ -219,7 +219,7 @@ Bucket policies added outside the stack are out of scope.
 To plan a gate infrastructure update, run this command in a terminal on natedev.
 
 ```sh
-deploy.py up --workload merge-gates --plan
+deploy.py up --workload gates --plan
 ```
 
 The plan checks the home StackId, account, region, deployment parameters, and installed scaler credentials.
@@ -428,6 +428,9 @@ So a person sets `enabled=off` in both `cloud_gate.conf` and `hana_aws.conf`, ke
 An unusable `enabled` value does not count as off for this rule.
 An unreadable record holds the calls, as a refusal does.
 `scripts/aws_target/key_refusal.py` owns the record.
+
+When an install changes a loaded Python source, the serve loop exits with status 1 before the next tick.
+Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
@@ -1209,8 +1212,9 @@ Within the lookback, the last `cost_explorer_unchanged_reads` reads after the UT
 Reads less than `cost_explorer_interval_seconds` apart count once.
 A different amount starts a new count. The AWS service logs the day and both amounts when the day becomes unsettled.
 Outside the lookback, the latest valid amount qualifies.
-The spend days and the AWS page show a bill day as the bill only after this rule settles it.
-Until then the day shows the ledger estimate, labeled “estimate”. An early read never shows as the bill.
+The spend days and the AWS page show the settled bill after this rule applies.
+Until then, they show the ledger estimate with the label “estimate”.
+The Yesterday card is the only exception and shows the AWS bill so far when a read is available.
 The adjustment preserves query fees and any open gate allowances or reservations already in the total.
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
@@ -1279,9 +1283,9 @@ Each Merge tests entry must be gate.py; if one is not, the run stops before any 
 
 The Builds page reads the words from the run owner's command line.
 A marked cloud row adds "outside the daily limit" to its status, and its tooltip gives the words.
-On a day with marked runs, the AWS page spend day shows two amounts side by side, at the same size.
-The first is the cost inside the daily limit, and the second, in the warning color, is the cost outside it.
-Its note gives the count of runs inside and outside and the day total, and its tooltip gives the words.
+Each AWS page spend card shows two amounts side by side, at the same size, also at zero.
+The first is the cost inside the daily limit, and the second, in the warning color, is the machine time outside it.
+On a day with marked runs, its note gives the count of runs inside and outside, and its tooltip gives the words.
 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
@@ -1315,7 +1319,7 @@ It tries `deploy_price_fill_attempts=3` times, `deploy_price_fill_pause_s=10` se
 The deploy prints the reasons and sends no alert; a failed fill does not fail the deploy, and the hourly refresh sends the alert.
 The snapshot takes `spot-prices.lock` without blocking.
 It reads each distinct `spot_candidate_regions` region once.
-Each regional read requests all `instance_types` and `gpu_instance_types` prices for Linux/UNIX.
+Each regional read requests Linux/UNIX prices for all standard and GPU types.
 The AWS CLI reads all pages, and the reader selects the latest price for each type and zone.
 The reader also reads applied Standard Spot and G and VT Spot quotas.
 It uses the scaler `credentials_profile` and the private `credential_file` without an administrator passphrase.
@@ -1327,7 +1331,7 @@ The snapshot test derives IAM actions from every request in the real snapshot pa
 It checks the scaler policy for each action, all resources, and no regional condition.
 The scaler policy also allows `ec2:GetSpotPlacementScores` on all resources.
 The grant has no regional condition because a score request can name several target regions.
-A missing deployed policy requires `deploy.py up --workload merge-gates --approve-resources`.
+A missing deployed policy requires `deploy.py up --workload gates --approve-resources`.
 The table and snapshot commands never deploy a policy.
 The snapshot atomically writes prices and quota values together in `spot-prices.json`.
 The existing `prices` array keeps its ranking format: `region`, `zone`, `instance_type`, `usd_per_hour`, and `read_at`.
@@ -1406,9 +1410,9 @@ The snapshot retains prices and quotas from the last successful read.
 The snapshot lines give the age and result of each region's last read.
 A failure line gives the time, failed read, error class, and AWS error message.
 A region without a snapshot says that it has no snapshot.
-The standard types come from `instance_types` and `price_compare_instance_types`.
+The standard types come from `instance_types.default`, `instance_types.allowed_for_testing`, and `price_compare_instance_types`.
 The GPU types come from `gpu_instance_types`.
-The hourly snapshot reads all three lists.
+The hourly snapshot reads the lists for both groups.
 Below the Prices and quotas card, the page shows one run table per standard type.
 Each run table has one line per candidate region.
 The user asked for this layout on 2026-11-14 through builds. Each line has these columns.
@@ -1453,6 +1457,12 @@ A launch alert above the Spend card shows only when AWS does not run the gates (
 It shows for a launch refusal, `enabled=off` and an invalid `enabled` value, with a red edge.
 It does not show when launches work or when no launch is recorded.
 A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
+Each card splits the cost inside the daily limit into Used, Fixed, Booked rest of running machines and Total (nate, List 1023, picture 58b35fc5f5fd).
+Used is machine time (Spot and On-Demand usage). Fixed is every other cost, and its Hana storage part shows under it.
+Booked is the rest of the open gate and Hana machine time that the reservations hold for that day.
+Yesterday shows the AWS bill so far when its bill has not settled, split by usage type, and the ledger estimate when there is no bill.
+Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
+Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
 The day is the UTC day. The hourly buildlog run publishes the page, so the spend is current to the last hour.
 After each push to main, `.claude/config/post_push.sh` publishes it again
@@ -1520,7 +1530,7 @@ It names Runs only when the price table has run-cost columns.
    One region has no column scale or column box.
 4. The cheapest line names the cheapest estimate in the chosen regions (`RunCosts.estimates`, cheapest first).
 5. A snapshot line for one region shows only when that region is chosen.
-6. The page keeps the region choice in browser storage. The URL keeps Show, Types, and Runs as `?show=spot,cost,quota&types=standard&runs=merge-gate`.
+6. The page keeps the region choice in browser storage. The URL keeps Show, Types, and Runs as `?show=spot,cost,quota&types=standard&runs=gate`.
 
 ### Billed hours check
 
@@ -1577,14 +1587,20 @@ It returns 1 when a gate reservation is open and 0 when none is open.
 Missing or unreadable evidence returns 2.
 
 A new gate ranks only variants from its deployment.
-`deploy.py up` saves the deployed `instance_types` in `gate-deployment.json`.
+`cloud_gate.conf` has two type lists (List 1051).
+A run with no `--box-type` takes only a type of `instance_types.default`.
+A `--box-type` run can also name a type of `instance_types.allowed_for_testing`.
+The queue refuses a `--box-type` on neither list before the run waits (`read_pin_refusal()` in `gate_pin.py`).
+The reason names both lists.
+The user, 2026-12-01: "we should be able to set defaults but they should never limit testing".
+`deploy.py up` saves both lists, default types first, as `instance_types` in `gate-deployment.json`, and the stack allows each type.
 A gate skips a configured type that this list does not name, and prints `Run deploy.py up`.
 When the list names no configured type, the gate refuses before launch.
 A manifest without the list keeps every configured type.
 An `UnauthorizedOperation` refusal skips that type for the rest of the launch while another type remains.
 `launch.json` saves the skipped types in `unauthorized_types`.
 Before its first ranking, it reads live Spot prices in parallel from each deployed region.
-Each region receives one Linux/UNIX request for all configured `instance_types`.
+Each region receives one Linux/UNIX request for the types of the run's deployed variants.
 `spot_price_live_read_timeout_s=3` bounds the whole parallel read in seconds.
 The reader selects the latest price for each deployed zone and type.
 Live rows replace matching hourly rows for this ranking only.
@@ -1638,7 +1654,7 @@ A full or refused region goes to its capacity group, so the next cheapest region
 The user, 2026-11-30: "we need to be choosing the cheapest boxes in the world to run on".
 This rule replaces the 2026-11-14 rule to rank by the lowest price per run.
 The user, 2026-11-30: "let's use per hour until this becomes an optimization problem in the future".
-If any variant has a current price, equal prices and unpriced variants follow the `instance_types` order, then input order.
+If any variant has a current price, equal prices and unpriced variants follow the order of `instance_types.default`, then `instance_types.allowed_for_testing`, then input order.
 If every variant lacks a current price, the worker preserves input order within each capacity group.
 The AWS page shows the expected USD per run for each variant; the rank does not use it.
 That cost includes the hourly Spot price times the expected box hours and the remote region transfer charge.
@@ -1657,7 +1673,7 @@ A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".
 Without runs of that vCPU count, it uses all runs of the mode.
-Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types`.
+Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types.default`.
 A type with more vCPUs gets that time divided by its share, so twice the vCPUs gives half the time.
 The AWS page shows the same expected cost and refusals per launch, without the remote transfer and regional delay.
 Its expected cost includes the unmeasured seconds.
@@ -1787,7 +1803,7 @@ python3 -m scripts.aws_target.gpu_size_trial compare --trial-folder DIR
 The user installs the policy and starts the service:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 python3 scripts/aws_target/deploy.py gpu-size-trial run --trial-folder DIR --approve-resources
 ```
 
@@ -1842,7 +1858,7 @@ It uses the regional gate template and its NixOS image.
 A separate policy statement permits the configured GPU types with the existing tags and a `GpuSizeTrial` tag.
 The CPU gate statement remains unchanged.
 
-After deployment, `deploy.py up --workload merge-gates --approve-resources` checks GPU access with the trial scaler profile.
+After deployment, `deploy.py up --workload gates --approve-resources` checks GPU access with the trial scaler profile.
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
@@ -2194,7 +2210,7 @@ Phase E adds no stored shape or queue wire field.
 Run the gate setup command on natedev.
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 Approved gate setup removes the old `gate-probe.json` before it can change gate resources.

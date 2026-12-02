@@ -2140,13 +2140,22 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
     return PreparedTestRunsParent(parent)
 
 
+_GATE_TEST_PARENT_NAME = "gate-tests"
+OLD_GATE_TEST_PARENT_NAME = "merge-gate-tests"
+
+
 def gate_test_parent(fixture_run: Path) -> Path:
     """Return the parent of the gate test fixtures."""
-    return fixture_run / "merge-gate-tests"
+    return fixture_run / _GATE_TEST_PARENT_NAME
 
 
 def report_retained_gate_test_folders(parent: Path) -> None:
-    for fixture_run in sorted(parent.glob("mg-*/merge-gate-tests")):
+    fixture_runs = sorted(
+        fixture_run
+        for name in (_GATE_TEST_PARENT_NAME, OLD_GATE_TEST_PARENT_NAME)
+        for fixture_run in parent.glob(f"mg-*/{name}")
+    )
+    for fixture_run in fixture_runs:
         if fixture_run.is_symlink() or fixture_run.parent.is_symlink():
             continue
         try:
@@ -2588,6 +2597,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     if (pending or running) and now >= deadline + hold_seconds_now and not time_limit_report:
                         time_limit_report = stop_at_time_limit(
                             running, results, began + hold_seconds_now, deadline + hold_seconds_now)
+                        if (time_limit_report and isinstance(time_limit, gate_record.GateTimeLimit)
+                                and isinstance(time_limit.history_factor, float)
+                                and not isinstance(suite_location, GateBoxParent)):
+                            from scripts.lib import limit_stops
+
+                            limit_stops.record(limit_stops.ConfigLimit("gate", "gate_time_limit_factor"),
+                                               time_limit.history_factor, f"{mode.value} {sha[:12]}".rstrip())
                         reason = "time limit"
                         for request in pending:
                             result = GateJobResult(request.suite, request.module, 124, 0,
@@ -3671,7 +3687,7 @@ def alert_nightly_unassigned(directory: Path, result: NightlyRedResult) -> bool:
     owner = nightly_owner_name(GateArguments(merge_branch=result.branch))
     minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
     job = read_step_names().shown("test-nightly")
-    outcome = showrunners.tell(owner, f"merge-gate-nightly-unassigned:{result.id}",
+    outcome = showrunners.tell(owner, f"gate-nightly-unassigned:{result.id}",
         f"The {job} result {result.id} has no assigned fix after {minutes} minutes. "
         + f"{result.branch} tree {result.tree}. Type check: {result.types}. Full tests: {result.tests}. "
         + f"The user gets the result push only after assignment: gate.py nightly-assigned --result {result.id} --unit UNIT.")
@@ -4209,7 +4225,7 @@ def tell_nightly_red(args: GateArguments, tree: str, failed: Sequence[str], *,
             detail += f"\nAssign the fix, then run gate.py nightly-assigned --result {result_id} --unit UNIT."
         owner = nightly_owner_name(args)
         job = names.shown("test-nightly")
-        outcome = showrunners.tell(owner, f"merge-gate-nightly:{tree}",
+        outcome = showrunners.tell(owner, f"gate-nightly:{tree}",
                                    f"The {job} job failed on {args.merge_branch} at tree {tree}. " + detail)
         print(f"Nightly notice: {outcome}", flush=True)
         if outcome == f"told {owner}":

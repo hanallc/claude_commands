@@ -2664,11 +2664,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                   else the_list.QuestionAttention())
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
-    settings = conf.read("review_links")
-    availability_seconds = settings.value("list.producer_availability_seconds", float,
-                                           default=settings.number("page_refresh_seconds"))
-    routing = the_list.ListQuestionRouting(
-        names.members, check_available=partial(_list_producer_availability.check, max_age=availability_seconds))
+    routing = list_routing(names.members, conf.read("review_links"))
     secret = form_secret(root)
     links = ListLinks.loaded(entry.keeper)
     body = details(entry, today, secret, reviews, names, visibility, list_answer_ids(item, changes.keys),
@@ -2744,9 +2740,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, asked_after_park: bool = False, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
               unread_answers: frozenset[the_list.UnreadAnswerId],
-              schedule: DisplayedSchedule, mark: TopPriorityMark, routing: the_list.ListQuestionRouting, selected_tags: frozenset[str],
-              hidden: bool = False, embedded_detail: bool = False,
-              linked_records: Mapping[tuple[Path, int], ListRecord], links: ListLinks, changes_html: str = '',
+              schedule: DisplayedSchedule, mark: TopPriorityMark, selected_tags: frozenset[str],
+              hidden: bool = False, linked_records: Mapping[tuple[Path, int], ListRecord], links: ListLinks,
               change_keys: frozenset[str] = NO_CHANGE_KEYS, change_unread: datetime | None = None,
               change_read: str = '',
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
@@ -2874,17 +2869,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                     linked_review_versions, change_read, change_versions)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
-    body = ''
-    if embedded_detail:
-        body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label,
-                       schedule=schedule, mark=mark, progress=progress, routing=routing,
-                       linked_items=linked_items_html(entry, linked_records, secret, links, sequence),
-                       changes_html=changes_html, change_keys=change_keys, change_read=change_read, links=links)
-    revision = detail_revision(item, body, secret) if body else card_version
-    return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{revision}"'
+    return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
             + f'{hidden_attr}><tr class="list-row">' + row
-            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}">'
-            + body + '</td></tr></tbody>')
+            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
 
 
 def detail_revision(item: the_list.ListItem, body: str, secret: str) -> str:
@@ -4247,7 +4234,7 @@ def closed_version(filter_rows: str, today: datetime) -> str:
 
 
 def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
-               routing: the_list.ListQuestionRouting, linked_records: Mapping[tuple[Path, int], ListRecord],
+               linked_records: Mapping[tuple[Path, int], ListRecord],
                selected_tags: frozenset[str],
                owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]], links: ListLinks) -> str:
     owner_cell, owner_sort, _ = owner_display(entry.item.owner)
@@ -4255,7 +4242,7 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=closed_search_text(entry, owner_display), parked=False, open_question=False, open_ask=False,
         visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
-        mark=TopPriorityMark.HIDDEN, routing=routing, selected_tags=selected_tags, hidden=True,
+        mark=TopPriorityMark.HIDDEN, selected_tags=selected_tags, hidden=True,
         linked_records=linked_records, links=links, chip=ListChip.CLOSED)
 
 
@@ -4277,10 +4264,9 @@ def render_closed_rows(root: Path) -> bytes:
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
     today = datetime.now(user_zone())
     secret = form_secret(root)
-    routing = list_routing(members, conf.read("review_links"))
     owner_display = owner_displays(names)
     folder_links = ListLinks.of_records(snapshot)
-    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret, routing=routing,
+    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
                               linked_records=linked_records, selected_tags=frozenset(), owner_display=owner_display,
                               links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
                    for index, entry in enumerate(closed_entries(snapshot))).encode()
@@ -4294,31 +4280,25 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
 @record_store.shared_record_folders()
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
-           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
-           version_item: ListRecord | None = None) -> bytes:
+           review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "") -> bytes:
     started, read_at = time.perf_counter(), time.time()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
-    snapshot = ([version_item] if version_item is not None
-                else records(include_closed=True, sources=failures, aliases=folder_aliases))
+    snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
-    closed = closed_entries(snapshot) if version_item is None else []
+    closed = closed_entries(snapshot)
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot for number in linked_numbers(entry.item)}
-    # A full page holds every row. One shown item reads its folder's After links.
-    folder_links = (ListLinks.of_records(snapshot) if version_item is None
-                    else {the_list.list_folder_identity(version_item.keeper): ListLinks.loaded(version_item.keeper)})
+    folder_links = ListLinks.of_records(snapshot)
     linked_records = {key: entry for entry in snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
-    if version_item is not None:
-        linked_records = related_records(version_item)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
@@ -4364,9 +4344,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     top_items: list[ListRecord] = []
     settings = conf.read("review_links")
     changes = review_page.read_linked_changes(root, {key for entry in items for key in entry.item.reviews}, members, zone=zone)
-    change_browser_view = change_card_browser(root) if changes else None
     seconds = settings.number("page_refresh_seconds")
-    routing = list_routing(members, settings)
 
     owner_display = owner_displays(names)
 
@@ -4417,14 +4395,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, asked_after_park=asked_after_park,
                         open_question=open_question, open_ask=open_ask, visibility=visibility,
-                        unread_answers=unread_answers, schedule=schedule, mark=mark, routing=routing, selected_tags=selection.tags,
+                        unread_answers=unread_answers, schedule=schedule, mark=mark, selected_tags=selection.tags,
                         hidden=not (visible or linked), linked_records=linked_records,
                         links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
-                        changes_html=(render_item_changes(entry.item, linked_changes, change_browser_view, change_answers,
-                                                          members) if version_item is not None else ''),
                         change_keys=change_keys, change_unread=change_unread,
-                        change_read=change_read_data(change_answers), change_versions=linked_changes.items, chip=chip,
-                        **({"embedded_detail": True} if version_item is not None else {}))
+                        change_read=change_read_data(change_answers), change_versions=linked_changes.items, chip=chip)
         if linked:
             linked_row = row
         else:
@@ -4447,7 +4422,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             tag_totals[tag] += counted
         # A Related to link opens its closed item before the Closed rows load.
         if the_list.destination_key(entry.destination) in linked_records:
-            rows.append(closed_row(entry, index, names=names, today=today, secret=secret, routing=routing,
+            rows.append(closed_row(entry, index, names=names, today=today, secret=secret,
                                    linked_records=linked_records, selected_tags=selection.tags,
                                    owner_display=owner_display,
                                    links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
@@ -4501,10 +4476,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    version_attr = ' data-version-item' if version_item is not None else ''
     content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
-               + f'<div data-list data-list-path="{studio_page.PAGE_PATH}"{version_attr} data-refresh-seconds="{seconds}"'
+               + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
@@ -4517,10 +4491,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-show-closed="{str(show_closed).lower()}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
                + f' data-closed-version="{closed_version(closed_rows, today)}"'
-               + (f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"' if version_item is None else '')
+               + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
-                                  status_companion=studio_page.view_switch() if version_item is None else '')
+                                  status_companion=studio_page.view_switch())
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, tag_totals, tag_all_count, selection.tags,
                              tag_selected_count)
@@ -4541,7 +4515,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
                + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
-               + counts + '</div>' + studio_page.LIST_END + (studio_page.ORG_VIEW if version_item is None else '')
+               + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
 
@@ -4756,18 +4730,6 @@ min-height:0;border:0}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;
 max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{flex:1;height:0}
-:root[data-version-list-view],:root[data-version-list-view] body{background:transparent}
-:root[data-version-list-view] main>:not(dialog){visibility:hidden}
-[data-version-list-dialog]{inset:0;margin:0;width:100%;max-height:none;overflow:visible;border:0;border-radius:0}
-[data-version-list-dialog]::backdrop{background:transparent}
-/* The notice frame takes the height of the open windows, so no window or Later menu has a height limit. */
-:root[data-version-list-view] :is(dialog,.list-park [data-later-menu]){max-height:none}
-[data-version-list-dialog]>header{display:flex;justify-content:flex-end;
-padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
-[data-version-list-dialog] .list-review-close{position:static}
-[data-version-list-dialog] [data-list]{opacity:1!important}
-[data-version-list-dialog] [data-list]>.list-table{margin:0}
-[data-version-list-dialog] [data-list]>.list-table thead,[data-version-list-dialog] [data-list]>:not(.list-table){display:none}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
@@ -5575,7 +5537,7 @@ function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure,row=null}
  undoItems.set(notice,{key,fixed,row});
  placeUndoNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
- const remove=()=>{undoItems.delete(notice);notice.remove();row?.remove();publishVersionCardIdle();};
+ const remove=()=>{undoItems.delete(notice);notice.remove();row?.remove();};
  void fade.finished.then(remove,remove);
  button.addEventListener('click',async()=>{
   if(button.disabled || fade.playState==='finished') return;
@@ -5804,8 +5766,8 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
-const versionItem=content.hasAttribute('data-version-item') ? content.querySelector('[data-list-item]').dataset.key : '';
-const versionHost=versionItem && window.frameElement?.hasAttribute('data-version-card') ? window.frameElement : null;
+
+
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
@@ -6074,7 +6036,6 @@ function refreshAfterOverlayPark(){
  void pageRefresh.refresh(true);
 }
 function refreshAfterListSave(needed){
- publishVersionCardIdle();
  refreshNeeded ||= needed;
  if(saving) return;
  if(listOverlayBlocksRefresh()){refreshAfterOverlayPark();return;}
@@ -6112,7 +6073,7 @@ function scheduleParkExpiry({readAt},requestStarted){
  };
  schedule();
 }
-const drafts=versionHost?.listDrafts ?? new Map();
+const drafts=new Map();
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
@@ -6797,7 +6758,7 @@ function readListDetail(key,version){
  const pending=listDetailRequests.get(key);
  if(pending) return pending.version===version ? pending.result :
   pending.result.catch(()=>{}).then(()=>readListDetail(key,version));
- const query=new URLSearchParams({item:key,'version-card':'1',detail:'1'});
+ const query=new URLSearchParams({item:key,detail:'1'});
  const result=Promise.resolve().then(async()=>{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) throw new Error('The item is unavailable.');
@@ -6933,7 +6894,6 @@ const tableView=createRecordTable({content:()=>content,
    const itemTags=data.tags ? JSON.parse(data.tags) : [];
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
-  if(versionHost) return 'all';
   if(closedHidden(data)) return;
   return chipFor(data);
  },
@@ -7653,10 +7613,7 @@ function bindFeedbackForm(form,view=tableView){
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
    const parkingReceipt=parks || scheduleWrite;
    const changesParking=parks || action==='unpark' || scheduleWrite;
-   const closeSavedCard=()=>{
-    view.closeCard(key,{focusShow:parkForDelivery});
-    versionHost?.dispatchEvent(new Event('version-card-closed'));
-   };
+   const closeSavedCard=()=>view.closeCard(key,{focusShow:parkForDelivery});
    const focusUnpark=buttonAction==='unpark' && document.activeElement===unpark;
    const rejectsRepair=action==='not works';
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
@@ -7790,22 +7747,12 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   // A notice item leaves with its notice row when a held action shows Undo, as a Studio row leaves.
-   const versionDismiss=Boolean(versionHost) && key===versionItem && !changesPriority &&
-    action!=='unpark' && action!=='unschedule';
-   let versionSaved=false;
-   const markVersionSaved=()=>{
-    if(!versionDismiss || versionSaved) return;
-    versionSaved=true;
-    versionHost.dispatchEvent(new Event('version-card-saved'));
-   };
    let stateBeforeRepair;
    const hold=holdCard(item,(hidden,undoEnded)=>{
     // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
     if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
     if(hidden || rejectsRepair) view.applyAction();
-    if(versionDismiss && !versionSaved) versionHost.dispatchEvent(new CustomEvent('version-card-held',{detail:hidden}));
-   },{hideDuringUndo:!versionHost || versionDismiss,releaseAtUndoEnd:rejectsRepair});
+   },{releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -7990,7 +7937,6 @@ function bindFeedbackForm(form,view=tableView){
      retainDraft();persistDraft();
      return;
     }
-    markVersionSaved();
     clearStudioQuestionUpdate(item);
     const reopened=stale && view.openItem?.dataset.key===key;
     if(!reopened || !removeConfirmedClosed) clearConfirmedDraft();
@@ -8066,7 +8012,6 @@ function bindFeedbackForm(form,view=tableView){
     if(undone) refused=true;
     if(saved){
      clearConfirmedDraft();
-     if(parkingReceipt || action==='remove') markVersionSaved();
      if(stale) return;
      if(hold.restore()) view.applyAction();
      view.preserveRecordRowTop(()=>{
@@ -8111,7 +8056,6 @@ function bindFeedbackForm(form,view=tableView){
         if(action!=='remove' || (receipt===true && !reopened)) clearConfirmedDraft();
        }
        if(!stale) presentListDetail(item,current,view);
-       if(confirmedByReadback || removeConfirmedClosed) markVersionSaved();
        if((!stale && confirmedByReadback) || removeConfirmedClosed) closeSavedCard();
        if(confirmedByReadback) view.applyAction();
       }else{
@@ -8599,7 +8543,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const delivery=tableView.deliveryRequest();
  const params=new URLSearchParams();
  if(delivery) params.set('delivery',delivery.delivery);
- if(versionHost){params.set('item',versionItem);params.set('version-card','1');params.set('reveal','1');}
  const query=params.size ? '?'+params : '';
  const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeListCard && !activeReview &&
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
@@ -8723,7 +8666,6 @@ function applyListSnapshot(fresh){
    nextItem.dataset.listCardVersion=item.dataset.listCardVersion;
  }
  if(nextItem) restoreLinkedChanges(recordDetails(nextItem),openLinkedChanges(recordDetails(tableView.openItem)));
- if(versionHost && nextItem) nextItem.querySelector('.list-toggle').disabled=true;
  if(key && !nextItem) tableView.closeCard(key);
  const deferred=retainOpenStudioQuestion(tableView.openItem,nextItem);
  // Keep the caret open when the refresh first measures the new header.
@@ -8895,17 +8837,6 @@ function hideReviewCard(card){
 function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
-function versionListHasWork(){
- return Boolean(saving || undoItems.size || reviewDialog.querySelector('iframe[data-saving]'));
-}
-function versionListBusy(){
- return Boolean(versionListHasWork() ||
-  document.querySelector('dialog[open]:not([data-version-list-dialog])'));
-}
-function publishVersionCardIdle(){
- if(versionHost?.hidden && !versionListHasWork())
-  versionHost.dispatchEvent(new Event('version-card-idle'));
-}
 function closeReviewCard(){
  const card=activeReview;
  if(!card || card.frame.hasAttribute('data-saving')) return;
@@ -8915,7 +8846,6 @@ function closeReviewCard(){
  card.frame.remove();
  reviewClose.disabled=false;
  reopenReturnedReview();
- if(versionHost && !versionListBusy()) versionHost.dispatchEvent(new Event('version-card-closed'));
 }
 async function refreshSavedReview(){
  if(saving || refreshingReview || !savedReviews.size) return;
@@ -9649,54 +9579,6 @@ content.addEventListener('keydown',event=>{
  tableView.closeCard(item.dataset.key);
  tableView.apply();
 });
-if(versionHost && tableView.openItem?.dataset.key===versionItem){
- const dialog=document.createElement('dialog'),header=document.createElement('header'),close=document.createElement('button');
- dialog.dataset.listReviewDialog='';dialog.dataset.versionListDialog='';
- dialog.setAttribute('aria-label','List item');
- close.type='button';close.className='list-review-close';close.dataset.close='';close.textContent='Close';
- header.append(close);content.before(dialog);dialog.append(header,content);
- const dismiss=()=>versionHost.dispatchEvent(new Event('version-card-closed'));
- bindConsoleDialog(dialog,dismiss);
- dialog.addEventListener('keydown',event=>{
-  if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismiss();}
- });
- dialog.addEventListener('click',event=>{
-  const link=event.target.closest('a[data-record-jump],a[data-list-linked-card]');
-  if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  const key=new URLSearchParams(link.hash.slice(1)).get('item');
-  if(!key) return;
-  event.preventDefault();
-  versionHost.dispatchEvent(new CustomEvent('version-card-target',{detail:key}));
- },{capture:true});
- document.versionListBusy=versionListBusy;
- document.versionListHasWork=versionListHasWork;
- const publish=()=>versionHost.dispatchEvent(new CustomEvent('version-card-item',{
-  detail:reviewDialog.open ? '' : versionItem}));
- new MutationObserver(publish).observe(reviewDialog,{attributes:true,attributeFilter:['open']});
- new MutationObserver(publishVersionCardIdle).observe(reviewDialog,{
-  subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
- });
- versionHost.addEventListener('version-card-shown',publish);
- const toggle=tableView.openItem.querySelector('.list-toggle');
- toggle.disabled=true;
- const syncVersionOpen=trackDialogRoot(dialog,'data-list-review-open');
- document.documentElement.setAttribute('data-version-list-view','');
- // The notice frame takes the bottom of the lowest open window or Later menu, so the item shows whole.
- let reportedHeight=-1;
- const reportHeight=()=>{
-  const floats=document.querySelectorAll('dialog[open],[data-later-menu]:not([hidden]),[data-tag-choices]:not([hidden])');
-  const height=Math.ceil(Math.max(0,...[...floats].map(node=>node.getBoundingClientRect().bottom+(node===dialog ? 0 : 16))));
-  if(height===reportedHeight) return;
-  reportedHeight=height;
-  versionHost.dispatchEvent(new CustomEvent('version-card-height',{detail:height}));
- };
- const sizes=new ResizeObserver(reportHeight);
- for(const each of document.querySelectorAll('dialog')) sizes.observe(each);
- new MutationObserver(reportHeight).observe(document.body,{
-  subtree:true,childList:true,attributes:true,attributeFilter:['open','hidden','style'],
- });
- dialog.showModal();syncVersionOpen();publish();reportHeight();
-}
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
