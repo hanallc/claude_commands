@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import fcntl
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -501,6 +502,85 @@ def claim_unused_build_folder(path: Path) -> Generator[None]:
     """Hold the claim while the caller removes a verified unused build folder."""
     with _claim_unused_folder(path, build_folders.build_root()):
         yield
+
+
+@dataclass(frozen=True)
+class ReleasedCopy:
+    """The owner released an idle numbered copy and its Git worktree entry."""
+
+    path: Path
+    bytes_freed: int
+
+
+@dataclass(frozen=True)
+class KeptCopy:
+    """The numbered copy stays because it is busy or its state cannot be verified."""
+
+    path: Path
+    reason: str
+
+
+CopyRelease = ReleasedCopy | KeptCopy
+
+
+def release_unit_copies(parent: Path) -> list[CopyRelease]:
+    """Remove each idle numbered copy of one unit folder under the pool locks. A busy copy stays."""
+    try:
+        numbers = build_folders.copy_numbers(parent)
+    except FileNotFoundError:
+        return []
+    return [_release_copy(parent / str(number), present=present) for number, present in sorted(numbers.items())]
+
+
+def _release_copy(path: Path, *, present: bool) -> CopyRelease:
+    try:
+        if not present:
+            return _finish_saved_removal(path)
+        with claim_unused_build_folder(path):
+            record = build_folders.numbered_copy_record(path)
+            copy = record.copy if isinstance(record, build_folders.NumberedCopyRemovalPending) else record
+            if not isinstance(copy, build_folders.NumberedCopySource):
+                return KeptCopy(path, "no numbered copy source record")
+            size = _disk_bytes(path)
+            if isinstance(record, build_folders.NumberedCopySource):
+                with build_folders.folder_removal_lease(path, wait=False) as lease:
+                    if not isinstance(lease, build_folders.HeldFolderRemovalLease):
+                        return KeptCopy(path, "the copy lock is held")
+                    build_folders.mark_numbered_copy_removal(record)
+            if not build_folders.remove_build_folder(path, wait=False):
+                return KeptCopy(path, "the guarded removal kept the folder")
+            _remove_worktree_entry(copy)
+            return ReleasedCopy(path, size)
+    except BuildFolderInUse as error:
+        return KeptCopy(path, str(error))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        return KeptCopy(path, f"{path}: {error}")
+
+
+def _finish_saved_removal(path: Path) -> CopyRelease:
+    """Finish a removal that stopped after the folder was gone; only the records remain."""
+    record = build_folders.numbered_copy_record(path)
+    if not isinstance(record, build_folders.NumberedCopyRemovalPending):
+        return KeptCopy(path, f"{path}: the copy records remain without a saved removal")
+    root = build_folders.build_root()
+    with build_folders.build_folder_claim_lock(path, root, exclusive=True, create=False):
+        _remove_worktree_entry(record.copy)
+        if not build_folders.remove_build_folder(path, wait=False):
+            return KeptCopy(path, "the guarded removal kept the copy records")
+    return ReleasedCopy(path, 0)
+
+
+def _remove_worktree_entry(copy: build_folders.NumberedCopySource) -> None:
+    """Remove the copy's entry under the source's .git/worktrees after its checkout is gone."""
+    entry = copy.git_directory
+    try:
+        info = entry.lstat()
+    except FileNotFoundError:
+        return
+    if (entry.parent != copy.common_directory / "worktrees"
+            or build_folders.CopyDirectoryIdentity.from_stat(info) != copy.git_identity):
+        raise BuildFolderInUse(f"{entry}: the Git worktree entry changed")
+    shutil.rmtree(entry)
 
 
 def remove_numbered_copy(path: Path) -> str:
