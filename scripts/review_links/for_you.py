@@ -450,8 +450,10 @@ def read(config: Path | None = None, *,
     values: Mapping[str, str]
     try:
         values = rebuild_row.config_values(config)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
+        # Without its configuration the comparison has no source, so the count is unknown.
         values = {}
+        unavailable.append(UnavailableSource("rebuild comparison", str(error)))
     for machine in rebuild_row.MACHINES:
         directory = values.get(f"rebuild.cwd.{machine}", "")
         if Path(directory).is_absolute() or directory.startswith("~/"):

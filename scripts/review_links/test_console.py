@@ -128,6 +128,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
 </script>"""
         probe = br"""<script>
 (async()=>{
+ // The console shell loads nested frames of this page, so only the probe page itself reports.
+ if(window.parent!==window.top) return;
  const failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -687,7 +689,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
 </script>"""
         probe = br"""<script>
 (async()=>{
- // The console shell can rewrite a nested page address, so only the probe page itself reports.
+ // The console shell loads nested frames of this page, so only the probe page itself reports.
  if(window.parent!==window.top) return;
  const failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};

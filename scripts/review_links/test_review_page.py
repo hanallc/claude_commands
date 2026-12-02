@@ -5849,7 +5849,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         ):
             with (self.subTest(case=case),
                   staff.supplied_snapshot(staff.StaffSnapshot((*members.all_rows, same_name, service_name))),
-                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), ()))):
+                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot()))):
                 page, initial = self.browser_snapshot([
                     replace(action_item, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
                 _, fresh = self.browser_snapshot([

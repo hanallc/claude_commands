@@ -881,6 +881,11 @@ def _read_cache(config: str | Path, clock: Callable[[], float], *,
     except (OSError, ValueError, KeyError) as error:
         _report_cache_path_failure(Path(config), Path(config), error)
         return RebuildAnswer((), False)
+    if not cache.exists():
+        # Lock files beside a missing cache would change the folder that its watchers read.
+        answer = _read_cache_file(source, cache, clock, watch)
+        if not answer.configured_revision():
+            return answer
     with _lock_observations(cache, watch=watch) as unavailable:
         answer = _read_cache_file(source, cache, clock, watch)
         if answer.configured_revision():

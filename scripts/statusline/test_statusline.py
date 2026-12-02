@@ -164,6 +164,9 @@ def seed_rebuild_cache(home: Path, configuration: Path, row: str = "", *, cache:
                 for machine in rebuild_row.MACHINES}
     metadata = comparison_cache_details(expected, observed, rebuild_row.RunningSystemProbes(True, True))
     _ = cache.write_text(f"{row}\n9999999999\n{configuration}\n{metadata}\n", encoding="utf-8")
+    # rebuild_row.write leaves these locks beside each cache it publishes.
+    for machine in rebuild_row.MACHINES:
+        rebuild_row.observed_need_path(cache, machine).with_suffix(".lock").touch()
 
 
 
