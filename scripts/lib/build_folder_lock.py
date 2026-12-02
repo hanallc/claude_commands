@@ -45,6 +45,44 @@ def _open_parent(path: Path, root: Path, *, create: bool) -> int:
 
 
 @contextmanager
+def walk_removal_parent(root: Path, parent: Path, *, create: bool,
+                        check: Callable[[int, int], None]) -> Generator[tuple[int, int]]:
+    """Keep the root and the parent open. Check each child before it can open another."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(root.anchor, flags)
+    try:
+        for name in root.parts[1:]:
+            if create:
+                try:
+                    os.mkdir(name, dir_fd=directory)
+                except FileExistsError:
+                    pass
+            child = os.open(name, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        root_descriptor = directory
+        try:
+            check(root_descriptor, root_descriptor)
+            for name in parent.relative_to(root).parts:
+                if create:
+                    try:
+                        os.mkdir(name, dir_fd=directory)
+                    except FileExistsError:
+                        pass
+                child = os.open(name, flags, dir_fd=directory)
+                if directory != root_descriptor:
+                    os.close(directory)
+                directory = child
+                check(root_descriptor, directory)
+            yield root_descriptor, directory
+        finally:
+            if directory != root_descriptor:
+                os.close(root_descriptor)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
 def folder_parent(path: Path, root: Path, *, create: bool) -> Generator[int]:
     """Hold shared claim locks before creating parent directories."""
     with ExitStack() as scope:

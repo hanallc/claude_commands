@@ -20,6 +20,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.buildlog import store
 from scripts.copies import copies
 from scripts.lib import build_copies, build_folder_lock, build_folders, copy_record, file_lock, git_files, git_rescue, scratch, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
@@ -40,7 +41,9 @@ class BuildCopiesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         configuration = private_copy_config(self.root)
-        self.enterContext(mock.patch.dict(os.environ, configuration.environment))
+        self.enterContext(mock.patch.dict(os.environ, {
+            **configuration.environment, "BUILDLOG_DIR": str(self.root / "buildlog"),
+        }))
         self.source = self.root / "source-folder"
         self.source.mkdir()
         _ = self.git(self.source, "init", "-q", "-b", "trunk")
@@ -384,7 +387,16 @@ class BuildCopiesTests(unittest.TestCase):
                 with self.assertRaisesRegex(copies.CopyError, "belongs to unit 'queue'"):
                     copies.remove_numbered_copy(path)
         self.assertTrue(path.is_dir())
-        with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover("builds", frozenset())),
+        delete = build_folders.CheckedRemovalTree.remove
+
+        def check_row(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+            [log] = store.root().glob("*/*.jsonl")
+            row = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
+            self.assertEqual((row["folder"], row["outcome"]), (str(path), "intent"))
+            delete(tree, repair_access=repair_access)
+
+        with (mock.patch.object(build_folders.CheckedRemovalTree, "remove", check_row),
+              mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover("builds", frozenset())),
               redirect_stdout(io.StringIO()) as printed):
             copies.remove_numbered_copy(path)
         self.assertEqual(printed.getvalue(), f"removed {path}: numbered copy\n")
@@ -425,6 +437,25 @@ class BuildCopiesTests(unittest.TestCase):
         self.assertFalse(test_run.parent.exists())
         self.assertFalse(test_run.parent.parent.exists())
         self.assertTrue(test_run.parent.parent.parent.is_dir())
+
+    def test_removal_checks_the_test_run_owner_under_its_lease(self) -> None:
+        build = build_folders.build_root()
+        folder = self.leftover(build / "test-runs/claude/queue/1/t-ended", folder=True, lease={"pid": 1})
+        lock = folder.with_name(folder.name + ".lock")
+
+        def read_owner(path: Path, directory: int, *, allow_released: bool = False,
+                       authorized: build_folders.AuthorizedRemovalParent | None = None) -> build_folders.LeaseOwnerState:
+            self.assertIsNotNone(authorized)
+            self.assertFalse(allow_released)
+            self.assertEqual(path, folder)
+            self.assertTrue(os.path.samestat(os.fstat(directory), folder.parent.stat()))
+            with lock.open("rb") as probe, self.assertRaises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return build_folders.LeaseOwnerState.ENDED
+
+        with mock.patch.object(build_folders, "_lease_owner_state", read_owner):
+            self.assertIn("test run folder of an ended process", self.remove_as_queue(folder))
+        self.assertFalse(folder.exists())
 
     def test_copies_remove_copy_prunes_parents_on_a_test_run_removal_retry(self) -> None:
         with subprocess.Popen(["true"]) as owner:

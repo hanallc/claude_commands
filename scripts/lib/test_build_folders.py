@@ -28,6 +28,7 @@ from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
 from scripts.lib import build_folder_lock, build_folders as folders, conf, copy_record, git_files, scratch, unit_runs, process_group
+from scripts.lib import removal_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
@@ -969,6 +970,118 @@ class BuildFolderTests(unittest.TestCase):
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
+
+    def test_refuses_a_directory_that_contains_the_configured_build_root(self) -> None:
+        ancestor = self.root / "ancestor"
+        build = ancestor / "build"
+        build.mkdir(parents=True)
+        canary = build / "canary"
+        _ = canary.write_text("keep")
+        with folders.use_build_root(build):
+            self.assertFalse(folders.remove_build_folder(ancestor))
+        self.assertEqual(canary.read_text(), "keep")
+
+    def test_keeps_a_build_root_moved_under_the_candidate_after_open(self) -> None:
+        build = self.root / "build"
+        build.mkdir()
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        _ = (build / "canary").write_text("keep")
+        with folders.use_build_root(build), folders.authorized_removal_parent(candidate) as parent:
+            moved = build.rename(candidate / "build")
+            self.assertFalse(folders.remove_build_folder(candidate, parent=parent))
+        self.assertEqual((moved / "canary").read_text(), "keep")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies same-device mounts by mount ID.")
+    def test_nested_removal_authority_preserves_the_outer_mount_checks(self) -> None:
+        candidate = self.root / "candidate"
+        other = self.root / "other"
+        candidate.mkdir()
+        other.mkdir()
+        canary = candidate / "canary"
+        mount = candidate / "mounted"
+        _ = canary.write_text("keep")
+        mount.touch()
+        identity = mount.stat()
+        mount_id = removal_guard.mount_id
+
+        def mounted(descriptor: int) -> str:
+            return "nested mount" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), mount}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=mounted),
+              folders.authorized_removal_parent(candidate) as outer,
+              folders.authorized_removal_parent(other)):
+            self.assertFalse(folders.remove_build_folder(candidate, parent=outer))
+        self.assertEqual(canary.read_text(), "keep")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux can skip mount probes for regular entries.")
+    def test_a_sibling_mount_does_not_add_probes_inside_the_target(self) -> None:
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        leaf = candidate / "leaf"
+        leaf.touch()
+        sibling = self.root / "sibling"
+        sibling.touch()
+        identity = leaf.stat()
+        mount_id = removal_guard.mount_id
+
+        def mounted(descriptor: int) -> str:
+            self.assertFalse(os.path.samestat(identity, os.fstat(descriptor)))
+            return mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), sibling}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=mounted)):
+            self.assertTrue(folders.remove_build_folder(candidate))
+        self.assertTrue(sibling.is_file())
+
+    def test_numbered_keep_uses_the_checked_layout_after_a_parent_link_swap(self) -> None:
+        build = self.root / "build"
+        copy = build / "repo/unit/1"
+        copy.mkdir(parents=True)
+        marker = folders.copy_keep_file(copy)
+        _ = marker.write_text("keep")
+        moved = copy.parent.with_name("moved")
+        outside = self.root / "outside"
+        outside.mkdir()
+        with folders.use_build_root(build), folders.authorized_removal_parent(copy) as parent:
+            _ = copy.parent.rename(moved)
+            copy.parent.symlink_to(outside, target_is_directory=True)
+            self.assertFalse(folders.remove_build_folder(copy, parent=parent))
+        self.assertEqual((moved / marker.name).read_text(), "keep")
+        self.assertTrue((moved / copy.name).is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies the mount through the descriptor.")
+    def test_owner_evidence_refuses_a_mount_on_the_open_lease_record(self) -> None:
+        folder = self.root / "leased"
+        folder.mkdir()
+        sidecar = folders.lease_path(folder)
+        _ = sidecar.write_text('{"pid": 1, "released": true}')
+        identity = sidecar.stat()
+        observed: list[int] = []
+        mount_id = removal_guard.mount_id
+
+        def mounted(descriptor: int) -> str:
+            if os.path.samestat(identity, os.fstat(descriptor)):
+                observed.append(descriptor)
+                return "different mount"
+            return mount_id(descriptor)
+
+        with folders.folder_removal_lease(folder, create=True, authorize_removal=True) as lease:
+            assert isinstance(lease, folders.AuthorizedFolderRemovalLease)
+            reservation = lease.reservation
+            assert isinstance(reservation, folders.HeldFolderRemovalLease)
+            with mock.patch.object(removal_guard, "mount_id", side_effect=mounted):
+                self.assertIs(reservation.owner_state(allow_released=True), folders.LeaseOwnerState.UNKNOWN)
+        self.assertEqual(len(observed), 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux reads the mount ID from fdinfo.")
+    def test_missing_mount_reader_refuses_removal(self) -> None:
+        folder = self.root / "kept"
+        folder.mkdir()
+        with mock.patch.object(removal_guard, "mount_id", side_effect=FileNotFoundError("fdinfo")):
+            self.assertFalse(folders.remove_build_folder(folder))
+        self.assertTrue(folder.is_dir())
 
     def editable_source(self) -> tuple[Path, str, Path]:
         source = self.root / "source"
@@ -2079,6 +2192,90 @@ locks.probe_retry_seconds=0.005
             _ = folders.remove_build_folder(path, prepare=cleanup)
         cleanup.assert_called_once_with()
         self.assertFalse(path.parent.exists())
+
+    def test_removal_keeps_the_replacement_after_a_parent_link_swap(self) -> None:
+        real = self.root / "volume"
+        parent = real / "parent"
+        folder = parent / real.name
+        folder.mkdir(parents=True)
+        replacement = real
+        canary = replacement / "canary"
+        _ = canary.write_text("keep")
+        moved = parent.with_name("moved")
+
+        def replace_parent() -> bool:
+            _ = parent.rename(moved)
+            parent.symlink_to(self.root, target_is_directory=True)
+            return True
+
+        with folders.use_build_root(real):
+            self.assertTrue(folders.remove_build_folder(folder, prepare=replace_parent))
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertFalse((moved / folder.name).exists())
+        self.assertFalse((moved / (folder.name + ".lock")).exists())
+
+    def test_removal_accepts_a_configured_root_alias(self) -> None:
+        real = self.root / "volume"
+        real.mkdir()
+        alias = self.root / "build"
+        alias.symlink_to(real, target_is_directory=True)
+        entry = alias / "repo" / "unit" / "copy"
+        entry.mkdir(parents=True)
+        lock, lease = entry.with_suffix(".lock"), folders.lease_path(entry)
+        lock.touch()
+        _ = lease.write_text("{}")
+        checked = real / entry.relative_to(alias)
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+
+        resolve = Path.resolve
+        resolved_after_lease: list[Path] = []
+        alias_moved = False
+
+        def track_resolve(path: Path, strict: bool = False) -> Path:
+            if alias_moved and path.is_relative_to(alias):
+                resolved_after_lease.append(path)
+            return resolve(path, strict=strict)
+
+        def move_alias() -> bool:
+            nonlocal alias_moved
+            alias.unlink()
+            alias.symlink_to(replacement, target_is_directory=True)
+            alias_moved = True
+            return True
+
+        with folders.use_build_root(alias), mock.patch.object(Path, "resolve", track_resolve):
+            self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
+        self.assertEqual(resolved_after_lease, [])
+        self.assertFalse(checked.exists())
+        self.assertFalse(checked.with_name(lock.name).exists())
+        self.assertFalse(checked.with_name(lease.name).exists())
+
+    def test_allocation_removes_from_a_renamed_parent(self) -> None:
+        parent = self.root / "parent"
+        parent.mkdir()
+        moved = parent.with_name("moved")
+        request = folders.UniqueBuildFolder("moved-", folders.ExplicitBuildParent(parent))
+        resolve = Path.resolve
+        reopened: list[Path] = []
+        moved_parent = False
+
+        def track_resolve(path: Path, strict: bool = False) -> Path:
+            if moved_parent and path.is_relative_to(parent):
+                reopened.append(path)
+            return resolve(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", track_resolve), folders.temporary_build_folder(request) as allocated:
+            _ = parent.rename(moved)
+            moved_parent = True
+            allocated.mkdir(parents=True)
+            canary = allocated / "canary"
+            _ = canary.write_text("keep")
+
+        self.assertEqual(reopened, [])
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertFalse((moved / allocated.name).exists())
+        self.assertFalse((moved / (allocated.name + ".lock")).exists())
 
     def test_retry_after_removal_does_not_leave_a_lock(self) -> None:
         path = self.root / "tree"
@@ -3247,6 +3444,67 @@ os._exit(0)
         with path.with_suffix(".lock").open("wb") as lock:
             build_folder_lock.mark_lock(lock.fileno())
         return path
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies file mounts by mount ID.")
+    def test_a_sweep_keeps_all_files_in_the_staged_sibling_with_a_file_mount(self) -> None:
+        hidden = self.staged_tree()
+        ordinary = self.root / ".removing-124-0123456789abcdef"
+        ordinary.mkdir()
+        with ordinary.with_suffix(".lock").open("wb") as lock:
+            build_folder_lock.mark_lock(lock.fileno())
+        canary, mounted = hidden / "canary", hidden / "mounted"
+        _ = canary.write_text("keep")
+        mounted.touch()
+        identity = mounted.stat()
+        mount_id = removal_guard.mount_id
+
+        def file_mount(descriptor: int) -> str:
+            return "mounted file" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), mounted}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=file_mount)):
+            folders.sweep_temporary_build_folders(self.root, wait=False)
+        self.assertFalse(ordinary.exists())
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertTrue(os.path.samestat(mounted.stat(), identity))
+        self.assertTrue(hidden.with_suffix(".lock").is_file())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies file mounts by mount ID.")
+    def test_saved_intent_keeps_every_file_beside_a_staged_file_mount(self) -> None:
+        hidden = self.staged_tree()
+        source = self.root / "candidate"
+        info = hidden.stat()
+        _ = folders.lease_path(hidden).write_text(json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+        canary, mounted = hidden / "canary", hidden / "mounted"
+        _ = canary.write_text("keep")
+        mounted.touch()
+        identity = mounted.stat()
+        mount_id = removal_guard.mount_id
+
+        def file_mount(descriptor: int) -> str:
+            return "mounted file" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), mounted}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=file_mount),
+              folders.authorized_removal_parent(source) as parent):
+            self.assertFalse(folders.recover_staged_folder(source, hidden.name, info.st_dev, info.st_ino, parent=parent))
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertTrue(os.path.samestat(identity, mounted.stat()))
+        with folders.authorized_removal_parent(source) as parent:
+            self.assertTrue(folders.recover_staged_folder(source, hidden.name, info.st_dev, info.st_ino, parent=parent))
+        self.assertFalse(hidden.exists())
+
+    def test_a_folder_probe_has_no_removal_operation(self) -> None:
+        folder = self.root / "candidate"
+        folder.mkdir()
+        expected = folder.stat()
+        with folders.folder_removal_lease(folder, wait=False) as probe:
+            self.assertIsInstance(probe, folders.UnreservedRemovalFolder)
+            self.assertFalse(hasattr(probe, "remove_tree"))
+        with folders.folder_removal_lease(folder, wait=False, authorize_removal=True) as lease:
+            assert isinstance(lease, folders.AuthorizedFolderRemovalLease)
+            self.assertTrue(lease.remove_tree(folder, expected))
+        self.assertFalse(folder.exists())
 
     def test_a_sweep_keeps_a_replacement_after_the_staging_lock_is_removed(self) -> None:
         hidden = self.staged_tree()

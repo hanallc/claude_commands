@@ -172,6 +172,40 @@ After pruning, it removes the unit parent if it is empty.
 It also checks those parents after it removes an ended gate test run or its remaining lock and lease pair.
 The command accepts an empty build unit folder at `/build/<repo>/<unit>`.
 It holds the unit allocation lock during removal.
+The shared remover resolves the root alias and opens the root.
+It opens each component below the root with `O_NOFOLLOW`.
+It checks the current ancestry of the held build root before staging.
+Root identity protection starts when the root descriptor opens. Keep the root configuration stable during that step.
+The remover protects against concurrent parent moves, renames, permanent replacements, and symbolic links that replace a parent.
+It checks owner evidence through the open lease record.
+It uses `AuthorizedRemovalParent` to stage, delete, and recover a checked tree.
+The remover checks mounts present when it opens the authority, including Bubblewrap bind mounts.
+The guest gate passes the root identity and guest mount ID to each module process.
+Each removal authority holds one mount snapshot.
+Startup and saved-intent recovery scope the snapshot to the staged target.
+Parent pruning checks mount IDs through the removal authority.
+On Linux, the scan probes directories, entries on another device, and entries below a target with a listed mount.
+A mount beside the target does not add probes to the scan.
+The remover probes each sidecar before use.
+Keep mounts stable for the lifetime of the authority, including mounts moved into the target.
+On macOS, the exit check detects a mount table change. Deletion can occur before that check.
+On Linux, Git children use the inherited worktree and metadata directories through `/proc/self/fd`.
+On macOS, `F_GETPATH` gives the pathname of each held directory.
+The remover opens each path with `O_NOFOLLOW` and checks its device and inode before and after each Git or Cargo child.
+A mismatch keeps the source or its removal intent.
+Participating writers must honor the removal locks through deletion. A transient swap of the index, HEAD, or refs can change Git evidence.
+Native macOS verification must cover these operations.
+
+- Linked Git review and rescue
+- Path lookup after a mirror moves
+- Mount table change detection
+- Permission repair and restoration through a directory descriptor
+- Staging with `renameatx_np`
+
+The copies command syncs a removal intent row before it deletes a folder or releases a remaining lock and lease pair.
+A prune intent reports zero freed bytes. If the prune fails, the command syncs a failure row.
+Cargo paths outside the checkout identify retained output for the removal report.
+
 Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
 The two-day sweep lists idle numbered copies with expired use stamps for manual review.

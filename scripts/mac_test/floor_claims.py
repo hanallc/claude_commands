@@ -118,6 +118,23 @@ class ClaimSnapshot:
     repositories: frozenset[str]
     mirrors: tuple[HeldMirror, ...] = ()
 
+    def holds_checked_mirror(self, path: Path, current: Path, record: dict[str, object], *,
+                             exemption: MirrorIdentity) -> bool:
+        """Check a mirror with the record from its held directory."""
+        repo = record.get("repo")
+        if "*" in self.repositories or not isinstance(repo, str) or repo in self.repositories:
+            return True
+        for held in self.mirrors:
+            if held.identity == exemption or held.identity.host != exemption.host:
+                continue
+            remote = mirror_local_path(held.identity.path)
+            try:
+                if path.is_relative_to(remote) or current.is_relative_to(remote.resolve()):
+                    return True
+            except (OSError, RuntimeError):
+                return True
+        return False
+
     def holds(self, target: str, mirror: Path, *,
               exemption: MirrorIdentity | NoMirrorExemption = NO_MIRROR_EXEMPTION) -> bool:
         if "*" in self.repositories:

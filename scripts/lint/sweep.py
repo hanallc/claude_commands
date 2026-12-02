@@ -2343,7 +2343,8 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
     try:
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
-        elif not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete):
+        elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
+              or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if isinstance(lease, LeasedCargoGroup):
@@ -2384,10 +2385,10 @@ def reclaim(group: FloorTake, scan: Scan, remaining: dict[InodeKey, int],
 
 
 @contextmanager
-def form_folder_locks(path: Path) -> Generator[str | build_folders.FreeFolderRemovalLease]:
+def form_folder_locks(path: Path) -> Generator[str | build_folders.AuthorizedFolderRemovalLease]:
     """Check existing leases, busy marks, and Cargo locks without adding files."""
-    with build_folders.folder_removal_lease(path, children=True, wait=False) as lease:
-        if isinstance(lease, build_folders.RefusedRemovalLease):
+    with build_folders.folder_removal_lease(path, children=True, wait=False, authorize_removal=True) as lease:
+        if not isinstance(lease, build_folders.AuthorizedFolderRemovalLease):
             yield "the folder or a child holds a lease"
             return
         with scratch.busy_locks(path, create=False) as idle:
@@ -4596,7 +4597,7 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
 
 @contextmanager
 def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
-                     ) -> Generator[dict[Path, build_folders.FreeFolderRemovalLease] | MacOutputRemoval]:
+                     ) -> Generator[dict[Path, build_folders.AuthorizedFolderRemovalLease] | MacOutputRemoval]:
     """Hold the folder leases, busy marks, and all existing output locks."""
     paths = {output.path for output in outputs}
     folders = set(paths)
@@ -4604,15 +4605,19 @@ def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
     for output in outputs:
         if output.location is not MacOutputLocation.MIRROR:
             folders.update(parent for parent in output.path.parents if parent != build and parent.is_relative_to(build))
-    leases: dict[Path, build_folders.FreeFolderRemovalLease] = {}
+    leases: dict[Path, build_folders.AuthorizedFolderRemovalLease] = {}
     with ExitStack() as resources:
         for folder in sorted(folders):
             lease = resources.enter_context(build_folders.folder_removal_lease(
-                folder, children=folder in paths, wait=False))
+                folder, children=folder in paths, wait=False, authorize_removal=folder in paths))
             if isinstance(lease, build_folders.RefusedRemovalLease):
                 yield MacOutputRemoval.REPOSITORY_BUSY
                 return
-            leases[folder] = lease
+            if folder in paths:
+                if not isinstance(lease, build_folders.AuthorizedFolderRemovalLease):
+                    yield MacOutputRemoval.REPOSITORY_BUSY
+                    return
+                leases[folder] = lease
         scope = scratch.BusyMarkScope()
         for folder in sorted(folders):
             if not resources.enter_context(scratch.busy_locks(folder, create=False, scope=scope)):
@@ -4656,7 +4661,7 @@ def mac_outputs_in_use(paths: Sequence[Path], *, entries: Sequence[Path] = ()) -
 
 
 def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObservation,
-                              paths: Sequence[Path], lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup,
+                              paths: Sequence[Path], lease: build_folders.AuthorizedFolderRemovalLease | LeasedCargoGroup,
                               ) -> ConfirmedDeletion | MacOutputRemoval:
     """Verify every entry in the group before the shared guard removes any entry."""
     removed = freed = failures = 0

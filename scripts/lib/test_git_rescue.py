@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,7 +12,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import git_rescue
+from scripts.lib import git_files, git_rescue
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -75,6 +77,46 @@ class GitRescueTests(unittest.TestCase):
 
     def index_bytes(self) -> bytes:
         return Path(self.git(self.slot, "rev-parse", "--path-format=absolute", "--git-path", "index")).read_bytes()
+
+    def test_rescue_refuses_a_metadata_parent_replaced_after_git_files_at(self) -> None:
+        replacement = self.root / "replacement"
+        _ = shutil.copytree(self.source, replacement)
+        _ = (self.slot / "tracked.txt").write_text("staged only\n")
+        _ = self.git(self.slot, "add", "tracked.txt")
+        _ = (self.slot / "tracked.txt").write_text("base\n")
+        moved = self.root / "moved"
+        read = git_files.at
+
+        def swap(checkout: Path) -> git_files.Checkout:
+            result = read(checkout)
+            _ = self.source.rename(moved)
+            _ = replacement.rename(self.source)
+            return result
+
+        with mock.patch.object(git_files, "at", side_effect=swap):
+            with self.assertRaises(git_files.UnreadableGitFiles):
+                with git_files.hold_checkout(self.slot) as held:
+                    _ = git_rescue.rescue(held, "swapped")
+        self.assertEqual(self.git(moved, "--git-dir", str(moved / ".git/worktrees/slot"),
+                                  "show", ":tracked.txt"), "staged only")
+        self.assertEqual(self.git(self.source, "for-each-ref", "refs/rescue/"), "")
+
+    @unittest.skipUnless(sys.platform == "linux", "The fixture uses Linux directory descriptors.")
+    def test_held_rescue_preserves_the_staged_version_after_a_metadata_parent_swap(self) -> None:
+        replacement = self.root / "replacement"
+        _ = shutil.copytree(self.source, replacement)
+        _ = (self.slot / "tracked.txt").write_text("staged only\n")
+        _ = self.git(self.slot, "add", "tracked.txt")
+        _ = (self.slot / "tracked.txt").write_text("base\n")
+        moved = self.root / "moved"
+        with git_files.hold_checkout(self.slot) as held:
+            _ = self.source.rename(moved)
+            _ = replacement.rename(self.source)
+            result = git_rescue.rescue(held, "swapped")
+        assert isinstance(result, git_rescue.Saved)
+        self.assertEqual(self.git(moved, "show", result.commit + ":tracked.txt"), "base")
+        self.assertEqual(self.git(moved, "show", result.commit + "^2:tracked.txt"), "staged only")
+        self.assertEqual(self.git(self.source, "for-each-ref", "refs/rescue/"), "")
 
     def test_a_caller_git_variable_does_not_reach_the_fixture_commands(self) -> None:
         folder = self.root / "caller"
@@ -256,7 +298,9 @@ class GitRescueTests(unittest.TestCase):
         nested_commit = commit_repository(nested, "nested")
         _ = (nested / "source.txt").write_text("nested edit\n")
 
-        result = self.saved("nested-work")
+        with git_files.hold_checkout(self.slot) as held:
+            result = git_rescue.rescue(held, "nested-work")
+        assert isinstance(result, git_rescue.Saved)
         restored = self.restore(result.commit)
         manifest = cast(object, json.loads((restored / ".rescue-nested").read_text()))
         parents = self.git(self.source, "show", "-s", "--format=%P", result.ref).split()
