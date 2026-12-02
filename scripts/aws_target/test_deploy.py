@@ -4718,7 +4718,7 @@ sys.exit(7)
         failure, = saved.charge_read_failures
         self.assertEqual((failure.at, failure.query_usd), (self.now, Decimal('0.01')))
         self.assertIn('AccessDeniedException', failure.reason)
-        self.assertEqual(saved.charge_read_notice, ledger.ChargeReadNotice(self.now, ledger.DeliveryState.DELIVERED))
+        self.assertEqual(saved.charge_read_notice, ledger.ChargeReadNoticeDelivered(self.now))
         allowed.assert_called_once_with(68)
         sender.assert_called_once()
         self.assertEqual(sender.call_args.args[1], f'aws-cost-read-failed:{self.now}')

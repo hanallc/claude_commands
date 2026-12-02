@@ -2,21 +2,25 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import redirect_stderr
 from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import StringIO
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
+import sys
 import tempfile
 from threading import Thread
-from typing import final, override
+from typing import BinaryIO, final, override
 from unittest import mock
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import paid_calls, retained
-from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_service_operation, execute_command
+from scripts.aws_target import aws_cli, paid_calls, retained
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code, aws_service_operation, execute_command
 
 DAY = 1768521600  # 2026-01-16 00:00 UTC
 
@@ -25,6 +29,18 @@ def request_trace(operation: str, at: str) -> str:
     return (f'{at} - MainThread - botocore.hooks - DEBUG - Event request-created.s3.{operation}: '
             'calling handler <bound method UserAgentString.rebuild_and_replace_user_agent_handler of fixture>\n'
             f'{at} - MainThread - botocore.endpoint - DEBUG - Sending http request: fixture-private-header\n')
+
+
+def trace_command(trace: str, *, hang: bool = False, output: str = '{}', status: int = 0) -> list[str]:
+    script = ('import os, sys, threading\n'
+              'assert os.environ["TZ"] == "UTC" and "--debug" in sys.argv\n'
+              'sys.stdout.write(sys.argv[2])\n'
+              'sys.stderr.write(sys.argv[1])\n'
+              'sys.stderr.flush()\n')
+    if hang:
+        script += 'threading.Event().wait()\n'
+    script += 'sys.exit(int(sys.argv[3]))\n'
+    return [sys.executable, '-c', script, trace, output, str(status)]
 
 
 @final
@@ -71,37 +87,167 @@ class PaidCallsTest(unittest.TestCase):
             self.assertEqual(arguments[5:7], ['s3api', 'get-object'])
             return reply
 
-        def child(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
-            operation = arguments[arguments.index('s3api') + 1] if 's3api' in arguments else ''
-            if not operation:
-                self.assertNotIn('--debug', arguments)
-                return reply
-            self.assertIn('--debug', arguments)
-            self.assertEqual(options['env'], dict(os.environ, TZ='UTC'))
+        def child(arguments: Sequence[str]) -> list[str]:
+            operation = arguments[arguments.index('s3api') + 1]
             name = ''.join(word.title() for word in operation.split('-'))
-            return subprocess.CompletedProcess(arguments, 0, '{}', request_trace(name, '2026-01-16 00:01:00,000'))
+            return trace_command(request_trace(name, '2026-01-16 00:01:00,000'))
 
-        with mock.patch.object(paid_calls, 'count_folder', return_value=folder), \
-                mock.patch('scripts.aws_target.aws_cli.subprocess.run', side_effect=child):
+        command_arguments = aws_cli.command_arguments
+        with (mock.patch.object(paid_calls, 'count_folder', return_value=folder),
+              mock.patch.object(aws_cli, 'command_arguments', side_effect=child),
+              mock.patch.object(subprocess, 'run', return_value=reply) as run):
             _ = AwsCli('profile', 'us-east-2', 5, execute_command).call('get-object', service='s3api')
             _ = AwsCli('profile', 'us-east-2', 5, without_profile).call('put-object', service='s3api')
-            _ = AwsCli('profile', 'us-east-2', 5, execute_command).call('describe-instances')
             _ = AwsCli('profile', 'us-east-2', 5, fake).call('get-object', service='s3api')
+        run.assert_not_called()
+        with mock.patch.object(subprocess, 'run', return_value=reply) as uncounted:
+            _ = AwsCli('profile', 'us-east-2', 5, execute_command).call('describe-instances')
+        uncounted.assert_called_once_with(command_arguments(
+            ['aws', '--profile', 'profile', '--region', 'us-east-2', 'ec2', 'describe-instances', '--output', 'json']),
+            capture_output=True, text=True, timeout=5, check=False, env=None)
         self.assertEqual(paid_calls.s3_requests(date(2026, 1, 16), folder), 2)
 
     def test_s3_timeout_counts_attempts_by_utc_day_and_removes_the_trace(self) -> None:
         folder = self.make_folder()
         trace = (request_trace('GetObject', '2026-01-15 23:59:59,999')
                  + request_trace('GetObject', '2026-01-16 00:00:00,001'))
-        error = subprocess.TimeoutExpired('get-object', 2, stderr=trace.encode())
         with (mock.patch.object(paid_calls, 'count_folder', return_value=folder),
-              mock.patch('scripts.aws_target.aws_cli.subprocess.run', side_effect=error),
+              mock.patch.object(aws_cli, 'command_arguments', return_value=trace_command(trace, hang=True)),
               self.assertRaises(subprocess.TimeoutExpired) as raised):
             _ = AwsCli('profile', 'us-east-2', 2).call('get-object', service='s3api')
-        self.assertIs(raised.exception, error)
         self.assertIsNone(raised.exception.stderr)
         self.assertEqual(paid_calls.s3_requests(date(2026, 1, 15), folder), 1)
         self.assertEqual(paid_calls.s3_requests(date(2026, 1, 16), folder), 1)
+
+    def test_s3_copy_counts_multipart_sends_and_preserves_stderr(self) -> None:
+        folder = self.make_folder()
+        at = '2026-01-16 00:01:00,000'
+        warnings = ('warning: Invalid Expires value\n'
+                    f'{at} - MainThread - botocore.parsers - WARNING - Invalid Expires value\n')
+        trace = (request_trace('CreateMultipartUpload', at)
+                 + f'{at} - MainThread - botocore.auth - DEBUG - CanonicalRequest:\n'
+                 + 'PUT\n/fixture\nx-amz-security-token:fixture-private-token\nUNSIGNED-PAYLOAD\n'
+                 + warnings
+                 + request_trace('UploadPart', at).replace('MainThread', 'ThreadPoolExecutor-0_1')
+                 + request_trace('UploadPart', at).replace('MainThread', 'ThreadPoolExecutor-0_2')
+                 + request_trace('CompleteMultipartUpload', at))
+        argv = ['aws', 's3', 'cp', 'payload', 's3://fixture/key']
+        with (mock.patch.object(paid_calls, 'count_folder', return_value=folder),
+              mock.patch.object(aws_cli, 'command_arguments',
+                                side_effect=[trace_command(trace), trace_command(trace, output='')])):
+            result = execute_command(argv, capture_output=True, text=True, timeout=5, check=True)
+            self.assertEqual((result.stdout, result.stderr), ('{}', warnings))
+            with redirect_stderr(StringIO()) as stderr:
+                displayed = execute_command(argv, capture_output=False, text=True, timeout=5, check=True)
+            self.assertEqual(stderr.getvalue(), warnings)
+            self.assertIsNone(displayed.stderr)
+        self.assertEqual(paid_calls.s3_requests(date(2026, 1, 16), folder), 8)
+
+    def test_s3_warning_stays_visible_and_preserves_the_legacy_error_code(self) -> None:
+        at = '2026-01-16 00:01:00,000'
+        warning = 'warning: Invalid Expires value\n'
+        trace = request_trace('GetObject', at) + warning
+        error = 'aws: [ERROR]: An error occurred (NoSuchKey) when calling the GetObject operation: missing'
+        api = AwsCli('fixture', 'us-east-2', 5)
+        with (mock.patch.object(paid_calls, 'count_folder', return_value=self.make_folder()),
+              mock.patch.object(aws_cli, 'command_arguments',
+                                side_effect=[trace_command(trace), trace_command(trace + error, status=1)])):
+            with redirect_stderr(StringIO()) as stderr:
+                self.assertEqual(api.call('get-object', service='s3api'), {})
+            self.assertEqual(stderr.getvalue(), warning)
+            with self.assertRaises(AwsUnavailable) as raised:
+                _ = api.call('get-object', service='s3api')
+        self.assertEqual(aws_error_code(raised.exception, first_attempt_of='GetObject'), 'NoSuchKey')
+        self.assertEqual(str(raised.exception), f'{error}\n{warning.strip()}')
+
+    def test_interrupt_preserves_the_s3_request_count_before_the_cli_exits(self) -> None:
+        folder = self.make_folder()
+        day = date(2026, 1, 16)
+        trace = request_trace('ListObjectsV2', '2026-01-16 00:01:00,000')
+        read_ready = select.select
+
+        def interrupt_after_request(readers: list[BinaryIO], writers: list[BinaryIO],
+                                    errors: list[BinaryIO], timeout: float
+                                    ) -> tuple[list[BinaryIO], list[BinaryIO], list[BinaryIO]]:
+            if paid_calls.s3_requests(day, folder):
+                raise KeyboardInterrupt
+            return read_ready(readers, writers, errors, timeout)
+
+        with (mock.patch.object(paid_calls, 'count_folder', return_value=folder),
+              mock.patch.object(aws_cli, 'command_arguments', return_value=trace_command(trace, hang=True)),
+              mock.patch.object(select, 'select', side_effect=interrupt_after_request),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = AwsCli('profile', 'us-east-2', 5).call('list-objects-v2', service='s3api')
+        self.assertEqual(paid_calls.s3_requests(day, folder), 1)
+
+    def test_a_count_folder_error_does_not_stop_a_running_s3_call(self) -> None:
+        trace = request_trace('GetObject', '2026-01-16 00:01:00,000')
+        with (mock.patch.object(paid_calls, 'count_folder', side_effect=RuntimeError('missing state root')),
+              mock.patch.object(aws_cli, 'command_arguments', return_value=trace_command(trace)),
+              redirect_stderr(StringIO()) as stderr):
+            self.assertEqual(AwsCli('fixture', 'us-east-2', 5).call('get-object', service='s3api'), {})
+        self.assertIn('cannot count the S3 request get-object', stderr.getvalue())
+
+    def test_the_real_cli_counts_each_request_of_a_multipart_copy(self) -> None:
+        if not shutil.which('aws'):
+            self.skipTest('AWS CLI is unavailable')
+        folder = self.make_folder()
+        requests: list[str] = []
+
+        class S3(BaseHTTPRequestHandler):
+            def reply(self, body: bytes = b'') -> None:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/xml')
+                self.send_header('ETag', '"fixture-etag"')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                _ = self.rfile.read(int(self.headers['Content-Length']))
+                if 'uploads' in query:
+                    requests.append('create')
+                    self.reply(b'<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>')
+                else:
+                    requests.append('complete:' + query['uploadId'][0])
+                    self.reply(b'<CompleteMultipartUploadResult><ETag>"fixture-etag"</ETag></CompleteMultipartUploadResult>')
+
+            def do_PUT(self) -> None:
+                query = parse_qs(urlsplit(self.path).query)
+                _ = self.rfile.read(int(self.headers['Content-Length']))
+                requests.append('part:' + query['partNumber'][0])
+                self.reply()
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = self.enterContext(HTTPServer(('127.0.0.1', 0), S3))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        credentials = folder.parent / 'credentials'
+        _ = credentials.write_text('[fixture]\naws_access_key_id=fixture\naws_secret_access_key=fixture\n')
+        configuration = folder.parent / 'aws-config'
+        _ = configuration.write_text('[profile fixture]\ns3 =\n    multipart_threshold = 5MB\n    multipart_chunksize = 5MB\n')
+        payload = folder.parent / 'payload'
+        with payload.open('wb') as file:
+            _ = file.truncate(6 * 1024**2)
+        with (mock.patch.object(paid_calls, 'count_folder', return_value=folder),
+              mock.patch.dict(os.environ, {
+                  'PATH': os.environ['PATH'], 'AWS_CONFIG_FILE': str(configuration),
+                  'AWS_SHARED_CREDENTIALS_FILE': str(credentials), 'AWS_EC2_METADATA_DISABLED': 'true',
+                  'AWS_MAX_ATTEMPTS': '1', 'AWS_PAGER': '', 'AWS_REQUEST_CHECKSUM_CALCULATION': 'when_required',
+                  'AWS_ENDPOINT_URL': f'http://127.0.0.1:{server.server_port}',
+              }, clear=True)):
+            _ = AwsCli('fixture', 'us-east-2', 10).call(
+                'cp', str(payload), 's3://fixture/key', '--only-show-errors', service='s3')
+        self.assertEqual(requests[0], 'create')
+        self.assertCountEqual(requests[1:-1], ['part:1', 'part:2'])
+        self.assertEqual(requests[-1], 'complete:fixture')
+        self.assertEqual(sum(path.stat().st_size for path in folder.glob('*.count')), len(requests))
 
     def test_retained_bucket_counts_the_cli_retry_and_each_list_page(self) -> None:
         if not shutil.which('aws'):

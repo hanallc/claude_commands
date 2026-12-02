@@ -725,7 +725,13 @@ class AccountRefresh:
 
         def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
             settings = read_settings(self.settings_path)
-            return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
+            try:
+                return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
+            except Exception as error:
+                code = refused_key_code(error)
+                if code:
+                    key_refusal.write(self.directory, key_refusal.KeyRefused(code, int(self.clock()), off_seen=False))
+                raise
 
         return measurement.read_charges(self.settings_path, self.directory, now, fetch)
 
@@ -773,7 +779,8 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
     controller = HanaController(directory, settings_path, workload_path,
         AwsHanaProvider.from_settings(settings_path, directory, workload_path))
     for name, step in (('Hana lifecycle', controller.tick if lifecycle is None else lifecycle),
-                       ('account refresh', AccountRefresh(settings_path, directory).tick if refresh is None else refresh)):
+                       ('account refresh', AccountRefresh(settings_path, directory, clock=clock).tick
+                        if refresh is None else refresh)):
         try:
             _ = step()
         except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
@@ -781,7 +788,8 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
             print(f'aws_target: {name} unavailable: {detail}', file=sys.stderr)
             code = refused_key_code(error)
             if code:
-                key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+                if isinstance(key_refusal.read(directory), key_refusal.NoKeyRefusal):
+                    key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
                 print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
                 return 1
             status = 1

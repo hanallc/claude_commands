@@ -5,13 +5,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
+import locale
 import os
 import re
+import select
 import subprocess
 import sys
+import time
 from typing import Protocol, cast, final, get_args
 
-from scripts.aws_target import ledger
+from scripts.aws_target import ledger, paid_calls
 
 
 class AwsExecutor(Protocol):
@@ -36,55 +39,135 @@ def aws_service_operation(arguments: Sequence[str]) -> tuple[str, str] | None:
     return (arguments[index], arguments[index + 1]) if index + 1 < len(arguments) else None
 
 
-_REQUEST_TRACE = re.compile(
-    r'^(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - (?P<thread>\S+) - (?:'
-    + r'botocore\.hooks - DEBUG - Event request-created\.(?P<service>[\w-]+)\.(?P<operation>\w+): '
-    + r'calling handler <bound method UserAgentString\.rebuild_and_replace_user_agent_handler\b'
-    + r'|botocore\.endpoint - DEBUG - Sending http request: )', re.MULTILINE)
+_CLI_LOG = re.compile(
+    r'^(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - (?P<thread>\S+) - '
+    + r'(?P<logger>[\w.]+) - (?P<level>[A-Z]+) - (?P<message>.*)')
+_REQUEST_CREATED = re.compile(
+    r'^Event request-created\.(?P<service>[\w-]+)\.(?P<operation>\w+): '
+    + r'calling handler <bound method UserAgentString\.rebuild_and_replace_user_agent_handler\b')
+_BODY_END = re.compile(r'^(?:[0-9a-f]{64}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)\s*$')
 
 
-def _count_s3_attempts(trace: str) -> None:
-    from scripts.aws_target.paid_calls import count_s3_request
+@final
+class _S3Trace:
+    def __init__(self) -> None:
+        self.operations: dict[str, str] = {}
+        self.continuation_lines = 0
+        self.canonical_request = False
+        self.traceback = False
+        self.after_debug = False
 
-    # The user agent hook names the operation after credential calls and before the send.
-    operations: dict[str, str] = {}
-    for event in _REQUEST_TRACE.finditer(trace):
-        thread = event['thread']
-        if event['service'] is not None:
-            operations[thread] = event['operation'] if event['service'] == 's3' else ''
-        elif operation := operations.pop(thread, ''):
-            at = datetime.fromisoformat(event['at']).replace(tzinfo=UTC)
-            count_s3_request(re.sub(r'(?<!^)(?=[A-Z])', '-', operation).lower(), at.timestamp())
+    def is_debug(self, line: str) -> bool:
+        log = _CLI_LOG.match(line)
+        if log is None:
+            if self.continuation_lines:
+                self.continuation_lines -= 1
+                return True
+            if self.canonical_request:
+                self.canonical_request = _BODY_END.match(line) is None
+                return True
+            if self.after_debug and line.startswith(('Traceback (most recent call last):', 'Exception Group Traceback')):
+                self.traceback = True
+                return True
+            if self.traceback:
+                if line.startswith((' ', '\t')):
+                    return True
+                self.traceback = False
+                if re.match(r'^[\w.]+(?::|\s*$)', line):
+                    return True
+            if self.after_debug and line.startswith(('During handling of the above exception,',
+                                                     'The above exception was the direct cause')):
+                return True
+            return line.startswith(('[DEBUG] [', '[TRACE] ['))
+
+        self.traceback = False
+        self.canonical_request = False
+        self.continuation_lines = 0
+        self.after_debug = log['level'] == 'DEBUG'
+        if not self.after_debug:
+            return False
+        message = log['message'].rstrip('\r')
+        thread = log['thread']
+        if log['logger'] == 'botocore.hooks' and (event := _REQUEST_CREATED.match(message)):
+            # The hook names the operation after credential calls and before the send.
+            self.operations[thread] = event['operation'] if event['service'] == 's3' else ''
+        if log['logger'] == 'botocore.endpoint' and message.startswith('Sending http request: '):
+            if operation := self.operations.pop(thread, ''):
+                at = datetime.fromisoformat(log['at']).replace(tzinfo=UTC)
+                paid_calls.count_s3_request(re.sub(r'(?<!^)(?=[A-Z])', '-', operation).lower(), at.timestamp())
+        self.canonical_request = message == 'CanonicalRequest:'
+        self.continuation_lines = {'Response body:': 1, 'Signature:': 1, 'StringToSign:': 4}.get(message, 0)
+        if message.startswith('String to sign: '):
+            self.continuation_lines = 3
+        return True
+
+
+def _run_counted_s3(argv: list[str], *, capture_output: bool, timeout: float,
+                    env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    trace = _S3Trace()
+    stdout = bytearray()
+    diagnostics: list[str] = []
+    partial = b''
+    deadline = time.monotonic() + timeout
+    encoding = locale.getpreferredencoding(False)
+    with subprocess.Popen(argv, stdout=subprocess.PIPE if capture_output else None, stderr=subprocess.PIPE, env=env) as child:
+        assert child.stderr is not None
+
+        def diagnostic(raw: bytes) -> None:
+            line = raw.decode(encoding, errors='replace')
+            if trace.is_debug(line):
+                return
+            line = line.replace('\r\n', '\n').replace('\r', '\n')
+            if capture_output:
+                diagnostics.append(line)
+            else:
+                print(line, file=sys.stderr, end='', flush=True)
+
+        streams = [child.stderr] if child.stdout is None else [child.stderr, child.stdout]
+        try:
+            while streams:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                readable, _, _ = select.select(streams, [], [], remaining)
+                if not readable:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for stream in readable:
+                    data = os.read(stream.fileno(), 65536)
+                    if not data:
+                        streams.remove(stream)
+                        if stream is child.stderr and partial:
+                            diagnostic(partial)
+                    elif stream is child.stderr:
+                        *lines, partial = (partial + data).split(b'\n')
+                        for line in lines:
+                            diagnostic(line + b'\n')
+                    else:
+                        stdout.extend(data)
+            status = child.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException as error:
+            child.kill()
+            _ = child.wait()
+            if isinstance(error, subprocess.TimeoutExpired) and capture_output:
+                error.output = bytes(stdout) or None
+                error.stderr = ''.join(diagnostics).encode(encoding, errors='replace') or None
+            raise
+    if not capture_output:
+        return subprocess.CompletedProcess[str](argv, status)
+    output = stdout.decode(encoding).replace('\r\n', '\n').replace('\r', '\n')
+    return subprocess.CompletedProcess(argv, status, output, ''.join(diagnostics))
 
 
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     command = aws_service_operation(arguments)
     argv = command_arguments(arguments)
-    if command is None or command[0] != 's3api':
+    if command is None or (command[0] != 's3api' and command != ('s3', 'cp')):
         return subprocess.run(argv, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
     # Keep the CLI's retry and pagination rules. Count each attempt using its UTC send time.
     argv.append('--debug')
     environment = dict(os.environ if env is None else env, TZ='UTC')
-    try:
-        if capture_output:
-            result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=environment)
-        else:
-            result = subprocess.run(argv, stderr=subprocess.PIPE, text=True, timeout=timeout, check=False, env=environment)
-    except subprocess.TimeoutExpired as error:
-        trace = cast(bytes | str | None, error.stderr)
-        error.stderr = None
-        _count_s3_attempts(trace.decode(errors='replace') if isinstance(trace, bytes) else trace or '')
-        raise
-    _count_s3_attempts(result.stderr)
-    # Return the CLI error without the debug trace, which can include credential data.
-    diagnostic = re.search(r'^aws: \[ERROR\]: .*', result.stderr, re.MULTILINE | re.DOTALL)
-    if ' - DEBUG - ' in result.stderr:
-        result.stderr = diagnostic[0] if diagnostic else ''
-    if not capture_output:
-        if result.stderr:
-            print(result.stderr, file=sys.stderr, end='')
-        result = subprocess.CompletedProcess[str](argv, result.returncode)
+    result = _run_counted_s3(argv, capture_output=capture_output, timeout=timeout, env=environment)
     if check:
         result.check_returncode()
     return result
@@ -147,7 +230,13 @@ class AwsCli:
                                service, operation, *arguments, '--output', 'json'], capture_output=True, text=True,
                               timeout=timeout_s, check=False)
         if result.returncode:
-            raise AwsUnavailable(result.stderr.strip() or f'{operation}: failed')
+            diagnostic = result.stderr.strip()
+            if service in ('s3', 's3api') and (header := re.search(r'^aws: \[ERROR\]: ', diagnostic, re.MULTILINE)):
+                if header.start():
+                    diagnostic = '\n'.join((diagnostic[header.start():], diagnostic[:header.start()].rstrip()))
+            raise AwsUnavailable(diagnostic or f'{operation}: failed')
+        if service in ('s3', 's3api') and result.stderr:
+            print(result.stderr, file=sys.stderr, end='')
         return result.stdout
 
     def call(self, operation: str, *arguments: str, service: str = 'ec2',

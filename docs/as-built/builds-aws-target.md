@@ -1206,11 +1206,15 @@ The hourly account refresh makes one scheduled query each day.
 The setup probe reads the previous UTC day.
 A gate start and a trial reconcile the saved bills.
 The ledger saves the daily count before each refresh or probe read.
+A separate lock serializes the refresh and the probe.
+The ledger releases its lock during the Cost Explorer read and notice sends.
 A failed count write prevents the read.
 The cap resets at 00:00 UTC.
 A failed read keeps the last good bill and records the fee for the pages AWS returned.
-Alert 68 sends one notice per failure streak.
-If delivery fails, the next failed read retries the same notice.
+If AWS refuses the key, the account refresh saves the credential hold before it sends Cost Explorer notices.
+Alert 68 sends one notice per failure streak with a key from the first failure.
+The next failed read retries a pending notice with the same key.
+A durable queue receipt marks the notice delivered.
 A successful read ends the failure streak.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
@@ -1841,6 +1845,8 @@ It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
 The Cost Explorer probe shares the daily cap with the account refresh.
 At the cap, setup reports the limit and its UTC reset time.
+The S3 counter on natedev records paid requests as the AWS CLI sends them.
+It counts each page, retry, and multipart request that Botocore sends.
 It sends a tagged `RunInstances` DryRun with the trial launch template when a saved subnet offers the type.
 If no saved subnet offers a type, setup reports the launch as unverified for that type.
 Setup reports each wait before it retries a denied launch DryRun.

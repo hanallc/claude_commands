@@ -29,9 +29,9 @@ def count_s3_request(operation: str, now: float, folder: Path | None = None) -> 
     """Add one request to the count of its UTC day; a free operation adds nothing."""
     if operation.startswith(FREE_S3_OPERATIONS):
         return
-    folder = count_folder() if folder is None else folder
     day = utc_day(now)
     try:
+        folder = count_folder() if folder is None else folder
         folder.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(folder / f'{day.isoformat()}.count', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
@@ -42,7 +42,7 @@ def count_s3_request(operation: str, now: float, folder: Path | None = None) -> 
         for path in folder.glob('*.count'):
             if path.name < oldest:
                 path.unlink(missing_ok=True)
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         print(f'aws_target: cannot count the S3 request {operation}: {error!r}', file=sys.stderr)
 
 
