@@ -5407,9 +5407,15 @@ class StopResumeTests(unittest.TestCase):
         identity = self.entry["session_id"]
         unreadable = sessions.sessions_dir() / "4242.json"
         reason = f"session registry unreadable: {unreadable}"
-        _ = write_config_fixture(self.root / "configuration/shutdown.conf", "start_seconds=0.625\nstop_grace_seconds=2\n")
         read_text = Path.read_text
-        for poll_first, registry_reads in ((False, 1), (False, 4), (True, 1), (True, 4)):
+        for poll_first, registry_reads, deadline, retry_delay, read_seconds in (
+                (False, 1, 0.625, 0.75, 0.0),
+                (False, 4, 0.625, 0.75, 0.0),
+                (True, 1, 0.625, 0.75, 0.0),
+                (True, 4, 0.625, 0.75, 0.0),
+                (False, 1, 0.4, 0.1, 0.3)):
+            _ = write_config_fixture(self.root / "configuration/shutdown.conf",
+                                     f"start_seconds={deadline}\nstop_grace_seconds=2\n")
             self.clock.elapsed = 0
             self.launched.clear()
             unreadable.unlink(missing_ok=True)
@@ -5429,11 +5435,12 @@ class StopResumeTests(unittest.TestCase):
                 nonlocal reads
                 if path == unreadable:
                     reads += 1
+                    self.advance(read_seconds)
                 return read_text(path, encoding=encoding, errors=errors)
 
             self.start.side_effect = start
-            policy = sessions.SessionRetryPolicy(registry_reads, 0.75)
-            with (self.subTest(poll_first=poll_first, registry_reads=registry_reads),
+            policy = sessions.SessionRetryPolicy(registry_reads, retry_delay)
+            with (self.subTest(poll_first=poll_first, registry_reads=registry_reads, deadline=deadline),
                   patch.object(time, "monotonic", lambda: self.clock.elapsed),
                   patch.object(time, "sleep", side_effect=sleep),
                   patch.object(Path, "read_text", read),
@@ -5444,7 +5451,7 @@ class StopResumeTests(unittest.TestCase):
                 result = stop_resume.resume("alpha")
                 self.assertEqual(result, stop_resume.ResumeFailed(identity, reason))
                 self.assertEqual(reads, 1)
-                self.assertEqual(self.clock.elapsed, 0.5 if poll_first else 0)
+                self.assertEqual(self.clock.elapsed, 0.5 if poll_first else read_seconds)
                 retry.assert_not_called()
 
     def test_resume_reports_identity_failure_once_at_the_deadline(self) -> None:

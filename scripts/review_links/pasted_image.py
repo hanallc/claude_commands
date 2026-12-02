@@ -30,6 +30,8 @@ const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, types: TYPES} = __SETTINGS
 const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
 const parts = new WeakMap();
 const shown = new Set();
+let uploads = 0;
+document.hasPendingImagePaste = () => uploads > 0;
 function partsOf(box) {
  let found = parts.get(box);
  if (found?.previews.isConnected) return found;
@@ -126,6 +128,7 @@ document.addEventListener('paste', async event => {
   return;
  }
  status.textContent = 'Saving the image…';
+ uploads += 1;
  try {
   for (const file of files) {
    const response = await fetch(PATH, {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -137,8 +140,11 @@ document.addEventListener('paste', async event => {
   status.textContent = '';
  } catch (error) {
   status.textContent = error.message;
+ } finally {
+  preview(box);
+  uploads -= 1;
+  if (!uploads) document.dispatchEvent(new Event('paste-image-idle'));
  }
- preview(box);
 });
 })();</script>"""
 
