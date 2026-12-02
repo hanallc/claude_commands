@@ -15,6 +15,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -793,6 +794,8 @@ def command_recover_probe(args: CliArguments) -> int:
             with offload.interrupt_handlers(controller):
                 with ExitStack() as leases:
                     try:
+                        root_token = offload.offload_mirror_root.set(offload.mac_mirror_root())
+                        _ = leases.callback(offload.offload_mirror_root.reset, root_token)
                         leases.enter_context(copies.remote_lease(offload.request_mirror(config, request, repository)))
                     except copies.BusyRemoteMirror:
                         return 0
@@ -807,17 +810,24 @@ def command_recover_probe(args: CliArguments) -> int:
                         if saved.mirror_name != repository.name:
                             return 0
                         repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-                        if not offload.copy_tracked_scripts(controller, config):
-                            return 0
                         selected = replace(request, slot=claim.slot)
-                        copied = offload.copy_tree_with_key(controller, config, selected, repository)
-                        if isinstance(copied, offload.TreeCopyFailed):
-                            return 0
-                        _ = offload.probe_mac(controller, config, repository, target.name, claim.slot)
+                        with offload.remote_fixed_folder(controller, config, selected, repository):
+                            try:
+                                if not offload.copy_tracked_scripts(controller, config):
+                                    return 0
+                                copied = offload.copy_tree_with_key(controller, config, selected, repository)
+                                if isinstance(copied, offload.TreeCopyFailed):
+                                    return 0
+                                _ = offload.probe_mac(controller, config, repository, target.name, claim.slot)
+                            finally:
+                                controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
                     finally:
-                        _ = offload.release_claim(controller, target.name)
+                        _ = offload.finish_offload_claim(controller, target.name,
+                            deadline=offload.CommandTimeLimit(config.leftover_timeout_s))
         except offload.OffloadInterrupted as interrupted:
             return 128 + interrupted.signal_number
+        except (copies.CopyError, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"build targets: {target.name}: probe recovery refused: {error}", file=sys.stderr)
 
     return 0
 
@@ -1194,11 +1204,14 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
         record = claim.record
         if "remote_host" not in record:
             continue
+        saved_folder: offload.SavedOffloadFolder | offload.NoFixedOffloadFolder = offload.NO_FIXED_OFFLOAD_FOLDER
         if paths.platform == "macos":
             mirror_number = 1
             saved = claim_state.saved_mac_repository(record)
             lease = offload.mac_cleanup_lease(saved, record["remote_host"], target.name)
             mirror = offload.mac_cleanup_scope(saved)
+            saved_folder = offload.fixed_folder_record(claim_state.claim_identity(record), target.name,
+                claim_state.claim_fence_scope_key(claim.path, record))
         else:
             cleanup_scope = claim.scope if isinstance(claim.scope, claim_state.RepositoryScope) else scope
             if not isinstance(cleanup_scope, claim_state.RepositoryScope):
@@ -1222,8 +1235,8 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                     attempt = mac_test.take_over_kept_claim(owner, claim, record, session=session)
                     if not isinstance(attempt, mac_test.ClaimFinished) or attempt.status != 13:
                         continue
-                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name,
-                                                  mirror_number)
+                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
+                    saved_folder=saved_folder)
                 if isinstance(checked, offload.LeftoversEnded):
                     release = mac_test.CliArguments()
                     release.pid = args.pid
