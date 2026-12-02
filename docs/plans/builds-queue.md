@@ -3464,7 +3464,9 @@ Proof: a test with an older waiting step and a CI step whose job started before 
 
 **Files:** `scripts/review_links/serve.py`, `scripts/build_queue/memory_live.html`, `scripts/build_queue/memory_feed.py`, their tests.
 
-### Phase prioend — A queue priority with a condition ends when its condition ends  · status: todo
+### Phase prioend — A queue priority with a condition ends when its condition ends  · status: dropped
+
+Dropped (bob, 16:55 Dec 2): List 408 removes the bump model; the lasting fix for the priority cause is List 408 on main.
 
 Item 1661 (producer bob). Order: builds 16:21 Dec 2.
 The natemerge priority from 2026-11-19 ("merge tests first while AWS holds the account") stays after AWS returns, so each natemerge run ranks before a held head.
@@ -3472,7 +3474,9 @@ A priority entry carries an end: an end time, or a named condition that the serv
 The service drops an ended entry and logs one line. A priority with no end stays as today.
 Tests: a table row in the existing priority test for a timed end and for a condition end.
 
-### Phase chargeuse — A test-affected step is charged at its use plus the runner governor  · status: todo
+### Phase chargeuse — A test-affected step is charged at its use plus the runner governor  · status: dropped
+
+Dropped (bob, 16:55 Dec 2): a running test-affected step is already charged its measured use plus its forecast window, not its promise.
 
 Item 1661. A --affected run holds a 4.5 GiB promise and uses about 1 GiB. The unspent promise blocks an 8.9 GiB head.
 Charge a test-affected step at its measured use plus the gate runner memory governor (4 GiB today), capped at its profile promise.
