@@ -1917,6 +1917,8 @@ A Needs me row shows **You:** and the item's Needs me sentence below its state, 
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
 A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
+With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
+A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
 A Closed row shows — as its next step.
 The ETA cell shows the date on one line and the time under it (List 1088).
 On desktop, each ETA line shows an ellipsis if the text is too long.
@@ -2434,6 +2436,9 @@ When the last item before it is done, the List moves a Blocked item to Working, 
 Related, or Unlink of an After link, moves a Blocked item to Working when nothing else holds it.
 An After link that makes a circle is refused: "Item N already comes after this item. An After link cannot make a circle."
 A Blocked item shows **Waits for item N** under its state, in the row and in Linked items.
+An item with After links has one more line above the Link row: a clock icon, **When item N is complete, start this item**,
+and a select (List 1126). The choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later and Custom.
+Custom shows a number and a unit (hours, days, weeks) before **later**. A change saves at once (`start-delay` action).
 An item with After links shows **Sequence** above Linked items, with the step of the item and the step count.
 Each item is in the latest step that is before all of the items that come after it.
 A step with two or more items shows **In parallel**. A note says the next item starts when all items before it are Delivered.

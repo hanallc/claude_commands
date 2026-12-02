@@ -5,6 +5,10 @@ Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
 A Blocked item that waits only on After links goes to Working when those items are done.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
+The scheduled run does the next step of the item, and the message names the start time.
+`the_list.save_start_delay` sets the delay. A clock that runs moves its start by the change; the start is never before now.
+The delay belongs to the After links: an unlink that removes the last After link sets it to 0.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
