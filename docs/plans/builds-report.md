@@ -2145,3 +2145,17 @@ From nate (List 1076, producer bob), via builds 12-01 EST: "the kill button shou
 - Hover or focus on Kill shows the `#kill-tip` tooltip: "Kill this run", then "PID <pid>" and a copy button. The copy button writes the pid to the clipboard and shows "PID copied".
 - Addition: a waiting row tooltip shows a PID line when the waiter has a recorded pid.
 - Tests: `test_memory_hover` (column order, the kill cell pid, the waiting PID line), `memory_page_proof.mjs` (headers without Pid, the Kill tip text, the action column before Kill).
+
+### I301 — + on a Builds page line chooses the page owner's producer · status: done
+
+From nate, 12-02 00:46 EST, with the approved mockup:
+
+> when i hit + on an individual line it should default to bob as the producer of the owner of this page (which should be looked up in staff for the producer of the current page owner) - i shouldn't have to select it - it's 99.9% of the time going to be bob
+
+As built:
+
+- The + on a running or waiting line loads the producer of the Builds page owner from the New item options endpoint.
+- The dialog selects that producer and shows the reason above To. With no producer for the owner, the dialog opens with no selection.
+- The user can choose a different producer. The submission includes the row evidence.
+
+Tests: `test_new_item_dialog.py` checks the producer lookup, the reason, the choice of another producer, and the submission. `memory_page_proof.mjs` checks both tables.

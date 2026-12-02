@@ -559,6 +559,7 @@ try {
   let killHoldSeconds = 0;
   let killUndone = false;
   let submittedItem;
+  const rowRecipientReason = '(why bob? because bob is the producer of builds, and builds owns the Builds page)';
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
@@ -590,9 +591,10 @@ try {
           res.end(JSON.stringify({id:'Q1'}));
         }
       } else {
+        const page = new URL(req.url, 'http://localhost').searchParams.get('page');
         res.end(JSON.stringify({token:'proof-token',recipients:[
-          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-builds',name:'builds',proposal:true}
-        ]}));
+          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-bob',name:'bob',proposal:true}
+        ], ...(page === 'builds' ? {page_owner:'fixture-bob', row_recipient_reason:rowRecipientReason} : {})}));
       }
       return;
     }
@@ -5909,7 +5911,7 @@ try {
             clearTimeout(timer);
           }
         };
-        const openRowAsk = () => rowAskStep('Load New item recipients', `(async () => {
+        const openRowAsk = (selector = gateButton) => rowAskStep('Load New item recipients', `(async () => {
           const dialog = document.querySelector('#review-new-item');
           const loaded = new Promise(resolve => {
             const options = dialog.querySelector('[data-recipients]');
@@ -5918,21 +5920,25 @@ try {
             });
             observer.observe(options, {childList:true});
           });
-          document.querySelector(${gateButton}).click();
+          const button = document.querySelector(${selector});
+          button.click();
           await loaded;
           const preview = dialog.querySelector('.new-item-evidence .tip');
           const tooltip = document.createElement('template');
-          tooltip.innerHTML = tooltipHtml(proofTip('row', ${gateIndex}), latest);
+          tooltip.innerHTML = tooltipHtml(button.closest('tr').dataset.tip, latest);
           const bounds = dialog.getBoundingClientRect();
+          const reason = dialog.querySelector('[data-owner-reason]');
           return {open:dialog.matches(':modal'),
-            recipient:dialog.querySelector('[name="recipient_id"]:checked').value,
+            recipient:dialog.querySelector('[name="recipient_id"]:checked')?.value,
+            reason:reason.hidden ? '' : reason.firstElementChild.textContent,
             kind:dialog.querySelector('[name="kind"]:checked').value, sameTip:preview.isEqualNode(tooltip.content.firstElementChild),
             fits:bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight,
             evidence:dialog.querySelector('.new-item-evidence').textContent};
         })()`);
         const checkRowAsk = dialog => {
           assert.deepEqual({...dialog,evidence:undefined},
-            {open:true,recipient:'fixture-builds',kind:'question',sameTip:true,fits:true,evidence:undefined});
+            {open:true,recipient:'fixture-bob',reason:rowRecipientReason,kind:'question',
+              sameTip:true,fits:true,evidence:undefined});
           assert.ok(dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
         };
         const submitRowAsk = async row => {
@@ -5949,7 +5955,8 @@ try {
             return {closedAtSend,id:detail.id};
           })()`);
           assert.deepEqual(result, {closedAtSend:true,id:'Q1'});
-          assert.equal(submittedItem.recipient_id, 'fixture-builds');
+          assert.equal(submittedItem.recipient_id, 'fixture-bob');
+          assert.equal(submittedItem.page, undefined);
           assert.equal(submittedItem.words, 'Can we check this gate?');
           const evidence = submittedItem.evidence;
           assert.equal(evidence.kind, 'build-step');
@@ -5965,6 +5972,10 @@ try {
         checkRowAsk(await openRowAsk());
         if (rowAskComparison) await capture('after-dialog-dark','#review-new-item');
         await submitRowAsk(gateRow);
+
+        const waiting = await openRowAsk("'tr.wait .row-add'");
+        assert.deepEqual([waiting.recipient, waiting.reason], ['fixture-bob', rowRecipientReason]);
+        await evaluate("document.querySelector('dialog:modal [data-cancel]').click()");
 
         const evidenceReading = structuredClone(gateReading);
         const evidenceRow = evidenceReading.walk[gateIndex];

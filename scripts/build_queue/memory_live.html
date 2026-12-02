@@ -4239,7 +4239,7 @@ document.addEventListener('click', event => {
   const preview = document.createElement('template');
   preview.innerHTML = tipRowsHtml(clippedTip);
   hideTip();
-  const dialog = open({trigger: button, recipientName: 'builds', evidence, tipPreview: preview.content.firstElementChild});
+  const dialog = open({trigger: button, recipientPage: 'builds', evidence, tipPreview: preview.content.firstElementChild});
   dialog?.addEventListener('close', () => {
     if (!button.isConnected) document.querySelector(`tr[data-tip="${CSS.escape(key)}"] .row-add`)?.focus({preventScroll: true});
   }, {once: true});
