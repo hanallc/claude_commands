@@ -127,6 +127,29 @@ class UnitRunsTest(StaffTestCase):
             _ = unit_runs.run_owner(retired, record)
         self.assertEqual(unit_runs.recorded_run_owner({unit_runs.OWNER_FIELD: owner.id}, record), record.by_id(owner.id))
 
+    def test_a_scan_of_run_folders_reads_a_retired_owner_without_a_line(self) -> None:
+        live = fixture_runtime_id("director")
+        retired = unit_runs.OWNER_FIELD, "fc0ab8f8-54e4-4c8e-9eed-89b6be9766d0"
+        unit_root, astra_root, session_root = self.root / "unit", self.root / "astra", self.root / "session/tile/run"
+        folders: list[str] = []
+        for root in (unit_root, astra_root, session_root):
+            for name, fields in (("completed", {"status": "completed", "finished_at": 1.0}),
+                                 ("stopped", {"status": "stopped", "finished_at": 1.0}), ("unfinished", {})):
+                run = root / name
+                run.mkdir(parents=True)
+                self.write_json(run / unit_runs.STATE_FILE, dict([retired], **fields))
+                folders.append(str(run))
+        current = unit_root / "live"
+        current.mkdir()
+        self.staff_owner(current, live)
+        record = staff.snapshot()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            found = copy_context().run(unit_runs.held_by_session, unit_root, record=record,
+                                       additional_roots=(astra_root, session_root))
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(sorted(found[""]), sorted(folders))
+        self.assertEqual(found[live], [str(current)])
+
     def test_anomaly_prints_once_across_both_import_names(self) -> None:
         repository = Path(__file__).resolve().parents[2]
         imports = ("from scripts.lib import unit_runs", "import scripts.lib.unit_runs as packaged")

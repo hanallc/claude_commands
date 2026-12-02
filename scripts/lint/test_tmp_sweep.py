@@ -2002,6 +2002,20 @@ class RunFolderTests(TmpSweepCase):
                 self.assertIn(str(run), [entry["path"] for entry in result.deleted])
 
 
+    def test_a_run_of_a_retired_owner_is_removed(self) -> None:
+        # A run unchanged for the removal age with no live owner goes; nothing reads its owner as an error.
+        self.now = time.time() + 9 * DAY
+        for root in (self.unit, self.delegate):
+            for name, fields in (("completed", {"status": "completed", "finished_at": 1.0}), ("unfinished", {})):
+                with self.subTest(root=root.name, run=name):
+                    run = write(root / f"retired-{name}" / "board.log").parent
+                    write_text_atomic(run / unit_runs.STATE_FILE, json.dumps(
+                        {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f", **fields}))
+                    result = self.sweep()
+                    self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                    self.assertNotIn(str(run), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
+
+
 class HandCleanupTests(TmpSweepCase):
     def test_stopped_plan_write_can_be_planned_again(self) -> None:
         ended = self.ended_run("ended")

@@ -295,7 +295,7 @@ def report_anomaly(message: str) -> None:
 
 def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
              record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> str:
-    """Read the run owner's current session from staff."""
+    """Read the run owner's current session from staff. A retired owner directs no run."""
     from scripts.production import staff
 
     if dependencies is not None:
@@ -304,8 +304,11 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
     admission = import_module("scripts.production.worker_admission")
     missing_owner = cast(type[ValueError], admission.RunOwnerUnavailable)
     try:
+        snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
+        if isinstance(recorded_run_owner(read_run_fields(run), snapshot), RunOwnerRetired):
+            return ""
         find_parent = cast(Callable[..., staff.StaffRow], admission.parent)
-        return find_parent(staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record, run=run).current_session
+        return find_parent(snapshot, run=run).current_session
     except missing_owner as error:
         if _has_resumable_workers(run, record=record):
             report_anomaly(f"anomaly: {run}: {error}")
