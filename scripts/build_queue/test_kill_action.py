@@ -882,7 +882,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                  (replace(step, mac_placement="mac-attempt"), "natedev", False),
                  (replace(step, pid=18), "natedev", False),
                  (replace(step, step="test-affected"), "natedev", False),
-                 (replace(step, step="merge-gate"), "natedev", False),
+                 (replace(step, step="gate"), "natedev", False),
                  (replace(step, measured=records.UnownedSliceMemory(1, pid=17)), "natedev", False),
                  (replace(step, measured=records.CompilerServiceMemory(1, pid=17)), "natedev", False))
         for current, machine, ci in cases:

@@ -14,8 +14,11 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.aws_target import ledger, run_cost
+from scripts.aws_target import cloud_gate, ledger, run_cost
+from scripts.buildlog import record, store
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED
 from scripts.build_queue.progress_profile import profile_key
+from scripts.lib import file_lock
 from scripts.lib.testing_folders import test_run_folder
 from scripts.production import migrate_gate_words as migration
 
@@ -69,6 +72,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         state = case.save(case.admission / "state.json", json.dumps({
             "profile": {"step": old_gate},
             "ended": {"kind": "EndedStepIdentity", "source": "step", "name": old_affected},
+            "place": {"first_step": f"owner\t{old_gate}\tfull", "failed_step": f"owner\t{old_affected}\tfull"},
             "unit": old_gate,
         }))
         sidecar = case.save(case.admission / "1-2-3.waiting", json.dumps({"step": old_affected}))
@@ -83,13 +87,17 @@ class MigrateGateWordsTests(unittest.TestCase):
         for key in (gate_key, affected_key):
             _ = case.save(profile_root / profile_key(key) / "case.json", '{"measurement":"fixture"}\n')
         decoration = json.dumps({"kind": "hold_event", "holder": old_gate}) + "\n"
-        call = json.dumps({"kind": "call", "step": old_gate, "note": json.dumps({"step": old_affected})}) + "\n"
+        call = json.dumps({"kind": "call", "step": old_gate, "note": json.dumps({"step": old_affected}),
+                           "first_step": f"owner\t{old_affected}\t{old_gate}"}) + "\n"
         step = json.dumps({"kind": "step", "step": old_affected}) + "\n"
         tail = '{"step":' + json.dumps(old_gate)
         history = case.save(case.buildlog / "fixture" / "2026-01.jsonl", decoration + call + step + tail)
         pending = case.save(case.buildlog / "pending-steps" / "case.json", json.dumps({
-            "row": {"step": old_gate}, "month_row_end": len(decoration + call),
+            "row": {"step": old_gate, "failed_step": f"owner\t{old_affected}-extra\t{old_gate}"},
+            "month_row_end": len(decoration + call),
         }))
+        fixture = case.save(case.root / "test-runs" / "some" / "checkout" / "mg-case"
+                            / migration.OLD_FIXTURE_FOLDER / "one" / "result.txt", "kept")
 
         def contents() -> dict[Path, bytes]:
             return {path: path.read_bytes() for path in case.root.rglob("*") if path.is_file()}
@@ -99,8 +107,8 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(contents(), original)
         expected = {
             "AWS launch log": 4, "AWS cost ledger": 2, "AWS charge files": 0,
-            "Admission snapshots and sidecars": 2, "Admission journals": 2, "Admission progress profiles": 2,
-            "Pending buildlog steps": 1, "Buildlog call and step history": 2,
+            "Admission progress profiles": 2, "Admission snapshots and sidecars": 2, "Admission journals": 2,
+            "Pending buildlog steps": 1, "Retained gate fixture folders": 1, "Buildlog call and step history": 2,
         }
         self.assertEqual(preview.splitlines(), [f"{name}: would rewrite {n} records" for name, n in expected.items()])
         self.assertEqual(self.run_migration(case).splitlines(), [
@@ -113,16 +121,23 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(cast(object, json.loads(state.read_text())), {
             "profile": {"step": "gate"},
             "ended": {"kind": "EndedStepIdentity", "source": "step", "name": "test-affected"},
+            "place": {"first_step": "owner\tgate\tfull", "failed_step": "owner\ttest-affected\tfull"},
             "unit": old_gate,
         })
         self.assertEqual(sidecar.read_text(), '{"step":"test-affected"}\n')
         self.assertEqual(times.read_text().strip(), '{"step": "gate"      }')
-        self.assertEqual(pending.read_text(), '{"row":{"step":"gate"},"month_row_end":' + str(len(decoration + call)) + '}\n')
+        self.assertEqual(cast(object, json.loads(pending.read_text())), {
+            "row": {"step": "gate", "failed_step": f"owner\t{old_affected}-extra\t{old_gate}"},
+            "month_row_end": len(decoration + call),
+        })
         changed_lines = history.read_text().splitlines(keepends=True)
         self.assertEqual(changed_lines, [
-            decoration, call.replace(json.dumps(old_gate), '"gate"      ', 1),
+            decoration, call.replace(json.dumps(old_gate), '"gate"      ', 1)
+            .replace(f"owner\\t{old_affected}\\t", "owner\\ttest-affected\\t"),
             step.replace(json.dumps(old_affected), '"test-affected"', 1), tail,
         ])
+        self.assertFalse(fixture.exists())
+        self.assertEqual((fixture.parents[2] / "gate-tests" / "one" / "result.txt").read_text(), "kept")
         for key in (("fixture", "gate", "tests"),
                     ("fixture", "fixture-repo", "test-affected", "", "full", "", ["a", "b"], 2)):
             self.assertEqual((profile_root / profile_key(key) / "case.json").read_text(), '{"measurement":"fixture"}\n')
@@ -133,17 +148,69 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(self.run_migration(case).splitlines(), [f"{name}: rewrote 0 records" for name in expected])
         self.assertEqual(contents(), after)
 
-    def test_refuses_to_write_when_a_writer_holds_the_ledger_lock(self) -> None:
+    def test_refuses_to_write_when_a_writer_holds_a_store_lock(self) -> None:
         case = StateCopy(self.enterContext(test_run_folder()).resolve())
-        lock_path = case.save(case.aws / "cost-ledger.lock", "")
         launches = case.save(case.aws / "cloud-gate-launches.jsonl",
                              json.dumps({"mode": migration.OLD_GATE}) + "\n")
-        before = launches.read_bytes()
-        with lock_path.open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            with self.assertRaisesRegex(ValueError, "A writer holds .*cost-ledger.lock"):
-                _ = migration.migrate(case.root, dry_run=False, host="fixture")
-        self.assertEqual(launches.read_bytes(), before)
+        pending = case.save(case.buildlog / "pending-steps" / "case.json",
+                            json.dumps({"row": {"step": migration.OLD_GATE}}))
+        before = (launches.read_bytes(), pending.read_bytes())
+        for lock_path in (case.aws / "cost-ledger.lock", case.aws / ledger.LAUNCH_JOURNAL_LOCK,
+                          case.buildlog / record.LAUNCH_LOCK_NAME):
+            with self.subTest(lock=lock_path.name), case.save(lock_path, "").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, f"A writer holds .*{lock_path.name}"):
+                    _ = migration.migrate(case.root, dry_run=False, host="fixture")
+            self.assertEqual((launches.read_bytes(), pending.read_bytes()), before)
+
+    def test_aws_writer_takes_the_journal_lock_before_opening_the_log(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        append = store.locked_append
+
+        def locked_append(path: Path):
+            self.assertEqual(file_lock.probe_existing_exclusive(case.aws / ledger.LAUNCH_JOURNAL_LOCK),
+                             file_lock.LockAvailability.HELD)
+            return append(path)
+
+        with mock.patch.object(store, "locked_append", side_effect=locked_append):
+            cloud_gate.append_launch(case.aws, {"mode": "gate"}, gate_job=GATE_JOB_NOT_RECORDED)
+        self.assertEqual(file_lock.probe_existing_exclusive(case.aws / ledger.LAUNCH_JOURNAL_LOCK),
+                         file_lock.LockAvailability.AVAILABLE)
+        [row] = store.locked_rows(case.aws / "cloud-gate-launches.jsonl")
+        self.assertEqual(row["mode"], "gate")
+
+    def test_migrates_distinct_affected_profiles_without_a_peak_journal(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        old_word = migration.OLD_AFFECTED
+        root = case.admission / "progress_profiles"
+        saved = ("fixture", "repo-key", old_word, "selection", "package", "sample", ["a", "b"], 3)
+        orphan: tuple[object, ...] = ("fixture", "another-repo", old_word, "", "full", "", [], "unknown")
+        _ = case.save(case.admission / "state.json", json.dumps({"reservations": {"episode": {
+            "repo": "sample", "repo_identity": "repo-key", "step": old_word, "shape": "selection",
+            "test_scope": "package", "package": "sample", "filters": ["b", "a"],
+            "test_width": {"kind": "RequestedTestWidth", "threads": 3},
+        }}}))
+        keys = case.save(case.root / "keys.json", json.dumps([orphan]))
+        for key, name in ((saved, "saved.active"), (orphan, "orphan.json")):
+            _ = case.save(root / profile_key(key) / name, name)
+        self.assertIn("Admission progress profiles: rewrote 2 records",
+                      self.run_migration(case, "--profile-keys", str(keys)))
+        for key, name in ((saved, "saved.active"), (orphan, "orphan.json")):
+            self.assertFalse((root / profile_key(key) / name).exists())
+            new_key = (*key[:2], "test-affected", *key[3:])
+            self.assertEqual((root / profile_key(new_key) / name).read_text(), name)
+        self.assertIn("Admission progress profiles: rewrote 0 records",
+                      self.run_migration(case, "--profile-keys", str(keys)))
+
+    def test_scans_words_that_cross_chunk_boundaries(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        row = json.dumps({"step": migration.OLD_GATE, "failed_step": f"owner\t{migration.OLD_AFFECTED}\tfull"}) + "\n"
+        path = case.save(case.buildlog / "fixture" / "2026-01.jsonl", row + row)
+        with mock.patch.object(migration, "SCAN_CHUNK", row.index(migration.OLD_GATE) + 2):
+            self.assertEqual(migration.migrate_log(path, migration.STEP_FIELDS, dry_run=False), 2)
+        self.assertEqual(len(path.read_text()), 2 * len(row))
+        for line in path.read_text().splitlines():
+            self.assertEqual(cast(object, json.loads(line)), {"step": "gate", "failed_step": "owner\ttest-affected\tfull"})
 
     def test_refuses_the_live_root_when_the_queue_is_running(self) -> None:
         case = StateCopy(self.enterContext(test_run_folder()).resolve())

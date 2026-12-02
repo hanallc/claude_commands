@@ -330,8 +330,10 @@ def _saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
 
 def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> None:
     """Append one launch event with the queue's job record."""
-    with store.locked_append(directory / 'cloud-gate-launches.jsonl') as handle:
-        store.append_locked(handle, {**row, 'gate_job': snapshot_codec.snapshot_value(gate_job)})
+    directory.mkdir(parents=True, exist_ok=True)
+    with exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
+        with store.locked_append(directory / 'cloud-gate-launches.jsonl') as handle:
+            store.append_locked(handle, {**row, 'gate_job': snapshot_codec.snapshot_value(gate_job)})
 
 
 class _GateAttemptCliTimings:

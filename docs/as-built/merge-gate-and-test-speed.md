@@ -1664,22 +1664,32 @@ Use [/showrunner:units](../../commands/showrunner/units.md) to read current unit
 ## List 527 run word migration
 
 `scripts/production/migrate_gate_words.py` rewrites saved run words before the new readers start.
-It changes AWS modes and recorded step names.
-It also moves progress profiles whose old keys can be recovered from the host or saved peaks.
-It preserves buildlog byte offsets and prints a count for each store.
+It changes AWS modes, recorded step names, and the step field in saved queue keys.
+It moves progress profiles by their exact keys and renames retained `mg-*/merge-gate-tests` folders.
+It scans raw bytes before it parses records.
+It preserves buildlog byte offsets and prints each store's count when its scan ends.
 The AWS charge files have no run word field.
 The AWS prices page reads the `runs` URL parameter and uses its default scope for unknown values.
 
-1. Preview a state copy with `./scripts/lib/py -m scripts.production.migrate_gate_words /path/to/state-copy --dry-run`.
-2. Block new builds and gates. Let active builds, AWS gate workers, and buildlog writers finish.
-3. Stop `build-admission.socket` and `build-admission.service` on natedev.
-4. Stop the user units `aws-target.service`, `buildlog.timer`, and `buildlog.service`.
-5. Pause peer buildlog synchronization during the migration.
-6. Run `./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state` on natedev.
-7. If buildlog history changes, run `buildlog reindex` after the migration.
-8. Copy changed host logs to their peers and rebuild their indexes before synchronization resumes.
-9. Install the new readers and start the units.
-10. Release the build hold.
+1. Block new builds and gates on natedev and the Mac.
+2. Let active builds, AWS workers, and all buildlog writers finish.
+3. Pause `buildlog sync` on both hosts. Let active transfers finish.
+4. On natedev, stop `build-admission.socket` and `build-admission.service`.
+5. Stop the natedev user units `aws-target.service`, `buildlog.timer`, and `buildlog.service`.
+6. Run `./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state` from the new checkout on each host.
+7. Run `buildlog reindex` on each host whose history changed.
+8. Install the new readers and writers on both hosts.
+9. Resume `buildlog sync` on both hosts, restart the units, and release the build hold.
+
+Keep manual recorders and buildlog maintenance commands idle until the migration ends.
+Use `--dry-run` to preview any root, including a state copy.
+Name any custom gate fixture parents with `--gate-parent PATH`.
+
+The migration gets affected-test profile keys from saved reservations or peak history.
+If both sources are absent, pass the original key tuples in a JSON list with `--profile-keys PATH`.
+Each tuple has the host, repository identity, old step, shape, test scope, package, sorted filters, and requested width.
+Use the repository name if the reservation has no repository identity. Use `"unknown"` if it has no requested width.
+An old profile directory stores only a SHA-256 hash. Keep the profile if its original key is unavailable.
 
 Run the command again if deployment stops during the migration.
 Rebuild the indexes if any attempt changed history.
