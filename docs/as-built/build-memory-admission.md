@@ -3060,6 +3060,12 @@ Gate runs start with a ranked peak from their host's recorded peaks from the las
 Without history, they use `program_first_peak_gib.gate` from `config/build_admission.conf`.
 Matching progress profiles still determine the running need.
 
+The GPU trial preparation waits in the natedev line as a `build` row of its repository, such as `hana`.
+Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
+Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.
+Without such a peak, it uses `program_first_peak_gib.test-affected` (4 GiB) as its first need.
+The row carries no verify call, so it holds no verify place and no `claude_commands` test place.
+
 Cargo build, check, clippy, mend, nextest, and gate runs record attributed swap-backed use in five-percent phase bins.
 Progress bins and program peaks use one ranked selection rule.
 For count `n`, the rule selects the Nth-highest value, with `N = min(n, max(floor, n * share // 100 + 1))`.
