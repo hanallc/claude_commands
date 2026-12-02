@@ -3482,6 +3482,11 @@ Item 1661. A --affected run holds a 4.5 GiB promise and uses about 1 GiB. The un
 Charge a test-affected step at its measured use plus the gate runner memory governor (4 GiB today), capped at its profile promise.
 Tests: a table row in the admission charge test; the head start check uses the new charge.
 
+### Phase stopwrite — A failed stop record write never ends the gate worker  · status: todo
+
+Order: builds 17:16 Dec 2 (found by chana). limit_stops.record can raise when its write fails and stderr is closed; the error leaves the gate worker (cloud_gate.py near :1836).
+Catch the write error, log one line, and go on. Failing-first test in the existing limit stop test. After idlewatch, before slimsuper.
+
 ### Phase slimsuper — The detached-run supervisor holds little memory  · status: todo
 
 Item 1661. 67 supervise processes hold about 104 MiB each, about 6.3 GiB of swap.
