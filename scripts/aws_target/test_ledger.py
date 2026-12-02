@@ -2328,7 +2328,7 @@ class LedgerTests(CostFixture):
         expected = key_refusal.KeyRefused('InvalidClientTokenId', at + 20, False)
         saved_holds: list[key_refusal.KeyRefused | key_refusal.NoKeyRefusal] = []
 
-        def interrupted_send(*_args: object) -> bool:
+        def interrupted_send(*_args: object, **_options: object) -> bool:
             saved_holds.append(key_refusal.read(self.state))
             self.assertEqual(self.book.read_snapshot().charge_read_failures,
                              [ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'))])
@@ -2445,7 +2445,7 @@ class LedgerTests(CostFixture):
             self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at])
             raise failure
 
-        def send_notice(*_args: object) -> bool:
+        def send_notice(*_args: object, **_options: object) -> bool:
             check_lock()
             self.inventory(at + len(notice_checks))
             notice_checks.append(True)
