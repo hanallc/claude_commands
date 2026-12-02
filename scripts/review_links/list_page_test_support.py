@@ -1591,10 +1591,17 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   control.form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   control.click();
  };
- const linkedItem=()=>dialog.querySelector('[data-list-item]');
- const openLinked=async number=>{
+ const readyLinkedItem=async()=>{
+  let item;
+  await ready(()=>{
+   item=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+   return dialog.open && recordDetails(item)?.querySelector('.list-panel');
+  },'the loaded detail of the linked item');
+  return item;
+ };
+ const openLinked=number=>{
   recordDetails(row(number)).querySelector('[data-list-linked-card]').click();
-  await ready(()=>recordDetails(linkedItem())?.querySelector('.list-panel'),'the loaded detail of the linked item');
+  return readyLinkedItem();
  };
  const openChange=async number=>{
   await ready(()=>change(number),'the loaded detail of C'+number);

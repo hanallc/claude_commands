@@ -3236,17 +3236,29 @@ function installCardTransport(view){
         keeper = self.prepare_list_handoff('C1', 'C2')
         reported = threading.Event()
         reports: list[str] = []
+        scan_ready = threading.Semaphore(0)
+
+        class ScanAfterWrite(threading.Event):
+            """Let the worker scan after a test write and wake it at shutdown."""
+
+            @override
+            def wait(self, timeout: float | None = None) -> bool:
+                _ = scan_ready.acquire()
+                return self.is_set()
+
+            @override
+            def set(self) -> None:
+                super().set()
+                scan_ready.release()
 
         def report(line: str) -> None:
             reports.append(line)
             reported.set()
 
-        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02, report=report)
-        self.addCleanup(cache.close)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, report=report)
         build = review_page.build_snapshot
         previous = cache.get()
         self.assertIn('page-owner/C1', {entry['key'] for entry in previous.entries})
-        cache.start()
         path = the_list.folder(keeper) / 'L2.md'
 
         def change_handoff() -> None:
@@ -3255,24 +3267,26 @@ function installCardTransport(view){
         updates = (('new', lambda: self.file_list_handoff(keeper), {'page-owner/C2', 'page-owner/C3'}),
                    ('changed', change_handoff, {'page-owner/C1', 'page-owner/C3'}),
                    ('removed', path.unlink, {'page-owner/C1', 'page-owner/C2', 'page-owner/C3'}))
-        with patch.object(review_page, 'build_snapshot', wraps=build) as full:
+        with (patch.object(cache, '_wake', ScanAfterWrite()),
+              patch.object(review_page, 'build_snapshot', wraps=build) as full,
+              ExitStack() as worker):
+            _ = worker.callback(cache.close)
+            cache.start()
             for operation, write, visible in updates:
                 with self.subTest(operation=operation):
                     reported.clear()
                     _ = write()
-                    stamp = review_page.source_stamp(path)
-                    deadline = time.monotonic() + TEST_HANG_GUARD_SECS
-                    # A report can describe an earlier write.
-                    while True:
-                        remaining = deadline - time.monotonic()
-                        self.assertTrue(remaining > 0 and reported.wait(remaining),
-                                        f'The worker did not publish the {operation} List handoff.')
-                        reported.clear()
-                        cache.synchronize()
-                        current = cache.get()
-                        full.assert_not_called()
-                        if current.source_stamps.get(path) == stamp:
-                            break
+                    # Finish the index write after a direct row edit or removal.
+                    _ = the_list.handoff_list_records(())
+                    scan_ready.release()
+                    self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS),
+                                    f'The worker did not publish the {operation} List handoff.')
+                    cache.synchronize()
+                    current = cache.get()
+                    full.assert_not_called()
+                    self.assertIn(path, current.source_stamps)
+                    self.assertEqual(current.source_stamps,
+                                     {source: review_page.source_stamp(source) for source in current.source_stamps})
                     self.assertIn('(list handoffs:', reports[-1])
                     expected = build(self.root)
                     self.assertEqual(current.version, expected.version)
