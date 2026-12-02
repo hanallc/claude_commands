@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 from typing import cast
 import unittest
 from unittest.mock import patch
@@ -13,7 +15,8 @@ from unittest.mock import patch
 from scripts.build_queue import admission_records, waiting_stop
 from scripts.build_queue.kill_action import NoStopRoute
 from scripts.build_queue.queue_fixture import head_reading
-from scripts.lib import conf, limit_stops, process_start
+from scripts.lib import limit_stops, process_start
+from scripts.lint.memory_test_support import write_config_fixture
 
 TERM_IGNORED = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
 WAITS = "import sys, time; print('ready', flush=True); time.sleep(60)"
@@ -54,6 +57,9 @@ class WaitingStopTests(unittest.TestCase):
         self.assertEqual(waiting_stop.send_waiting_stop(route), waiting_stop.WaitEnded())
 
     def test_a_caller_that_ignores_term_is_stopping_then_survived(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(root / "shutdown.conf", "stop_grace_seconds=2")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(root)})))
         caller = self.start_caller(TERM_IGNORED)
         reading = self.reading_for(caller, self.started(caller))
         route = waiting_stop.waiting_stop_route(reading, reading.view.waiting[0])
@@ -66,7 +72,7 @@ class WaitingStopTests(unittest.TestCase):
             self.assertIsInstance(waiting_stop.waiting_stop_state(route, sent, now=sent.at + 300),
                                   waiting_stop.CallerSurvived)
         limit_stop.assert_called_once_with(
-            limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), conf.read("shutdown").whole("stop_grace_seconds"),
+            limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 2,
             f"waiting {route.kind} caller (pid {route.pid}) still ran after SIGTERM")
         self.assertIsNone(caller.poll())
 
