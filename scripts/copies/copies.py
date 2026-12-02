@@ -276,10 +276,13 @@ def staged_tree(source: Path, *, include_worktree: bool = False,
         if include_worktree:
             head_links = {row.split(b"\t", 1)[1] for row in git(source, "ls-tree", "-rz", "HEAD").split(b"\0")
                           if row.startswith(b"160000 ")}
-            for row in git(source, "ls-tree", "-rz", tree).split(b"\0"):
-                if row.startswith(b"160000 ") and row.split(b"\t", 1)[1] not in head_links:
-                    path = os.fsdecode(row.split(b"\t", 1)[1])
-                    raise NestedRepository(f"NestedRepository: {path}: new Git links cannot supply working files")
+            rows = git(source, "ls-tree", "-rz", tree).split(b"\0")
+            with cancellation.deferred_stops():
+                for row in rows:
+                    cancellation.check()
+                    if row.startswith(b"160000 ") and row.split(b"\t", 1)[1] not in head_links:
+                        path = os.fsdecode(row.split(b"\t", 1)[1])
+                        raise NestedRepository(f"NestedRepository: {path}: new Git links cannot supply working files")
         return tree
 
 
@@ -826,12 +829,15 @@ def apply_changes(tree: Path, worktree: Path, base: str) -> EnvrcReference:
     try:
         changed = [os.fsdecode(name) for name in git(worktree, "diff", "--name-only", "-z", "HEAD").split(b"\0")
                    if name]
-        for name in git(worktree, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
-            if not name:
-                continue
-            changed.append(os.fsdecode(name))
-            if Path(os.fsdecode(name)).parts[0] in (scratch.BUSY, ".git", CLONE_STAGE):
-                raise CopyError(f"{os.fsdecode(name)}: path conflicts with gate metadata")
+        untracked = git(worktree, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+        with cancellation.deferred_stops():
+            for name in untracked:
+                cancellation.check()
+                if not name:
+                    continue
+                changed.append(os.fsdecode(name))
+                if Path(os.fsdecode(name)).parts[0] in (scratch.BUSY, ".git", CLONE_STAGE):
+                    raise CopyError(f"{os.fsdecode(name)}: path conflicts with gate metadata")
         snapshot = staged_tree(worktree, include_worktree=True)
         envrc_changed = git(worktree, "diff", "--name-only", "-z", "HEAD", snapshot, "--", ".envrc")
         diff = git(worktree, "diff", "--binary", "HEAD", snapshot, "--")
@@ -1104,10 +1110,12 @@ def end_workspaces(task: str, paths: list[Path], *,
     selected = {str(path.resolve()) for path in paths}
     with scratch.locked_holds() as holds:
         changed = False
-        for path, hold in holds.items():
-            if path in selected and hold["task"] == task and not hold["ended"]:
-                hold["ended"] = moment
-                changed = True
+        with cancellation.deferred_stops():
+            for path, hold in holds.items():
+                cancellation.check()
+                if path in selected and hold["task"] == task and not hold["ended"]:
+                    hold["ended"] = moment
+                    changed = True
         if changed:
             scratch.write_holds(holds)
 
@@ -1502,11 +1510,11 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
             _ = source_scope.enter_context(_git_source_use(source_path))
         source = source_path.resolve()
         base = source_commit(source, policy)
-        for active in reversed(ACTIVE_GATES.get()):
-            if (source == active.tree and active.owner == owner and commit_at(source, "HEAD") == base
-                    and isinstance(policy, CommittedSource) and isinstance(merge, NoMerge)):
-                yield source
-                return
+        if any(source == active.tree and active.owner == owner and commit_at(source, "HEAD") == base
+               and isinstance(policy, CommittedSource) and isinstance(merge, NoMerge)
+               for active in reversed(ACTIVE_GATES.get())):
+            yield source
+            return
         with _copy_preparation():
             canonical = copy_source(source)
             if source != canonical:
@@ -2886,10 +2894,12 @@ def mirror_lease_set(mirrors: set[Path]) -> Generator[frozenset[Path]]:
             else:
                 candidates[mirror] = lock
         processes = scan_mirror_processes(tuple(candidates))
-        for mirror, lock in candidates.items():
-            if mirror_has_process(mirror, processes):
-                lock.close()
-                protected.add(mirror)
+        with cancellation.deferred_stops():
+            for mirror, lock in candidates.items():
+                cancellation.check()
+                if mirror_has_process(mirror, processes):
+                    lock.close()
+                    protected.add(mirror)
         yield frozenset(protected)
 
 
@@ -3288,7 +3298,7 @@ def term_ends_run() -> Generator[None]:
         if stop.child is not None or stop.starting:
             stop.forward()
             return
-        raise RunTerminated
+        cancellation.stop(RunTerminated())
 
     token = RUN_STOP.set(stop)
     previous = signal.signal(signal.SIGTERM, terminate)

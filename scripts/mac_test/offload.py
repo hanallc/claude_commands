@@ -53,7 +53,7 @@ else:
             return cast(object, getattr(import_module("scripts.build_queue.placement"), name))
 
     placement = _DeferredPlacement()
-from scripts.lib import process_group
+from scripts.lib import cancellation, process_group
 from scripts.lib import process_start as process_identity
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test import fix_return
@@ -1354,35 +1354,41 @@ def bounded_output_lines(output: CommandOutputStream, remaining: Callable[[], fl
     streams = {output.fileno(): RunStream.RUNNER}
     if ssh_errors is not None:
         streams[ssh_errors.fileno()] = RunStream.SSH
-    partial = {fd: bytearray() for fd in streams}
     with selectors.PollSelector() as reader:
-        for fd in streams:
-            _ = reader.register(fd, selectors.EVENT_READ)
-        while reader.get_map():
-            timeout = remaining()
-            if timeout is not None and timeout <= 0:
-                raise TimeoutError
-            ready = reader.select(timeout)
-            if not ready:
-                raise TimeoutError
-            for key, _events in ready:
-                fd = key.fd
-                chunk = os.read(fd, 65536)
-                tail = partial[fd]
-                if not chunk:
-                    if tail:
-                        yield streams[fd], bytes(tail)
-                    _ = reader.unregister(fd)
-                    continue
-                *lines, last = chunk.split(b"\n")
-                if not lines:
-                    tail.extend(last)
-                    continue
-                tail.extend(lines[0])
-                yield streams[fd], bytes(tail) + b"\n"
-                for line in lines[1:]:
-                    yield streams[fd], line + b"\n"
-                partial[fd] = bytearray(last)
+        yield from _read_output_lines(reader, streams, remaining)
+
+
+def _read_output_lines(reader: selectors.PollSelector, streams: Mapping[int, RunStream],
+                       remaining: Callable[[], float | None]) -> Generator[tuple[RunStream, bytes]]:
+    """Read lines while the caller owns selector cleanup."""
+    tails = {fd: bytearray() for fd in streams}
+    for fd in streams:
+        _ = reader.register(fd, selectors.EVENT_READ)
+    while reader.get_map():
+        timeout = remaining()
+        if timeout is not None and timeout <= 0:
+            raise TimeoutError
+        ready = reader.select(timeout)
+        if not ready:
+            raise TimeoutError
+        for key, _events in ready:
+            fd = key.fd
+            chunk = os.read(fd, 65536)
+            tail = tails[fd]
+            if not chunk:
+                if tail:
+                    yield streams[fd], bytes(tail)
+                _ = reader.unregister(fd)
+                continue
+            *lines, last = chunk.split(b"\n")
+            if not lines:
+                tail.extend(last)
+                continue
+            tail.extend(lines[0])
+            yield streams[fd], bytes(tail) + b"\n"
+            for line in lines[1:]:
+                yield streams[fd], line + b"\n"
+            tails[fd] = bytearray(last)
 
 
 class FixedOffloadClearance(Enum):
@@ -3008,9 +3014,11 @@ def copy_tree(
                 arguments = mac_floor_rsync(mirror.path, arguments, fence_setup=receiver_setup)
             result = controller.capture_copy(arguments)
             if isinstance(result, CommandOutput):
-                for line in result.stderr.splitlines():
-                    if line.startswith("mac_test: waiting for the Mac floor sweep"):
-                        print(line, file=sys.stderr, flush=True)
+                with cancellation.deferred_stops():
+                    for line in result.stderr.splitlines():
+                        cancellation.check()
+                        if line.startswith("mac_test: waiting for the Mac floor sweep"):
+                            print(line, file=sys.stderr, flush=True)
             return isinstance(result, CommandOutput) and result.status == 0
     except OSError as error:
         controller.copy_failure_detail = f"copy: {error}"
@@ -3280,12 +3288,14 @@ def fetch_folder(
     try:
         fetched.mkdir(parents=True, exist_ok=True)
         oldest = time.time() - config.fetch_retention_days * 24 * 60 * 60
-        for entry in fetched.iterdir():
-            if entry.lstat().st_mtime < oldest:
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
+        with cancellation.deferred_stops():
+            for entry in fetched.iterdir():
+                cancellation.check()
+                if entry.lstat().st_mtime < oldest:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
         if destination.exists() or destination.is_symlink() or partial.exists() or partial.is_symlink():
             return FetchFailed("the fetched destination already exists")
         mirror = remote_mirror(repository, request.target, request.slot)
@@ -4478,78 +4488,85 @@ def hana_claimed_run(controller: ProcessController, transport: hana_placement.Ha
             evidence.execution = state.evidence
         if isinstance(state, (execution.DispatchFenced, execution.DispatchSettled)):
             accepted = execution.replay_accepted_result(lifecycle.directory, prepared)
-        while (not isinstance(state, (execution.DispatchFenced, execution.DispatchSettled,
-                                     execution_identity.HanaCommandAdmissionRefused))
-                and execution.dispatch_publication_attempted(lifecycle.directory, prepared)):
-            evidence.launch_authorized = True
-            if time.monotonic() + control_timeout + settlement_seconds >= deadline:
-                reason = short_window_reason
-                result_transfer_lost = True
-                break
-            evidence.execution = execution.observe_execution(lifecycle.directory, prepared, objects)
-            observation = execution.read_dispatch_observation(lifecycle.directory, prepared)
-            if (isinstance(observation, hana_protocol.HanaExecutionObservation)
-                    and isinstance(hana_protocol.command_admission_refusal(observation),
-                                   execution_identity.HanaCommandAdmissionRefused)):
-                break
-            if isinstance(observation, hana_protocol.HanaCommandObservation) and observation.terminated and observation.lease_free:
-                if (observation.accepted and not observation.fenced
-                        and isinstance(observation.evidence, execution_identity.ExecutionEvidenceUnavailable)
-                        and observation.evidence.reason.startswith((
-                            hana_result.RESULT_UPLOAD_TIMEOUT + ': ', hana_result.RESULT_UPLOAD_FAILED + ': '))):
-                    reason = observation.evidence.reason
-                    result_transfer_lost = True
-                    break
-                if observation.source_updated:
-                    from scripts.aws_target.hana_protocol import SourceIdentity
-
-                    sender.acknowledge(SourceIdentity(prepared.manifest.repository, prepared.manifest.commit,
-                                                     prepared.manifest.toolchain))
-                    reason = 'The captured Hana source was repaired without another command'
-                    break
-                basis = execution.missing_basis(observation, prepared)
-                if isinstance(basis, execution.NoMissingBasis):
-                    pass
-                elif source_update_sent:
-                    time.sleep(control_poll)
-                    continue
-                else:
-                    reason = 'The captured Hana source needs a complete bundle'
-                    source_update_sent = True
-                    try:
-                        with ExitStack() as repair:
-                            complete, upload = sender.retry_complete(request.source_root, prepared.manifest, basis,
-                                                                     staging=repair)
-                            if not execution.publish_source_update(lifecycle.directory, prepared, complete, objects,
-                                                                  upload_source=upload):
-                                raise hana_protocol.SourceRefused('The Hana source update was not published')
-                    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError,
-                            copies.CopyError) as error:
-                        label = ('The Hana source update publication is unresolved'
-                                 if isinstance(error, subprocess.SubprocessError)
-                                 or isinstance(error.__cause__, subprocess.SubprocessError)
-                                 else 'The Hana full-payload repair failed')
-                        cause = ' '.join(str(error).splitlines())
-                        admission_refusal = execution_identity.HanaCommandAdmissionRefused(f'{label}: {cause}')
-                        break
-                    time.sleep(control_poll)
-                    continue
-                if time.monotonic() + result_timeout + settlement_seconds >= deadline:
+        with cancellation.deferred_stops():
+            while (not isinstance(state, (execution.DispatchFenced, execution.DispatchSettled,
+                                         execution_identity.HanaCommandAdmissionRefused))
+                    and execution.dispatch_publication_attempted(lifecycle.directory, prepared)):
+                cancellation.check()
+                evidence.launch_authorized = True
+                if time.monotonic() + control_timeout + settlement_seconds >= deadline:
                     reason = short_window_reason
                     result_transfer_lost = True
                     break
-                try:
-                    decision = execution.accept_result(lifecycle.directory, prepared, objects.execution_result(prepared.key),
-                        transport.host, lambda: hana_source_key(request.source_root))
-                    accepted = decision
-                    reason = decision.reason if isinstance(decision, hana_result.RejectedHanaResult) else 'The Hana command completed'
-                except hana_result.HanaResultDownloadTimedOut as error:
-                    reason = str(error)
-                    result_transfer_lost = True
-                except (OSError, ValueError, RuntimeError, ConnectionError):
-                    reason = 'The Hana terminal result transfer failed'
-                break
-            time.sleep(control_poll)
+                evidence.execution = cancellation.interruptible(partial(
+                    execution.observe_execution, lifecycle.directory, prepared, objects))
+                observation = cancellation.interruptible(partial(
+                    execution.read_dispatch_observation, lifecycle.directory, prepared))
+                if (isinstance(observation, hana_protocol.HanaExecutionObservation)
+                        and isinstance(hana_protocol.command_admission_refusal(observation),
+                                       execution_identity.HanaCommandAdmissionRefused)):
+                    break
+                if isinstance(observation, hana_protocol.HanaCommandObservation) and observation.terminated and observation.lease_free:
+                    if (observation.accepted and not observation.fenced
+                            and isinstance(observation.evidence, execution_identity.ExecutionEvidenceUnavailable)
+                            and observation.evidence.reason.startswith((
+                                hana_result.RESULT_UPLOAD_TIMEOUT + ': ', hana_result.RESULT_UPLOAD_FAILED + ': '))):
+                        reason = observation.evidence.reason
+                        result_transfer_lost = True
+                        break
+                    if observation.source_updated:
+                        from scripts.aws_target.hana_protocol import SourceIdentity
+
+                        sender.acknowledge(SourceIdentity(prepared.manifest.repository, prepared.manifest.commit,
+                                                         prepared.manifest.toolchain))
+                        reason = 'The captured Hana source was repaired without another command'
+                        break
+                    basis = execution.missing_basis(observation, prepared)
+                    if isinstance(basis, execution.NoMissingBasis):
+                        pass
+                    elif source_update_sent:
+                        cancellation.interruptible(partial(time.sleep, control_poll))
+                        continue
+                    else:
+                        reason = 'The captured Hana source needs a complete bundle'
+                        source_update_sent = True
+                        try:
+                            with ExitStack() as repair:
+                                complete, upload = cancellation.interruptible(partial(
+                                    sender.retry_complete, request.source_root, prepared.manifest, basis, staging=repair))
+                                if not cancellation.interruptible(partial(
+                                        execution.publish_source_update, lifecycle.directory, prepared, complete, objects,
+                                        upload_source=upload)):
+                                    raise hana_protocol.SourceRefused('The Hana source update was not published')
+                        except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError,
+                                copies.CopyError) as error:
+                            label = ('The Hana source update publication is unresolved'
+                                     if isinstance(error, subprocess.SubprocessError)
+                                     or isinstance(error.__cause__, subprocess.SubprocessError)
+                                     else 'The Hana full-payload repair failed')
+                            cause = ' '.join(str(error).splitlines())
+                            admission_refusal = execution_identity.HanaCommandAdmissionRefused(f'{label}: {cause}')
+                            break
+                        cancellation.interruptible(partial(time.sleep, control_poll))
+                        continue
+                    if time.monotonic() + result_timeout + settlement_seconds >= deadline:
+                        reason = short_window_reason
+                        result_transfer_lost = True
+                        break
+                    try:
+                        content = cancellation.interruptible(partial(objects.execution_result, prepared.key))
+                        cancellation.check()
+                        decision = execution.accept_result(lifecycle.directory, prepared, content,
+                            transport.host, lambda: hana_source_key(request.source_root))
+                        accepted = decision
+                        reason = decision.reason if isinstance(decision, hana_result.RejectedHanaResult) else 'The Hana command completed'
+                    except hana_result.HanaResultDownloadTimedOut as error:
+                        reason = str(error)
+                        result_transfer_lost = True
+                    except (OSError, ValueError, RuntimeError, ConnectionError):
+                        reason = 'The Hana terminal result transfer failed'
+                    break
+                cancellation.interruptible(partial(time.sleep, control_poll))
     except OffloadInterrupted:
         cancelled = True
         reason = 'The user cancelled the Hana command'
@@ -4909,7 +4926,7 @@ def interrupt_handlers(controller: ProcessController) -> Generator[None, None, N
         if controller.defer_claim_interrupt(signal_number):
             return
         controller.stop()
-        raise OffloadInterrupted(signal_number)
+        cancellation.stop(OffloadInterrupted(signal_number))
 
     _ = signal.signal(signal.SIGINT, stop_for_signal)
     _ = signal.signal(signal.SIGTERM, stop_for_signal)
