@@ -2,13 +2,16 @@
 
 from collections.abc import Iterator
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from typing import final
+from typing import cast, final, override
 from unittest.mock import patch
 
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
 
 
@@ -34,6 +37,31 @@ class TranscriptScanTests(unittest.TestCase):
 
 @final
 class SessionRegistryFolderTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.retry_config = Path()
+
+    @override
+    def setUp(self) -> None:
+        config = Path(self.enterContext(TemporaryDirectory()))
+        self.retry_config = config / "session_retries.conf"
+        _ = write_config_fixture(self.retry_config, "registry_reads=4\nregistry_delay_seconds=0.1\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+
+    def test_retry_policy_reads_the_current_fixture_values(self) -> None:
+        self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(4, 0.1))
+        _ = write_config_fixture(self.retry_config, "registry_reads=1\nregistry_delay_seconds=0\n")
+        self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(1, 0))
+
+    def test_retry_policy_refuses_values_outside_the_limits(self) -> None:
+        for key, value in (("registry_reads", "0"), ("registry_reads", "2.5"),
+                           ("registry_delay_seconds", "-0.1"), ("registry_delay_seconds", "inf")):
+            with self.subTest(key=key, value=value):
+                _ = write_config_fixture(self.retry_config, "registry_reads=4\nregistry_delay_seconds=0.1\n")
+                _ = write_config_fixture(self.retry_config, f"{key}={value}\n")
+                with self.assertRaisesRegex(conf.Unusable, key):
+                    _ = session_records.retry_policy()
+
     def test_missing_registry_preserves_unknown_evidence(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory())) / "sessions"
         with patch.object(session_records, "sessions_dir", return_value=directory):
@@ -69,6 +97,25 @@ class SessionRegistryFolderTests(unittest.TestCase):
             for identity in ("absent", "known"):
                 with self.subTest(identity=identity):
                     self.assertEqual(session_records.session_processes(identity), unknown)
+
+    def test_a_starting_record_of_another_conversation_leaves_liveness_known(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        other = "0b7f5bc1-0fd4-4c0a-9c38-6f0f4a5c3d21"
+        # A Claude process writes its name and socket after its first record.
+        _ = (directory / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": other, "procStart": "77"}))
+        _ = (directory / "123.json").write_text(json.dumps({
+            "pid": 123, "sessionId": "known", "name": "fixture", "messagingSocketPath": "", "updatedAt": 1,
+        }))
+        with (patch.object(session_records, "sessions_dir", return_value=directory),
+              patch.object(session_records, "retry_policy", return_value=session_records.SessionRetryPolicy(2, 0)),
+              patch.object(session_records, "process_start", return_value="77"),
+              patch.object(os, "kill"),
+              patch.object(session_records, "running_session", return_value=True)):
+            self.assertEqual(session_records.session_liveness("known"), session_records.LiveSessionProcess(123))
+            self.assertEqual(session_records.session_liveness("absent"), session_records.SessionNotLive())
+            self.assertEqual(session_records.session_processes("known"), session_records.SessionProcesses((123,)))
+            unknown = session_records.session_liveness(other)
+        self.assertIsInstance(unknown, session_records.SessionLivenessUnknown)
 
     def test_unreadable_registry_preserves_unknown_evidence(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory()))

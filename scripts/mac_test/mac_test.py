@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 from urllib.parse import quote
 
 
+from scripts.agents import worker_lifecycle
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
@@ -91,10 +92,6 @@ from scripts.mac_test.claim_state import (
     coordination_depth as coordination_depth,
 )
 from scripts.lib import conf
-from scripts.buildlog import transfer_bytes
-from scripts.lib.user_zone import user_zone
-
-from scripts.message import session_send
 from scripts.lib import process_start as process_identity
 from scripts.build_targets import target_config
 from scripts.build_targets.target_config import ConfigError
@@ -103,6 +100,7 @@ from scripts.buildlog.mac_idle_alert import MacIdleConfigError, idle_config as i
 if TYPE_CHECKING:
     from scripts.build_queue.placement import SubmittingSession
     from scripts.build_queue import placement
+    from scripts.buildlog import transfer_bytes
     from scripts.mac_test import eligibility, offload
 
 MESSAGE_TIMEOUT_S = 30.0
@@ -630,6 +628,10 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
     try:
         configured = target_config.configured_ssh_target(target)
     except ConfigError:
+        scaler = scaler_settings(target)
+        if isinstance(scaler, Path):
+            # The cloud gate has no block and no hold. Only its enabled switch turns it off (List 948).
+            return settings_switch_off(scaler, "enabled")
         # The local target has no block and no settings switch. A hold in force turns it off.
         return local_hold(target)
     try:
@@ -639,13 +641,35 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
     except StateReadError:
         pass
     switch = "offload" if target_config.uses_legacy_mac_layout(configured.platform) else "enabled"
+    switched = settings_switch_off(configured.settings, switch)
+    return switched if isinstance(switched, OffOnPurpose) else gpu_route_off(configured)
+
+
+@dataclass(frozen=True)
+class NotScaler:
+    """The registry names no scaler target with this name."""
+
+
+def scaler_settings(target: str) -> Path | NotScaler:
+    """Give the settings file of a scaler target. An unreadable registry names no scaler."""
     try:
-        # A missing key reads the committed file, as the router does. A bad value counts as in use.
-        if not conf.read(configured.settings).value(switch, conf.on_off, recover_invalid=False):
+        registered = target_config.read_registered_targets(selected=target, purpose=target_config.RegistryRead.PLACEMENT)
+    except ConfigError:
+        return NotScaler()
+    for found in registered:
+        if isinstance(found, target_config.ScalerTarget) and found.name == target:
+            return found.settings
+    return NotScaler()
+
+
+def settings_switch_off(settings: Path, switch: str) -> OffOnPurpose | MachineInUse:
+    """A missing key reads the committed file, as the router does. A bad value counts as in use."""
+    try:
+        if not conf.read(settings).value(switch, conf.on_off, recover_invalid=False):
             return OffOnPurpose(f"{switch}=off")
     except ConfigError:
         pass
-    return gpu_route_off(configured)
+    return MACHINE_IN_USE
 
 
 def local_hold(target: str) -> OffOnPurpose | MachineInUse:
@@ -656,7 +680,7 @@ def local_hold(target: str) -> OffOnPurpose | MachineInUse:
         if not any(isinstance(found, target_config.LocalTarget) for found in target_config.read_targets(
                 selected=target, purpose=target_config.RegistryRead.PLACEMENT)):
             return MACHINE_IN_USE
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
     except (ConfigError, OSError, UnicodeError, ValueError):
         return MACHINE_IN_USE
     if not holds.in_force:
@@ -798,15 +822,21 @@ def record_hold_event(
 
 
 def local_time(instant: str, include_zone: bool = True) -> str:
+    from scripts.lib.user_zone import user_zone
+
     format_string = "%H:%M %Z" if include_zone else "%H:%M"
     return datetime.fromisoformat(instant).astimezone(user_zone()).strftime(format_string)
 
 
 def block_time(instant: datetime) -> str:
+    from scripts.lib.user_zone import user_zone
+
     return instant.astimezone(user_zone()).strftime("%a %H:%M %Z")
 
 
 def message_time(instant: datetime) -> str:
+    from scripts.lib.user_zone import user_zone
+
     return instant.astimezone(user_zone()).strftime("%H:%M %Z")
 
 
@@ -1014,6 +1044,8 @@ def send_message(
     repeat_minutes: float,
     text: str,
 ) -> bool:
+    from scripts.message import session_send
+
     send_script = Path(os.environ.get("MAC_TEST_SEND", str(session_send.SEND_SCRIPT))).expanduser()
     try:
         result = subprocess.run(
@@ -1518,7 +1550,7 @@ def _watcher_command(paths: StatePaths, unit: str, action: Literal["watch", "wat
     environment = [
         f"{name}={value}"
         for name, value in sorted(os.environ.items())
-        if (name.startswith("MAC_TEST_") and name != "MAC_TEST_STATE_DIR") or name == "BUILD_TARGETS_CONFIG"
+        if (name.startswith("MAC_TEST_") and name != "MAC_TEST_STATE_DIR") or name == "CONF_DIR"
     ]
     return [
         "systemd-run",
@@ -1610,6 +1642,8 @@ printf 'active=%s\nwork=%s\nrc=0\n' "$active_count" "$work_count"
 
 
 def check_mac_activity(config: MacTestConfig, host: str) -> MacActivity:
+    from scripts.buildlog import transfer_bytes
+
     arguments = ["ssh", "-o", "BatchMode=yes", "-o",
                  f"ConnectTimeout={config.connect_timeout_s:g}", host, mac_activity_script()]
     try:
@@ -1658,6 +1692,7 @@ def claim_host(run: RunRecord, config: MacTestConfig) -> str:
 
 def claim_watch_pass(paths: StatePaths, config: MacTestConfig) -> bool:
     """Check each kept mirror and share one idle check per host."""
+    from scripts.buildlog import transfer_bytes
 
     with locked(paths.lock):
         claim_state.recover_lost_mac_retirement(paths)
@@ -1764,6 +1799,8 @@ def apply_claim_activity(
     *, release_remote: bool, check_mirror: bool = False,
 ) -> bool:
     """Check the saved claim again before updating or releasing it."""
+    from scripts.buildlog import transfer_bytes
+
     run = claim.record
     with locked(paths.lock):
         current = read_run(claim.path)
@@ -2121,6 +2158,8 @@ def take_over_kept_claim(args: CliArguments, claim: HeldClaim, kept: RemoteJobCl
     proc_start = process_identity.process_start(args.pid)
     if not isinstance(proc_start, process_identity.Started):
         return ClaimDenied(1, f"cannot claim: process {args.pid} is not running", to_stderr=True)
+    kept["cleanup_previous_pid"] = kept["pid"]
+    kept["cleanup_previous_proc_start"] = kept["proc_start"]
     kept["pid"] = args.pid
     kept["proc_start"] = proc_start.start
     kept["submitting_session"] = claim_state.session_id(session)
@@ -2423,6 +2462,8 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     record["pid"] = args.pid
     record["proc_start"] = start.start
     _ = record.pop("cleanup_request_id", None)
+    _ = record.pop("cleanup_previous_pid", None)
+    _ = record.pop("cleanup_previous_proc_start", None)
     cleanup_only = record.get("cleanup_pending") is True
     if not cleanup_only:
         record["worktree"] = str(claim_worktree_path(record["worktree"]))
@@ -2588,6 +2629,9 @@ class ClaimReleaseRefused:
     idle_only: bool = False
 
 
+CLAIM_RELEASE_DEADLINE_EXPIRED = "the claim release deadline expired"
+
+
 def mirror_diagnostic_text(value: str, limit: int) -> str:
     """Redact and shorten journal text."""
     from scripts.aws_target.admin_secrets import redact
@@ -2636,14 +2680,21 @@ def release_exact_claims(
     paths: StatePaths, pid: int, identity: claim_state.ClaimIdentity, settings: str, *,
     provider_lock_held: bool = False, remote_work: EndStoppedWork | KeepRemoteWork = KEEP_REMOTE_WORK,
     finish_wait: bool = False,
-    release_deadline: offload.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+    release_deadline: claim_state.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
     watched_claim: HeldClaim | None = None, watched_idle: bool = False,
     expected_owner: claim_state.ClaimProcessOwner | None = None,
 ) -> ClaimsReleased | ClaimReleaseRefused:
-    """Release the claims that pid holds under identity, after their remote start fence settles."""
-    from scripts.mac_test import eligibility, offload
+    """Release the claims that pid holds under identity, after their remote start fence settles.
 
-    with nullcontext() if provider_lock_held else locked(paths.lock):
+    A provider lock wait past release_deadline raises OperationDeadlineExpired.
+    """
+    lock_deadline = (release_deadline.expires_at if isinstance(release_deadline, claim_state.ClaimReleaseDeadline)
+                     else worker_lifecycle.NO_LOCK_DEADLINE)
+
+    def provider_lock() -> AbstractContextManager[None]:
+        return nullcontext() if provider_lock_held else locked(paths.lock, deadline=lock_deadline)
+
+    with provider_lock():
         if paths.platform == "macos":
             try:
                 reservation = claim_state.read_retired_mac_reservation(paths, identity)
@@ -2676,6 +2727,7 @@ def release_exact_claims(
         with ExitStack() as cleanup:
             if paths.platform == "macos" and isinstance(remote_work, EndStoppedWork) and "remote_host" in record:
                 from scripts.copies import copies
+                from scripts.mac_test import offload
 
                 try:
                     cleanup.enter_context(offload.mac_cleanup_lease(saved, record["remote_host"], paths.target))
@@ -2688,9 +2740,12 @@ def release_exact_claims(
             count_legacy = (paths.platform == "macos" and isinstance(saved, claim_state.NoSavedMacRepository)
                             and isinstance(remote_work, EndStoppedWork))
             if "remote_host" in record and (fence_pending or count_legacy or watched_claim is not None):
+                # Only remote work loads offload, so a local release starts light.
+                from scripts.mac_test import eligibility, offload
+
                 scope_key = claim_state.claim_fence_scope_key(path, record)
                 if isinstance(remote_work, EndStoppedWork):
-                    with nullcontext() if provider_lock_held else locked(paths.lock):
+                    with provider_lock():
                         current = read_run(path)
                         if isinstance(current, NoRun) or claim_owner(current) != claim_owner(record):
                             return ClaimReleaseRefused("the exact claim changed before cleanup")
@@ -2749,9 +2804,9 @@ def release_exact_claims(
                         return ClaimReleaseRefused(reason)
                 if not isinstance(observed.result, offload.LeftoversEnded):
                     return ClaimReleaseRefused("the remote work of the claim has not ended")
-            with nullcontext() if provider_lock_held else locked(paths.lock):
-                if isinstance(release_deadline, offload.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
-                    return ClaimReleaseRefused("the claim release deadline expired")
+            with provider_lock():
+                if isinstance(release_deadline, claim_state.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
+                    return ClaimReleaseRefused(CLAIM_RELEASE_DEADLINE_EXPIRED)
                 # The watcher can update its fields during cleanup.
                 current = read_run(path)
                 if isinstance(current, NoRun) or claim_owner(current) != claim_owner(record):
@@ -2770,8 +2825,12 @@ def release_exact_claims(
                     claim_state.record_wait_removal(paths, identity, path)
                 else:
                     path.unlink(missing_ok=True)
-    with nullcontext() if provider_lock_held else locked(paths.lock):
-        block_present = not isinstance(read_block(paths.block), NoMacBlock)
+    try:
+        with provider_lock():
+            block_present = not isinstance(read_block(paths.block), NoMacBlock)
+    except worker_lifecycle.OperationDeadlineExpired:
+        # The claims are gone, so the watcher reads the block itself.
+        block_present = True
     if block_present:
         start_watcher(paths)
     return ClaimsReleased(len(owned), tuple(transfers), fence_missing=fence_missing)
@@ -2782,18 +2841,49 @@ def print_claim_release(released: ClaimsReleased) -> None:
         print("copy_bytes=" + json.dumps(list(released.transfers)))
 
 
+def command_give_back(args: CliArguments, paths: StatePaths) -> int:
+    """Give a taken-over claim back to its ended owner after a failed cleanup.
+
+    The claim then shows an ended owner again, so the watcher rechecks the Mac
+    each pass and one next step can take over the cleanup.
+    """
+    identity = claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt)
+    start = process_identity.process_start(args.pid)
+    if isinstance(start, process_identity.Started):
+        with locked(paths.lock):
+            for claim in read_claims(paths):
+                record = claim.record
+                if ("remote_host" not in record or record.get("cleanup_pending") is not True
+                        or "replaced_reservation" in record or "cleanup_previous_pid" not in record
+                        or "cleanup_previous_proc_start" not in record
+                        or claim_state.claim_identity(record) != identity
+                        or record["pid"] != args.pid or record["proc_start"] != start.start):
+                    continue
+                given: RemoteJobClaim = {**record, "pid": record["cleanup_previous_pid"],
+                                         "proc_start": record["cleanup_previous_proc_start"]}
+                _ = given.pop("cleanup_previous_pid")
+                _ = given.pop("cleanup_previous_proc_start")
+                _ = given.pop("cleanup_request_id", None)
+                write_json(claim.path, given)
+                print("given back")
+                return 0
+    print(f"cannot give back: process {args.pid} holds no taken-over claim", file=sys.stderr)
+    return 12
+
+
 def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held: bool = False,
                     finish_wait: bool = False) -> int:
-    from scripts.mac_test import offload
-
     deadline = args.deadline_monotonic
     if deadline is not None and not math.isfinite(deadline):
         raise ValueError("the claim release deadline must be finite")
-    release_deadline = (offload.ClaimReleaseDeadline(deadline) if deadline is not None
+    release_deadline = (claim_state.ClaimReleaseDeadline(deadline) if deadline is not None
                         else conf.UseConfiguredValue.CURRENT)
-    released = release_exact_claims(paths, args.pid, claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt),
-                                    args.settings, provider_lock_held=provider_lock_held, finish_wait=finish_wait,
-                                    release_deadline=release_deadline)
+    try:
+        released = release_exact_claims(paths, args.pid, claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt),
+                                        args.settings, provider_lock_held=provider_lock_held, finish_wait=finish_wait,
+                                        release_deadline=release_deadline)
+    except worker_lifecycle.OperationDeadlineExpired:
+        released = ClaimReleaseRefused(CLAIM_RELEASE_DEADLINE_EXPIRED)
     if isinstance(released, ClaimReleaseRefused):
         print(f"cannot release: {released.reason}", file=sys.stderr)
         return 12
@@ -3266,9 +3356,11 @@ def parser() -> argparse.ArgumentParser:
     _ = release.add_argument("--pid", type=int, required=True)
     _ = release.add_argument("--settings", default="")
     _ = release.add_argument("--deadline-monotonic", type=float, help=argparse.SUPPRESS)
-    for command in (claim, wait_claim, release):
+    give_back = commands.add_parser("give-back")
+    _ = give_back.add_argument("--pid", type=int, required=True)
+    for command in (claim, wait_claim, release, give_back):
         for field in ("claim-id", "episode", "attempt"):
-            _ = command.add_argument("--" + field, required=command is release, default="")
+            _ = command.add_argument("--" + field, required=command in (release, give_back), default="")
     for command in (claim, wait_claim):
         _ = command.add_argument("--identity", action="store_true")
         _ = command.add_argument("--assignment-file", default="")
@@ -3329,6 +3421,8 @@ def dispatch_command(args: CliArguments, paths: StatePaths) -> int:
         return command_claim_wait(args, paths, session=args.session)
     if args.command == "release":
         return command_release(args, paths)
+    if args.command == "give-back":
+        return command_give_back(args, paths)
     if args.command == "free-now":
         return command_free_now(args, paths)
     if args.command == "off-on-purpose":

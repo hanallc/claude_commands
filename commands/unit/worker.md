@@ -48,6 +48,10 @@ When the stop budget is unusable, `worker.py end` prints the configuration refus
 The worker row stays.
 Correct the named configuration and run `end <name>` again.
 
+If only a finished run result blocks DONE, `end` saves the result in the reply file.
+It then cancels the pass, closes an idle pane and retires the worker.
+`end` keeps a worker in a turn or with a live run, and prints the reason.
+
 For assignment, exit 0 means submitted or accepted for detached compaction.
 The pass and any held role stay active.
 The launcher returns at once. End the director turn after any assigned synchronous review.

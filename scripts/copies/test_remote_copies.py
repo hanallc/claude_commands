@@ -28,17 +28,20 @@ from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport, warm_claim_servers
-from scripts.lib import conf, file_lock, scratch
+from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
+from scripts.lib import conf, file_lock
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.mac_test import floor_claims, mac_gate
+from scripts.mac_test import floor_claims
 from scripts.lint import tmp_sweep
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
+from scripts.lib.process_group import open_descendant_pidfd
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS
+from scripts.lib.python_startup.sitecustomize import startup_environment
 
 
 def expected_remote_lease_columns(state: str, session: str, holder_pid: str) -> tuple[str, str, str]:
@@ -62,6 +65,7 @@ class RemoteCopiesTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, copies_environment(self.root)))
         private = private_copy_config(self.root)
         self.enterContext(mock.patch.dict(os.environ, private.environment))
+        self.enterContext(own_cgroup_process_scan())
         self.source = ImmutableGitSeed.create(self.root, "main", "Copy Tests", "copy@example.invalid",
                                              {"Cargo.toml": "[workspace]\n", "source.txt": "committed\n", "stable.txt": "stable\n"}).checkout
         self.mirror = self.root / "mirrors/repository"
@@ -86,104 +90,6 @@ class RemoteCopiesTests(unittest.TestCase):
         owner = fixture_member("unit", name="mirror-owner", parent=parent.id)
         holder = fixture_worker("live-holder", owner.id)
         return owner, holder
-
-    def test_mac_gate_reconciles_only_selected_mirrors_without_removal_markers(self) -> None:
-        shim = Path.home() / ".claude/scripts/lib/py"
-        shim.parent.mkdir(parents=True)
-        shim.symlink_to(sys.executable)
-        def gate_path(label: str) -> str:
-            return f"gate-mac-gate-{label}-mac-gate-ab12"
-
-        present = gate_path("present")
-        (self.root / present).mkdir()
-        dangling = self.root / gate_path("dangling")
-        dangling.symlink_to(self.root / "missing link target")
-        dangling_path = str(dangling) + "/"
-        gone = str(self.root / gate_path("gone"))
-        custom_gone = str(self.root / "checkout from a custom scratch pattern")
-        held, deferred, replacement, late_held, other_host, authority, removal, cargo = (
-            gate_path(label) for label in ("held", "deferred", "replacement", "late_held", "other_host",
-                                            "authority", "removal", "cargo"))
-        ordinary = "gate-ordinary-mac-gate-ab12"
-        taskless = gate_path("unrelated")
-        names = (present, dangling_path, gone, held, deferred, replacement, late_held, other_host,
-                 authority, removal, cargo, custom_gone, ordinary, taskless)
-        mirrors = {name: replace(self.remote(path=name), task="gate:mac-gate-fixture") for name in names}
-        for name in (ordinary, taskless):
-            mirrors[name] = self.remote(path=name)
-        mirrors[other_host] = replace(mirrors[other_host], host="another-host")
-        for marker in (floor_claims.removal_authority_path(self.root / authority),
-                       scratch.removal_mark(self.root / removal),
-                       scratch.cargo_removal_mark(self.root / cargo)):
-            marker.touch()
-        records = {name: copies.remote_record_path(mirror) for name, mirror in mirrors.items()}
-        with mock.patch.object(copies, "remove_deferred_mirrors"):
-            for mirror in mirrors.values():
-                copies.register_remote(mirror)
-        fields = cast(dict[str, object], json.loads(records[deferred].read_text()))
-        fields["removal"] = "deferred"
-        write_text_atomic(records[deferred], json.dumps(fields))
-        self.assertNotIn("task", cast(dict[str, object], json.loads(records[taskless].read_text())))
-
-        run = subprocess.run
-        current = gate_path("current")
-        (self.root / current).mkdir()
-        trigger = replace(self.remote(path=current), task="gate:mac-gate-current")
-        probed = (current, present, dangling_path, gone, replacement, late_held, authority, removal, cargo, custom_gone)
-        mirrors[current] = trigger
-        with ExitStack() as locks, mock.patch.object(copies, "remove_deferred_mirrors") as remove_deferred:
-            def ssh(command: list[str], *, capture_output: bool, text: bool,
-                    timeout: float) -> subprocess.CompletedProcess[str]:
-                self.assertEqual(command[0], "ssh")
-                self.assertEqual(command[-2], trigger.host)
-                self.assertTrue(text and capture_output)
-                self.assertEqual(timeout, 5)
-                remove_deferred.assert_called_once_with(trigger.host)
-                self.assertEqual(set(shlex.split(command[-1])[3:]), set(probed))
-                for name in probed:
-                    lease = copies.remote_lease_path(mirrors[name])
-                    with file_lock.exclusive(lease, wait=False) as state:
-                        self.assertIs(state, file_lock.LockResult.ACQUIRED)
-                fields = cast(dict[str, object], json.loads(records[replacement].read_text()))
-                fields["last_use"] = 2
-                write_text_atomic(records[replacement], json.dumps(fields))
-                late_lease = copies.remote_lease_path(mirrors[late_held])
-                self.assertIs(locks.enter_context(file_lock.exclusive(late_lease, wait=False)),
-                              file_lock.LockResult.ACQUIRED)
-                return run(["/bin/sh", "-c", command[-1]], capture_output=capture_output, text=True, timeout=timeout)
-
-            held_lock = copies.remote_lease_path(mirrors[held])
-            self.assertIs(locks.enter_context(file_lock.exclusive(held_lock, wait=False)),
-                          file_lock.LockResult.ACQUIRED)
-            with mock.patch.object(subprocess, "run", side_effect=ssh) as probe:
-                copies.register_remote(trigger)
-                probe.assert_not_called()
-                copies.reconcile_remote_mirrors(trigger.host, mac_gate.is_mac_gate_checkout)
-                probe.assert_called_once()
-        for name, record in records.items():
-            self.assertEqual(record.exists(), name not in (gone, custom_gone), name)
-        self.assertTrue(copies.remote_record_path(trigger).exists())
-        self.assertTrue((self.root / present).is_dir())
-        self.assertTrue(dangling.is_symlink())
-
-        for failure in (subprocess.CompletedProcess(["ssh"], 255, "", "fixture disconnect"),
-                        subprocess.TimeoutExpired("ssh", 5)):
-            def failed_ssh(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-                self.assertNotIn(ordinary, shlex.split(command[-1])[3:])
-                self.assertNotIn(taskless, shlex.split(command[-1])[3:])
-                if isinstance(failure, subprocess.TimeoutExpired):
-                    raise failure
-                return failure
-
-            with (self.subTest(failure=failure), redirect_stderr(io.StringIO()) as errors,
-                  mock.patch.object(subprocess, "run", side_effect=failed_ssh) as probe):
-                copies.reconcile_remote_mirrors(trigger.host, mac_gate.is_mac_gate_checkout)
-                probe.assert_called_once()
-                lines = errors.getvalue().splitlines()
-                self.assertEqual(len(lines), 1, lines)
-                self.assertTrue(lines[0].startswith("anomaly:"))
-                self.assertTrue(all(record.exists() for name, record in records.items() if name not in (gone, custom_gone)))
-                self.assertTrue(copies.remote_record_path(trigger).exists())
 
     def test_remote_mirror_record_rejects_non_string_task(self) -> None:
         row = {"kind": "remote-mirror", "owner": "alpha", "repo": "repository",
@@ -266,7 +172,14 @@ class RemoteCopiesTests(unittest.TestCase):
                     copies.SelectedRepository(self.source.name), "remote-host", "mirror/" + identity,
                     holder.current_session)
                 _ = contexts.enter_context(copies.remote_lease(mirror))
-                copies.register_remote(mirror)
+                if identity == missing_owner:
+                    copies.register_remote(replace(mirror, owner=owner.id))
+                    path = copies.remote_record_path(mirror)
+                    record = cast(dict[str, object], json.loads(path.read_text()))
+                    record["owner"] = missing_owner
+                    write_text_atomic(path, json.dumps(record))
+                else:
+                    copies.register_remote(mirror)
                 if identity == str(owner.id):
                     _ = staff.rename(owner.id, "renamed-owner")
                 if identity == "staff-read-error":
@@ -313,8 +226,6 @@ class RemoteCopiesTests(unittest.TestCase):
         fixture = OffloadCommandFixture()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        private_settings = Path(fixture.environment["COPIES_CONFIG"]).with_name("build_folders.conf")
-        _ = shutil.copyfile(private_settings, Path(fixture.environment["CONF_DIR"]) / private_settings.name)
         fixture.environment["STAFF_FILE"] = staff_file
         fixture.fixture["hold_run"] = True
         fixture.sync_fixture()
@@ -461,11 +372,13 @@ class RemoteCopiesTests(unittest.TestCase):
             request, separator, _ = command[-1].partition("; copies_status=")
             if command[0] != "ssh" or not separator:
                 return run(command, **options)
-            arguments = shlex.split(request)[2:]
+            assignment, _, _, *arguments = shlex.split(request)
+            key, value = assignment.split("=", 1)
             self.assertEqual(arguments[0], "mirror-remove")
             claims = floor_claims.ClaimSnapshot(frozenset())
             processes = copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset())
-            with (mock.patch.object(floor_claims, "read_claims", return_value=claims),
+            with (mock.patch.dict(os.environ, {key: value}),
+                  mock.patch.object(floor_claims, "read_claims", return_value=claims),
                   mock.patch.object(copies, "scan_mirror_processes", return_value=processes),
                   redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr):
                 status = copies.main(arguments)
@@ -542,7 +455,7 @@ class RemoteCopiesTests(unittest.TestCase):
             "mirror=copies.RemoteMirror('alpha',copies.SelectedRepository('repository'),'host','mirror/repository','cancel-session'); "
             "lease=copies.remote_lease(mirror); lease.__enter__(); copies.register_remote(mirror); print('ready',flush=True); signal.pause()"
         )
-        child = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True)
+        child = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True, env=startup_environment())
         try:
             self.assertIsNotNone(child.stdout)
             if child.stdout is None:
@@ -587,20 +500,23 @@ class RemoteCopiesTests(unittest.TestCase):
             "from pathlib import Path; import subprocess,sys; from scripts.copies import copies; "
             "tree=Path(sys.argv[1]); "
             "lease=copies.local_mirror_lease(tree,'surviving-session'); lease.__enter__(); "
-            "child=subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'],pass_fds=copies.COMMAND_LOCKS.get(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+            "child=subprocess.Popen([sys.executable,'-c','import sys; sys.stdin.read()'],"
+            "stdin=sys.stdin,pass_fds=copies.COMMAND_LOCKS.get(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
             "Path(sys.argv[2]).write_text(str(child.pid))"
         )
-        answer = subprocess.run([sys.executable, "-c", program, str(self.mirror), str(ready)],
-                                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
-        self.assertEqual(answer.returncode, 0, answer.stderr)
-        pid = int(ready.read_text())
-        try:
+        reader, writer = os.pipe()
+        with ExitStack() as lifeline:
+            _ = lifeline.callback(os.close, reader)
+            _ = lifeline.callback(os.close, writer)
+            answer = subprocess.run([sys.executable, "-c", program, str(self.mirror), str(ready)],
+                                    cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
+                                    stdin=reader, timeout=10, env=startup_environment())
+            self.assertEqual(answer.returncode, 0, answer.stderr)
+            self.assertGreater(int(ready.read_text()), 1)
             with self.assertRaisesRegex(copies.CopyError, "surviving-session"):
                 with copies.local_mirror_lease(self.mirror, "remove"):
                     self.fail("A surviving child lost its lease")
             self.assertTrue((self.mirror / ".copy-record.json").exists())
-        finally:
-            os.kill(pid, signal.SIGKILL)
 
     def mirror_receiver(self, session: str, *command: str) -> list[str]:
         script = Path(copies.__file__).resolve()
@@ -618,14 +534,17 @@ signal.pause()
 """
         unrelated = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
         receiver: subprocess.Popen[str] = subprocess.Popen(self.mirror_receiver("cut-session", sys.executable, "-c", program),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        children: tuple[int, ...] = ()
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=startup_environment())
+        child_handles: list[int] = []
         try:
             assert receiver.stdin is not None and receiver.stdout is not None
             self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
                             "The receiver did not start")
             children = tuple(map(int, cast(str, receiver.stdout.readline()).split()))
             self.assertEqual(len(children), 2)
+            if sys.platform == "linux":
+                for pid in children:
+                    child_handles.append(open_descendant_pidfd(pid))
             self.assertEqual(os.getsid(unrelated.pid), os.getsid(receiver.pid))
             with self.assertRaisesRegex(copies.CopyError, "cut-session"):
                 with copies.local_mirror_lease(self.mirror, "busy-check"):
@@ -640,11 +559,10 @@ signal.pause()
             self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
                             "A child kept the channel open")
             self.assertEqual(receiver.stdout.read(1), "")
-            children = ()
             self.assertIsNone(unrelated.poll())
 
             with subprocess.Popen(self.mirror_receiver("next-session", sys.executable, "-c", "pass"), stdin=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True) as next_receiver:
+                                  stderr=subprocess.PIPE, text=True, env=startup_environment()) as next_receiver:
                 try:
                     self.assertEqual(next_receiver.wait(timeout=TEST_HANG_GUARD_SECS), 0)
                 finally:
@@ -654,9 +572,12 @@ signal.pause()
             if receiver.poll() is None:
                 receiver.kill()
                 _ = receiver.wait(timeout=5)
-            for pid in reversed(children):
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
+            for descriptor in child_handles:
+                try:
+                    with suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                finally:
+                    os.close(descriptor)
             for stream in (receiver.stdin, receiver.stdout, receiver.stderr):
                 if stream is not None:
                     stream.close()
@@ -681,17 +602,23 @@ signal.pause()
                 signal.pidfd_send_signal(descriptor, signal.SIGKILL)
 
         command = self.mirror_receiver("cut-session", sys.executable, "-c", program)
-        with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as receiver,
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8") as errors,
+              subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                               text=True, env=startup_environment()) as receiver,
               ExitStack() as descriptors):
             try:
                 assert receiver.stdin is not None and receiver.stdout is not None
                 self.assertTrue(select.select([receiver.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
                                 "The receiver did not start")
-                leader, child = map(int, cast(str, receiver.stdout.readline()).split())
-                child_exit = os.pidfd_open(child)
+                fields = cast(str, receiver.stdout.readline()).split()
+                if len(fields) != 2:
+                    _ = errors.seek(0)
+                    self.fail(f"The receiver did not report two PIDs. {errors.read()}")
+                leader, child = map(int, fields)
+                child_exit = open_descendant_pidfd(child)
                 _ = descriptors.callback(os.close, child_exit)
                 _ = descriptors.callback(stop_child, child_exit)
-                leader_exit = os.pidfd_open(leader)
+                leader_exit = open_descendant_pidfd(leader)
                 _ = descriptors.callback(os.close, leader_exit)
                 _ = receiver.stdin.write("x")
                 receiver.stdin.flush()
@@ -816,23 +743,19 @@ signal.pause()
                 self.assertIn("copies.py mirror-use", copies.remote_use_command(mirror, "true"))
 
     @contextmanager
-    def open_file_process(self, path: Path, mode: str = "r") -> Generator[subprocess.Popen[str]]:
+    def open_file_process(self, path: Path, mode: str = "r") -> Generator[ManagedProcess[str]]:
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text("held\n")
-        child = subprocess.Popen([
+        with launch([
             sys.executable, "-c",
             "import signal,sys; held=open(sys.argv[1],sys.argv[2]); print('ready',flush=True); signal.pause()",
             str(path), mode,
-        ], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-        try:
+        ], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
             if child.stdout is None:
                 self.fail("The child has no readiness stream")
             self.assertTrue(select.select([child.stdout], [], [], 10)[0])
             self.assertEqual(child.stdout.readline(), "ready\n")
             yield child
-        finally:
-            child.kill()
-            _ = child.communicate(timeout=10)
 
     def test_open_file_below_mirror_keeps_the_mirror_busy(self) -> None:
         for mode in ("r", "w", "r+"):

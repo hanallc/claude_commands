@@ -55,10 +55,12 @@ class PrunePhaseNotesTests(unittest.TestCase):
         write_text_atomic(alpha / ".unit.toml", 'plan = "docs/alpha.md"\nresponsibilities = []\n')
         doc = checkout / f"docs/{name}-production.md"
         doc.parent.mkdir(parents=True)
+        _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet", "-b", "production"],
+                           capture_output=True, check=True)
         _ = doc.write_text("\n".join((
             f"# Production — {name}", "", "## Production Context", "",
-            "- **Merge branch:** `production`", f"- **Showrunner checkout:** `{checkout}`",
-            "- **Log:** `production.log`", "",
+            "- **Merge branch:** `production`",
+            "",
         )), encoding="utf-8")
         self.timer(name, doc)
         unit = unit_membership(name, "alpha")

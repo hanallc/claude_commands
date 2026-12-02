@@ -4,14 +4,14 @@ No source is imported or evaluated. Callers own certification and execution.
 """
 from __future__ import annotations
 
-import ast
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 import fcntl
-from functools import cache
+from functools import cache, partial
 from hashlib import sha256
 from heapq import heapreplace
 from importlib.metadata import packages_distributions
@@ -26,13 +26,12 @@ import os
 import posixpath
 import re
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 from time import monotonic
-from typing import cast
+from typing import Final, cast
 
 from scripts.lib import cancellation, conf
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
@@ -42,6 +41,12 @@ from scripts.test_times.gate_record import (
     RecursiveDirectory, WholeRepository, module_read_record,
 )
 from scripts.production.gate_modules import is_test_module
+from scripts.production.source_facts import (
+    AbsolutePathRoot, ExtractionResult, ImportedRoot, IndexedSource, InvalidPython,
+    OutsideRepository, ParameterRoot, RepositoryScan, ScanCall, ScanPath, ScanPattern,
+    ScanScope, SourceBindings, SourceFacts, SourceFileRoot, SourceGraph, UnrootedPath,
+    ValidPython, extract_facts, extract_slice, path_tokens,
+)
 from scripts.style.git_process import GitBlob, parse_status_z, parse_tree_listing, read_batch_blob
 
 
@@ -96,12 +101,119 @@ class SelectionNotRun:
     pass
 
 
+class EvidenceKind(str, Enum):
+    CHANGED_MODULE = "changed module"
+    IMPORT = "import"
+    FIXTURE_IMPORT = "fixture import"
+    NAMED_PATH = "named path"
+    CONFIG_READ = "config read"
+    RECORDED_FILE = "recorded file read"
+    RECORDED_FOLDER = "recorded folder read"
+    SCAN_ROOT = "scan root"
+    UNRESOLVED_SCAN = "unresolved **/* fallback"
+    MISSING_RECORD = "missing read record"
+
+
+@dataclass(frozen=True, order=True)
+class SelectionMatch:
+    kind: EvidenceKind
+    changed_path: str
+    source: str
+    detail: str
+
+
+class SelectionEvidenceNotRequested(Enum):
+    SKIP = "skip"
+
+
+SKIP_EVIDENCE: Final = SelectionEvidenceNotRequested.SKIP
+type SelectionEvidence = list[SelectionMatch] | SelectionEvidenceNotRequested
+
+
+@dataclass(frozen=True)
+class ModuleSelectionEvidence:
+    module: Path
+    matches: tuple[SelectionMatch, ...]
+
+
+@dataclass(frozen=True)
+class LiveSelection:
+    """Use landing branches and the current full-run reads."""
+
+
+LIVE_SELECTION = LiveSelection()
+
+
+@dataclass(frozen=True)
+class SelectionReplay:
+    """Use the supplied base and full-run reads."""
+
+    reads: Mapping[str, ModuleReadRecord]
+    original_repo: Path
+    git_env: Mapping[str, str]
+
+
+class UnresolvedRepositoryScan(RepositoryScan):
+    """A scan that uses the repository root because its path is unknown."""
+
+
+def record_hours(newest: datetime) -> int:
+    """Give the whole hours since the newest full run with read records."""
+    return int((datetime.now(UTC) - newest) / timedelta(hours=1))
+
+
+@dataclass(frozen=True)
+class RecordsFresh:
+    """The newest full run is within the age limit; its reads replace unresolved folder scans."""
+
+    newest: datetime
+    limit_hours: int
+
+    def age_hours(self) -> int:
+        return record_hours(self.newest)
+
+
+@dataclass(frozen=True)
+class RecordsTooOld:
+    """The newest full run is past the age limit; a tree with an unresolved folder scan runs the full suite."""
+
+    newest: datetime
+    limit_hours: int
+
+    def age_hours(self) -> int:
+        return record_hours(self.newest)
+
+    def reason(self) -> str:
+        return f"read records are {self.age_hours()} h old; limit {self.limit_hours} h"
+
+
+@dataclass(frozen=True)
+class NoFullRunRecord:
+    """No full run has read records; a tree with an unresolved folder scan runs the full suite."""
+
+    limit_hours: int
+
+    def reason(self) -> str:
+        return "no full run has read records"
+
+
+@dataclass(frozen=True)
+class RecordAgeNotRead:
+    """The selection read no record age: no change, or a replay that supplies its own reads."""
+
+
+RECORD_AGE_NOT_READ: Final = RecordAgeNotRead()
+type RecordAge = RecordsFresh | RecordsTooOld | NoFullRunRecord | RecordAgeNotRead
+
+
 @dataclass(frozen=True)
 class AffectedSelection:
     base: CertifiedBase
     changed_files: tuple[str, ...]
     modules: tuple[Path, ...]
     run: SelectionRun | SelectionNotRun = field(default_factory=SelectionNotRun, compare=False)
+    evidence: tuple[ModuleSelectionEvidence, ...] = field(default=(), compare=False)
+    records: RecordAge = field(default=RECORD_AGE_NOT_READ, compare=False)
 
 
 @dataclass(frozen=True)
@@ -114,9 +226,9 @@ class GraphError(Exception):
     """Git or source cannot establish a safe dependency graph."""
 
 
-def git_output(repo: Path, *arguments: str) -> str:
+def git_output(repo: Path, *arguments: str, env: Mapping[str, str] | None = None) -> str:
     result = subprocess.run(["git", "-C", str(repo), *arguments],
-                            capture_output=True, text=True, errors="replace", check=False)
+                            capture_output=True, text=True, errors="replace", check=False, env=env)
     if result.returncode:
         raise GraphError(result.stderr.strip() or f"git {' '.join(arguments)} failed")
     return result.stdout
@@ -126,354 +238,12 @@ def git_output(repo: Path, *arguments: str) -> str:
 CACHE_FORMAT_VERSION = 4
 EXTRACTOR_VERSION = 11
 FACT_CACHE_NAME = f"affected-module-facts-{CACHE_FORMAT_VERSION}-{EXTRACTOR_VERSION}.sqlite"
-PATH_TOKEN = re.compile(r"[A-Za-z0-9_.\-/]+")
 
 
-@dataclass(frozen=True)
-class ValidPython:
-    pass
-
-
-@dataclass(frozen=True)
-class InvalidPython:
-    message: str
-
-
-@dataclass(frozen=True)
-class SourceFileRoot:
-    pass
-
-
-@dataclass(frozen=True)
-class AbsolutePathRoot:
-    path: str
-
-
-@dataclass(frozen=True)
-class ParameterRoot:
-    name: str
-
-
-@dataclass(frozen=True)
-class ImportedRoot:
-    target: str
-
-
-@dataclass(frozen=True)
-class UnrootedPath:
-    pass
-
-
-@dataclass(frozen=True)
-class OutsideRepository:
-    pass
-
-
-@dataclass(frozen=True)
-class ScanPath:
-    root: SourceFileRoot | AbsolutePathRoot | ParameterRoot | ImportedRoot
-    parts: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class ScanPattern:
-    directory: ScanPath | UnrootedPath
-    pattern: str
-    recursive: bool
-
-
-@dataclass(frozen=True)
-class ScanCall:
-    target: str
-    arguments: tuple[ScanPath | UnrootedPath, ...]
-    keywords: tuple[tuple[str, ScanPath | UnrootedPath], ...]
-
-
-type SourceBindings = tuple[tuple[str, ScanPath | UnrootedPath], ...]
-
-
-@dataclass(frozen=True)
-class ScanScope:
-    name: str
-    parameters: tuple[str, ...]
-    bindings: SourceBindings
-    scans: tuple[ScanPattern, ...]
-    calls: tuple[ScanCall, ...]
-
-
-@dataclass(frozen=True, order=True)
-class RepositoryScan:
-    directory: str
-    pattern: str
-    recursive: bool
-
-
-@dataclass(frozen=True)
-class SourceFacts:
-    # Relative imports retain their level until resolved from the current path.
-    imports: tuple[tuple[int, str, tuple[str, ...]], ...]
-    tokens: frozenset[str]
-    config_reads: frozenset[str]
-    syntax: ValidPython | InvalidPython = ValidPython()
-    scan_scopes: tuple[ScanScope, ...] = ()
-
-
-@dataclass(frozen=True)
-class SourceGraph:
-    imports: dict[str, set[str]]
-    tokens: dict[str, frozenset[str]]
-    config_reads: dict[str, frozenset[str]]
-    repository_scans: dict[str, frozenset[RepositoryScan]]
-
-
-def path_tokens(text: str) -> frozenset[str]:
-    return frozenset(match.group().removeprefix("./") for match in PATH_TOKEN.finditer(text))
-
-
-def scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
-    """Visit one lexical scope without entering a nested scope."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-        return
-    yield node
-    for child in ast.iter_child_nodes(node):
-        yield from scope_nodes(child)
-
-
-def scan_path(node: ast.AST, bindings: dict[str, ScanPath | UnrootedPath],
-              aliases: dict[str, str]) -> ScanPath | UnrootedPath:
-    """Retain a source path without reading or executing source."""
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        name = ast.unparse(node)
-        if name in bindings:
-            return bindings[name]
-    if isinstance(node, ast.Name) and node.id == "__file__":
-        return ScanPath(SourceFileRoot())
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str) and PurePosixPath(node.right.value).is_absolute():
-            return ScanPath(AbsolutePathRoot(node.right.value))
-        left = scan_path(node.left, bindings, aliases)
-        if isinstance(left, ScanPath) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
-            suffix = PurePosixPath(node.right.value)
-            return ScanPath(left.root, (*left.parts, *suffix.parts))
-    if isinstance(node, ast.Attribute) and node.attr == "parent":
-        parent = scan_path(node.value, bindings, aliases)
-        if isinstance(parent, ScanPath):
-            return ScanPath(parent.root, (*parent.parts, ".."))
-    if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents"
-            and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int) and node.slice.value >= 0):
-        parent = scan_path(node.value.value, bindings, aliases)
-        if isinstance(parent, ScanPath):
-            return ScanPath(parent.root, parent.parts + ("..",) * (node.slice.value + 1))
-    if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"resolve", "absolute", "expanduser"}:
-            return scan_path(node.func.value, bindings, aliases)
-        if ast.unparse(node.func).rsplit(".", 1)[-1] in {"Path", "PurePath", "PurePosixPath"} and node.args:
-            first = node.args[0]
-            if isinstance(first, ast.Constant) and isinstance(first.value, str) and PurePosixPath(first.value).is_absolute():
-                result = ScanPath(AbsolutePathRoot(first.value))
-            else:
-                result = scan_path(first, bindings, aliases)
-            for argument in node.args[1:]:
-                if not isinstance(result, ScanPath) or not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
-                    return UnrootedPath()
-                suffix = PurePosixPath(argument.value)
-                if suffix.is_absolute():
-                    result = ScanPath(AbsolutePathRoot(argument.value))
-                else:
-                    result = ScanPath(result.root, (*result.parts, *suffix.parts))
-            return result
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        name = ast.unparse(node)
-        for alias, target in aliases.items():
-            if name == alias or name.startswith(alias + "."):
-                return ScanPath(ImportedRoot(target + name.removeprefix(alias)))
-    return UnrootedPath()
-
-
-type ScanNode = ast.Import | ast.ImportFrom | ast.Assign | ast.AnnAssign | ast.Call
-type ScopeDefinition = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
-
-
-def source_scan_scopes(definitions: dict[str, tuple[ScopeDefinition, list[ScanNode]]],
-                       ls_files_calls: set[ast.Call]) -> tuple[ScanScope, ...]:
-    """Resolve each scope after the walk records all definitions."""
-    scopes: list[ScanScope] = []
-    environments: dict[str, tuple[dict[str, ScanPath | UnrootedPath], dict[str, str]]] = {}
-    for name, (definition, nodes) in definitions.items():
-        parent = name.rpartition(".")[0]
-        inherited, imported = environments.get(parent, ({}, {}))
-        bindings = dict(inherited)
-        aliases = dict(imported)
-        parameters: tuple[str, ...] = ()
-        if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            parameters = tuple(argument.arg for argument in (*definition.args.posonlyargs, *definition.args.args,
-                                                             *definition.args.kwonlyargs))
-            if parameters and parameters[0] in {"self", "cls"}:
-                parameters = parameters[1:]
-            bindings.update((parameter, ScanPath(ParameterRoot(parameter))) for parameter in parameters)
-        scans: list[ScanPattern] = []
-        calls: list[ScanCall] = []
-        for node in nodes:
-            if isinstance(node, ast.Import):
-                aliases.update((alias.asname or alias.name, alias.name) for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                module = "." * node.level + (node.module or "")
-                aliases.update((alias.asname or alias.name, module + ("." if node.module else "") + alias.name)
-                               for alias in node.names)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                value = scan_path(node.value, bindings, aliases)
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                bindings.update((ast.unparse(target), value) for target in targets
-                                if isinstance(target, (ast.Name, ast.Attribute)))
-            elif isinstance(node, ast.Call):
-                target = ast.unparse(node.func)
-                if target.startswith(("self.", "cls.")):
-                    target = parent + "." + target.split(".", 1)[1]
-                for alias, imported_name in aliases.items():
-                    if target == alias or target.startswith(alias + "."):
-                        target = imported_name + target.removeprefix(alias)
-                        break
-                for prefix in (name, parent):
-                    if f"{prefix}.{target}".lstrip(".") in definitions:
-                        target = f"{prefix}.{target}".lstrip(".")
-                        break
-                arguments = tuple(scan_path(argument, bindings, aliases) for argument in node.args)
-                keywords = tuple((keyword.arg, scan_path(keyword.value, bindings, aliases))
-                                 for keyword in node.keywords if keyword.arg is not None)
-                if target in definitions or any(isinstance(value, ScanPath) for value in (*arguments, *(item[1] for item in keywords))):
-                    calls.append(ScanCall(target, arguments, keywords))
-                if isinstance(node.func, ast.Attribute) and node.func.attr in {"glob", "rglob"}:
-                    directory = scan_path(node.func.value, bindings, aliases)
-                    pattern = node.args[0] if node.args else ast.Constant("*")
-                    if isinstance(pattern, ast.Constant) and isinstance(pattern.value, str):
-                        scans.append(ScanPattern(directory, pattern.value, node.func.attr == "rglob"))
-                    else:
-                        scans.append(ScanPattern(directory, "*", True))
-                elif target.endswith(".walk") and arguments:
-                    scans.append(ScanPattern(arguments[0], "*", True))
-                elif node in ls_files_calls:
-                    directories = [value for key, value in keywords if key == "cwd"] or list(arguments)
-                    if directories:
-                        scans.append(ScanPattern(directories[0], "*", True))
-        environments[name] = bindings, aliases
-        scopes.append(ScanScope(name, parameters, tuple(bindings.items()), tuple(scans), tuple(calls)))
-    return tuple(scopes)
-
-
-class _SourceFactWalk:
-    def __init__(self, tree: ast.Module, config_reads: set[str]) -> None:
-        self.definitions: dict[str, tuple[ScopeDefinition, list[ScanNode]]] = {"": (tree, [])}
-        self.imports_by_depth: dict[int, list[ast.Import | ast.ImportFrom]] = defaultdict(list)
-        self.config_calls: list[tuple[ast.expr, str]] = []
-        self.ls_files_calls: set[ast.Call] = set()
-        self.walk(tree, config_reads)
-
-    def walk(self, tree: ast.Module, config_reads: set[str]) -> None:
-        stack: list[tuple[ast.AST, int, str, list[ScanNode] | None, bool] | None] = [
-            (tree, 0, "", self.definitions[""][1], False)
-        ]
-        active_calls: list[ast.Call] = []
-        while stack:
-            entry = stack.pop()
-            if entry is None:
-                _ = active_calls.pop()
-                continue
-            node, depth, name, scope, in_copy_source = entry
-            child_depth = depth + 1
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                name = f"{name}.{node.name}".lstrip(".")
-                body: list[ScanNode] = []
-                self.definitions[name] = node, body
-                # Scans use only the body. Imports and definitions can also occur in other fields.
-                fields = list(cast(Iterator[tuple[str, object]], ast.iter_fields(node)))
-                for field, value in reversed(fields):
-                    children = cast(list[object], value) if isinstance(value, list) else [value]
-                    child_scope = body if field == "body" else None
-                    for child in reversed(children):
-                        if isinstance(child, ast.AST):
-                            stack.append((child, child_depth, name, child_scope, in_copy_source))
-                continue
-
-            if isinstance(node, ast.Lambda):
-                scope = None
-            copy_source: ast.expr | None = None
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                self.imports_by_depth[depth].append(node)
-                if scope is not None:
-                    scope.append(node)
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                if scope is not None:
-                    scope.append(node)
-            elif isinstance(node, ast.Call):
-                if scope is not None:
-                    scope.append(node)
-                active_calls.append(node)
-                # Pop the active call after its children.
-                stack.append(None)
-                if node.args:
-                    first = node.args[0]
-                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                        self.config_calls.append((node.func, first.value))
-                    if isinstance(node.func, ast.Attribute) and node.func.attr == "copytree":
-                        copy_source = first
-            elif isinstance(node, ast.Constant):
-                if node.value == "ls-files":
-                    self.ls_files_calls.update(active_calls)
-                if in_copy_source and node.value == "config":
-                    config_reads.add("*")
-                continue
-            elif isinstance(node, ast.JoinedStr) and any(
-                    isinstance(part, ast.Constant) and isinstance(part.value, str) and part.value.endswith(".conf")
-                    for part in node.values):
-                config_reads.add("*")
-
-            for child in reversed(list(ast.iter_child_nodes(node))):
-                stack.append((child, child_depth, name, scope, in_copy_source or child is copy_source))
-
-
-def extract_facts(text: str, path: str) -> SourceFacts:
-    tokens = path_tokens(text)
-    config_reads = {Path(token).name.removesuffix(".conf") for token in tokens if token.endswith(".conf")}
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError as error:
-        return SourceFacts((), tokens, frozenset(config_reads), InvalidPython(error.msg))
-    walk = _SourceFactWalk(tree, config_reads)
-    imports: list[tuple[int, str, tuple[str, ...]]] = []
-    conf_modules: set[str] = set()
-    conf_functions: set[str] = set()
-    # Group the imports by depth to preserve breadth-first order.
-    for node in chain.from_iterable(walk.imports_by_depth[depth] for depth in sorted(walk.imports_by_depth)):
-        if isinstance(node, ast.Import):
-            imports.extend((0, alias.name, ()) for alias in node.names)
-            conf_modules.update(alias.asname or alias.name for alias in node.names
-                                if alias.name in {"conf", "scripts.lib.conf"})
-        else:
-            imports.append((node.level, node.module or "", tuple(alias.name for alias in node.names)))
-            if not node.level and node.module == "scripts.lib":
-                conf_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "conf")
-            elif not node.level and node.module == "scripts.lib.conf":
-                conf_functions.update(alias.asname or alias.name for alias in node.names)
-    for function, first in walk.config_calls:
-        reader = isinstance(function, ast.Name) and function.id in conf_functions
-        if isinstance(function, ast.Attribute):
-            parts: list[str] = []
-            module = function.value
-            while isinstance(module, ast.Attribute):
-                parts.append(module.attr)
-                module = module.value
-            if isinstance(module, ast.Name):
-                reader = ".".join((module.id, *reversed(parts))) in conf_modules
-        if reader:
-            config_reads.add(Path(first).name.removesuffix(".conf"))
-    return SourceFacts(tuple(imports), tokens, frozenset(config_reads),
-                       scan_scopes=source_scan_scopes(walk.definitions, walk.ls_files_calls))
-
-
-def indexed_files(repo: Path) -> tuple[set[str], dict[str, str]]:
+def indexed_files(repo: Path, *, env: Mapping[str, str] | None = None) -> tuple[set[str], dict[str, str]]:
     tracked: set[str] = set()
     blobs: dict[str, str] = {}
-    for entry in git_output(repo, "ls-files", "--stage", "-z").split("\0"):
+    for entry in git_output(repo, "ls-files", "--stage", "-z", env=env).split("\0"):
         if not entry:
             continue
         metadata, path = entry.split("\t", 1)
@@ -756,15 +526,15 @@ def module_dependencies(module: str, tracked: set[str]) -> set[str]:
     return candidates & tracked
 
 
-def revision_files(repo: Path, revision: str) -> dict[str, str]:
-    return {path: entry.object for path, entry in parse_tree_listing(git_output(repo, "ls-tree", "-rz", revision)).items()
-            if entry.kind == "blob"}
+def revision_files(repo: Path, revision: str, *, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    listing = git_output(repo, "ls-tree", "-rz", revision, env=env)
+    return {path: entry.object for path, entry in parse_tree_listing(listing).items() if entry.kind == "blob"}
 
 
-def blob_texts(repo: Path, blobs: set[str]) -> dict[str, str]:
+def blob_texts(repo: Path, blobs: set[str], *, env: Mapping[str, str] | None = None) -> dict[str, str]:
     try:
         result = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"],
-                                input=("\n".join(sorted(blobs)) + "\n").encode(), capture_output=True, check=False)
+                                input=("\n".join(sorted(blobs)) + "\n").encode(), capture_output=True, check=False, env=env)
     except OSError as error:
         raise GraphError(str(error)) from error
     if result.returncode:
@@ -783,8 +553,9 @@ def dirty_paths(repo: Path) -> set[str]:
     return parse_status_z(git_output(repo, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"))
 
 
-def worktree_files(repo: Path, dirty: set[str]) -> tuple[set[str], dict[str, str]]:
-    indexed, blobs = indexed_files(repo)
+def worktree_files(repo: Path, dirty: set[str], *, env: Mapping[str, str] | None = None
+                   ) -> tuple[set[str], dict[str, str]]:
+    indexed, blobs = indexed_files(repo, env=env)
     paths = {path for path in indexed | dirty if path.endswith(".py")}
     return {path for path in paths if (repo / path).is_file()}, blobs
 
@@ -950,7 +721,7 @@ def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_module
         for scan in scope.scans:
             root = directory(source, scan.directory, parameters)
             if isinstance(root, UnrootedPath):
-                yield RepositoryScan(".", scan.pattern, True)
+                yield UnresolvedRepositoryScan(".", scan.pattern, True)
             elif isinstance(root, RepositoryDirectory):
                 yield RepositoryScan(root.path, scan.pattern, scan.recursive)
 
@@ -1102,10 +873,6 @@ def extraction_time(run: SelectionRun | None) -> Generator[None]:
             run.extraction_s += monotonic() - started
 
 
-type ExtractionResult = SourceFacts | Exception
-type IndexedSource = tuple[int, str, str]
-
-
 def extraction_slices(sources: list[tuple[str, str]], processes: int) -> list[list[IndexedSource]]:
     slices: list[list[IndexedSource]] = [[] for _ in range(processes)]
     loads = [(0, 0, index) for index in range(processes)]
@@ -1115,29 +882,6 @@ def extraction_slices(sources: list[tuple[str, str]], processes: int) -> list[li
         slices[index].append(item)
         _ = heapreplace(loads, (length + len(item[2]), count + 1, index))
     return slices
-
-
-def extract_slice_results(sources: list[IndexedSource]) -> list[tuple[int, ExtractionResult]]:
-    results: list[tuple[int, ExtractionResult]] = []
-    for index, path, source in sources:
-        try:
-            result = extract_facts(source, path)
-        except Exception as error:
-            results.append((index, error))
-        else:
-            results.append((index, result))
-    return results
-
-
-def extract_slice(connection: Connection) -> None:
-    # The parent blocks cancellation while it registers new workers.
-    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, cancellation.CANCELLATION_SIGNALS)
-    with connection:
-        try:
-            sources = cast(list[IndexedSource], connection.recv())
-        except (EOFError, OSError):
-            return
-        connection.send(extract_slice_results(sources))
 
 
 def extract_slices(sources: list[tuple[str, str]], processes: int) -> dict[str, ExtractionResult]:
@@ -1228,7 +972,7 @@ def pooled_fact_reader(paths: list[str], read_source: Callable[[str], str], proc
 
 def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
                     cached: dict[str, SourceFacts], *, worktree: bool, run: SelectionRun | None = None,
-                    processes: int = 1,
+                    processes: int = 1, input_mode: LiveSelection | SelectionReplay = LIVE_SELECTION,
                     ) -> SourceGraph:
     bare_modules: dict[str, set[str]] = defaultdict(set)
     for path in paths:
@@ -1241,7 +985,10 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
         if missing:
             with extraction_time(run):
                 try:
-                    texts = blob_texts(repo, missing)
+                    if isinstance(input_mode, SelectionReplay):
+                        texts = blob_texts(repo, missing, env=input_mode.git_env)
+                    else:
+                        texts = blob_texts(repo, missing)
                 except (GraphError, OSError, ValueError):
                     if run is not None:
                         run.cache_misses += len(missing)
@@ -1300,7 +1047,8 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
 
         dependencies.discard(path)
         graph[path] = dependencies
-    scans = repository_scan_graph(repo, scan_facts, bare_modules) if worktree or unresolved_scan_paths(scan_facts) else {}
+    scan_repo = input_mode.original_repo if isinstance(input_mode, SelectionReplay) else repo
+    scans = repository_scan_graph(scan_repo, scan_facts, bare_modules) if worktree or unresolved_scan_paths(scan_facts) else {}
     return SourceGraph(graph, tokens, config_reads, scans)
 
 
@@ -1312,25 +1060,85 @@ MODULE_HISTORY_SQL = (
     + "AND recorded.config_reads IS NOT NULL) ORDER BY started_at DESC, id DESC LIMIT 1) AS config_gate, "
     + "(SELECT id FROM eligible WHERE "
     + "EXISTS (SELECT 1 FROM gate_modules AS recorded WHERE recorded.run_id = eligible.id "
-    + "AND recorded.folder_scans IS NOT NULL) ORDER BY started_at DESC, id DESC LIMIT 1) AS folder_gate, "
+    + "AND recorded.folder_scans_set IS NOT NULL) ORDER BY started_at DESC, id DESC LIMIT 1) AS folder_gate, "
     + "(SELECT id FROM eligible WHERE "
     + "EXISTS (SELECT 1 FROM gate_modules AS recorded WHERE recorded.run_id = eligible.id "
-    + "AND recorded.content_reads IS NOT NULL) ORDER BY started_at DESC, id DESC LIMIT 1) AS content_gate) "
+    + "AND recorded.content_reads_set IS NOT NULL) ORDER BY started_at DESC, id DESC LIMIT 1) AS content_gate) "
     + "SELECT suite, module, CASE WHEN run_id = config_gate THEN config_reads END, "
-    + "CASE WHEN run_id = folder_gate THEN folder_scans END, "
-    + "CASE WHEN run_id = content_gate THEN content_reads END FROM latest CROSS JOIN gate_modules "
+    + "CASE WHEN run_id = folder_gate THEN folders.value END, "
+    + "CASE WHEN run_id = content_gate THEN contents.value END FROM latest CROSS JOIN gate_modules "
+    + "LEFT JOIN gate_read_sets AS folders ON folders.id = folder_scans_set "
+    + "LEFT JOIN gate_read_sets AS contents ON contents.id = content_reads_set "
     + "WHERE run_id IN (config_gate, folder_gate, content_gate) ORDER BY suite, module, attempt"
 )
 
 
-def latest_module_reads() -> dict[str, ModuleReadRecord]:
-    """Read each field from its newest eligible full gate."""
+NEWEST_FULL_RUN_SQL = (
+    "SELECT MAX(epoch_microseconds(started_at)) FROM gate_runs AS eligible "
+    + "WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND EXISTS (SELECT 1 FROM gate_modules AS recorded "
+    + "WHERE recorded.run_id = eligible.id AND recorded.content_reads_set IS NOT NULL)"
+)
+
+
+def record_age(connection: sqlite3.Connection, limit_hours: int, now: datetime
+               ) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
+    """Judge the newest full gate with file reads against affected.record_max_age_hours."""
+    from scripts.buildlog.index import epoch_microseconds
+
+    connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
+    row = cast(tuple[int | None], connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
+    if row[0] is None:
+        return NoFullRunRecord(limit_hours)
+    newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[0])
+    if now - newest > timedelta(hours=limit_hours):
+        return RecordsTooOld(newest, limit_hours)
+    return RecordsFresh(newest, limit_hours)
+
+
+@dataclass(frozen=True)
+class LatestReads:
+    """The newest full-run read records and the age of the newest file-read record."""
+
+    reads: dict[str, ModuleReadRecord]
+    records: RecordsFresh | RecordsTooOld | NoFullRunRecord
+
+
+def latest_module_reads(limit_hours: int, now: datetime) -> LatestReads:
+    """Read each field from its newest eligible full gate, with one index read."""
     from scripts.buildlog import index
 
     _ = index.update()
     with closing(index.read_only()) as connection:
-        rows = cast(list[tuple[str, str, str | None, str | None, str | None]],
-                    connection.execute(MODULE_HISTORY_SQL, (MAC_LINUX_TARGET,)).fetchall())
+        return LatestReads(full_run_reads(connection), record_age(connection, limit_hours, now))
+
+
+@dataclass(frozen=True)
+class NoCompletionCutoff:
+    pass
+
+
+@dataclass(frozen=True)
+class CompletedBefore:
+    instant: datetime
+
+
+NO_COMPLETION_CUTOFF: Final = NoCompletionCutoff()
+
+
+def full_run_reads(connection: sqlite3.Connection, *,
+                   completed_before: NoCompletionCutoff | CompletedBefore = NO_COMPLETION_CUTOFF
+                   ) -> dict[str, ModuleReadRecord]:
+    query = MODULE_HISTORY_SQL
+    parameters = (MAC_LINUX_TARGET,)
+    if isinstance(completed_before, CompletedBefore):
+        from scripts.buildlog.index import epoch_microseconds
+
+        connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
+        query = query.replace("AND host IS NOT ?", "AND host IS NOT ? "
+                              + "AND epoch_microseconds(ended_at) < epoch_microseconds(?)", 1)
+        parameters = (MAC_LINUX_TARGET, completed_before.instant.isoformat())
+    rows = cast(list[tuple[str, str, str | None, str | None, str | None]],
+                connection.execute(query, parameters).fetchall())
     recorded: dict[str, ModuleReadRecord] = {}
     for suite, module, config_json, folder_json, content_json in rows:
         path = f"scripts/{suite}/{module}"
@@ -1360,38 +1168,35 @@ def latest_module_reads() -> dict[str, ModuleReadRecord]:
     return recorded
 
 
-def changed_path_parents(repo: Path, changed: set[str], base_paths: set[str]) -> set[str]:
-    """Include parents only for added and removed paths."""
+def changed_path_parents(repo: Path, changed: set[str], base_paths: set[str]) -> dict[str, set[str]]:
+    """Map each listed folder to the added or removed paths that affect it."""
     directories = {"."}
     for path in base_paths:
         directories.update(parent.as_posix() for parent in Path(path).parents)
-    parents: set[str] = set()
+    parents: dict[str, set[str]] = defaultdict(set)
     for path in changed:
         if path in base_paths and os.path.lexists(repo / path):
             continue
         parent = Path(path).parent
         while parent.as_posix() not in directories:
             parent = parent.parent
-        parents.add(parent.as_posix())
+        parents[parent.as_posix()].add(path)
         parent = Path(path).parent
         while parent != Path(".") and not (repo / parent).is_dir():
             parent = parent.parent
-        parents.add(parent.as_posix())
+        parents[parent.as_posix()].add(path)
     return parents
 
 
-def scans_changed_paths(scans: RecordedFolderScans, changed: set[str], parents: set[str]) -> bool:
-    for folder in scans.folders:
-        match folder:
-            case WholeRepository():
-                return True
-            case ListedDirectory(path):
-                if path in parents:
-                    return True
-            case RecursiveDirectory(prefix):
-                if any(path == prefix or path.startswith(prefix + "/") for path in changed):
-                    return True
-    return False
+def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository, changed: set[str],
+                 parents: dict[str, set[str]]) -> Iterable[str]:
+    match folder:
+        case WholeRepository():
+            return changed
+        case ListedDirectory(directory):
+            return parents.get(directory, ())
+        case RecursiveDirectory(prefix):
+            return (path for path in changed if path == prefix or path.startswith(prefix + "/"))
 
 
 def source_blobs(paths: set[str], blobs: dict[str, str]) -> set[str]:
@@ -1418,13 +1223,19 @@ def folder_names_of(paths: set[str]) -> dict[str, set[str]]:
 
 
 def names_path(tokens: frozenset[str], source: str, paths: set[str],
-               folder_names: dict[str, set[str]]) -> bool:
+               folder_names: dict[str, set[str]], matches: set[str] | None = None) -> bool:
     """Match a complete path, or a file name with its folder."""
-    if tokens & paths:
-        return True
-    parent = str(Path(source).parent)
-    return any(tokens & names and (parent == folder or Path(folder).name in tokens)
-               for folder, names in folder_names.items())
+    if not tokens.isdisjoint(paths):
+        if matches is None:
+            return True
+        matches.update(tokens & paths)
+    parent = source.rpartition("/")[0]
+    for folder, names in folder_names.items():
+        if not tokens.isdisjoint(names) and (parent == folder or folder.rsplit("/", 1)[-1] in tokens):
+            if matches is None:
+                return True
+            matches.update(f"{folder}/{name}" for name in tokens & names)
+    return bool(matches)
 
 
 def fixture_sources(imports: dict[str, set[str]], path: str) -> set[str]:
@@ -1439,14 +1250,6 @@ def fixture_sources(imports: dict[str, set[str]], path: str) -> set[str]:
         pending.extend(dependency for dependency in imports.get(source, set())
                        if dependency.endswith("_test_support.py") or is_test_module(dependency))
     return seen
-
-
-def names_changed_file(graph: SourceGraph, sources: set[str], changed: set[str],
-                       folder_names: dict[str, set[str]]) -> bool:
-    """Match a changed fixture, its imports, or its named paths."""
-    return any(source in changed or graph.imports.get(source, set()) & changed
-               or names_path(graph.tokens.get(source, frozenset()), source, changed, folder_names)
-               for source in sources)
 
 
 def declared_scan_roots(repo: Path, modules: Sequence[Path], words: Sequence[str]) -> dict[str, frozenset[str]]:
@@ -1472,23 +1275,15 @@ def declared_scan_roots(repo: Path, modules: Sequence[Path], words: Sequence[str
     return {module: frozenset(folders) for module, folders in roots.items()}
 
 
-def scans_repository_changes(graph: SourceGraph, sources: set[str], changed: set[str],
-                             module: str, declarations: dict[str, frozenset[str]]) -> bool:
-    """Use declared paths when present, or retain inferred scan evidence."""
-    if module in declarations:
-        return any(PurePosixPath(path).is_relative_to(folder)
-                   for folder in declarations[module] for path in changed)
-    for source in sources:
-        for scan in graph.repository_scans.get(source, frozenset()):
-            for path in changed:
-                try:
-                    relative = PurePosixPath(path).relative_to(scan.directory)
-                except ValueError:
-                    continue
-                pattern = "**/" + scan.pattern if scan.recursive else scan.pattern
-                if relative.full_match(pattern):
-                    return True
-    return False
+def repository_scan_matches(scan: RepositoryScan, changed: set[str]) -> Iterator[str]:
+    pattern = "**/" + scan.pattern if scan.recursive else scan.pattern
+    for path in changed:
+        try:
+            relative = PurePosixPath(path).relative_to(scan.directory)
+        except ValueError:
+            continue
+        if relative.full_match(pattern):
+            yield path
 
 
 def is_script(repo: Path, path: str) -> bool:
@@ -1512,7 +1307,8 @@ def calls_script(tokens: frozenset[str], caller: str, targets: set[str],
     return False
 
 
-def script_callers(repo: Path, candidates: set[str], changed: set[str]) -> set[str]:
+def script_callers(repo: Path, candidates: set[str], changed: set[str], *,
+                   origins: dict[str, set[str]] | None = None) -> set[str]:
     """Return the changed scripts and every script that calls one, directly or through others."""
     found = {path for path in changed if is_script(repo, path)}
     if not found:
@@ -1525,19 +1321,186 @@ def script_callers(repo: Path, candidates: set[str], changed: set[str]) -> set[s
         pending = {caller for caller, tokens in scripts.items()
                    if caller not in found and calls_script(tokens, caller, pending, folder_names)}
         found |= pending
+    if origins is not None:
+        for target in found & changed:
+            origins[target] = {target}
+        edges: dict[str, set[str]] = {}
+        for target in found:
+            folder_names = folder_names_of({target})
+            edges[target] = {caller for caller in (found & scripts.keys()) - {target}
+                             if calls_script(scripts[caller], caller, {target}, folder_names)}
+        pending = set(origins)
+        while pending:
+            target = pending.pop()
+            for caller in edges[target]:
+                inherited = origins.setdefault(caller, set())
+                if not origins[target] <= inherited:
+                    inherited.update(origins[target])
+                    pending.add(caller)
     return found
+
+
+@dataclass
+class AffectedEvidence:
+    graph: SourceGraph
+    changed: set[str]
+    removed: set[str]
+    old_imports: dict[str, set[str]]
+    named: set[str]
+    folder_names: dict[str, set[str]]
+    script_origins: dict[str, set[str]]
+    declarations: dict[str, frozenset[str]]
+    config_paths_by_stem: dict[str, set[str]]
+    recorded_paths: set[str]
+    content_paths: set[str]
+    listed_parents: dict[str, set[str]]
+    has_folder_records: bool
+    has_content_records: bool
+
+    def matches(self, path: str, reads: ModuleReadRecord, evidence: SelectionEvidence) -> bool:
+        if path in self.changed:
+            if evidence is SKIP_EVIDENCE:
+                return True
+            evidence.append(SelectionMatch(EvidenceKind.CHANGED_MODULE, path, path, ""))
+        if self.removed and (historical := self.old_imports.get(path, set()) & self.removed):
+            if evidence is SKIP_EVIDENCE:
+                return True
+            evidence.extend(SelectionMatch(EvidenceKind.IMPORT, target, path, "import in the base")
+                            for target in historical)
+        sources = fixture_sources(self.graph.imports, path)
+        for source in sources:
+            if source != path and source in self.changed:
+                if evidence is SKIP_EVIDENCE:
+                    return True
+                evidence.append(SelectionMatch(EvidenceKind.FIXTURE_IMPORT, source, source, "changed fixture"))
+            imported = self.graph.imports.get(source, set())
+            tokens = self.graph.tokens.get(source, frozenset())
+            if evidence is SKIP_EVIDENCE:
+                if not self.named.isdisjoint(imported) or names_path(tokens, source, self.named, self.folder_names):
+                    return True
+                continue
+            kind = EvidenceKind.IMPORT if source == path else EvidenceKind.FIXTURE_IMPORT
+            self.include_named(evidence, kind, source, imported & self.named)
+            named: set[str] = set()
+            if names_path(tokens, source, self.named, self.folder_names, named):
+                self.include_named(evidence, EvidenceKind.NAMED_PATH, source, named)
+        if self.scan_matches(path, sources, reads, evidence):
+            return True
+        return self.read_matches(path, sources, reads, evidence)
+
+    def include_named(self, evidence: list[SelectionMatch], kind: EvidenceKind,
+                      source: str, targets: set[str]) -> None:
+        for target in targets:
+            for changed in self.script_origins.get(target, {target}):
+                evidence.append(SelectionMatch(kind, changed, source, target if changed != target else ""))
+
+    def scan_matches(self, path: str, sources: set[str], reads: ModuleReadRecord,
+                     evidence: SelectionEvidence) -> bool:
+        if path in self.declarations:
+            for root in self.declarations[path]:
+                for target in self.changed:
+                    if PurePosixPath(target).is_relative_to(root):
+                        if evidence is SKIP_EVIDENCE:
+                            return True
+                        evidence.append(SelectionMatch(EvidenceKind.SCAN_ROOT, target, path, root))
+            return False
+        recorded = self.reads_replace_unresolved_scans(reads)
+        for source in sources:
+            for scan in self.graph.repository_scans.get(source, frozenset()):
+                if recorded and isinstance(scan, UnresolvedRepositoryScan):
+                    continue
+                for target in repository_scan_matches(scan, self.changed):
+                    if evidence is SKIP_EVIDENCE:
+                        return True
+                    kind = (EvidenceKind.UNRESOLVED_SCAN if isinstance(scan, UnresolvedRepositoryScan)
+                            else EvidenceKind.SCAN_ROOT)
+                    detail = posixpath.join(scan.directory, "**" if scan.recursive else "", scan.pattern)
+                    evidence.append(SelectionMatch(kind, target, source, detail))
+        return False
+
+    def reads_replace_unresolved_scans(self, reads: ModuleReadRecord) -> bool:
+        """A record of the file and folder reads of a module replaces its unresolved folder scans."""
+        return (isinstance(reads.content_reads, RecordedContentReads)
+                and isinstance(reads.folder_scans, RecordedFolderScans))
+
+    def read_matches(self, path: str, sources: set[str], reads: ModuleReadRecord,
+                     evidence: SelectionEvidence) -> bool:
+        if self.config_paths_by_stem and self.config_matches(path, sources, reads, evidence):
+            return True
+        if isinstance(reads.content_reads, RecordedContentReads):
+            if evidence is SKIP_EVIDENCE and not self.recorded_paths.isdisjoint(reads.content_reads.paths):
+                return True
+            if evidence is not SKIP_EVIDENCE:
+                evidence.extend(SelectionMatch(EvidenceKind.RECORDED_FILE, target, path, "")
+                                for target in reads.content_reads.paths & self.recorded_paths)
+        elif self.has_content_records and self.content_paths:
+            if evidence is SKIP_EVIDENCE:
+                return True
+            evidence.extend(SelectionMatch(EvidenceKind.MISSING_RECORD, target, path, "file reads")
+                            for target in self.content_paths)
+        if path not in self.declarations and self.has_folder_records:
+            if isinstance(reads.folder_scans, NoFolderScanRecord):
+                if evidence is SKIP_EVIDENCE:
+                    return True
+                evidence.extend(SelectionMatch(EvidenceKind.MISSING_RECORD, target, path, "folder reads")
+                                for target in self.changed)
+            else:
+                for folder in reads.folder_scans.folders:
+                    for target in folder_paths(folder, self.changed, self.listed_parents):
+                        if evidence is SKIP_EVIDENCE:
+                            return True
+                        match folder:
+                            case WholeRepository():
+                                detail = "**/*"
+                            case ListedDirectory(directory):
+                                detail = directory
+                            case RecursiveDirectory(prefix):
+                                detail = prefix + "/**/*"
+                        evidence.append(SelectionMatch(EvidenceKind.RECORDED_FOLDER, target, path, detail))
+        return evidence is not SKIP_EVIDENCE and bool(evidence)
+
+    def config_matches(self, path: str, sources: set[str], reads: ModuleReadRecord,
+                       evidence: SelectionEvidence) -> bool:
+        configs = reads.config_reads
+        paths = self.config_paths_by_stem
+        if evidence is SKIP_EVIDENCE:
+            return (isinstance(configs, NoConfigReadRecord) or not paths.keys().isdisjoint(configs.stems)
+                    or any("*" in names or not paths.keys().isdisjoint(names)
+                           for source in sources if (names := self.graph.config_reads.get(source))))
+        for stem, targets in paths.items():
+            if isinstance(configs, NoConfigReadRecord):
+                evidence.extend(SelectionMatch(EvidenceKind.MISSING_RECORD, target, path, "config reads")
+                                for target in targets)
+            elif stem in configs.stems:
+                evidence.extend(SelectionMatch(EvidenceKind.CONFIG_READ, target, path, "recorded config read")
+                                for target in targets)
+            for source in sources:
+                names = self.graph.config_reads.get(source, frozenset())
+                if stem in names or "*" in names:
+                    evidence.extend(SelectionMatch(EvidenceKind.CONFIG_READ, target, source, "config name in source")
+                                    for target in targets)
+        return False
+
+
+def sibling_matches(module: Path, patterns_by_path: Mapping[str, re.Pattern[str]]) -> Iterator[str]:
+    text = module.read_text(encoding="utf-8")
+    for path, pattern in patterns_by_path.items():
+        if pattern.search(text):
+            yield path
 
 
 def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                     modules: Sequence[Path], dirty: set[str], *,
-                    state_dir: Path | None = None) -> AffectedSelection | FullSuite:
+                    state_dir: Path | None = None, explain: bool = False,
+                    input_mode: LiveSelection | SelectionReplay = LIVE_SELECTION) -> AffectedSelection | FullSuite:
     started = monotonic()
     run = SelectionRun()
     try:
         settings = conf.read("gate")
         declarations = declared_scan_roots(repo, modules, settings.values().get("scan_roots", "").split())
         candidates = {base.commit: base} if isinstance(base, CertifiedBase) else {}
-        for branch in settings.words("landing_branches"):
+        branches = settings.words("landing_branches") if isinstance(input_mode, LiveSelection) else ()
+        for branch in branches:
             ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "HEAD",
                                        f"refs/remotes/origin/{branch}"],
                                       capture_output=True, text=True, check=False)
@@ -1549,20 +1512,32 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                 candidates[commit] = CertifiedBase(commit, at)
         if not candidates:
             return FullSuite("no certified base", run)
+        git, files, base_files, build_graph = git_output, worktree_files, revision_files, graph_for_files
+        if isinstance(input_mode, SelectionReplay):
+            git = partial(git_output, env=input_mode.git_env)
+            files = partial(worktree_files, env=input_mode.git_env)
+            base_files = partial(revision_files, env=input_mode.git_env)
+            build_graph = partial(graph_for_files, input_mode=input_mode)
         differences: list[tuple[CertifiedBase, set[str]]] = []
         for candidate in candidates.values():
-            changes = git_output(repo, "diff", "--name-only", "-z", "--no-renames", candidate.commit, "HEAD")
+            changes = git(repo, "diff", "--name-only", "-z", "--no-renames", candidate.commit, "HEAD")
             differences.append((candidate, set(changes.split("\0")) - {""}))
         base, committed_changes = min(differences, key=lambda item: len(item[1]))
         changed = committed_changes | dirty
-        paths, blobs = worktree_files(repo, dirty)
+        paths, blobs = files(repo, dirty)
         processes = settings.value("affected.extract.processes", conf.positive_whole)
         with fact_cache(state_dir, run) as cached:
             with run.graph_build():
-                graph = graph_for_files(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
+                graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
-            configs = {Path(path).name.removesuffix(".conf") for path in config_paths}
-            recorded = latest_module_reads() if changed else {}
+            recorded: Mapping[str, ModuleReadRecord] = {}
+            records: RecordAge = RECORD_AGE_NOT_READ
+            if changed and isinstance(input_mode, SelectionReplay):
+                recorded = input_mode.reads
+            elif changed:
+                latest = latest_module_reads(settings.value("affected.record_max_age_hours", conf.positive_whole),
+                                             datetime.now(UTC))
+                recorded, records = latest.reads, latest.records
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())
             has_content_records = any(isinstance(reads.content_reads, RecordedContentReads) for reads in recorded.values())
             content_changes = {path for path in changed if not path.startswith("config/")}
@@ -1572,50 +1547,61 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             base_blobs: dict[str, str] = {}
             if needs_base_blobs or cached.published:
                 try:
-                    base_blobs = revision_files(repo, base.commit)
+                    base_blobs = base_files(repo, base.commit)
                 except (GraphError, OSError, ValueError):
                     if needs_base_blobs:
                         raise
-            scanned_parents = changed_path_parents(repo, changed, set(base_blobs)) if has_folder_records else set[str]()
+            scanned_parents = changed_path_parents(repo, changed, set(base_blobs)) if has_folder_records else {}
             base_paths = {path for path in base_blobs if path.endswith(".py")}
             old_graph: dict[str, set[str]] = {}
             if removed:
                 with run.graph_build():
-                    old_graph = graph_for_files(repo, base_paths, base_blobs, set(), cached.facts,
+                    old_graph = build_graph(repo, base_paths, base_blobs, set(), cached.facts,
                                                 worktree=False, run=run, processes=processes).imports
             cached.retain(source_blobs(paths | dirty, blobs) | source_blobs(base_paths, base_blobs))
-        folder_stems: dict[str, set[str]] = defaultdict(set)
+        if isinstance(records, (RecordsTooOld, NoFullRunRecord)) and any(
+                isinstance(scan, UnresolvedRepositoryScan) for scans in graph.repository_scans.values() for scan in scans):
+            return FullSuite(records.reason(), run)
+        siblings: dict[str, dict[str, re.Pattern[str]]] = defaultdict(dict)
         for source in python:
             if not is_test_module(source):
-                folder_stems[str(Path(source).parent)].add(Path(source).stem)
-        named = changed | script_callers(repo, set(blobs) | dirty, changed)
-        folder_names = folder_names_of(named)
+                sibling = Path(source)
+                siblings[str(sibling.parent)][source] = re.compile(rf"\b{re.escape(sibling.stem)}\b")
+        script_origins: dict[str, set[str]] = {}
+        named = changed | script_callers(repo, set(blobs) | dirty, changed,
+                                         origins=script_origins if explain else None)
+        config_paths_by_stem: dict[str, set[str]] = defaultdict(set)
+        for path in config_paths:
+            config_paths_by_stem[Path(path).name.removesuffix(".conf")].add(path)
+        evidence = AffectedEvidence(graph, changed, removed, old_graph, named, folder_names_of(named),
+                                    script_origins, declarations, config_paths_by_stem, config_paths | content_changes,
+                                    content_changes, scanned_parents, has_folder_records, has_content_records)
         selected: list[Path] = []
+        explanations: list[ModuleSelectionEvidence] = []
+        empty = ModuleReadRecord(NoConfigReadRecord(), NoFolderScanRecord(), NoContentReadRecord())
         for module in modules:
             path = module.relative_to(repo).as_posix()
-            reads = recorded.get(path, ModuleReadRecord(NoConfigReadRecord(), NoFolderScanRecord(), NoContentReadRecord()))
-            sources = fixture_sources(graph.imports, path)
-            static_configs = {name for source in sources for name in graph.config_reads.get(source, frozenset())}
-            config_reads = reads.config_reads
-            config_changed = bool(configs) and (isinstance(config_reads, NoConfigReadRecord)
-                or bool(config_reads.stems & configs) or bool(static_configs & configs) or "*" in static_configs
-                or isinstance(reads.content_reads, RecordedContentReads) and bool(reads.content_reads.paths & config_paths))
-            folder_changed = path not in declarations and has_folder_records and (isinstance(reads.folder_scans, NoFolderScanRecord)
-                or scans_changed_paths(reads.folder_scans, changed, scanned_parents))
-            content_changed = bool(content_changes) and has_content_records and (isinstance(reads.content_reads, NoContentReadRecord)
-                or bool(reads.content_reads.paths & content_changes))
-            if (path in changed or graph.imports.get(path, set()) & python
-                    or old_graph.get(path, set()) & removed or names_changed_file(graph, sources, named, folder_names)
-                    or scans_repository_changes(graph, sources, changed, path, declarations)
-                    or config_changed or folder_changed or content_changed):
+            matches: SelectionEvidence = [] if explain else SKIP_EVIDENCE
+            matched = evidence.matches(path, recorded.get(path, empty), matches)
+            if not matched or matches is not SKIP_EVIDENCE:
+                same_folder = siblings.get(path.rpartition("/")[0] or ".")
+                if same_folder:
+                    siblings_found = sibling_matches(module, same_folder)
+                    if matches is SKIP_EVIDENCE:
+                        matched = next(siblings_found, None) is not None
+                    else:
+                        try:
+                            matches.extend(SelectionMatch(EvidenceKind.NAMED_PATH, source, path, "sibling name")
+                                           for source in siblings_found)
+                        except (OSError, UnicodeError):
+                            if not matched:
+                                raise
+                        matched = bool(matches)
+            if matched:
                 selected.append(module)
-                continue
-            stems = folder_stems.get(str(Path(path).parent), set())
-            if stems:
-                text = module.read_text(encoding="utf-8")
-                if any(re.search(rf"\b{re.escape(stem)}\b", text) for stem in stems):
-                    selected.append(module)
-        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run)
+                if matches is not SKIP_EVIDENCE:
+                    explanations.append(ModuleSelectionEvidence(module, tuple(sorted(set(matches)))))
+        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations), records)
     except (GraphError, OSError, ValueError, SyntaxError, sqlite3.Error) as error:
         return FullSuite(f"graph error: {error}", run)
     finally:

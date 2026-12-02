@@ -10,13 +10,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from typing import override
+from typing import cast, override
 import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
-from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture
+from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
@@ -89,6 +89,7 @@ class HanaGpuSnapshotTests(CostFixture):
 class BuildlogAwsSnapshotTests(AwsSettingsFixture):
     def test_buildlog_snapshot_accepts_auth_failure_and_reports_local_write_error(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-1')
+        checkout_settings = self.root / 'aws_target.conf'
         auth_failure = ('aws: [ERROR]: An error occurred (AuthFailure) '
                         + 'when calling the DescribeSpotPriceHistory operation: fixture')
 
@@ -116,8 +117,141 @@ class BuildlogAwsSnapshotTests(AwsSettingsFixture):
                 failure, = aws_target.snapshot_failures(aws_target.read_snapshot(directory))
                 self.assertEqual(failure.error, 'AwsUnavailable')
                 self.assertIn('AuthFailure', failure.reason)
-                hours.assert_called_once_with(self.settings, directory)
-                placement.assert_called_once_with(self.settings, directory)
+                hours.assert_called_once_with(checkout_settings, directory)
+                placement.assert_called_once_with(checkout_settings, directory)
+
+
+class HoursGapPolicyTests(CostFixture):
+    now: int = instant('2026-01-15T12:00:00Z')
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.configure('region=us-east-2\ncost_explorer_interval_seconds=1\n')
+        self.configure_gate('instance_types=m7a.8xlarge\n')
+        end = instant('2026-01-15T00:00:00Z')
+        book = ledger.CostLedger(self.state)
+        with book.transaction():
+            pass
+        bill = ledger.ChargeRead('2026-01-14', end + 1, end - 86400, end, Decimal(1), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(1), Decimal(2), 'Hrs'),))
+        write_settled_bill(self.state, bill, self.settings)
+        account_home = self.root / 'account'
+        account = account_fixture_path(account_home)
+        account.parent.mkdir(parents=True)
+        _ = account.write_bytes(self.settings.read_bytes())
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            'HOME': str(account_home), 'BUILD_TARGETS_STATE_DIR': str(self.state.parent),
+        })))
+
+    def test_unsettled_bill_sends_no_gap_notice(self) -> None:
+        self.replace('cost_explorer_unchanged_reads', '3')
+        with mock.patch.object(aws_target, 'send_hours_gap', return_value=True) as notice:
+            self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
+            notice.assert_not_called()
+            self.replace('cost_explorer_unchanged_reads', '2')
+            self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
+            notice.assert_called_once()
+
+    def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
+        self.remove('cost_explorer_unchanged_reads')
+        errors = StringIO()
+        with mock.patch.object(aws_target, 'send_hours_gap') as notice, redirect_stderr(errors):
+            self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
+        notice.assert_not_called()
+        self.assertIn('AWS bill settlement unavailable', errors.getvalue())
+        self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
+
+
+class HanaDiskCheckTests(CostFixture):
+    """List 1041: AWS removed the Hana data disk without a down run, and the storage row stayed open."""
+
+    now: int = 1768478400
+    volume: str = 'vol-fixture'
+
+    def __init__(self, methodName: str = 'runTest') -> None:
+        super().__init__(methodName)
+        self.calls: list[tuple[str, ...]] = []
+        self.answer: tuple[int, str, str] = (0, json.dumps({'Volumes': []}), '')
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        credentials = self.root / '.config/aws-build/credentials'
+        credentials.parent.mkdir(parents=True)
+        credentials.touch()
+        (self.state / 'hana').mkdir()
+        _ = (self.state / 'hana' / 'setup.json').write_text(
+            json.dumps({'data_volume': self.volume, 'region': 'us-east-2'}))
+        with ledger.CostLedger(self.state).transaction() as state:
+            state.hana_storage = [ledger.HanaStorageExposure(self.now - 86400, Decimal('27'))]
+
+    def execute(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+                check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, timeout, check, env
+        self.calls.append(tuple(arguments))
+        code, stdout, stderr = self.answer
+        return subprocess.CompletedProcess(arguments, code, stdout, stderr)
+
+    def check(self) -> int:
+        with redirect_stderr(StringIO()):
+            return aws_target.hana_disk_check(self.settings, self.state, execute=self.execute, clock=lambda: self.now)
+
+    def storage(self) -> list[ledger.HanaStorageExposure]:
+        return ledger.CostLedger(self.state).read_snapshot().hana_storage
+
+    def test_an_absent_disk_closes_the_open_storage_row(self) -> None:
+        self.answer = (254, '', 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes '
+                       + f"operation: The volume '{self.volume}' does not exist.")
+        self.assertEqual(self.check(), 0)
+        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureClosed(self.now)])
+        self.assertEqual(len(self.calls), 1)
+        call = self.calls[0]
+        self.assertEqual(call[call.index('--region') + 1], 'us-east-2')
+        self.assertEqual(call[call.index('--volume-ids') + 1], self.volume)
+        self.assertEqual(self.check(), 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_an_empty_or_deleted_reply_closes_the_row(self) -> None:
+        self.answer = (0, json.dumps({'Volumes': [{'VolumeId': self.volume, 'State': 'deleted'}]}), '')
+        self.assertEqual(self.check(), 0)
+        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureClosed(self.now)])
+
+    def test_a_present_disk_keeps_the_row_open(self) -> None:
+        for state in ('available', 'in-use', 'deleting'):
+            self.answer = (0, json.dumps({'Volumes': [{'VolumeId': self.volume, 'State': state}]}), '')
+            self.assertEqual(self.check(), 0)
+            self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
+
+    def test_a_failed_read_keeps_the_row_open(self) -> None:
+        self.answer = (254, '', 'An error occurred (UnauthorizedOperation) when calling the DescribeVolumes operation')
+        with self.assertRaises(AwsUnavailable):
+            _ = self.check()
+        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
+
+    def test_an_open_compute_row_makes_no_call(self) -> None:
+        with ledger.CostLedger(self.state).transaction() as state:
+            state.hana_compute = [ledger.HanaComputeExposure(self.now - 600, self.now + 600, 1, Decimal('.2'),
+                                                             region='us-east-2')]
+        self.assertEqual(self.check(), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_no_saved_disk_makes_no_call(self) -> None:
+        _ = (self.state / 'hana' / 'setup.json').write_text(json.dumps({'region': 'us-east-2'}))
+        self.assertEqual(self.check(), 0)
+        (self.state / 'hana' / 'setup.json').unlink()
+        self.assertEqual(self.check(), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
+
+    def test_hourly_runs_the_check_after_a_failed_price_read(self) -> None:
+        with (mock.patch.object(aws_target, 'snapshot', side_effect=OSError('price fixture')),
+              mock.patch.object(aws_target, 'hours_gap_notices', return_value=0),
+              mock.patch.object(aws_target, 'placement_snapshot'),
+              mock.patch.object(aws_target, 'hana_disk_check', return_value=0) as check,
+              redirect_stderr(StringIO())):
+            self.assertEqual(aws_target.hourly(self.settings, self.state), 1)
+        check.assert_called_once_with(self.settings, self.state)
 
 
 class SpotPlacementTests(CostFixture):
@@ -276,3 +410,113 @@ class SpotPlacementTests(CostFixture):
         placement.assert_called_once_with(self.settings, self.state)
         self.assertIn('price snapshot failed: OSError', errors.getvalue())
         self.assertIn('placement snapshot failed: OSError', errors.getvalue())
+
+
+class AccountChargeReadTests(unittest.TestCase):
+    def test_a_usage_group_with_an_empty_quantity_unit_is_read(self) -> None:
+        """The 2026-11-30 outage: one Cost Explorer group had an empty UsageQuantity Unit, and no gate launched."""
+        groups = [{'Keys': ['USE2-SpotUsage:m7a.8xlarge'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '1.5', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '3', 'Unit': 'Hrs'}}},
+                  {'Keys': ['USE2-DataTransfer-Out-Bytes'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '0', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '0', 'Unit': ''}}},
+                  {'Keys': ['USE2-Requests-Tier1'], 'Metrics': {
+                       'UnblendedCost': {'Amount': '0', 'Unit': 'USD'}, 'UsageQuantity': {'Amount': '0'}}}]
+        reply = {'ResultsByTime': [{'TimePeriod': {'Start': '2026-11-30', 'End': '2026-12-01'},
+                                    'Estimated': True, 'Groups': groups}]}
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            del capture_output, text, timeout, check, env
+            self.assertIn('get-cost-and-usage', arguments)
+            return subprocess.CompletedProcess(list(arguments), 0, json.dumps(reply), '')
+
+        api = aws_target.AwsCli('fixture', 'us-east-1', 5.0, execute)
+        readings = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
+                                                    instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
+
+        self.assertEqual([(row.usage_type, row.usd, row.quantity, row.unit) for row in readings[0].usage_types],
+                         [('USE2-DataTransfer-Out-Bytes', Decimal(0), Decimal(0), ''),
+                          ('USE2-Requests-Tier1', Decimal(0), Decimal(0), ''),
+                          ('USE2-SpotUsage:m7a.8xlarge', Decimal('1.5'), Decimal(3), 'Hrs')])
+
+    def test_a_read_that_fails_after_a_paid_page_carries_the_page_fee(self) -> None:
+        """List 947: a failed read still costs its answered pages, so the ledger can count the fee."""
+        groups = [{'Keys': ['USE2-SpotUsage:m7a.8xlarge'],
+                   'Metrics': {'UnblendedCost': {'Amount': '1.5', 'Unit': 'EUR'},
+                               'UsageQuantity': {'Amount': '3', 'Unit': 'Hrs'}}}]
+        reply = {'ResultsByTime': [{'TimePeriod': {'Start': '2026-11-30', 'End': '2026-12-01'}, 'Estimated': True,
+                                    'Groups': groups}]}
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            del capture_output, text, timeout, check, env
+            return subprocess.CompletedProcess(list(arguments), 0, json.dumps(reply), '')
+        api = aws_target.AwsCli('fixture', 'us-east-1', 5.0, execute)
+        with self.assertRaises(ledger.ChargeReadError) as raised:
+            _ = aws_target.fetch_account_charges(api, instant('2026-11-30T00:00:00Z'), instant('2026-12-01T00:00:00Z'),
+                                                 instant('2026-11-30T12:00:00Z'), Decimal('0.01'))
+        self.assertEqual((str(raised.exception), raised.exception.query_usd), ('Cost Explorer requires USD', Decimal('0.01')))
+
+
+class TurnOnPriceReadTests(CostFixture):
+    """L959: the hourly read skips while AWS is off, so the tick reads Spot quotas once when none is current."""
+    now: int = 1768478400
+    reads: list[str] = []
+    starts: list[tuple[Path, Path]] = []
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.configure_gate('enabled=on\nspot_candidate_regions=us-east-1')
+        self.reads = []
+        self.starts = []
+        _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials',
+                                                side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')))
+        _ = self.enterContext(mock.patch.object(aws_target.AccountRefresh, 'refresh_charges'))
+
+    def refuse(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+               check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, timeout, check, env
+        self.reads.append(arguments[1])
+        raise AwsUnavailable('aws: [ERROR]: An error occurred (RequestLimitExceeded) when calling the fixture operation')
+
+    def tick(self) -> None:
+        aws_target.AccountRefresh(self.settings, self.state, clock=lambda: float(self.now),
+                                  start_read=lambda settings, directory: self.starts.append((settings, directory))).tick()
+
+    def read(self) -> int:
+        with redirect_stderr(StringIO()):
+            return aws_target.snapshot(self.settings, self.state, execute=self.refuse, clock=lambda: self.now,
+                                       notify=lambda _key, _push, _timeout: True, allow_aws_unavailable=True)
+
+    def test_the_tick_starts_one_read_when_no_quota_row_is_current(self) -> None:
+        self.tick()
+        self.assertEqual(self.starts, [(self.settings, self.state)])
+
+    def test_the_tick_starts_no_read_while_a_quota_row_is_current(self) -> None:
+        _ = (self.state / 'spot-prices.json').write_text(json.dumps({'prices': [], 'regions': [
+            {'region': 'us-east-1', 'read_at': self.now - 60, 'standard_vcpus': '256', 'gpu_vcpus': '8'}]}))
+        self.tick()
+        self.assertEqual(self.starts, [])
+
+    def test_a_failed_read_does_not_repeat_before_the_next_hourly_read(self) -> None:
+        self.assertEqual(self.read(), 0)
+        self.assertTrue(self.reads)
+        first = len(self.reads)
+        self.now += 60
+        self.tick()
+        self.assertEqual(self.read(), 0)
+        self.assertEqual((self.starts, len(self.reads)), ([], first))
+        self.now += conf.read(self.settings).whole('price_refresh_seconds')
+        self.tick()
+        self.assertEqual(self.starts, [(self.settings, self.state)])
+
+    def test_a_read_that_stops_before_its_end_does_not_repeat_within_the_hour(self) -> None:
+        with mock.patch.object(aws_target, 'write_text_atomic', side_effect=OSError('disk fixture')), \
+             self.assertRaises(OSError):
+            _ = self.read()
+        first = len(self.reads)
+        self.now += 60
+        self.tick()
+        self.assertEqual(self.read(), 0)
+        self.assertEqual((self.starts, len(self.reads)), ([], first))

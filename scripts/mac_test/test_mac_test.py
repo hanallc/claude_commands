@@ -65,6 +65,8 @@ class RunState(TypedDict):
     since: str
     remote_host: NotRequired[str]
     cleanup_pending: NotRequired[bool]
+    cleanup_previous_pid: NotRequired[int]
+    cleanup_previous_proc_start: NotRequired[str]
     holder_session: NotRequired[str]
     idle_since: NotRequired[str]
 
@@ -205,7 +207,6 @@ SYSTEMD_STUB = r'''from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 root = Path(os.environ["MAC_TEST_STUB_DIR"])
@@ -214,16 +215,6 @@ with (root / "systemd-run.jsonl").open("a", encoding="utf-8") as output:
     output.write(json.dumps(arguments) + "\n")
 status_file = root / "systemd-status"
 status = int(status_file.read_text()) if status_file.exists() else 0
-if status == 0 and (root / "systemd-start").exists():
-    command = arguments[arguments.index("--") + 1:]
-    process = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    (root / "systemd-pid").write_text(str(process.pid), encoding="utf-8")
 raise SystemExit(status)
 '''
 
@@ -1117,16 +1108,40 @@ finally:
         after = self.run_state()
         self.assertEqual(after["pid"], taker.pid)
         self.assertEqual(process_identity.Started(after["proc_start"]), process_identity.process_start(taker.pid))
-        self.assertEqual({key: value for key, value in after.items()
-                          if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")},
-                         {key: value for key, value in previous.items()
-                          if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")})
+        owner_fields = ("pid", "proc_start", "submitting_session", "cleanup_pending",
+                        "cleanup_previous_pid", "cleanup_previous_proc_start")
+        self.assertEqual({key: value for key, value in after.items() if key not in owner_fields},
+                         {key: value for key, value in previous.items() if key not in owner_fields})
+        self.assertEqual((after.get("cleanup_previous_pid"), after.get("cleanup_previous_proc_start")),
+                         (previous["pid"], previous["proc_start"]))
         self.assertEqual(after["submitting_session"], "cleanup-session")
         self.assertIs(after.get("cleanup_pending"), True)
         refused = self.command("claim", "--pid", str(other.pid), "--what", "third tests", "--remote", "third-mac")
         self.assertEqual(refused.returncode, 11, refused.stdout + refused.stderr)
         self.assertTrue(refused.stdout.startswith("busy: older tests since "), refused.stdout)
         self.assertEqual(self.run_state(), after)
+
+    def test_only_the_live_taker_gives_a_taken_over_claim_back_to_its_ended_owner(self) -> None:
+        previous = self.kept_claim()
+        taker, other = self.start_child(), self.start_child()
+        taken = self.command("claim", "--pid", str(taker.pid), "--what", "new tests",
+                             "--worktree", str(self.root / "new"), "--remote", "new-mac")
+        self.assertEqual(taken.returncode, 13, taken.stdout + taken.stderr)
+        after = self.run_state()
+        identity = ("--claim-id", previous["claim_id"], "--episode", previous["episode"],
+                    "--attempt", previous["attempt"])
+        refused = self.command("give-back", "--pid", str(other.pid), *identity)
+        self.assertEqual(refused.returncode, 12, refused.stdout + refused.stderr)
+        self.assertEqual(self.run_state(), after)
+        self.assert_command(self.command("give-back", "--pid", str(taker.pid), *identity), 0, "given back\n")
+        given = self.run_state()
+        self.assertEqual((given["pid"], given["proc_start"]), (previous["pid"], previous["proc_start"]))
+        self.assertIs(given.get("cleanup_pending"), True)
+        self.assertNotIn("cleanup_previous_pid", given)
+        self.assertNotIn("cleanup_previous_proc_start", given)
+        repeated = self.command("give-back", "--pid", str(taker.pid), *identity)
+        self.assertEqual(repeated.returncode, 12, repeated.stdout + repeated.stderr)
+        self.assertEqual(self.run_state(), given)
 
     def test_process_claim_waits_for_kept_remote_claim_and_reports_leftovers(self) -> None:
         record = self.kept_claim()
@@ -2759,6 +2774,23 @@ subprocess.run = expire_gh
         self.assertEqual(command[-1], "watch")
         self.assertEqual(self.block_state()["state"], "pending")
 
+    def test_release_start_does_not_import_offload(self) -> None:
+        child = self.start_child()
+        self.claim(child)
+        claim_file = self.state_directory / "run.json"
+        record = cast(RunState, json.loads(claim_file.read_text()))
+        result = subprocess.run(
+            [sys.executable, "-X", "importtime", str(SCRIPT), "release", "--pid", str(child.pid),
+             "--claim-id", record["claim_id"], "--episode", record["episode"], "--attempt", record["attempt"]],
+            cwd=self.root, env=self.environment, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, pass_fds=(self.writer_write_fd,))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        imported = {line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines()
+                    if line.startswith("import time:")}
+        self.assertIn("scripts.mac_test.claim_state", imported)
+        self.assertNotIn("scripts.mac_test.offload", imported)
+        self.assertFalse(claim_file.exists())
+
     def test_missing_systemd_run_warns_without_changing_block_result(self) -> None:
         self.write_config(ci_repo="")
         (self.bin_directory / "systemd-run").unlink()
@@ -4355,6 +4387,21 @@ fi
         self.assertFalse(self.paths.run.exists())
         send.assert_not_called()
         self.assertIn("released", output)
+
+    def test_idle_release_frees_a_kept_legacy_claim_with_a_relative_worktree(self) -> None:
+        # A takeover refuses this claim (unknown cleanup scope); only the idle rule frees it (List 439).
+        idle_stamp = mac_test.timestamp(self.now - timedelta(minutes=15) + timedelta(seconds=1))
+        record = self.write_claim(worktree=".", pid=1073741824, proc_start="gone",
+                                  idle_since=idle_stamp, work_idle_since=idle_stamp)
+        with mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
+             mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \
+             mock.patch.object(mac_test, "send_message", return_value=True):
+            _ = self.watch_once()
+            self.assertEqual(self.read_claim(), record)
+            self.now += timedelta(seconds=1)
+            output = self.watch_once()
+        self.assertFalse(self.paths.run.exists())
+        self.assertIn("nothing ran on the Mac for 15 minutes", output)
 
     def test_failed_activity_check_keeps_claim_and_idle_time(self) -> None:
         for idle_recorded in (False, True):

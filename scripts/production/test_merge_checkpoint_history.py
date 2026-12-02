@@ -148,6 +148,27 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 self.assertEqual(len(self.events("review_regime.py")), 1)
                 self.assertIn("docs/plans/alpha-next.md", self.git("ls-tree", "-r", "--name-only", "HEAD"))
 
+    def test_as_built_of_a_crate_plan_scopes_the_plan_in_its_crate_folder(self) -> None:
+        for configured_plan in ("docs/cargo-tile/other.md", "docs/cargo-tile/as-built/other.md"):
+            with self.subTest(configured_plan=configured_plan):
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
+                _ = self.checkpoint("docs/cargo-tile/alpha.md", "plan before closing\n")
+                first = self.run_checkpoint(self.checkpoint())
+                self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+                _ = self.git("rm", "-q", "docs/cargo-tile/alpha.md", cwd=self.unit)
+                self.write(self.unit, "docs/cargo-tile/as-built/alpha.md", "as built\n")
+                _ = self.git("add", "docs/cargo-tile/as-built/alpha.md", cwd=self.unit)
+                _ = self.git("commit", "-m", "docs(alpha): as-built", cwd=self.unit)
+                sha = self.git("rev-parse", "HEAD", cwd=self.unit)
+                _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+                config = self.unit / ".unit.toml"
+                _ = config.write_text(config.read_text().replace("docs/plans/alpha.md", configured_plan))
+                result = self.run_checkpoint(sha, "--as-built", review=False)
+                self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
+                self.assertIn("scope: ok — 2 changed paths", result.process.stdout)
+
     def test_shrink_after_criss_cross_merge_scopes_only_its_doc(self) -> None:
         code = self.checkpoint()
         self.write(self.checkout, "src/beta.txt", "beta on the merge branch\n")

@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
-from typing import TypedDict, cast
+import tempfile
+from typing import ClassVar, TypedDict, cast, override
 import unittest
 from unittest import mock
 
@@ -23,6 +25,7 @@ from scripts.lib import conf
 from scripts.lib.process_start import Started, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.production import staff
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -36,9 +39,14 @@ class RunProbe(TypedDict):
 
 
 class VerifyRunPlaceTests(unittest.TestCase):
-    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
-        """Execute startup and detachment without the command guard."""
-        scripts = fixture.root / "scripts"
+    runtime_template: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        """Build the copied runtime one time; each test copies it to its own root."""
+        template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="verify-run-place-")))
+        scripts = template / "scripts"
         direct = scripts / "direct"
         direct.mkdir(parents=True)
         (direct / "file_lock.sh").symlink_to(VERIFY.with_name("file_lock.sh"))
@@ -55,7 +63,14 @@ class VerifyRunPlaceTests(unittest.TestCase):
         lint = scripts / "lint"
         lint.mkdir()
         _ = (lint / "invoke.sh").write_text("return 0\n")
-        _ = copy_helpers(fixture.root, *VERIFY_HELPERS)
+        _ = copy_helpers(template, *VERIFY_HELPERS)
+        copy_runtime(template)
+        cls.runtime_template = template
+
+    def script(self, fixture: AdmissionFixture, *, verb_list: bool = False) -> Path:
+        """Execute startup and detachment without the command guard."""
+        _ = shutil.copytree(self.runtime_template, fixture.root, symlinks=True, dirs_exist_ok=True)
+        direct = fixture.root / "scripts/direct"
         probe = direct / "probe.py"
         _ = probe.write_text('''import json, os, sys
 print(json.dumps({"pid": int(sys.argv[1]), "run": os.environ.get("BUILDLOG_RUN", ""), "name": sys.argv[2],
@@ -94,11 +109,10 @@ fi
 :
 '''
         _ = script.write_text(source)
-        copy_runtime(fixture.root)
         return script
 
     def start(self, script: Path, name: str, *words: str,
-              **changes: str) -> subprocess.Popen[str]:
+              **changes: str) -> ManagedProcess[str]:
         repository = script.parents[2] / "repository"
         repository.mkdir()
         _ = (repository / "Cargo.toml").write_text("[workspace]\n")
@@ -106,18 +120,17 @@ fi
         _ = subprocess.run(["git", "init", "--quiet"], cwd=repository, env=environment, check=True,
                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         environment.update({"IN_NIX_SHELL": "fixture", "HOME": str(script.parents[2]), **changes})
-        process = subprocess.Popen(["bash", str(script), name, *words], cwd=repository, env=environment,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, start_new_session=True)
+        process = self.enterContext(launch(["bash", str(script), name, *words], cwd=repository, env=environment,
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True))
         self.addCleanup(self.stop, process)
         return process
 
-    def stop(self, process: subprocess.Popen[str]) -> None:
-        if process.poll() is None:
-            send_process_group(process.pid, signal.SIGKILL)
+    def stop(self, process: ManagedProcess[str]) -> None:
+        process.send_group_signal(signal.SIGKILL)
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def probe(self, process: subprocess.Popen[str]) -> RunProbe:
+    def probe(self, process: ManagedProcess[str]) -> RunProbe:
         assert process.stdout is not None
         self.assertTrue(select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
                         "verify startup did not reach the probe")
@@ -125,12 +138,12 @@ fi
         self.assertTrue(line, "verify startup exited before the probe")
         return cast(RunProbe, json.loads(line))
 
-    def proceed(self, process: subprocess.Popen[str]) -> None:
+    def proceed(self, process: ManagedProcess[str]) -> None:
         assert process.stdin is not None
         _ = process.stdin.write("continue\n")
         process.stdin.flush()
 
-    def verb_status(self, process: subprocess.Popen[str], status: int) -> None:
+    def verb_status(self, process: ManagedProcess[str], status: int) -> None:
         assert process.stdin is not None
         _ = process.stdin.write(f"{status}\n")
         process.stdin.flush()
@@ -211,14 +224,15 @@ fi
         _ = config.write_text(config.read_text()
             + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
 
-    def finish_verify_step(self, fixture: AdmissionFixture, probe: RunProbe, run: wire.RunIdentity) -> wire.Owner:
+    def finish_verify_step(self, fixture: AdmissionFixture, probe: RunProbe, run: wire.RunIdentity, *,
+                           step: records.VerifyVerb = "check") -> wire.Owner:
         reading = fixture.proc.owner_start(probe["pid"])
         assert isinstance(reading, service.LiveOwnerIdentity)
         owner = wire.Owner(probe["pid"], reading.start_time)
         fixture.proc.register(owner)
-        request = fixture.request(owner=owner, episode=probe["name"], run=run)
+        request = fixture.request(owner=owner, episode=probe["name"], run=run, step=step)
         request = replace(request,
-            identity=replace(request.identity, verify=records.VerifyCall("check", "verify check", 1, 1)))
+            identity=replace(request.identity, verify=records.VerifyCall(step, f"verify {step}", 1, 1)))
         _ = fixture.finish_step(request)
         return owner
 
@@ -249,6 +263,24 @@ fi
             self.assertNotEqual(inner["pid"], outer["pid"])
             _ = self.finish_verify_step(fixture, inner, run)
             self.assertEqual(list(fixture.server.verify_run_slots.values()), [service.VerifyRunSlot("fixture", owner)])
+            self.proceed(process)
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 0, output + errors)
+
+    def test_nested_doc_step_uses_the_outer_slot_at_limit_one(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.limit_runs_to_one(fixture)
+            process = self.start(self.script(fixture), "outer")
+            outer = self.probe(process)
+            run = self.identity(fixture, outer)
+            self.proceed(process)
+            inner = self.probe(process)
+            self.assertNotEqual(inner["pid"], outer["pid"])
+            _ = self.finish_verify_step(fixture, inner, run, step="doc")
+            owner = fixture.proc.owner_start(outer["pid"])
+            assert isinstance(owner, service.LiveOwnerIdentity)
+            self.assertEqual(list(fixture.server.verify_run_slots.values()),
+                             [service.VerifyRunSlot("fixture", wire.Owner(outer["pid"], owner.start_time))])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
@@ -337,6 +369,28 @@ with Path(os.environ["DETACHED_INPUT"]).open("r") as input_stream:
             _ = fixture.server.handle_request(second)
             self.assertEqual(fixture.queue_pids(), [second.owner.pid, peer.owner.pid])
             _ = os.write(input_fd, b"continue\n")
+
+    def test_a_claude_call_detaches_with_its_pid_and_runs_attached_on_exit_3(self) -> None:
+        # List 1079: a Claude session's verify.sh call detaches too; detached_runs.py checks that the session typed it.
+        for status in (0, 3):
+            with self.subTest(status=status), AdmissionFixture() as fixture:
+                script = self.script(fixture)
+                launcher = script.with_name("detach.py")
+                called = fixture.root / "detach-arguments"
+                _ = launcher.write_text("import json, sys\nfrom pathlib import Path\n"
+                                        + f"_ = Path({str(called)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                                        + f"raise SystemExit({status})\n")
+                process = self.start(script, "typed", CLAUDE_CODE_SESSION_ID="claude-session",
+                                     VERIFY_DETACHED_RUNS_SCRIPT=str(launcher))
+                if status == 3:
+                    self.assertEqual(self.probe(process)["pid"], process.pid)
+                    self.proceed(process)
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(process.returncode, 0, output + errors)
+                arguments = cast(list[str], json.loads(called.read_text()))
+                self.assertEqual(arguments[:3], ["start", "--session-call", str(process.pid)])
+                if status == 0:
+                    self.assertNotIn('"pid"', output, "a detached call also ran attached")
 
     def test_attached_build_stays_in_the_foreground_under_a_codex_worker(self) -> None:
         with AdmissionFixture() as fixture:

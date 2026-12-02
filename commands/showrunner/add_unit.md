@@ -16,8 +16,8 @@ Pass a supplied `--unit-type` to the launcher.
 Select `style` for units in the production document's `Style units` table.
 New units default to `direct`; existing units retain their staff type when the option is absent.
 The launcher refuses an explicit type that conflicts with staff.
-The plan comes from the unit's saved configuration or its row in the production document.
-A missing default reports its source paths.
+The plan default comes from the unit worktree's `.unit.toml`.
+A missing default reports that path.
 Optional `--plan`, `--brief`, `--standby`, or `--permanent` selects the launch mode.
 Pass brief text without rewriting it.
 A permanent unit remains after wrap.
@@ -31,7 +31,6 @@ Staff stores `unit_type` and selects `/unit:direct`, `/unit:merge`, or `/unit:st
 It writes the plan, port, and responsibilities to untracked `.unit.toml`.
 The director profile comes from `/default_models production.director`.
 Use `--resume` with `--cwd` to restore a stopped conversation.
-Use `--check` to inspect the request without writes or launch.
 For a trust refusal, show its `Run:` command.
 The user runs that command on the launch account before a retry.
 Show the script's output and any refusal.

@@ -13,14 +13,16 @@ from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import StrEnum
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
 from scripts.accounts import role_map
-from scripts.lib import conf
+from scripts.lib import conf, user_zone
 from scripts.lib.conf import UseConfiguredValue
+from scripts.whoami import run_out
 
 
 class NextMoveError(ValueError):
@@ -29,6 +31,8 @@ class NextMoveError(ValueError):
 
 class NextMoveCommit(Protocol):
     def commit(self, entries: tuple[NextMove, ...]) -> None: ...
+
+    def commit_rule_replacement(self, entries: tuple[NextMove, ...], previous_id: str) -> None: ...
 
 
 class NextMoveEdit(Protocol):
@@ -140,14 +144,18 @@ class GroupHoldResolver(Protocol):
     def group_half_point_hold(self, group: role_map.ClaudeGroup, now: datetime) -> ResolvedHold: ...
 
 
-def account_pace(label: str, now: datetime) -> PaceEstimate | NoUsablePace:
-    from scripts.whoami import run_out
+class AccountUsageRateReader(Protocol):
+    def account_usage_rate(self, label: str, now: datetime, *, account_config: conf.ConfigRead) -> run_out.PageUsageRate: ...
 
-    readings = run_out.read_readings(run_out.READINGS_LOG).get(label, [])
-    rate = run_out.weighted_rate(readings, now.timestamp())
-    if rate is None or not math.isfinite(rate) or rate <= 0:
+
+def account_pace(label: str, now: datetime, *,
+                 account_config: conf.ConfigRead) -> PaceEstimate | NoUsablePace:
+    reader = cast(AccountUsageRateReader, cast(object, import_module("scripts.accounts.accounts")))
+    rate = reader.account_usage_rate(label, now, account_config=account_config)
+    # The page can show a zero rate; the hold uses the default for it.
+    if isinstance(rate, run_out.NoUsageRate) or rate.points_per_hour <= 0:
         return NoUsablePace()
-    return PaceEstimate(rate * 3600)
+    return PaceEstimate(rate.points_per_hour)
 
 
 def resolve_hold(mode: HoldMode, label: str, now: datetime, *,
@@ -156,7 +164,7 @@ def resolve_hold(mode: HoldMode, label: str, now: datetime, *,
         return ResolvedHold(mode.minutes, mode)
     if isinstance(account_config, UseConfiguredValue):
         account_config = conf.read("accounts")
-    pace = account_pace(label, now)
+    pace = account_pace(label, now, account_config=account_config)
     minutes = math.ceil(account_config.whole("half_point_pace_minutes") / pace.points_per_hour) if isinstance(pace, PaceEstimate) else account_config.whole("hold_default_minutes")
     return ResolvedHold(minutes, pace)
 
@@ -170,11 +178,48 @@ def parse_hold_mode(text: str) -> HoldMode:
         raise NextMoveError("next: hold must be half-point or nonnegative minutes") from error
 
 
-def _check_move_input(percent: float, added_at: datetime) -> None:
+class QuotaMeasure(StrEnum):
+    """The Claude quota window that triggers a next move."""
+    ALL_MODELS = "all-models"
+    FABLE = "fable"
+
+
+def parse_quota_measure(value: object) -> QuotaMeasure:
+    if value == QuotaMeasure.ALL_MODELS.value:
+        return QuotaMeasure.ALL_MODELS
+    if value == QuotaMeasure.FABLE.value:
+        return QuotaMeasure.FABLE
+    raise NextMoveError("next: measure must be all-models or fable")
+
+
+def check_next_move_percent(percent: float) -> None:
     if isinstance(percent, bool) or not 0 <= percent <= 100 or not math.isfinite(percent):
         raise NextMoveError("next: percent must be from 0 to 100")
+
+
+def _check_move_input(percent: float, added_at: datetime) -> None:
+    check_next_move_percent(percent)
     if added_at.utcoffset() is None:
         raise NextMoveError("next: added_at needs a zone")
+
+
+@dataclass(frozen=True)
+class TargetReset:
+    """Move the group when the target's weekly quota resets."""
+
+    at: datetime
+
+    def __post_init__(self) -> None:
+        if self.at.utcoffset() is None:
+            raise NextMoveError("next: the reset time needs a zone")
+
+
+@dataclass(frozen=True)
+class NoTargetReset:
+    """The entry moves when the source reaches its percent."""
+
+
+NO_TARGET_RESET = NoTargetReset()
 
 
 @dataclass(frozen=True, init=False)
@@ -186,10 +231,13 @@ class ClaudeGroupMove:
     to: str
     added_at: datetime
     fallback_targets: tuple[str, ...]
+    measure: QuotaMeasure
+    at_reset: TargetReset | NoTargetReset
 
     def __init__(self, id: str, group: role_map.ClaudeGroup, at_percent: float,
                  hold_mode: HoldMode | float, to: str, added_at: datetime,
-                 fallback_targets: tuple[str, ...] = ()) -> None:
+                 fallback_targets: tuple[str, ...] = (), *, measure: QuotaMeasure = QuotaMeasure.ALL_MODELS,
+                 at_reset: TargetReset | NoTargetReset = NO_TARGET_RESET) -> None:
         object.__setattr__(self, "id", id)
         object.__setattr__(self, "group", group)
         object.__setattr__(self, "at_percent", at_percent)
@@ -197,6 +245,8 @@ class ClaudeGroupMove:
         object.__setattr__(self, "to", to)
         object.__setattr__(self, "added_at", added_at)
         object.__setattr__(self, "fallback_targets", fallback_targets)
+        object.__setattr__(self, "measure", measure)
+        object.__setattr__(self, "at_reset", at_reset)
         self.__post_init__()
 
     @property
@@ -211,6 +261,11 @@ class ClaudeGroupMove:
         _check_move_input(self.at_percent, self.added_at)
         if any(not re.fullmatch(r"claude[1-9][0-9]*", target) for target in (self.to, *self.fallback_targets)):
             raise NextMoveError("next: target must be a numbered Claude account")
+        # A reset entry moves when the target has any quota left after its reset.
+        if isinstance(self.at_reset, TargetReset) and (
+                self.at_percent != 0 or self.measure is not QuotaMeasure.ALL_MODELS
+                or self.hold_mode != FixedHold(0) or self.fallback_targets):
+            raise NextMoveError("next: a reset entry takes no percent, measure, hold or else target")
 
 
 @dataclass(frozen=True)
@@ -278,8 +333,11 @@ def next_moves_file() -> Path:
 
 def encode_next_moves(entries: tuple[NextMove, ...]) -> str:
     return json.dumps([dict(id=entry.id, group=entry.group, at_percent=entry.at_percent,
-                            **(encode_hold_mode(entry.hold_mode) if isinstance(entry, ClaudeGroupMove) else {}),
+                            **(encode_hold_mode(entry.hold_mode) | {"measure": entry.measure.value}
+                               if isinstance(entry, ClaudeGroupMove) else {}),
                             **({"else": entry.fallback_targets} if isinstance(entry, ClaudeGroupMove) and entry.fallback_targets else {}),
+                            **({"at_reset": entry.at_reset.at.isoformat()}
+                               if isinstance(entry, ClaudeGroupMove) and isinstance(entry.at_reset, TargetReset) else {}),
                             to=target_label(entry), added_at=entry.added_at.isoformat()) for entry in entries])
 
 
@@ -325,7 +383,15 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
                 raise NextMoveError("next: else must be a list of Claude accounts")
             fallback_targets = tuple(cast(list[str], fallbacks))
             entry: NextMove
+            measure = parse_quota_measure(fields.get("measure", QuotaMeasure.ALL_MODELS.value))
+            reset = fields.get("at_reset")
+            if reset is not None and not isinstance(reset, str):
+                raise NextMoveError("next: at_reset must be a time")
             if group == "workers":
+                if reset is not None:
+                    raise NextMoveError("next: workers entries cannot move at a reset")
+                if measure is QuotaMeasure.FABLE:
+                    raise NextMoveError("next: workers entries cannot use a Fable measure")
                 if fallback_targets:
                     raise NextMoveError("next: workers entries cannot use --else")
                 if hold != 0 or mode != "fixed":
@@ -337,7 +403,8 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
             else:
                 entry = ClaudeGroupMove(name, group, float(percent),
                                         HalfPointHold() if mode == "half-point" else FixedHold(float(hold)),
-                                        target, datetime.fromisoformat(added), fallback_targets)
+                                        target, datetime.fromisoformat(added), fallback_targets, measure=measure,
+                                        at_reset=NO_TARGET_RESET if reset is None else TargetReset(datetime.fromisoformat(reset)))
             if entry.id in ids:
                 raise NextMoveError("next: duplicate entry id")
             ids.add(entry.id)
@@ -436,27 +503,30 @@ def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPE
         raise NextMoveError(f"next: cannot add entry: {error}") from error
 
 
-def _new_next_move(group: NextMoveGroup, at_percent: float, to: str, hold_minutes: float | HoldMode = 0, *,
-                   fallback_targets: tuple[str, ...] = ()) -> NextMove:
+def new_next_move(group: NextMoveGroup, at_percent: float, to: str, hold_minutes: float | HoldMode = 0, *,
+                  fallback_targets: tuple[str, ...] = (), measure: QuotaMeasure = QuotaMeasure.ALL_MODELS) -> NextMove:
     # All text-to-domain conversions use the same boundary as file and remote reads.
     return decode_next_moves(json.dumps([dict(id=uuid4().hex, group=group, at_percent=at_percent,
         **encode_hold_mode(hold_minutes if isinstance(hold_minutes, (FixedHold, HalfPointHold)) else FixedHold(hold_minutes)),
-        to=to, **{"else": fallback_targets}, added_at=datetime.now(timezone.utc).isoformat())]))[0]
+        to=to, measure=measure.value, **{"else": fallback_targets}, added_at=datetime.now(timezone.utc).isoformat())]))[0]
+
+
+def _write_remote_next_move(entry: NextMove, *options: str) -> NextMove:
+    received = decode_next_moves(role_map.ssh_role_map(("next-write", encode_next_moves((entry,)), *options)))
+    if len(received) != 1:
+        raise NextMoveError("next: remote write returned no entry")
+    return received[0]
 
 
 def add_next_move(group: NextMoveGroup, at_percent: float, to: str,
                   hold_minutes: float | HoldMode = 0, *, fallback_targets: tuple[str, ...] = (),
-                  insertion: AppendToGroup | InsertAt = APPEND_TO_GROUP) -> NextMove:
-    entry = _new_next_move(group, at_percent, to, hold_minutes, fallback_targets=fallback_targets)
+                  insertion: AppendToGroup | InsertAt = APPEND_TO_GROUP,
+                  measure: QuotaMeasure = QuotaMeasure.ALL_MODELS) -> NextMove:
+    entry = new_next_move(group, at_percent, to, hold_minutes, fallback_targets=fallback_targets, measure=measure)
     if not role_map.is_role_map_host():
         try:
-            arguments = ("next-write", encode_next_moves((entry,)))
-            if isinstance(insertion, InsertAt):
-                arguments += ("--at", str(insertion.position.value))
-            received = decode_next_moves(role_map.ssh_role_map(arguments))
-            if len(received) != 1:
-                raise NextMoveError("next: remote add returned no entry")
-            return received[0]
+            options = ("--at", str(insertion.position.value)) if isinstance(insertion, InsertAt) else ()
+            return _write_remote_next_move(entry, *options)
         except role_map.RemoteCommandRefused as error:
             raise NextMoveError(str(error)) from error
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -466,26 +536,40 @@ def add_next_move(group: NextMoveGroup, at_percent: float, to: str,
 
 
 def console_next_move_percent() -> float:
-    """The weekly percent left at which a next move chosen on the console Accounts page runs."""
+    """Read the default percent for an empty next-move form."""
     return conf.read("accounts").number("next_move_percent")
 
 
-def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str) -> NextMove:
-    """Make `to` the group's first next move; the new entry replaces the group's current first entry."""
+def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str, *,
+                        measure: QuotaMeasure = QuotaMeasure.ALL_MODELS,
+                        at_reset: TargetReset | NoTargetReset = NO_TARGET_RESET) -> NextMove:
+    """Set the target and the trigger of the group's first entry."""
+    entry = ClaudeGroupMove(uuid4().hex, group, at_percent, 0, to, datetime.now(timezone.utc), measure=measure,
+                            at_reset=at_reset)
     if not role_map.is_role_map_host():
-        if any(entry.group == group for entry in read_next_moves()):
-            remove_next_move(group, FIRST_GROUP_POSITION)
-        return add_next_move(group, at_percent, to, insertion=InsertAt(FIRST_GROUP_POSITION))
-    entry = _new_next_move(group, at_percent, to)
+        try:
+            return _write_remote_next_move(entry, "--replace-first")
+        except role_map.RemoteCommandRefused as error:
+            raise NextMoveError(str(error)) from error
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise NextMoveError(f"next: remote save failed: {error}") from error
     watcher = cast(NextMoveEdit, cast(object, import_module("scripts.accounts.refusal_watch")))
     try:
         with watcher.editing_next_moves() as edit:
             entries = list(read_next_moves())
-            first = next((index for index, saved in enumerate(entries) if saved.group == group), None)
-            if first is None:
-                entries.append(entry)
-            else:
-                entries[first] = entry
+            for index, saved in enumerate(entries):
+                if isinstance(saved, ClaudeGroupMove) and saved.group == group:
+                    if (saved.to, saved.at_percent, saved.measure, saved.at_reset) == (to, at_percent, measure, at_reset):
+                        return saved
+                    # A reset entry has no hold or else target.
+                    at_target_reset = isinstance(at_reset, TargetReset)
+                    entry = replace(saved, id=entry.id, to=to, at_percent=at_percent, measure=measure, at_reset=at_reset,
+                                    hold_mode=FixedHold(0) if at_target_reset else saved.hold_mode,
+                                    fallback_targets=() if at_target_reset else saved.fallback_targets)
+                    entries[index] = entry
+                    edit.commit_rule_replacement(tuple(entries), saved.id)
+                    return entry
+            entries.append(entry)
             edit.commit(tuple(entries))
     except OSError as error:
         raise NextMoveError(f"next: cannot set entry: {error}") from error
@@ -540,7 +624,22 @@ def move_next_move(group: NextMoveGroup, source: GroupPosition, destination: Gro
 
 
 def format_next_move_percent(percent: float) -> str:
-    return repr(float(percent)).removesuffix(".0")
+    return "0" if percent == 0 else repr(float(percent)).removesuffix(".0")
+
+
+def format_next_move_threshold(percent: float, measure: QuotaMeasure) -> str:
+    suffix = " Fable" if measure is QuotaMeasure.FABLE else ""
+    return f"{format_next_move_percent(percent)}%{suffix}"
+
+
+RESET_TIME_FORMAT = "%a %m-%d %H:%M %Z"
+
+
+def format_next_move_trigger(entry: ClaudeGroupMove) -> str:
+    """Name the condition that makes the entry due."""
+    if isinstance(entry.at_reset, TargetReset):
+        return f"{entry.to} reset {entry.at_reset.at.astimezone(user_zone.user_zone()):{RESET_TIME_FORMAT}}"
+    return format_next_move_threshold(entry.at_percent, entry.measure)
 
 
 def render_time() -> datetime:
@@ -576,7 +675,9 @@ def _render_next_move(entry: NextMove, position: GroupPosition,
                         else f"≈{duration.minutes:g} min")
             hold = f", hold half a point ({estimate})"
     fallback = "".join(f", else {target}" for target in entry.fallback_targets) if isinstance(entry, ClaudeGroupMove) else ""
-    return f"{entry.group} {position.value}: at {format_next_move_percent(entry.at_percent)}% → {target_label(entry)}{fallback}{hold}"
+    threshold = (format_next_move_trigger(entry) if isinstance(entry, ClaudeGroupMove)
+                 else format_next_move_threshold(entry.at_percent, QuotaMeasure.ALL_MODELS))
+    return f"{entry.group} {position.value}: at {threshold} → {target_label(entry)}{fallback}{hold}"
 
 
 def render_next_moves(entries: tuple[NextMove, ...]) -> str:

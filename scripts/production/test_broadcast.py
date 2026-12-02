@@ -93,11 +93,11 @@ class BroadcastTests(unittest.TestCase):
         peer_driver = binaries / "ssh"
         _ = peer_driver.write_text(
             f"#!/usr/bin/env {Path(__file__).resolve().parents[1] / 'lib/py'}\n"
-            + "import json, os, shlex, sys\n"
+            + "import base64, gzip, json, os, shlex, sys\n"
             + "from pathlib import Path\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             + "if os.environ.get('SSH_FAIL'): print('ssh: connection refused', file=sys.stderr); raise SystemExit(255)\n"
-            + "if 'roster.py' in sys.argv[-1]: print(os.environ['SSH_SNAPSHOT']); raise SystemExit(0)\n"
+            + "if 'roster.py' in sys.argv[-1]: print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT']); raise SystemExit(0)\n"
             + "arguments = shlex.split(sys.argv[-1])\n"
             + "index = next(i for i, item in enumerate(arguments) if item.endswith('/broadcast.py'))\n"
             + "for item in arguments[:index]:\n"
@@ -283,22 +283,26 @@ class BroadcastTests(unittest.TestCase):
 
     def test_all_reaches_every_role_at_once_and_never_the_sender(self) -> None:
         worker = self.rows[4]
-        self.rows.extend([
-            replace(worker, name="closed worker", status="closed",
-                    reach=roster.CannotReceiveMessages("closed"), thread=roster.CodexThread("thread-closed"),
-                    worker_closure=roster.WorkerClosure.CONFIRMED),
-            replace(worker, name="stopped worker", status="stopped; pane w1:p2",
-                    reach=roster.CannotReceiveMessages("stopped; pane w1:p2"),
-                    thread=roster.CodexThread("thread-stopped")),
-        ])
+        inactive = {
+            "closed": "closed",
+            "stopped": "stopped; pane w1:p2",
+            "unknown": "unknown; pane w1:p3: process evidence is unavailable",
+            "incomplete": "incomplete: pane evidence is incomplete",
+        }
+        for state, reason in inactive.items():
+            closure = roster.WorkerClosure.CONFIRMED if state == "closed" else roster.WorkerClosure.UNCONFIRMED
+            self.rows.append(replace(worker, name=f"{state} worker", status=reason,
+                                     reach=roster.CannotReceiveMessages(reason),
+                                     thread=roster.CodexThread(f"thread-{state}"), worker_closure=closure))
         result, output, errors = self.run_main("--all", "From the user: stop builds.", TOGETHER="5")
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {
             "session:id-hana", "session:id-trunk", "session:id-ups",
             "worker:run-a/fps-impl", "codex:thread-window",
         })
-        self.assertNotIn("closed worker", output)
-        self.assertIn("stopped worker cannot take messages (stopped; pane w1:p2)", output)
+        for state in inactive:
+            with self.subTest(state=state):
+                self.assertNotIn(f"{state} worker", output)
         self.assertRegex(output.splitlines()[-2], r"^5 sent in \d+ s$")
         for text in self.sent_texts().values():
             self.assertTrue(text.startswith("From the user: stop builds.\n\n"))
@@ -639,7 +643,7 @@ class BroadcastTests(unittest.TestCase):
                 self.assertIn(address, errors)
             self.assertEqual(self.sends() + self.peer_sends(), [])
 
-    def test_unmessageable_reviewers_report_both_director_states_without_failure(self) -> None:
+    def test_broadcast_omits_blind_reviewers(self) -> None:
         for name, relationship in (
             ("reviewer", roster.UnderDirector("trunk", "trunk", "session:id-trunk")),
             ("orphan reviewer", roster.NoDirector()),
@@ -651,21 +655,20 @@ class BroadcastTests(unittest.TestCase):
         result, output, errors = self.run_main("--workers", "finish")
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {"worker:run-a/fps-impl"})
-        self.assertIn("reviewer cannot take messages (blind reviewer); contact its unit director trunk or wait", output)
-        self.assertIn("orphan reviewer cannot take messages (blind reviewer)", output)
+        self.assertNotIn("reviewer", output)
         self.assertRegex(output.splitlines()[-2], r"^1 sent in \d+ s$")
 
-    def test_between_turns_worker_is_reported_without_a_send_or_failure(self) -> None:
-        self.rows.append(replace(
+    def test_workers_group_with_only_a_worker_between_turns_is_empty(self) -> None:
+        self.rows = [replace(
             entry("waiting", "", role="worker", kind="codex",
                   director=roster.UnderDirector("trunk", "trunk", "session:id-trunk")),
             reach=roster.CannotReceiveMessages("between turns; its unit director resumes it"),
-        ))
+        )]
         result, output, errors = self.run_main("--workers", "finish")
         self.assertEqual((result, errors), (0, ""), output)
-        self.assertEqual(len(self.sends()), 1)
-        self.assertIn("between turns; its unit director resumes it", output)
-        self.assertIn("contact its unit director trunk or wait", output)
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(output.splitlines()[:-2], ["workers - none on this machine"])
+        self.assertRegex(output.splitlines()[-2], r"^0 sent in \d+ s$")
 
     def test_top_level_includes_independent_directors_but_excludes_workers_and_codex(self) -> None:
         self.rows.extend([
@@ -1034,7 +1037,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(len(self.ssh_calls()), 1)
         self.assertIn("roster.py", self.ssh_calls()[0][-1])
 
-    def test_refusal_advice_reports_worker_and_socketless_states_without_failure(self) -> None:
+    def test_broadcast_reports_refusal_advice_for_socketless_nonworkers(self) -> None:
         self.rows = [
             replace(entry("owned", "", role="worker", kind="codex",
                           director=roster.UnderDirector("unit", "director", "session:director")),
@@ -1045,10 +1048,8 @@ class BroadcastTests(unittest.TestCase):
         ]
         result, output, errors = self.run_main("--all", "all")
         self.assertEqual((result, errors), (0, ""), output)
-        self.assertIn("owned cannot take messages (blind reviewer); contact its unit director director or wait\n", output)
-        self.assertIn("orphan cannot take messages (between turns; no unit director is running)\n", output)
+        self.assertEqual(len(output.splitlines()[:-2]), 1)
         self.assertIn("Claude cannot take messages (no messaging socket); wait for it to open its messaging socket, then read the roster again and send again\n", output)
-        self.assertNotIn("NOT sent", output)
         self.assertEqual(self.sends(), [])
 
     def test_a_recipient_disappearing_after_roster_read_is_never_looked_up_on_peer(self) -> None:

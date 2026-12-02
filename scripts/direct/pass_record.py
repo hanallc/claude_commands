@@ -26,11 +26,10 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn, TypedDict, cast
 
-from scripts.agents import remote
+# Each function imports the modules that only its own path uses.
 from scripts.direct import recorder_state
-from scripts.lib import conf_reads, transcripts, unit_runs
+from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.message import session_records
 from scripts.production import staff
 
 def now_epoch() -> float:
@@ -42,6 +41,9 @@ def now_epoch() -> float:
 
 def _director_family(row: staff.StaffRow) -> str:
     """Read the current director's native transcript evidence."""
+    from scripts.lib import transcripts
+    from scripts.message import session_records
+
     extra_homes = (row.home.path,) if isinstance(row.home, staff.SessionHome) else ()
     for home in transcripts.codex_transcript_homes(extra_homes):
         for folder in ("sessions", "archived_sessions"):
@@ -71,8 +73,27 @@ class WorktreeBranchAtHead(NamedTuple):
     name: str
 
 
+class NoRepositoryAt(NamedTuple):
+    """git found no repository from this folder; the answer holds while its discovery inputs stay the same."""
+
+    inputs: tuple[tuple[bool, ...], tuple[str | None, ...]]
+    name: str
+
+
 # Each state read resolves the branch; one git start for each HEAD keeps reads cheap.
 _KNOWN_BRANCHES: dict[Path, WorktreeBranchAtHead] = {}
+# A folder outside any repository has no HEAD to key on; fixture folders made about 16 git starts per test.
+_NO_REPOSITORY: dict[Path, NoRepositoryAt] = {}
+_DISCOVERY_ENVIRONMENT = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES",
+                          "GIT_DISCOVERY_ACROSS_FILESYSTEM")
+_NO_REPOSITORY_ERRORS = ("not a git repository", "cannot change to")
+
+
+def _discovery_inputs(worktree: Path) -> tuple[tuple[bool, ...], tuple[str | None, ...]]:
+    """What git discovery reads from a folder: the .git and HEAD of the folder and each parent, and its environment."""
+    folder = Path(os.path.abspath(worktree))
+    return (tuple(os.path.lexists(each / name) for each in (folder, *folder.parents) for name in (".git", "HEAD")),
+            tuple(os.environ.get(name) for name in _DISCOVERY_ENVIRONMENT))
 
 
 def _head_text(worktree: Path) -> str | None:
@@ -99,16 +120,25 @@ def _worktree_branch(worktree: Path) -> str:
     known = _KNOWN_BRANCHES.get(worktree)
     if head is not None and known is not None and known.head == head:
         return known.name
+    inputs = _discovery_inputs(worktree) if head is None else None
+    outside = _NO_REPOSITORY.get(worktree)
+    if outside is not None and outside.inputs == inputs:
+        return outside.name
     branch = subprocess.run(["git", "-C", str(worktree), "branch", "--show-current"],
                             capture_output=True, text=True, check=False)
     name = branch.stdout.strip()
     succeeded = branch.returncode == 0
+    # Keep the answer only when no .git or HEAD is on the path: a repository that git
+    # reads while another process makes it is not cached as outside.
+    if (inputs is not None and not any(inputs[0]) and not succeeded
+            and any(error in branch.stderr for error in _NO_REPOSITORY_ERRORS)):
+        _NO_REPOSITORY[worktree] = NoRepositoryAt(inputs, name)
     if succeeded and not name:
         commit = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--short", "HEAD"],
                                 capture_output=True, text=True, check=False)
         name = f"detached@{commit.stdout.strip() or 'unknown'}"
         succeeded = commit.returncode == 0
-    # A failed git run keeps nothing, so the next read runs git again.
+    # Any other failed git run keeps nothing, so the next read runs git again.
     if head is not None and succeeded:
         _KNOWN_BRANCHES[worktree] = WorktreeBranchAtHead(head, name)
     return name
@@ -122,8 +152,8 @@ def staff_directory(fields: dict[str, object], record: staff.StaffSnapshot, *,
     """
     if fields.get("event_type"):
         return fields
-    row = unit_runs.run_owner(fields, record)
-    if isinstance(row, unit_runs.RunOwnerUnrecorded):
+    row = unit_runs.recorded_run_owner(fields, record)
+    if not isinstance(row, staff.StaffRow):
         return fields
     staff_paths(fields, row)
     if not isinstance(row.worktree, staff.WorktreeUnfilled):
@@ -235,9 +265,6 @@ def _config_path() -> Path:
     return Path(os.environ.get("CONF_DIR") or "~/.claude/config").expanduser() / "direct.conf"
 
 
-DEFAULT_MODELS_CONFIG_PATH = Path("~/.claude/config/models.conf").expanduser()
-
-
 def inherited_registry_text(encoded: str) -> str:
     """Read the exact inherited registry text without opening a publication path."""
     match cast(object, json.loads(encoded)):
@@ -254,11 +281,17 @@ def config_digest() -> str:
     long-lived process (verify_helper.py). Return empty text when either source is
     unavailable. Telemetry must not stop a run.
     """
+    from scripts.lib import conf_reads
+
     try:
         encoded = os.environ.get("MODELS_LAUNCH_CONFIGURATION", "")
-        text = (inherited_registry_text(encoded) if encoded else conf_reads.read_text(
-            Path(os.environ["MODELS_CONFIG_FILE"]) if os.environ.get("MODELS_CONFIG_FILE")
-            else DEFAULT_MODELS_CONFIG_PATH))
+        if encoded:
+            text = inherited_registry_text(encoded)
+        else:
+            # A worker launch exports the registry, so only other callers load models_registry.
+            from scripts.lib import models_registry
+
+            text = models_registry.registry_text()
         registry = text.encode("utf-8")
         conf_reads.record(_config_path().stem)
         contents = registry + _config_path().read_bytes()
@@ -1521,6 +1554,9 @@ def read_run_owner(session_dir: Path, *, starting_director: str = "") -> staff.S
     owner = resolve_run_owner(session_dir, state, staff.initial_snapshot(), starting_director=starting_director)
     if isinstance(owner, staff.StaffRow) and owner.kind == "showrunner" and isinstance(
             owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        # Only a showrunner owner needs remote.
+        from scripts.agents import remote
+
         if owner.doc.machine != remote.local_machine():
             raise ValueError(f"{owner.name}: the staff document is on {owner.doc.machine}")
     return owner

@@ -53,6 +53,9 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   Unknown conversation evidence prints one anomaly line and permits a guarded launch.
   Saved entries remain eligible after an intentional stop or when `flags_read` is false.
   The shared launch path checks the selected terminal before it sends keys.
+- A restore follows a recorded folder move to the new folder.
+  A missing launch folder refuses that pane: the launch prints one line with the folder and starts nothing.
+  A row whose worktree was removed starts no pane.
 - Restore reuses a retained shell when its terminal and folder match.
   A replacement uses the saved account and the current staff identity, name, and folder.
   A saved pane without a staff row uses its saved identity, account, and folder.
@@ -136,7 +139,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 ## Restore services
 
 `scripts/maintenance/herdr_upkeep.py` restores admitted producers through the shared resume path.
-`config/herdr_upkeep.toml` sets a 120-second interval and a 60-second run limit.
+`config/herdr_upkeep.conf` sets a 120-second interval and a 60-second run limit.
 
 Each upkeep run uses this order:
 
@@ -184,6 +187,8 @@ A composer with a draft waits until the deadline without changes to the draft.
 ## Checked unit lookups
 
 Pane reports keep failed pane lists, unassigned panes, and unreadable registry evidence. A proved owner establishes presence even when other observations fail. A lookup requires complete relevant evidence to report absence.
+An unassigned pane has no staff candidate, so it gives an anomaly line and blocks no unit's absence.
+A failed pane list or an unreadable registry still blocks absence for every unit.
 
 An observed empty pane requires one foreground shell with the same PID as the pane shell and the foreground process group.
 The unit lookup checks the ancestry and controlling terminal of each other holder.

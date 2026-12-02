@@ -33,21 +33,24 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str
     """Return the confirmed transport result and its diagnostic."""
     result = subprocess.run(session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *options),
                             capture_output=True, text=True, check=False)
-    return (send_result.send_outcome(result.returncode, result.stdout),
-            (result.stderr or result.stdout).strip() or "message delivery failed")
+    error = (result.stderr or result.stdout).strip() or "message delivery failed"
+    if result.returncode == send_result.EXIT["refused"] and not result.stdout.strip():
+        # send.py refuses a usage or roster fault on stderr alone, before transport.
+        return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", error, "")), error
+    return send_result.send_outcome(result.returncode, result.stdout), error
 
 
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,
-           still_unrouted: Callable[[], bool]) -> None:
+           still_unrouted: Callable[[], bool], instruction: str = "") -> None:
     """Try one alert without waiting for another render's lock."""
     try:
-        _notify(root, listing, row, reason, candidates, still_unrouted)
+        _notify(root, listing, row, reason, candidates, still_unrouted, instruction)
     except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable) as error:
         print("review-links unrouted alert: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
 def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...],
-            still_unrouted: Callable[[], bool]) -> None:
+            still_unrouted: Callable[[], bool], instruction: str) -> None:
     key = hashlib.sha256(json.dumps([listing, row["#"], reason]).encode()).hexdigest()
     folder = root / ".review-link-unrouted"
     folder.mkdir(parents=True, exist_ok=True)
@@ -77,6 +80,8 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
         message = "\n".join(("Change review routing needs attention", f"List: {listing}", f"Row: {row['#']}",
                               f"Change: {row.get('Change', '')}", f"Reason: {reason}",
                               "Candidates: " + ", ".join(candidates)))
+        if instruction:
+            message += "\n" + instruction
         recipient = settings.origin("unrouted_alert_recipient", str)
         if isinstance(recipient, conf.UnavailableValue):
             raise conf.Unusable(recipient.reason)

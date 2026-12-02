@@ -5,7 +5,7 @@ import ast
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import fcntl
 from functools import partial
 import json
@@ -27,30 +27,16 @@ from weakref import ref
 from scripts.buildlog import index as buildlog_index
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
+from scripts.production import source_facts
+from scripts.production.extraction_worker_test_support import (
+    block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
+)
+from scripts.test_times.gate_record import module_read_record
 from scripts.test_times.gate_record_test_support import gate_run
 
-
-def block_extraction_worker(connection: Connection) -> None:
-    with connection:
-        _ = cast(object, connection.recv())
-        connection.send(os.getpid())
-        signal.pause()
-
-
-def kill_extraction_worker_for_new_test(connection: Connection, *, partial_result: bool) -> None:
-    with connection:
-        sources = cast(list[affected.IndexedSource], connection.recv())
-        if any(path == "scripts/checks/test_new.py" for _, path, _ in sources):
-            if partial_result:
-                # Write a frame header and one byte before the worker dies.
-                _ = os.write(connection.fileno(), b"\x00\x00\x00\x08\x00")
-            os.kill(os.getpid(), signal.SIGKILL)
-        connection.send(affected.extract_slice_results(sources))
-
-
-def fail_extraction_worker(connection: Connection) -> None:
-    with mock.patch.object(affected, "extract_facts", side_effect=ValueError("unsupported operand type")):
-        affected.extract_slice(connection)
+# Pooled tests use three spawn workers: more than two slices, and a fixed
+# start cost for each worker. The pool code has no branch on the count.
+POOL_PROCESSES = 3
 
 
 class AffectedModulesTests(unittest.TestCase):
@@ -91,7 +77,8 @@ class AffectedModulesTests(unittest.TestCase):
                         processes: int = 1) -> None:
         self.write(".git/test-config/gate.conf", f"# text:\nlanding_branches={branches}\n"
                    + f"# text:\nscan_roots={scan_roots}\n"
-                   + f"# whole: 1..\naffected.extract.processes={processes}\n")
+                   + f"# whole: 1..\naffected.extract.processes={processes}\n"
+                   + "# whole: 1..\naffected.record_max_age_hours=48\n")
 
     def add_test(self, path: str, text: str) -> None:
         self.write(f"scripts/{path}", text)
@@ -220,7 +207,7 @@ class AffectedModulesTests(unittest.TestCase):
                 self.assertEqual(tuple(module.name for module in self.selection().modules), expected)
 
     def test_extraction_preserves_import_order_and_lexical_scan_scope(self) -> None:
-        facts = affected.extract_facts("""
+        facts = source_facts.extract_facts("""
 if enabled:
     import deep as renamed
 import shallow
@@ -241,12 +228,12 @@ shutil.copytree(factory() / "config", destination)
 """, "fixture.py")
         self.assertEqual(facts.imports, ((0, "shallow", ()), (0, "scripts.lib", ("conf",)), (0, "deep", ())))
         self.assertEqual(facts.config_reads, frozenset({"*", "nested_setting"}))
-        root = affected.ScanPath(affected.SourceFileRoot(), ("..",))
-        parameter = affected.ScanPath(affected.ParameterRoot("root"))
+        root = source_facts.ScanPath(source_facts.SourceFileRoot(), ("..",))
+        parameter = source_facts.ScanPath(source_facts.ParameterRoot("root"))
         self.assertEqual(tuple((scope.name, scope.parameters, scope.scans) for scope in facts.scan_scopes), (
             ("", (), ()),
-            ("scan", ("root",), (affected.ScanPattern(parameter, "*", True),)),
-            ("scan.child", (), (affected.ScanPattern(root, "child", False),)),
+            ("scan", ("root",), (source_facts.ScanPattern(parameter, "*", True),)),
+            ("scan.child", (), (source_facts.ScanPattern(root, "child", False),)),
         ))
 
     def test_deep_defaults_keep_facts_and_select_the_config_reader(self) -> None:
@@ -255,13 +242,13 @@ shutil.copytree(factory() / "config", destination)
                     + '    return value\n')
         path = "scripts/checks/test_reader.py"
         shallow = template.format(negations="not ")
-        expected = affected.extract_facts(shallow, path)
+        expected = source_facts.extract_facts(shallow, path)
         self.assertEqual(expected.config_reads, frozenset({"deep_setting"}))
         self.add_test("checks/test_reader.py", shallow)
         for depth in (988, 1800):
             with self.subTest(depth=depth):
                 source = template.format(negations="not " * depth)
-                self.assertEqual(affected.extract_facts(source, path), expected)
+                self.assertEqual(source_facts.extract_facts(source, path), expected)
                 self.write(path, source)
                 self.write("config/deep_setting.conf", "value=before\n")
                 self.certify()
@@ -281,11 +268,11 @@ shutil.copytree(factory() / "config", destination)
             return tree
 
         with mock.patch.object(ast, "parse", new=parse):
-            _ = affected.extract_facts('read("settings")', "fixture.py")
+            _ = source_facts.extract_facts('read("settings")', "fixture.py")
             self.assertIsNone(functions[0]())
 
     def test_copytree_config_detection_applies_to_the_source(self) -> None:
-        facts = affected.extract_facts('shutil.copytree(source, destination / "config")', "fixture.py")
+        facts = source_facts.extract_facts('shutil.copytree(source, destination / "config")', "fixture.py")
         self.assertEqual(facts.config_reads, frozenset())
 
     def test_scan_graph_reuses_shared_acyclic_calls(self) -> None:
@@ -293,7 +280,7 @@ shutil.copytree(factory() / "config", destination)
         helper = "scripts/lib/audit.py"
         leaf = "scripts/lib/leaf.py"
         facts = {
-            caller: affected.extract_facts("""
+            caller: source_facts.extract_facts("""
 from pathlib import Path
 from scripts.lib import audit
 ROOT = Path(__file__).parent
@@ -326,7 +313,7 @@ def from_b():
 
 FILES = audit.collect(ROOT)
 """, caller),
-            helper: affected.extract_facts("""
+            helper: source_facts.extract_facts("""
 from pathlib import Path
 from scripts.lib import leaf
 
@@ -336,7 +323,7 @@ def collect(folder):
 
 FILES = collect(Path(__file__).parent)
 """, helper),
-            leaf: affected.extract_facts('def deep(folder):\n    return folder.glob("*.deep")\n', leaf),
+            leaf: source_facts.extract_facts('def deep(folder):\n    return folder.glob("*.deep")\n', leaf),
         }
         normalize = posixpath.normpath
         marker_calls: list[str] = []
@@ -349,12 +336,12 @@ FILES = collect(Path(__file__).parent)
         with mock.patch.object(posixpath, "normpath", count_marker_paths):
             scans = affected.repository_scan_graph(self.repo, facts, {})
         self.assertEqual(scans, {
-            caller: frozenset(affected.RepositoryScan(folder, pattern, False) for folder, pattern in (
+            caller: frozenset(source_facts.RepositoryScan(folder, pattern, False) for folder, pattern in (
                 ("scripts/checks/marker", "*.txt"), ("scripts/checks/other/marker", "*.txt"),
                 ("scripts/checks", "*.remote"), ("scripts/checks", "*.a"), ("scripts/checks", "*.b"),
                 ("scripts/checks/a", "*.b"), ("scripts/checks/b", "*.a"),
             )),
-            helper: frozenset(affected.RepositoryScan("scripts/lib", pattern, False) for pattern in ("*.remote", "*.deep")),
+            helper: frozenset(source_facts.RepositoryScan("scripts/lib", pattern, False) for pattern in ("*.remote", "*.deep")),
             leaf: frozenset(),
         })
         self.assertEqual(len(marker_calls), 2)
@@ -443,8 +430,9 @@ FILES = collect(Path(__file__).parent)
                 self.record_configs({})
                 self.write(changed, "# after\n")
                 _ = self.commit()
+                fresh = affected.RecordsFresh(datetime.now(UTC), 48)
                 for cached in (False, True):
-                    with self.subTest(cached=cached):
+                    with self.subTest(cached=cached), mock.patch.object(affected, "record_age", return_value=fresh):
                         result = affected.select_affected(self.repo, self.base, self.modules,
                             affected.dirty_paths(self.repo), state_dir=self.cache_dir())
                         if declaration in declaration_errors:
@@ -462,13 +450,13 @@ FILES = collect(Path(__file__).parent)
         words = [
             "issue_score/test_experiment.py:config/issue_score.conf",
             "issue_score/test_score_issues.py:config/issue_score.conf",
-            "maintenance/test_vault_commit.py:config/agent_notes.toml",
+            "maintenance/test_vault_commit.py:config/agent_notes.conf",
             "review_links/test_review_link.py:scripts/lib/py",
             "usage/test_collect_mac.py:scripts/lib/py",
         ]
         data_inputs = (
             ("config/issue_score.conf", ("issue_score/test_experiment.py", "issue_score/test_score_issues.py")),
-            ("config/agent_notes.toml", ("maintenance/test_vault_commit.py",)),
+            ("config/agent_notes.conf", ("maintenance/test_vault_commit.py",)),
             ("scripts/lib/py", ("review_links/test_review_link.py", "usage/test_collect_mac.py")),
             ("outside/subject.md", ("agents/test_models_conf_publish.py", "lint/test_style_review.py")),
         )
@@ -562,7 +550,23 @@ FILES = collect(Path(__file__).parent)
             self.assertIn("SEARCH gate_modules USING INDEX sqlite_autoindex_gate_modules_1 (run_id=?)", details)
             self.assertFalse(any(detail.startswith("SCAN gate_modules") for detail in details), details)
 
-            _ = connection.executemany("INSERT INTO gate_runs (id, started_at, selection, aborted) VALUES (?, ?, ?, ?)", (
+            # The old query reads the JSON text columns that the read sets replaced. Both get the same rows.
+            before = self.enterContext(closing(sqlite3.connect(":memory:")))
+            _ = before.executescript("CREATE TABLE gate_runs (id, started_at, selection, aborted, host);"
+                                     + "CREATE TABLE gate_modules (run_id, suite, module, attempt, config_reads, "
+                                     + "folder_scans, content_reads)")
+
+            def record(rows: Iterable[tuple[str, int, str | None, str | None, str | None]]) -> None:
+                for run_id, attempt, config, folders, contents in rows:
+                    _ = before.execute("INSERT INTO gate_modules VALUES (?, 'checks', 'test_reader.py', ?, ?, ?, ?)",
+                                       (run_id, attempt, config, folders, contents))
+                    _ = connection.execute(
+                        "INSERT INTO gate_modules (run_id, suite, module, attempt, config_reads, folder_scans_set, "
+                        + "content_reads_set) VALUES (?, 'checks', 'test_reader.py', ?, ?, ?, ?)",
+                        (run_id, attempt, config, buildlog_index.read_set_id(connection, folders),
+                         buildlog_index.read_set_id(connection, contents)))
+
+            runs = (
                 ("shared", "2026-01-01", "full", 0),
                 ("folder", "2026-01-02", "full", 0),
                 ("older-tie", "2026-01-03", "full", 0),
@@ -570,15 +574,16 @@ FILES = collect(Path(__file__).parent)
                 ("null", "2026-01-04", "full", 0),
                 ("aborted", "2026-01-05", "full", 1),
                 ("affected", "2026-01-06", "affected", 0),
-            ))
-            insert = ("INSERT INTO gate_modules (run_id, suite, module, attempt, config_reads, folder_scans, "
-                      + "content_reads) VALUES (?, 'checks', 'test_reader.py', ?, ?, ?, ?)")
-            _ = connection.execute(insert, ("shared", 1, '["shared"]', '[]', '["assets/x"]'))
+            )
+            for database in (connection, before):
+                _ = database.executemany("INSERT INTO gate_runs (id, started_at, selection, aborted) VALUES (?, ?, ?, ?)",
+                                         runs)
+            record([("shared", 1, '["shared"]', '[]', '["assets/x"]')])
             shared = cast(list[tuple[object, ...]], connection.execute(query, (MAC_LINUX_TARGET,)).fetchall())
-            self.assertCountEqual(shared, cast(list[tuple[object, ...]], connection.execute(old_query).fetchall()))
+            self.assertCountEqual(shared, cast(list[tuple[object, ...]], before.execute(old_query).fetchall()))
             self.assertEqual(shared, [("checks", "test_reader.py", '["shared"]', '[]', '["assets/x"]')])
 
-            _ = connection.executemany(insert, (
+            record((
                 ("folder", 1, None, '["assets"]', None),
                 ("older-tie", 1, '["loser"]', None, None),
                 ("winner-tie", 1, '[]', None, None),
@@ -588,7 +593,7 @@ FILES = collect(Path(__file__).parent)
                 ("affected", 1, '[]', '[]', '[]'),
             ))
             separate = cast(list[tuple[object, ...]], connection.execute(query, (MAC_LINUX_TARGET,)).fetchall())
-            self.assertCountEqual(separate, cast(list[tuple[object, ...]], connection.execute(old_query).fetchall()))
+            self.assertCountEqual(separate, cast(list[tuple[object, ...]], before.execute(old_query).fetchall()))
             self.assertCountEqual(separate, [
                 ("checks", "test_reader.py", None, None, '["assets/x"]'),
                 ("checks", "test_reader.py", None, '["assets"]', None),
@@ -632,14 +637,14 @@ FILES = collect(Path(__file__).parent)
                "modules": [{**module, "config_reads": ["limits"], "folder_scans": ["assets"],
                             "content_reads": ["docs/index.md"]}]}
         self.write(".git/buildlog/mac/fixture.jsonl", json.dumps(run) + "\n")
-        expected = affected.latest_module_reads()
+        expected = affected.latest_module_reads(48, datetime.now(UTC)).reads
         self.assertEqual(set(expected), {"scripts/checks/test_reader.py"})
 
         guest_module: dict[str, object] = {**module, "config_reads": [], "folder_scans": [], "content_reads": []}
         guest: dict[str, object] = {**run, "id": "guest-full", "host": "mac-linux", "source": "mac-linux",
                                     "started_at": "2026-01-02T00:00:00Z", "modules": [guest_module]}
         self.write(".git/buildlog/mac-linux/2026-01.jsonl", json.dumps(guest) + "\n")
-        self.assertEqual(affected.latest_module_reads(), expected)
+        self.assertEqual(affected.latest_module_reads(48, datetime.now(UTC)).reads, expected)
 
     def test_landing_bases_exclude_changes_that_already_passed_the_gate(self) -> None:
         self.write("scripts/landed/subject.py", "VALUE = 1\n")
@@ -765,7 +770,7 @@ FILES = collect(Path(__file__).parent)
                 self.assertEqual(len(compared), len(set(compared)))
 
     def test_cached_scopes_share_identical_binding_tuples(self) -> None:
-        facts = affected.extract_facts("""
+        facts = source_facts.extract_facts("""
 ROOT = Path(__file__).parent
 
 def left():
@@ -855,7 +860,7 @@ def shadow(root):
         cache.parent.mkdir()
         old_format = affected.CACHE_FORMAT_VERSION - 1
         old = cache.with_name(f"affected-module-facts-{old_format}-{affected.EXTRACTOR_VERSION}.sqlite")
-        facts = {"example": affected.extract_facts("VALUE = 1\n", "example.py")}
+        facts = {"example": source_facts.extract_facts("VALUE = 1\n", "example.py")}
         self.assertTrue(affected.write_fact_cache(old, facts, None, set(facts)))
         with closing(sqlite3.connect(old)) as database, database:
             _ = database.execute("UPDATE cache_version SET format = ?", (old_format,))
@@ -974,8 +979,8 @@ def shadow(root):
         graph_for_files = affected.graph_for_files
 
         def interleave(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
-                       cached: dict[str, affected.SourceFacts], *, worktree: bool,
-                       run: affected.SelectionRun | None = None, processes: int = 1) -> affected.SourceGraph:
+                       cached: dict[str, source_facts.SourceFacts], *, worktree: bool,
+                       run: affected.SelectionRun | None = None, processes: int = 1) -> source_facts.SourceGraph:
             with (mock.patch.object(affected, "graph_for_files", graph_for_files),
                   mock.patch.object(ast, "parse", wraps=ast.parse) as parse,
                   mock.patch.object(affected, "write_fact_cache", wraps=affected.write_fact_cache) as write,
@@ -1046,7 +1051,7 @@ def shadow(root):
         self.assertEqual([[index for index, _, _ in batch] for batch in slices], [[0, 2], [3, 5], [1, 4]])
         self.assertEqual([sum(len(text) for _, _, text in batch) for batch in slices], [150, 150, 150])
 
-        expected = [(path, affected.extract_facts(text, path)) for path, text in sources]
+        expected = [(path, source_facts.extract_facts(text, path)) for path, text in sources]
         events: list[str] = []
         start = SpawnProcess.start
         send = Connection.send
@@ -1055,7 +1060,7 @@ def shadow(root):
             start(worker)
             events.append("start")
 
-        def record_send(connection: Connection, batch: list[affected.IndexedSource]) -> None:
+        def record_send(connection: Connection, batch: list[source_facts.IndexedSource]) -> None:
             send(connection, batch)
             events.append("send")
 
@@ -1084,7 +1089,7 @@ def shadow(root):
         with mock.patch.object(affected, "extract_slices") as serial_pool:
             serial = affected.select_affected(self.repo, self.base, self.modules, dirty, state_dir=serial_state)
         serial_pool.assert_not_called()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         with mock.patch.object(affected, "extract_slices", wraps=affected.extract_slices) as pool:
             pooled = affected.select_affected(self.repo, self.base, self.modules, dirty, state_dir=pool_state)
         self.assertEqual(pool.call_count, 2)
@@ -1106,7 +1111,7 @@ def shadow(root):
         _ = affected.dependency_graph(self.repo, state_dir=self.cache_dir())
         self.add_test("checks/test_new.py", "NEW = True\n")
         _ = self.commit()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         with mock.patch.object(affected, "extract_slices") as pool:
             result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
         pool.assert_not_called()
@@ -1119,7 +1124,7 @@ def shadow(root):
         self.certify()
         self.add_test("checks/test_new.py", "NEW = True\n")
         _ = self.commit()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         start_worker = SpawnProcess.start
         started: list[int] = []
 
@@ -1143,7 +1148,7 @@ def shadow(root):
     def test_pooled_extraction_worker_error_returns_a_graph_error(self) -> None:
         self.add_extraction_sources("base")
         self.certify()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
         with mock.patch.object(affected, "extract_slice", fail_extraction_worker):
             result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
         assert isinstance(result, affected.FullSuite)
@@ -1153,7 +1158,7 @@ def shadow(root):
     def test_pooled_extraction_reaps_workers_on_interrupt(self) -> None:
         self.add_extraction_sources("base")
         self.certify()
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
 
         def terminate(number: int, _frame: object) -> None:
             raise SystemExit(128 + number)
@@ -1181,7 +1186,7 @@ def shadow(root):
                         _ = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
                 finally:
                     _ = signal.signal(signal.SIGTERM, previous)
-                self.assertEqual(len(worker_pids), 8)
+                self.assertEqual(len(worker_pids), POOL_PROCESSES)
                 for worker_pid in worker_pids:
                     with self.assertRaises(ChildProcessError):
                         _ = os.waitpid(worker_pid, os.WNOHANG)
@@ -1194,20 +1199,20 @@ def shadow(root):
         self.certify()
         self.add_test("checks/test_new.py", "NEW = True\n")
         _ = self.commit()
-        with mock.patch.object(affected, "extract_facts", wraps=affected.extract_facts) as serial_extract:
+        with mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as serial_extract:
             serial = affected.select_affected(self.repo, self.base, self.modules, set())
         assert isinstance(serial, affected.AffectedSelection) and isinstance(serial.run, affected.SelectionRun)
         serial_sources = [(cast(str, call.args[1]), cast(str, call.args[0])) for call in serial_extract.call_args_list]
-        killed_slice = next(batch for batch in affected.extraction_slices(serial_sources, processes=8)
+        killed_slice = next(batch for batch in affected.extraction_slices(serial_sources, processes=POOL_PROCESSES)
                             if any(path == "scripts/checks/test_new.py" for _, path, _ in batch))
         expected_retries = [serial_extract.call_args_list[index] for index, _, _ in sorted(killed_slice)]
-        self.set_gate_config(processes=8)
+        self.set_gate_config(processes=POOL_PROCESSES)
 
         for partial_result in (False, True):
             target = partial(kill_extraction_worker_for_new_test, partial_result=partial_result)
             with (self.subTest(partial_result=partial_result),
                   mock.patch.object(affected, "extract_slice", target),
-                  mock.patch.object(affected, "extract_facts", wraps=affected.extract_facts) as retry):
+                  mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as retry):
                 pooled = affected.select_affected(self.repo, self.base, self.modules, set())
             self.assertEqual(pooled, serial)
             assert isinstance(pooled.run, affected.SelectionRun)
@@ -1218,16 +1223,16 @@ def shadow(root):
     def test_pooled_extraction_retries_only_the_slice_with_a_send_error(self) -> None:
         sources = {f"scripts/source_{index}.py": f"import module_{index}\n#".ljust(length, "x")
                    for index, length in enumerate((100, 90, 60, 50))}
-        expected = [affected.extract_facts(text, path) for path, text in sources.items()]
+        expected = [source_facts.extract_facts(text, path) for path, text in sources.items()]
         send = Connection.send
 
-        def fail_send(connection: Connection, batch: list[affected.IndexedSource]) -> None:
+        def fail_send(connection: Connection, batch: list[source_facts.IndexedSource]) -> None:
             if any(index == 0 for index, _, _ in batch):
                 raise BrokenPipeError("worker closed the pipe")
             send(connection, batch)
 
         with (mock.patch.object(Connection, "send", autospec=True, side_effect=fail_send),
-              mock.patch.object(affected, "extract_facts", wraps=affected.extract_facts) as retry):
+              mock.patch.object(affected, "extract_facts", wraps=source_facts.extract_facts) as retry):
             read_facts = affected.pooled_fact_reader(list(sources), sources.__getitem__, 2, None)
             results = [read_facts(path) for path in sources]
         self.assertEqual(results, expected)
@@ -1240,7 +1245,7 @@ def shadow(root):
         broken = self.repo / "scripts/component/source_8.py"
         read_text = Path.read_text
         results: list[affected.FullSuite] = []
-        for processes in (1, 8):
+        for processes in (1, POOL_PROCESSES):
             attempts = 0
 
             def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
@@ -1270,7 +1275,7 @@ def shadow(root):
         self.certify()
         results: list[affected.FullSuite] = []
 
-        for processes in (1, 8):
+        for processes in (1, POOL_PROCESSES):
             self.set_gate_config(processes=processes)
             selection = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
             assert isinstance(selection, affected.FullSuite) and isinstance(selection.run, affected.SelectionRun)
@@ -1282,7 +1287,7 @@ def shadow(root):
         self.assertEqual(pooled, serial)
 
         self.write("scripts/a/test_invalid.py", "VALUE = True\n")
-        for processes in (1, 8):
+        for processes in (1, POOL_PROCESSES):
             with self.subTest(processes=processes):
                 self.set_gate_config(processes=processes)
                 with self.assertRaises(OverflowError):
@@ -1345,7 +1350,7 @@ def shadow(root):
         run = affected.SelectionRun(lock=affected.FactCacheLock.TAKEN)
         cache_path = self.cache_file()
         cache_path.parent.mkdir()
-        facts = {"example": affected.extract_facts("VALUE = 1\n", "example.py")}
+        facts = {"example": source_facts.extract_facts("VALUE = 1\n", "example.py")}
         cache = affected.FactCache(facts, cache_path, run=run)
 
         class FailingCleanup(tempfile.TemporaryDirectory[str]):
@@ -1703,7 +1708,15 @@ def shadow(root):
                 else:
                     self.write("scripts/component/tool.sh", "# runner.sh calls this file.\nfalse\n")
                 _ = self.commit()
-                self.assertCountEqual([path.name for path in self.selection().modules], expected)
+                plain = self.selection()
+                self.assertCountEqual([path.name for path in plain.modules], expected)
+                explained = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+                assert isinstance(explained, affected.AffectedSelection)
+                self.assertEqual(explained.modules, plain.modules)
+                launch = next(row for row in explained.evidence if row.module.name == "test_launch.py")
+                self.assertIn(affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, "scripts/component/tool.sh",
+                                                      "scripts/checks/test_launch.py", "scripts/entry/launch"),
+                              launch.matches)
                 self.certify()
 
     def test_dirty_paths_include_edits_untracked_files_deletions_and_renames(self) -> None:
@@ -1740,8 +1753,8 @@ def shadow(root):
         graph_for_files = affected.graph_for_files
 
         def without_base_imports(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
-                                 cached: dict[str, affected.SourceFacts], *, worktree: bool,
-                                 run: affected.SelectionRun | None = None, processes: int = 1) -> affected.SourceGraph:
+                                 cached: dict[str, source_facts.SourceFacts], *, worktree: bool,
+                                 run: affected.SelectionRun | None = None, processes: int = 1) -> source_facts.SourceGraph:
             graph = graph_for_files(repo, paths, blobs, dirty, cached, worktree=worktree, run=run, processes=processes)
             return graph if worktree else replace(graph, imports={})
 
@@ -1825,9 +1838,9 @@ def shadow(root):
             "scripts/component/roots/__init__.py": "from pathlib import Path\n"
             + "ROOT = Path(__file__).parents[3] / 'assets'\n",
         }
-        facts = {path: affected.extract_facts(text, path) for path, text in sources.items()}
+        facts = {path: source_facts.extract_facts(text, path) for path, text in sources.items()}
         scans = affected.repository_scan_graph(self.repo, facts, {})
-        self.assertEqual(scans[reader], frozenset({affected.RepositoryScan("assets/nested", "*.txt", False)}))
+        self.assertEqual(scans[reader], frozenset({source_facts.RepositoryScan("assets/nested", "*.txt", False)}))
 
     def test_cached_duplicate_scope_names_keep_every_scan_root(self) -> None:
         self.write("assets/subject.md", "before\n")
@@ -1845,7 +1858,7 @@ def shadow(root):
         assert cache is not None
         blob = self.git("rev-parse", "HEAD:scripts/checks/test_reader.py")
         facts = cache[blob]
-        cache[blob] = replace(facts, scan_scopes=(*facts.scan_scopes, affected.ScanScope("", (), (), (), ())))
+        cache[blob] = replace(facts, scan_scopes=(*facts.scan_scopes, source_facts.ScanScope("", (), (), (), ())))
         self.assertTrue(affected.write_fact_cache(cache_path, cache, None, set(cache)))
         with mock.patch.object(ast, "parse", side_effect=AssertionError("warm cache parsed source")):
             result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
@@ -1890,6 +1903,162 @@ def shadow(root):
             with self.subTest(cache=cache):
                 self.assertEqual(affected.select_affected(self.repo, self.base, self.modules, set(),
                                                           state_dir=self.cache_dir()), expected)
+
+    def test_explained_selection_matches_the_gate_and_names_each_kind(self) -> None:
+        self.write("scripts/component/subject.py", "VALUE = 1\n")
+        self.write("scripts/component/old.py", "VALUE = 1\n")
+        self.write("scripts/component/tools_test_support.py", "from scripts.component import subject\n")
+        self.write("assets/listed/seed.txt", "base\n")
+        self.write("config/limits.conf", "limit=one\n")
+        for name, text in (
+            ("changed", "VALUE = 1\n"),
+            ("direct", "from scripts.component import subject\n"),
+            ("historical", "from scripts.component import old\n"),
+            ("fixture", "from scripts.component import tools_test_support\n"),
+            ("named", "FILE = 'assets/named.txt'\n"),
+            ("listed", "VALUE = 1\n"),
+            ("file", "VALUE = 1\n"),
+            ("config", "VALUE = 1\n"),
+            ("root", "from pathlib import Path\nFILES = (Path(__file__).parents[2] / 'scan').rglob('*.txt')\n"),
+            ("unknown", "import os\nROOT = get_root()\nFILES = list(os.walk(ROOT))\n"),
+            ("missing", "VALUE = 1\n"),
+        ):
+            self.add_test(f"checks/test_{name}.py", text)
+        self.certify()
+        self.write("scripts/component/subject.py", "VALUE = 2\n")
+        (self.repo / "scripts/component/old.py").unlink()
+        self.write("scripts/checks/test_changed.py", "VALUE = 2\n")
+        self.write("assets/named.txt", "named\n")
+        self.write("assets/listed/added.txt", "added\n")
+        self.write("assets/file.txt", "read\n")
+        self.write("config/limits.conf", "limit=two\n")
+        self.write("scan/added.txt", "found\n")
+        _ = self.commit()
+        reads = {path.relative_to(self.repo).as_posix(): module_read_record([], [], []) for path in self.modules}
+        reads.update({
+            "scripts/checks/test_listed.py": module_read_record([], ["assets/listed"], []),
+            "scripts/checks/test_file.py": module_read_record([], [], ["assets/file.txt"]),
+            "scripts/checks/test_config.py": module_read_record(["limits"], [], []),
+            "scripts/checks/test_missing.py": module_read_record([], [], None),
+            "scripts/checks/test_unknown.py": module_read_record([], [], None),
+        })
+        fresh = affected.RecordsFresh(datetime.now(UTC), 48)
+        with mock.patch.object(affected, "latest_module_reads", return_value=affected.LatestReads(reads, fresh)):
+            with mock.patch.object(affected, "SelectionMatch", side_effect=AssertionError("Live reason")):
+                plain = self.selection()
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(result, affected.AffectedSelection)
+        self.assertEqual(result.modules, plain.modules)
+        self.assertEqual(len(result.modules), 11)
+        self.assertEqual(plain.evidence, ())
+        self.assertCountEqual([row.module for row in result.evidence], plain.modules)
+        by_module = {row.module.stem.removeprefix("test_"): row.matches for row in result.evidence}
+        kind = affected.EvidenceKind
+        for module, expected, changed, source, detail in (
+            ("changed", kind.CHANGED_MODULE, "scripts/checks/test_changed.py", "scripts/checks/test_changed.py", ""),
+            ("direct", kind.IMPORT, "scripts/component/subject.py", "scripts/checks/test_direct.py", ""),
+            ("historical", kind.IMPORT, "scripts/component/old.py", "scripts/checks/test_historical.py",
+             "import in the base"),
+            ("fixture", kind.FIXTURE_IMPORT, "scripts/component/subject.py",
+             "scripts/component/tools_test_support.py", ""),
+            ("named", kind.NAMED_PATH, "assets/named.txt", "scripts/checks/test_named.py", ""),
+            ("listed", kind.RECORDED_FOLDER, "assets/listed/added.txt", "scripts/checks/test_listed.py", "assets/listed"),
+            ("file", kind.RECORDED_FILE, "assets/file.txt", "scripts/checks/test_file.py", ""),
+            ("config", kind.CONFIG_READ, "config/limits.conf", "scripts/checks/test_config.py", "recorded config read"),
+            ("root", kind.SCAN_ROOT, "scan/added.txt", "scripts/checks/test_root.py", "scan/**/*.txt"),
+            ("unknown", kind.UNRESOLVED_SCAN, "assets/named.txt", "scripts/checks/test_unknown.py", "./**/*"),
+            ("missing", kind.MISSING_RECORD, "assets/named.txt", "scripts/checks/test_missing.py", "file reads"),
+        ):
+            with self.subTest(module=module):
+                self.assertIn(affected.SelectionMatch(expected, changed, source, detail), by_module[module])
+
+    def walker_result(self, records: affected.RecordsFresh | affected.RecordsTooOld | affected.NoFullRunRecord,
+                      content_reads: list[str] | None,
+                      ) -> affected.AffectedSelection | affected.FullSuite:
+        walker = "scripts/checks/test_walker.py"
+        self.add_test("checks/test_walker.py", "import os\nROOT = get_root()\nFILES = list(os.walk(ROOT))\n")
+        self.certify()
+        self.write("assets/data.txt", "new\n")
+        _ = self.commit()
+        reads = {path.relative_to(self.repo).as_posix(): module_read_record([], [], []) for path in self.modules}
+        reads[walker] = module_read_record([], [], content_reads)
+        with mock.patch.object(affected, "latest_module_reads", return_value=affected.LatestReads(reads, records)):
+            return affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+
+    def walker_selection(self, records: affected.RecordsFresh | affected.RecordsTooOld | affected.NoFullRunRecord,
+                         content_reads: list[str] | None,
+                         ) -> affected.AffectedSelection:
+        result = self.walker_result(records, content_reads)
+        assert isinstance(result, affected.AffectedSelection)
+        self.assertEqual(result.records, records)
+        return result
+
+    def test_fresh_read_record_replaces_an_unresolved_folder_scan(self) -> None:
+        fresh = affected.RecordsFresh(datetime.now(UTC), 48)
+        self.assertEqual(self.walker_selection(fresh, []).modules, ())
+
+    def test_fresh_read_record_selects_a_module_that_read_the_changed_file(self) -> None:
+        fresh = affected.RecordsFresh(datetime.now(UTC), 48)
+        result = self.walker_selection(fresh, ["assets/data.txt"])
+        self.assertEqual([row.module.name for row in result.evidence], ["test_walker.py"])
+        self.assertIn(affected.SelectionMatch(affected.EvidenceKind.RECORDED_FILE, "assets/data.txt",
+                                              "scripts/checks/test_walker.py", ""), result.evidence[0].matches)
+
+    def test_old_read_records_run_the_full_suite_for_an_unresolved_folder_scan(self) -> None:
+        newest = datetime.now(UTC) - timedelta(hours=50, minutes=30)
+        result = self.walker_result(affected.RecordsTooOld(newest, 48), [])
+        self.assertEqual(result, affected.FullSuite("read records are 50 h old; limit 48 h"))
+
+    def test_no_full_run_runs_the_full_suite_for_an_unresolved_folder_scan(self) -> None:
+        result = self.walker_result(affected.NoFullRunRecord(48), [])
+        self.assertEqual(result, affected.FullSuite("no full run has read records"))
+
+    def test_old_read_records_keep_the_selection_without_an_unresolved_folder_scan(self) -> None:
+        self.add_test("checks/test_reader.py", "FILE = 'assets/data.txt'\n")
+        self.certify()
+        self.write("assets/data.txt", "new\n")
+        _ = self.commit()
+        with mock.patch.object(affected, "record_age", return_value=affected.NoFullRunRecord(48)):
+            self.assertEqual([module.name for module in self.selection().modules], ["test_reader.py"])
+
+    def test_missing_file_read_record_keeps_the_unresolved_folder_scan(self) -> None:
+        result = self.walker_selection(affected.RecordsFresh(datetime.now(UTC), 48), None)
+        self.assertEqual([row.module.name for row in result.evidence], ["test_walker.py"])
+        self.assertIn(affected.EvidenceKind.UNRESOLVED_SCAN, {match.kind for match in result.evidence[0].matches})
+
+    def test_record_age_reads_the_newest_full_run_with_file_reads(self) -> None:
+        now = datetime(2026, 12, 1, 12, tzinfo=UTC)
+        self.assertEqual(affected.latest_module_reads(48, now).records, affected.NoFullRunRecord(48))
+        module = {"suite": "checks", "module": "test_reader.py", "attempt": 1, "config_reads": [],
+                  "folder_scans": [], "content_reads": ["docs/index.md"]}
+        runs = [{**gate_run(), "kind": "gate_run", "v": 1, "id": run_id, "host": host, "selection": "full",
+                 "aborted": False, "started_at": started, "modules": [module]}
+                for run_id, host, started in (("older", "mac", "2026-11-28T12:00:00Z"),
+                                              ("guest", MAC_LINUX_TARGET, "2026-11-30T12:00:00Z"))]
+        self.write(".git/buildlog/mac/2026-11.jsonl", "".join(json.dumps(run) + "\n" for run in runs))
+        newest = datetime(2026, 11, 28, 12, tzinfo=UTC)
+        self.assertEqual(affected.latest_module_reads(48, now).records, affected.RecordsTooOld(newest, 48))
+        self.assertEqual(affected.latest_module_reads(80, now).records, affected.RecordsFresh(newest, 80))
+
+    def test_explanation_keeps_sibling_evidence_after_a_named_path_match(self) -> None:
+        path = "scripts/checks/test_reader.py"
+        subject = "scripts/checks/subject.py"
+        self.add_test("checks/test_reader.py", "FILE = 'assets/input.txt'\n# Read subject through the fixture.\n")
+        self.write(subject, "VALUE = 1\n")
+        self.write("assets/input.txt", "first\n")
+        self.certify()
+        self.write(subject, "VALUE = 2\n")
+        self.write("assets/input.txt", "second\n")
+        _ = self.commit()
+        plain = self.selection()
+        result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(result, affected.AffectedSelection)
+        self.assertEqual(result.modules, plain.modules)
+        self.assertEqual(result.modules, (self.repo / path,))
+        self.assertEqual(result.evidence[0].matches, (
+            affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, "assets/input.txt", path, ""),
+            affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, subject, path, "sibling name"),
+        ))
 
     def test_removed_python_sources_reuse_both_graphs_without_parsing_or_cache_writes(self) -> None:
         self.write("scripts/component/subject.py", "VALUE = 1\n")

@@ -183,6 +183,9 @@ class RunPlace:
     move_id: str = ""
     repository: str = ""
     unit_place: UnitPlace | OutsideUnitRules = field(default=OUTSIDE_UNIT_RULES, kw_only=True)
+    # The caller of the run's first step. A kept place of the run names it.
+    session_id: str = field(default="", kw_only=True)
+    folder: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,9 @@ class Identity:
     verify: VerifyStep = field(default=NotVerifyCall(), kw_only=True)
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
+    gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
+    # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
+    replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -246,6 +252,8 @@ class AdmitRequest(CallerCode):
     # The session that owns the run; a natedev hold of this session does not hold the step.
     session: OwningSession | NoOwningSession | SessionNotSent = field(default=SessionNotSent(), kw_only=True)
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    # A memory stop killed the first attempt of this step: the retry takes no slot loan (List 888).
+    memory_kill_retry: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -314,6 +322,14 @@ class WidthRequest(CallerCode):
     request_id: str
     reservation: str
     width: int
+
+
+@dataclass(frozen=True)
+class ParentGateTargets:
+    """Show a nested gate's targets on the live parent reservation."""
+
+    reservation: str
+    gate_targets: placement.GateTargets
 
 
 @dataclass(frozen=True)
@@ -388,6 +404,31 @@ class QueueUndoRequest(CallerCode):
     row_id: str
     revision: str
     move_request_id: str
+
+
+@dataclass(frozen=True)
+class KeptPlaceEndRequest(CallerCode):
+    """End one kept place from the Builds page and record who ended it, with the words (List 1010)."""
+    request_id: str
+    kept_id: str
+    actor: str
+    words: str
+
+
+@dataclass(frozen=True)
+class ServiceReloadRequest(CallerCode):
+    """A producer or a showrunner reloads the service in place; the service records who and why (List 1066)."""
+    request_id: str
+    session: str
+    words: str
+
+
+@dataclass(frozen=True)
+class RunWithdrawRequest(CallerCode):
+    """A unit removes one of its own waiting runs from the line (List 590)."""
+    request_id: str
+    run: RunIdentity
+    unit: str
 
 
 @dataclass(frozen=True)
@@ -512,6 +553,10 @@ class Refused:
 
 PLACEMENT_REQUEST_MISSING_REASON = "placement request is missing"
 REPLACED_REASON = "a newer run of this unit took its place"
+# A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
+WITHDRAWN_REASON = "its unit withdrew this waiting run"
+# A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
+NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
 
 
 @dataclass(frozen=True)
@@ -536,6 +581,7 @@ class LocalAdmissionContext:
     fresh_test: bool
     token_back_at: float = 0.0
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    memory_kill_retry: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -761,9 +807,10 @@ class DispatchStatus:
 
 
 Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | LaunchRequest
-           | ReleaseRequest | WidthRequest | ViewRequest
+           | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
-           | QueueMoveRequest | QueueUndoRequest | TokenWaitRequest
+           | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
+           | TokenWaitRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
@@ -777,9 +824,10 @@ _UNIT_PRIORITY_ONLY = "priority applies to a unit"
 _REQUESTS: dict[str, type] = {
     "verify_run_slot": VerifyRunSlotRequest,
     "service_estimate": ServiceEstimateRequest, "admit": AdmitRequest, "launch": LaunchRequest, "release": ReleaseRequest,
-    "width": WidthRequest, "view": ViewRequest, "explain": ExplainRequest,
+    "width": WidthRequest, "parent_gate_targets": ParentGateTargets, "view": ViewRequest, "explain": ExplainRequest,
     "build_history": BuildHistoryRequest, "mine": MineRequest,
-    "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest,
+    "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
+    "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
     "consume_permission": ConsumePermission, "execution_report": ExecutionReport, "settlement": SettlementRequest,
@@ -809,7 +857,12 @@ def admission_socket_path() -> Path:
 
 def encode_record(value: object) -> str:
     """State and message payloads have exactly the domain codec's representation."""
-    return json.dumps(codec.snapshot_value(value), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return _encode_plain(codec.snapshot_value(value))
+
+
+def _encode_plain(value: object) -> str:
+    """Encode a value that the domain codec already converted."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def _read_wire_record(record: dict[str, object]) -> dict[str, object]:
@@ -832,12 +885,24 @@ def _placement_wire_defaults(record: dict[str, object]) -> dict[str, object]:
     return record
 
 
+# Only these record kinds have a field that the wire form leaves out or renames.
+_WIRE_SHAPED_KINDS = frozenset({"AdmitRequest", "ServiceEstimateRequest", "LocalAdmissionContext",
+                                "ConsumePermission", "CloudPlace", "CloudSlotWait", "ShapeRankedPeak"})
+
+
 def _write_wire_record(value: object) -> object:
-    if isinstance(value, list):
-        return [_write_wire_record(item) for item in cast(list[object], value)]
-    if not isinstance(value, dict):
+    # The codec output holds only plain lists, dicts and scalars, so a scalar needs no call.
+    if type(value) is list:
+        return [_write_wire_record(item) if type(item) in (list, dict) else item
+                for item in cast(list[object], value)]
+    if type(value) is not dict:
         return value
-    record = {key: _write_wire_record(item) for key, item in cast(dict[str, object], value).items()}
+    record = {key: _write_wire_record(item) if type(item) in (list, dict) else item
+              for key, item in cast(dict[str, object], value).items()}
+    if "gate_targets" in record and record["gate_targets"] is None:
+        del record["gate_targets"]
+    if record.get("kind") not in _WIRE_SHAPED_KINDS:
+        return record
     if (record.get("kind") in ("AdmitRequest", "ServiceEstimateRequest")
             and record.get("route") == codec.snapshot_value(records.DIRECT_CARGO)):
         del record["route"]
@@ -847,6 +912,9 @@ def _write_wire_record(value: object) -> object:
     if (record.get("kind") in ("AdmitRequest", "LocalAdmissionContext")
             and record.get("trace_sampling") == {"kind": "ScopeTraceSampling"}):
         del record["trace_sampling"]
+    # An older reader has no retry mark; a first attempt leaves it out (List 888).
+    if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
+        del record["memory_kill_retry"]
     if record.get("kind") == "ConsumePermission" and record.get("guest_proof_required") is False:
         del record["guest_proof_required"]
     if record.get("kind") == "CloudPlace" and record.get("group") == codec.snapshot_value(NO_CLOUD_GROUP):
@@ -888,8 +956,9 @@ def encode_envelope(value: object, variants: dict[str, type], version: int = VER
         raise ValueError("unknown admission message")
     if version < 3 and type(value) in _PLACEMENT_TYPES:
         raise ValueError("placement requires version 3")
+    # The codec converts the payload one time; a second walk of the plain result gives the same value.
     data = _write_wire_record(codec.snapshot_value(value))
-    return encode_record({"v": version, "type": name, "data": data}) + "\n"
+    return _encode_plain({"v": version, "type": name, "data": data}) + "\n"
 
 
 def parse_envelope(line: str | bytes, variants: dict[str, type]) -> tuple[int, object]:

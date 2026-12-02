@@ -5,24 +5,33 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from unittest import mock
+from scripts.hooks import hook_dispatch
+from scripts.lib.in_process_test_support import call_main
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 from typing import NamedTuple, cast, override
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.hooks.test_showrunner_guard import AGENT_REASON, GuardFixture
 
 
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
 HOOKS = Path(__file__).resolve().parent
 DISPATCH = HOOKS / "hook_dispatch.py"
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="hook-dispatch-bytecode-")
 ROOT = HOOKS.parents[1]
 # The synchronous hooks: order, matcher, timeout.
 LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
@@ -32,7 +41,7 @@ LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("pre-tool-use-showrunner-move-guard.py", "Bash", 600),
         ("pre-tool-use-change-review-gate.py", "Bash", 600),
         ("pre-tool-use-checkpoint-doc-gate.py", "Bash", 600),
-        ("pre-tool-use-push-alone.py", "Bash", 10),
+        ("pre-tool-use-git-guard.py", "Bash", 10),
         ("pre-tool-use-scratch-guard.py", "Bash|Write|NotebookEdit", 10),
     ),
     "post_tool_use": (
@@ -151,13 +160,25 @@ class IsolatedHookTests(unittest.TestCase):
             "STAFF_FILE": str(self.root / "staff.json"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": BYTECODE.name,
         })
 
     def run_python(self, arguments: list[str], payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
         return subprocess.run([str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), *arguments], input=json.dumps(payload),
                               text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
                               env=self.environment, cwd=self.root)
+
+    def call_dispatch(self, event: str, hooks: Sequence[hook_dispatch.HookSpec],
+                      payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        """Run the dispatcher main in this process with `hooks` as the event table.
+
+        The result is the result of a child start. Hook bytecode goes to the module bytecode folder,
+        as in a child start.
+        """
+        with (mock.patch.dict(hook_dispatch.EVENTS, {event: tuple(hooks)}),
+              mock.patch.object(sys, "pycache_prefix", BYTECODE.name)):
+            return call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root,
+                             input=json.dumps(payload))
 
     def event_outcome(self, result: subprocess.CompletedProcess[str]) -> EventOutcome:
         return EventOutcome(result.returncode, parsed_output(result.stdout), result.stderr)
@@ -166,8 +187,9 @@ class IsolatedHookTests(unittest.TestCase):
 class RealHookEquivalenceTests(IsolatedHookTests):
     def test_context_deferral_block_reaches_the_caller(self) -> None:
         config = self.root / "config"
-        config.mkdir()
-        _ = copy_config_file_fixture(ROOT / "config/context_deferral.conf", config / "context_deferral.conf")
+        _ = write_config_fixture(config / "context_deferral.conf", "# whole: 1..\nwindow=200\n")
+        patterns = ROOT / "config/context_deferral_patterns.txt"
+        _ = shutil.copyfile(patterns, config / patterns.name)
         self.environment["CONF_DIR"] = str(config)
         result = self.run_python([str(DISPATCH), "stop"], {
             "last_assistant_message": "I will do it after the context reset.",
@@ -199,7 +221,7 @@ class RealHookEquivalenceTests(IsolatedHookTests):
             }, "this awk read of saved tool output"),
             ("scratch", {"command": f"mkdir {self.home}/rust/loose"}, "new loose folder"),
             ("checkpoint", {"command": 'git commit -m "checkpoint(test): hooks"'}, "Change-Review"),
-            ("push-alone", {"command": "cd /tmp && git push -q origin x"}, "run git push alone"),
+            ("git-guard", {"command": "cd /tmp && git push -q origin x"}, "run git push alone"),
         )
         for label, tool_input, reason in cases:
             with self.subTest(case=label):
@@ -299,15 +321,9 @@ class FakeHookTests(IsolatedHookTests):
         return rows
 
     def run_fakes(self, event: str, hooks: Sequence[FakeHook], tool: str = "Bash") -> EventOutcome:
-        rows = self.fake_files(hooks)
-        driver = (
-            "import sys\n"
-            + "from scripts.hooks import hook_dispatch as dispatch\n"
-            + f"dispatch.EVENTS[{event!r}] = tuple(dispatch.HookSpec(filename, matcher or None, timeout) "
-            + f"for filename, matcher, timeout in {rows!r})\n"
-            + f"sys.argv = [{str(DISPATCH)!r}, {event!r}]\ndispatch.main()\n"
-        )
-        result = self.run_python(["-c", driver], {"tool_name": tool})
+        specs = [hook_dispatch.HookSpec(filename, matcher or None, timeout)
+                 for filename, matcher, timeout in self.fake_files(hooks)]
+        result = self.call_dispatch(event, specs, {"tool_name": tool})
         outcome = self.event_outcome(result)
         if outcome.code == 0 and not outcome.output:
             self.assertEqual(result.stdout, "")
@@ -602,27 +618,19 @@ class SettingsRegistrationTests(IsolatedHookTests):
                 self.assertIs(document["restored"], True)
 
     def test_push_delivery_hook_runs_only_for_push_notifications(self) -> None:
-        driver = (
-            "import sys, json\n"
-            + "from scripts.hooks import hook_dispatch as dispatch\n"
-            + "calls = []\n"
-            + "from pathlib import Path\n"
-            + "def run_hook(path: Path, payload: str, timeout: float) -> dispatch.HookResult:\n"
-            + "    calls.append(path.name)\n"
-            + "    return dispatch.HookResult(path.name, 0, '', '')\n"
-            + "dispatch.run_hook = run_hook\n"
-            + "sys.argv = ['hook_dispatch.py', 'post_tool_use']\n"
-            + "try: dispatch.main()\n"
-            + "except SystemExit as result: assert result.code == 0\n"
-            + "print(json.dumps({'calls': calls}))\n"
-        )
+        calls: list[str] = []
+
+        def run_hook(path: Path, _payload: str, _timeout: float | Callable[[], float]) -> hook_dispatch.HookResult:
+            calls.append(path.name)
+            return hook_dispatch.HookResult(path.name, 0, "", "")
+
         for tool, expected in (("PushNotification", 1), ("Bash", 0)):
-            with self.subTest(tool=tool):
-                result = self.run_python(["-c", driver], {"tool_name": tool})
+            calls.clear()
+            with self.subTest(tool=tool), mock.patch.object(hook_dispatch, "run_hook", run_hook):
+                result = self.call_dispatch("post_tool_use", hook_dispatch.POST_TOOL_USE, {"tool_name": tool})
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-                calls = parsed_output(result.stdout)["calls"]
                 self.assertIsInstance(calls, list)
-                self.assertEqual(cast(list[object], calls).count("post-tool-use-push-delivered.py"), expected)
+                self.assertEqual(calls.count("post-tool-use-push-delivered.py"), expected)
 
     def test_dispatcher_outer_timeouts_cover_all_hooks_and_overhead(self) -> None:
         driver = (
@@ -753,19 +761,12 @@ class SettingsRegistrationTests(IsolatedHookTests):
 
 class DispatcherRepairTests(IsolatedHookTests):
     def run_repair_fakes(self, event: str, hooks: Sequence[FakeHook]) -> EventOutcome:
-        rows: list[tuple[str, float]] = []
+        specs: list[hook_dispatch.HookSpec] = []
         for index, hook in enumerate(hooks):
             path = self.root / f"repair-{index}.py"
             _ = path.write_text(hook.source + "\n", encoding="utf-8")
-            rows.append((str(path), hook.timeout))
-        driver = (
-            "import sys\n"
-            + "from scripts.hooks import hook_dispatch as dispatch\n"
-            + f"dispatch.EVENTS[{event!r}] = tuple(dispatch.HookSpec(filename, None, timeout) "
-            + f"for filename, timeout in {rows!r})\n"
-            + f"sys.argv = [{str(DISPATCH)!r}, {event!r}]\ndispatch.main()\n"
-        )
-        return self.event_outcome(self.run_python(["-c", driver], {}))
+            specs.append(hook_dispatch.HookSpec(str(path), None, hook.timeout))
+        return self.event_outcome(self.call_dispatch(event, specs, {}))
 
     def test_f001_malformed_common_fields_cannot_erase_valid_block(self) -> None:
         malformed: tuple[dict[str, object], ...] = (
@@ -920,6 +921,10 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + "from unittest.mock import patch\n"
             + "from scripts.hooks import hook_dispatch as dispatch\n"
             + "from scripts.production.cli_fixture import invoke_cli\n"
+            # Each case forks its hooks from this process. Import their modules once here, not in each child.
+            + "from scripts.copies import copies, copy_guard\n"
+            + "from scripts.hooks import checkpoint_gate\n"
+            + "from scripts.production import change_review, showrunners\n"
             + "payloads = json.load(sys.stdin)['payloads']\nresults = []\n"
             + "for payload in payloads:\n"
             + "    with patch.object(sys, 'stdin', StringIO(json.dumps(payload))):\n"
@@ -951,10 +956,10 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + f"dispatch.EVENTS['pre_tool_use'] = (dispatch.CopyPolicyHook(), dispatch.HookSpec({str(later)!r}, None))\n"
             + "sys.argv = ['hook_dispatch.py', 'pre_tool_use']\ndispatch.main()\n"
         )
-        for config in (ROOT / "config/copies.conf", self.root / "missing-copies.conf"):
+        for config in (ROOT / "config", self.root / "missing-config"):
             with self.subTest(config=config.name):
                 marker.unlink(missing_ok=True)
-                self.environment["COPIES_CONFIG"] = str(config)
+                self.environment["CONF_DIR"] = str(config)
                 result = self.run_python(["-c", driver], {"tool_name": "Bash", "tool_input": {"command": "true"}})
                 self.assertEqual((result.returncode, result.stderr), (2, "later refusal\n"))
                 self.assertTrue(marker.exists())
@@ -1043,6 +1048,40 @@ class CopyGuardDispatchTests(IsolatedHookTests):
                 })
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("copies.py run", result.stderr)
+
+
+class ShowrunnerGuardDispatchTests(GuardFixture):
+    def test_fixture_registration_delivers_guard_decisions_for_matching_tools(self) -> None:
+        target = self.main / "commands/new.md"
+        cases: tuple[tuple[str, dict[str, object]], ...] = (
+            ("Edit", {"file_path": str(target)}),
+            ("Write", {"file_path": str(target)}),
+            ("NotebookEdit", {"notebook_path": str(target.with_suffix(".ipynb"))}),
+            ("MultiEdit", {"file_path": str(target), "edits": []}),
+            ("Bash", {"command": "git add source.py"}),
+            ("Agent", {"subagent_type": "Explore"}),
+        )
+        for tool, fields in cases:
+            with self.subTest(tool=tool):
+                reason = self.assert_deny(self.run_front("dispatch", tool, fields))
+                if tool == "Agent":
+                    self.assertIn(AGENT_REASON, reason)
+        self.assert_allow(self.run_front("dispatch", "Read", {"file_path": str(target)}))
+        self.assert_unknown(self.run_front("dispatch", "Bash", {}), "target")
+        with self.subTest(other_hook="refuses"):
+            _ = (self.root / "refusing_hook.py").write_text(
+                "import sys\nprint('fixture hook refuses', file=sys.stderr)\nraise SystemExit(2)\n"
+            )
+            result = self.run_front("dispatch with refusal", "Bash", {})
+            self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+            self.assertIn("fixture hook refuses", result.stderr.splitlines())
+            diagnostics = [line for line in result.stderr.splitlines() if line.startswith("showrunner guard:")]
+            self.assertEqual(len(diagnostics), 1, result.stderr)
+            self.assertRegex(diagnostics[0], r"^showrunner guard: unknown target: .+$")
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":

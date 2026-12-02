@@ -132,8 +132,7 @@ RUN_INTERVAL_SECONDS = HOUR_SECONDS
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
-# Each Claude session's TMPDIR is SESSION_TEMP_ROOT/<session id> (hooks/session-start-temp-root.py),
-# and each run's is <run folder>/RUN_TEMP_NAME; the entries in both are judged with the 4 h rule.
+# The hook can use the former session root. A run uses its RUN_TEMP_NAME folder.
 class SessionTemporaryRoot(Protocol):
     ROOT: str
 
@@ -143,7 +142,7 @@ class SessionTemporaryRoot(Protocol):
 _session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
 SESSION_TEMP_ROOT = _session_temp.ROOT
 RUN_TEMP_NAME = unit_runs.RUN_TEMP_NAME
-# Claude Code keeps each session's scratch in /tmp/claude-<uid>/<project>/<session id>/.
+# Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
@@ -671,9 +670,12 @@ class MissingProcessData(Enum):
     TASK_LINK = "a task's working directory or root could not be read"
 
 
+PATH_ESCAPE = b"\\012"
+
+
 def proc_path_candidates(text: bytes) -> tuple[bytes, ...] | MissingProcessData:
     """Keep each possible spelling of one path from /proc."""
-    escape = b"\\012"
+    escape = PATH_ESCAPE
     escape_count = text.count(escape)
     if escape_count > 4:
         return MissingProcessData.PATH_VARIANTS
@@ -736,8 +738,14 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
     process = os.fsencode(path)
     first_match = len(found)
     match_prefix = tuple(root.rstrip(b"/") + b"/" for root in prefix) if stop_after_first_use else prefix
+    # A spelling that differs from the text has a newline in place of an escape, so a prefix with no
+    # newline matches a spelling only when it starts the text itself. Most text then needs one check.
+    plain_prefix = not any(b"\n" in root for root in prefix)
+    find_prefix = re.compile(b"|".join(map(re.escape, prefix))).search
 
     def matching_paths(text: bytes) -> Iterator[str]:
+        if plain_prefix and not text.startswith(prefix) and PATH_ESCAPE not in text:
+            return
         candidates = proc_path_candidates(text)
         if isinstance(candidates, MissingProcessData):
             read_errors.add(candidates)
@@ -809,13 +817,18 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
         return read_errors
     try:
         with open(os.path.join(path, "maps"), "rb") as handle:
-            for line in handle:
-                parts = line.removesuffix(b"\n").split(maxsplit=5)
-                if len(parts) != 6:
-                    continue
-                found.extend((target, pid, MAPS_FILE) for target in matching_paths(parts[5]))
-                if stop_after_first_use and len(found) > first_match:
-                    return read_errors
+            maps = handle.read()
+        # One search of the whole file skips the line scan when no line can name a prefix.
+        skip_maps = plain_prefix and PATH_ESCAPE not in maps and find_prefix(maps) is None
+        for line in () if skip_maps else maps.split(b"\n"):
+            if plain_prefix and PATH_ESCAPE not in line and find_prefix(line) is None:
+                continue
+            parts = line.split(maxsplit=5)
+            if len(parts) != 6:
+                continue
+            found.extend((target, pid, MAPS_FILE) for target in matching_paths(parts[5]))
+            if stop_after_first_use and len(found) > first_match:
+                return read_errors
     except FileNotFoundError:
         read_errors.add(ENOENT)
     except OSError as error:
@@ -931,10 +944,11 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 if not _task_still_exists(task.path):
                     read_errors.difference_update(missing)
             if read_errors:
+                # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
                 access = (_kernel_hidden_process(task.path, pid, task.status, user, caller_capabilities)
-                          if strict and task is leader and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
+                          if strict and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
                 if isinstance(access, KernelHiddenProcess):
-                    kernel_hidden[pid] = access
+                    _ = kernel_hidden.setdefault(pid, access)
                 elif access is UserProcessStatus.UNREADABLE:
                     incomplete.add(pid)
             if stop_after_first_use and len(found) > first_path:

@@ -117,7 +117,6 @@ class IsolatedTargetTest(unittest.TestCase):
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "",
         })))
         _ = self.enterContext(mock.patch.object(build_hold, "record_hold_event"))
-        _ = os.environ.pop("BUILD_TARGETS_CONFIG", None)
         home_config = self.root / ".claude/config"
         home_config.mkdir(parents=True)
         _ = config_environment(home_config)
@@ -257,6 +256,20 @@ class ConfigurationTests(IsolatedTargetTest):
         config = self.write_config("targets=fixture\nkind.fixture=local\nplatform.fixture=linux\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
             self.assertEqual(targets.read_targets(), (targets.LocalTarget("fixture", "linux"),))
+
+    def test_local_target_is_the_one_local_entry(self) -> None:
+        _ = self.write_config("targets=mac,home\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                              + "kind.home=local\nplatform.home=linux\n")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            self.assertEqual(build_targets.local_target(), targets.LocalTarget("home", "linux"))
+        for content, count in (("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n", 0),
+                               ("targets=one,two\nkind.one=local\nplatform.one=linux\n"
+                                + "kind.two=local\nplatform.two=linux\n", 2)):
+            with self.subTest(count=count):
+                _ = self.write_config(content)
+                with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+                    with self.assertRaisesRegex(targets.ConfigError, f"expected one local target, found {count}"):
+                        _ = build_targets.local_target()
 
     def test_explicit_path_wins_over_environment(self) -> None:
         config = self.write_config("targets=fixture\nkind.fixture=local\nplatform.fixture=linux\n")
@@ -780,10 +793,12 @@ class ReservationTests(IsolatedTargetTest):
                 self.assertNotIsInstance(saved, mac_test.NoRun)
                 assert not isinstance(saved, mac_test.NoRun)
                 self.assertEqual(saved["submitting_session"], "cleanup-session")
-                self.assertEqual({key: value for key, value in saved.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")},
-                                 {key: value for key, value in retained.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")})
+                owner_fields = ("pid", "proc_start", "submitting_session", "cleanup_pending",
+                                "cleanup_previous_pid", "cleanup_previous_proc_start")
+                self.assertEqual({key: value for key, value in saved.items() if key not in owner_fields},
+                                 {key: value for key, value in retained.items() if key not in owner_fields})
+                self.assertEqual((saved.get("cleanup_previous_pid"), saved.get("cleanup_previous_proc_start")),
+                                 (retained["pid"], retained["proc_start"]))
 
 
 class ValueTests(unittest.TestCase):
