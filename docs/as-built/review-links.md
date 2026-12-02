@@ -2955,6 +2955,10 @@ The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 Each row shows the item type as one icon before the title (item 941).
+The Studio defines the type icons once. Rows and Type chips reference those SVG symbols.
+The page has one title editor template. Each editable row supplies its signed request when the row expands.
+Rows omit inactive flags when the browser uses absence as false. Rows omit empty request words.
+The Tags cell adds the tag group when the item has tags.
 `the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
 Only a record from before the type field can have none of these. It shows no icon until type-move gives it a type.
 A failed change is a Bug and a validation is a Task.
@@ -3117,6 +3121,7 @@ The Studio has two views: **List** and **Org chart** (List 1103). The switch sit
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
+The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
 
 - Each active producer has a column with its picture and the count of its own queue.

@@ -147,7 +147,7 @@ class OrgChartTests(ListPageFixture):
         self.assertEqual(words, f"Studio: nate started item {dated.number} from your queue.")
 
     def test_fragment_renders_the_open_queue_in_parts(self) -> None:
-        working = self.item("Fix the page", ALPHA, the_list.ItemState.WORKING)
+        working = self.item("Bug: Fix the page", ALPHA, the_list.ItemState.WORKING)
         queued, new = self.item("Queued one", ALPHA), self.item("New one", ALPHA)
         _ = self.post(queued, "queue-top")
         markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
@@ -156,6 +156,7 @@ class OrgChartTests(ListPageFixture):
         self.assertIn('<span class="org-count">3</span>', markup)
         rows = {found[1]: found[2] for found in re.finditer(r'data-org-row="(L\d+)"(.*?)</li>', markup, re.DOTALL)}
         self.assertIn('class="org-eta"', rows[working.id])
+        self.assertRegex(rows[working.id], r'<span class="list-type"[^>]+aria-label="Bug"[^>]*><svg[^>]*>\s*<path\b')
         self.assertIn('data-org-grip', rows[queued.id])
         self.assertIn('<span class="org-place">1</span>', rows[queued.id])
         self.assertEqual(re.findall(r'data-org-action="([a-z-]+)"', rows[new.id]),
