@@ -5182,7 +5182,7 @@ class AdmissionServer:
             if admitted in positions and before in positions:
                 full_order.insert(positions[before], full_order.pop(positions[admitted]))
         visible_order = self._visible_queue_order(full_order)
-        published = self._project_replies(full_order, after_admission=True)
+        published = self._project_replies(full_order)
         assert isinstance(published, PublishedReplies)
         waiting_steps = published.view.reading.view.waiting
         positions = published.wait_positions
@@ -5579,8 +5579,7 @@ class AdmissionServer:
             reservations.append(row)
         return records.LocalAdmissionOccupancy(tuple(reservations), self._verify_run_owners())
 
-    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]], *,
-                         after_admission: bool = False) -> PublishedReplies | NoPass:
+    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]]) -> PublishedReplies | NoPass:
         if (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
                 or not isinstance(self.last_inputs, records.QueueInputs)
                 or not isinstance(self.last_policy, records.AdmissionPolicy)
@@ -5648,12 +5647,7 @@ class AdmissionServer:
         reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
                           held_places=numbered_kept(self.held_places, move_line))
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
-        if after_admission:
-            reading = self._with_cloud_wait_order(reading, full_order)
-        elif isinstance(reading, wire.CloudQueueRead) and isinstance(self.published, PublishedReplies):
-            # A status update keeps the last published cloud order.
-            last_order = self.published.view.reading.explanation.ordered
-            reading = replace(reading, explanation=replace(reading.explanation, ordered=last_order))
+        reading = self._with_cloud_wait_order(reading, full_order)
         occupancy = self._local_occupancy(self.last_inputs)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
         view_bytes = wire.encode_reply(view).encode()

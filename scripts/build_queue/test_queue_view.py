@@ -4,7 +4,8 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_records
 
-from scripts.lint.memory_test_support import write_pressure_reading
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS
+from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 
 from dataclasses import replace
 import json
@@ -23,10 +24,12 @@ from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile
 from scripts.build_queue.admission_wire import CloudGroup
 from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
-from scripts.build_queue.placement_test_support import PlacementFixture, aws_gate_request, read_aws_gate_evidence
+from scripts.build_queue.placement_test_support import ManualEvidenceWorker, PlacementFixture, authorize_mac
+from scripts.build_queue.placement_test_support import aws_gate_request, mac_outage_report, placement_request, read_aws_gate_evidence
 from scripts.build_queue.queue_fixture import NOW, QueueFixture, head_reading
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
 from scripts.lint import memory_admit as gate
+from scripts.lib import conf
 from scripts.lib.build_steps import StepNames
 from scripts.message.unit_labels import UnitLabels
 from scripts.message import unit_labels
@@ -719,6 +722,36 @@ class MacQueueViewTests(unittest.TestCase):
 
 
 class CloudQueueViewTests(unittest.TestCase):
+    def test_lost_mac_run_returns_ahead_of_a_waiting_direct_aws_request(self) -> None:
+        with (PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+            _ = write_config_fixture(conf.path("build_targets"), UNREACHABLE_WAIT_FIXTURE)
+            fixture.configure(cloud_gate_slots=1)
+            blocker = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+            _ = only_admitted(fixture.server.handle_request(blocker))
+            mac = placement_request(fixture)
+            authorized = authorize_mac(fixture, mac)
+            report = mac_outage_report(authorized, fixture.clock.now())
+            fixture.clock.advance(UNREACHABLE_WAIT_FIXTURE_SECONDS)
+            direct = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+            self.assertIsInstance(fixture.server.handle_request(direct)[0], wire.Wait)
+
+            before, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(before, wire.ViewReply)
+            before_model = queue_view.QueueModel(before.reading, {}, names=StepNames({}))
+            self.assertEqual([row.owner for row in queue_view.waiting_builds(before_model)
+                              if isinstance(row, wire.CloudRow)], [blocker.owner, direct.owner])
+
+            closed, = fixture.server.handle_request(report)
+            assert isinstance(closed, wire.DispatchStatus)
+            self.assertEqual(closed.state, placement.ClosedAssignment("lost"))
+            after, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(after, wire.ViewReply)
+            after_model = queue_view.QueueModel(after.reading, {}, names=StepNames({}))
+            owners = [row.step.pid if isinstance(row, queue_view.WaitingBuild) else row.owner.pid
+                      for row in queue_view.waiting_builds(after_model)
+                      if not isinstance(row, wire.CloudRow) or row.owner != blocker.owner]
+            self.assertEqual(owners, [mac.owner.pid, direct.owner.pid])
+
     def test_moved_scaler_and_direct_wait_follow_the_aws_grant_order(self) -> None:
         fixture = self.enterContext(PlacementFixture())
         fixture.configure(cloud_gate_slots=1)
