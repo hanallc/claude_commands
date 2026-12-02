@@ -1727,8 +1727,7 @@ Fixed sleeps and retries cannot replace these ordering checks.
 A group-signal test uses `scripts.lib.process_group.send_process_group`.
 
 `OffloadSettingsTests`, `OffloadCommandFixture`, and `RepositoryClaimTests` use `copies_environment` for private mirror leases.
-`COPIES_CONFIG` selects that root.
-`CONF_DIR` and a patched `Path.home` cannot replace `COPIES_CONFIG` for this purpose.
+The private `copies.conf` in their `CONF_DIR` selects that root.
 The Linux fake `df` selects units from option arguments only.
 A letter `G` in a mirror path must not select GiB output.
 `LinuxShellTests` need a usable rustup toolchain because they reach real rustc.

@@ -16,7 +16,7 @@ import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast, override
@@ -157,6 +157,7 @@ class UnitLaunchConfiguration:
     timeout: float
     responsibilities: tuple[str, ...] = ()
     unit_type: staff.UnitType = "direct"
+    code_mode: staff.CodeMode | staff.NoCodeMode = field(default_factory=staff.NoCodeMode)
 
     @property
     def plan_path(self) -> Path:
@@ -431,6 +432,7 @@ def launch_request(args: argparse.Namespace, *,
         timeout=timeout,
         responsibilities=tuple(cast(list[str], getattr(args, "responsibility", None) or [])),
         unit_type=unit_type,
+        code_mode=staff.CodeMode() if getattr(args, "code_mode", False) else staff.NoCodeMode(),
     )
 
 
@@ -600,6 +602,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
         timeout=request.timeout,
         responsibilities=request.responsibilities,
         unit_type=request.unit_type,
+        code_mode=request.code_mode,
     )
     if not pending and launch.worktree.exists():
         git_exclude.require_untracked_ignored(launch.worktree, ".unit.toml", planned_pattern="/.unit.toml")
@@ -881,7 +884,12 @@ def launch_session(
     environment = configuration.environment(environment)
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
-    arguments.extend(["--remote-control", session_name, "-n", session_name, "--settings", '{"disableAgentView": true}'])
+    if isinstance(request.code_mode, staff.CodeMode):
+        # Code Mode has no remote control, so the session keeps only its name.
+        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
+    else:
+        arguments.extend(["--remote-control", session_name])
+    arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
     pending = opening_record(request.production, request.unit_id)
     pending.parent.mkdir(parents=True, exist_ok=True)
@@ -891,9 +899,11 @@ def launch_session(
             "unit_type": request.unit_type,
             "prompt": prompt, "launched_at": datetime.now(UTC).isoformat(),
         }) + "\n")
-        _ = ensure_staff_unit(request.production, request.unit_id,
+        row = ensure_staff_unit(request.production, request.unit_id,
             worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
             runtime_id=transcript.session_id, unit_type=request.unit_type)
+        if isinstance(request.code_mode, staff.CodeMode):
+            _ = staff.set_code_mode(row.id)
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
@@ -1379,6 +1389,8 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
+    _ = parser.add_argument("--code-mode", action="store_true",
+                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
     args = parser.parse_args(argv)
     staff.validate_unit_name_for_write(cast(str, args.name))
     try:
@@ -1496,7 +1508,8 @@ def _main(argv: list[str]) -> int:
                 record(request)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
-            _ = wait_for_remote_control(request)
+            if isinstance(request.code_mode, staff.NoCodeMode):
+                _ = wait_for_remote_control(request)
             record(request)
             print(f"{request.identity.unit} started: {attach_hint(request)}")
             return 0

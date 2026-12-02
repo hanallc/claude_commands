@@ -1,11 +1,14 @@
 """Implement Hana placement behind the guest-safe boundary types."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, GatePin
 
 from scripts.aws_target.hana_placement import (
     ExecutionTransport, HanaControlTransport, HanaHostGeneration,
@@ -17,6 +20,7 @@ from scripts.aws_target.hana_placement import (
 from scripts.build_queue import execution_identity
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from scripts.aws_target import gpu_size_trial
     from scripts.aws_target import hana_box as box
     from scripts.aws_target.hana_execution import HanaSettlement
     from scripts.aws_target.hana_placement import HanaEvidenceRequest
@@ -512,6 +516,36 @@ def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, 
 
 GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload merge-gates --approve-resources'
 GPU_SELECTION_REQUIRED = 'This target requires a configured Hana package and integration test'
+GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
+# The cargo subcommand of each verify.sh kind that a Hana GPU box runs besides test.
+GPU_CARGO_KINDS = {'check': 'check', 'build': 'build', 'doc': 'doc', 'lint': 'clippy', 'example': 'clippy'}
+# The verify.sh doc command starts with this prefix; the guest sets the same RUSTDOCFLAGS.
+GPU_DOC_PREFIX = ('env', '-u', 'CARGO_MAKEFLAGS', '-u', 'MAKEFLAGS', '-u', 'MFLAGS', 'RUSTDOCFLAGS=-D warnings')
+GPU_FORBIDDEN_FLAGS = ('--fix', '--allow-dirty', '--allow-staged', '--broken-code', '--manifest-path', '--config',
+                       '--target-dir')
+
+
+@dataclass(frozen=True)
+class GpuCargoCommand:
+    """A cargo judgment for a Hana GPU box: the subcommand and the words after it."""
+    verb: str
+    arguments: tuple[str, ...]
+
+
+def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | HanaStepRefused:
+    """Accept a direct cargo judgment whose subcommand matches its kind, with no repair or path flag."""
+    verb = GPU_CARGO_KINDS.get(kind)
+    if verb is None:
+        return HanaStepRefused(GPU_SELECTION_REQUIRED)
+    if 'mend' in command[:4]:
+        return HanaStepRefused(GPU_MEND_REFUSED)
+    words = command[len(GPU_DOC_PREFIX):] if verb == 'doc' and command[:len(GPU_DOC_PREFIX)] == GPU_DOC_PREFIX else command
+    if len(words) < 2 or Path(words[0]).name != 'cargo' or words[1] != verb:
+        return HanaStepRefused(f'The Hana GPU box runs {kind} only as a direct cargo {verb} command')
+    arguments = words[2:]
+    if any(arg == flag or arg.startswith(flag + '=') for arg in arguments for flag in GPU_FORBIDDEN_FLAGS):
+        return HanaStepRefused('Hana refuses repair flags and command path overrides')
+    return GpuCargoCommand(verb, arguments)
 
 
 def gpu_setup(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigRead | None = None
@@ -542,18 +576,22 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, configuration: conf.ConfigR
 def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,
              command: tuple[str, ...], *, configuration: conf.ConfigRead | None = None
              ) -> placement.AllowedHost | placement.FixedExclusion:
-    """Allow the configured repository and exact nextest selection."""
+    """Allow the configured repository, an exact nextest selection, or a direct cargo judgment."""
     from scripts.build_queue import placement
     from scripts.lib import conf
 
     settings = conf.read(transport.settings) if configuration is None else configuration
     if repository != settings.text('hana_gpu_repository'):
         return placement.FixedExclusion('This target requires the Hana repository')
-    selections = tuple(item.partition(':') for item in settings.words('hana_gpu_selections'))
-    targets = tuple(test for member, separator, test in selections if separator and member == package and test)
-    if kind != 'test' or not targets or (command and not any(
-            gpu_command_matches(command, package, test) for test in targets)):
+    if kind == 'test':
+        selections = tuple(item.partition(':') for item in settings.words('hana_gpu_selections'))
+        targets = tuple(test for member, separator, test in selections if separator and member == package and test)
+        if not targets or (command and not any(gpu_command_matches(command, package, test) for test in targets)):
+            return placement.FixedExclusion(GPU_SELECTION_REQUIRED)
+    elif kind not in GPU_CARGO_KINDS:
         return placement.FixedExclusion(GPU_SELECTION_REQUIRED)
+    elif command and isinstance(cargo := gpu_cargo_command(kind, command), HanaStepRefused):
+        return placement.FixedExclusion(cargo.reason)
     setup = gpu_setup(transport, configuration=settings)
     return placement.FixedExclusion(setup.reason) if isinstance(setup, HanaStepRefused) else placement.AllowedHost()
 
@@ -635,8 +673,33 @@ def gpu_command_generation(command: tuple[str, ...]) -> str:
     return hashlib.sha256(json.dumps(command).encode()).hexdigest()
 
 
+def pinned_gpu_types(sizes: tuple[str, ...], pin: GatePin) -> tuple[str, ...]:
+    """Keep the pinned box type alone; a pin outside the granted Hana GPU types is refused."""
+    from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned
+
+    if not isinstance(pin.box_type, Pinned):
+        return sizes
+    if pin.box_type.value not in sizes:
+        raise ValueError(f'{BOX_TYPE_FLAG} {pin.box_type.value} is not a granted Hana GPU type ({", ".join(sizes)})')
+    return (pin.box_type.value,)
+
+
+def gpu_request(kind: str, command: tuple[str, ...], sizes: tuple[str, ...], pin: GatePin,
+                daily_limit: DailyLimitScope) -> gpu_size_trial.HanaGpuRequest:
+    """Build the GPU box request: the nextest arguments of a test, else the cargo judgment."""
+    from scripts.aws_target import gpu_size_trial
+
+    if kind == 'test':
+        return gpu_size_trial.HanaGpuRequest(command[3:], sizes, pin.region, daily_limit)
+    cargo = gpu_cargo_command(kind, command)
+    if isinstance(cargo, HanaStepRefused):
+        raise ValueError(cargo.reason)
+    return gpu_size_trial.HanaGpuRequest(cargo.arguments, sizes, pin.region, daily_limit, gpu_size_trial.CargoStep(cargo.verb))
+
+
 def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, package: str,
-                       command: tuple[str, ...], result_file: Path) -> int:
+                       command: tuple[str, ...], result_file: Path, *, kind: str = 'test', pin: GatePin = NO_PIN,
+                       daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> int:
     """Run the exact queued step and publish its caller-facing result."""
     from datetime import UTC, datetime
     import json
@@ -687,7 +750,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     }
 
     def check_step() -> tuple[str, ...]:
-        policy = gpu_step(transport, identity.key, package, 'test', command)
+        policy = gpu_step(transport, identity.key, package, kind, command)
         if isinstance(policy, placement.FixedExclusion):
             raise ValueError(policy.reason)
         setup = gpu_setup(transport)
@@ -708,7 +771,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     claimed = False
     source_changed = False
     try:
-        sizes = check_step()
+        sizes = pinned_gpu_types(check_step(), pin)
         if treekey.tree_key(str(repo)) != assignment.source_key.key:
             source_changed = True
             raise ValueError('The caller source changed before capture')
@@ -733,7 +796,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             permission = admission_client.consume_permission(consume)
         if not isinstance(permission, wire.FirstAuthorization):
             raise ValueError('The queue did not authorize the Hana GPU step')
-        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),
+        result = gpu_size_trial.run_nextest(repo, commit, gpu_request(kind, command, sizes, pin, daily_limit),
             launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, before_service))
     except (OSError, ValueError, KeyError, wire.AdmissionUnavailable, subprocess.SubprocessError, copies.CopyError,
             GateRefused) as error:

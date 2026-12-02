@@ -1301,6 +1301,8 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str
             return f"{member_name} has no saved session."
         case moves.MoveFailureKind.ROW_HELD:
             return "Another task held its row. Try again when it ends."
+        case moves.MoveFailureKind.MOVE_ENDED:
+            return "The move ended before it reached this row. Try again."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again."
 
@@ -1333,7 +1335,7 @@ def _move_members(move: moves.MoveProgress) -> str:
             if state.recovered_holder:
                 word += f' <span class="next-muted">after a hung {html.escape(state.recovered_holder)}</span>'
             if state.later:
-                word += ' <span class="next-muted">at its next start</span>'
+                word += ' <span class="next-muted">at a later start</span>'
             elapsed = "" if state.later else _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberAlreadyOnTarget):
             word = f'<span class="next-muted">already on {html.escape(state.target)}</span>'
