@@ -517,10 +517,10 @@ def _shared_cpu_pool() -> Generator[SharedCPUPool | NoSharedCPU]:
         os.close(descriptor)
 
 
-def merge_gate_governor_gib() -> float:
-    """Read one memory setting when the gate uses it."""
+def gate_memory_limit_gib() -> float:
+    """Read the memory limit of one test run, in GiB, when the gate uses it."""
     try:
-        value = conf.read("build_admission").number("merge_gate_governor_gib")
+        value = conf.read("build_admission").number("gate_memory_limit_gib")
     except conf.Unusable as error:
         raise GateRefused(str(error)) from error
     return value
@@ -2244,7 +2244,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         raise GateRefused(str(error)) from error
     if shared:
         recover_gate_runs(repo)
-    governor_gib = merge_gate_governor_gib() if shared else 0.0
+    governor_gib = gate_memory_limit_gib() if shared else 0.0
     report_pending_jobs = isinstance(machine, WholeMachine) and machine.report_pending_jobs
     if isinstance(machine, WholeMachine):
         max_running_jobs = os.cpu_count() or 1
