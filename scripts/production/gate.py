@@ -2150,6 +2150,36 @@ _GATE_RECEIVED_SIGTERM: ContextVar[bool] = ContextVar("gate_received_sigterm", d
 _AWS_GATE_SETTLEMENT_REQUIRED: ContextVar[bool] = ContextVar("aws_gate_settlement_required", default=False)
 
 
+class GateStopMode(Enum):
+    IMMEDIATE = auto()
+    DEFERRED_IN_JOB_LOOP = auto()
+    INTERRUPTIBLE_WAIT = auto()
+
+
+class NoGateStopRequest(Enum):
+    NO_STOP_REQUESTED = auto()
+
+
+@dataclass
+class GateJobLoopStop:
+    mode: GateStopMode = GateStopMode.IMMEDIATE
+    request: SystemExit | KeyboardInterrupt | NoGateStopRequest = NoGateStopRequest.NO_STOP_REQUESTED
+
+    def interruptible_wait[T](self, wait: Callable[[], T]) -> T:
+        """Raise a recorded stop before the wait, or interrupt the wait with a new stop."""
+        previous = self.mode
+        try:
+            self.mode = GateStopMode.INTERRUPTIBLE_WAIT
+            if isinstance(request := self.request, BaseException):
+                raise request
+            return wait()
+        finally:
+            self.mode = previous
+
+
+_GATE_JOB_LOOP_STOP: ContextVar[GateJobLoopStop] = ContextVar("gate_job_loop_stop")
+
+
 @contextmanager
 def unwind_aws_gate_on_interrupt() -> Generator[None]:
     """Let the AWS route report settlement before the gate exits."""
@@ -2177,6 +2207,8 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         yield
         return
     token = _GATE_RECEIVED_SIGTERM.set(False)
+    loop_stop = GateJobLoopStop()
+    stop_token = _GATE_JOB_LOOP_STOP.set(loop_stop)
     stopped_by: signal.Signals | None = None
     interrupted_journal: GateFolderJournal | None = None
 
@@ -2188,8 +2220,8 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         _ = _GATE_RECEIVED_SIGTERM.set(stopped_by is signal.SIGTERM)
         interrupted_journal = _ACTIVE_GATE_FOLDER_JOURNAL.get()
         if handlers[stopped_by] is signal.default_int_handler:
-            raise KeyboardInterrupt
-        if stopped_by is not signal.SIGTERM and not (
+            request: SystemExit | KeyboardInterrupt = KeyboardInterrupt()
+        elif stopped_by is not signal.SIGTERM and not (
                 stopped_by is signal.SIGINT and _AWS_GATE_SETTLEMENT_REQUIRED.get()):
             # These signals keep the immediate exit.
             try:
@@ -2197,7 +2229,13 @@ def unwind_gate_on_sigterm() -> Generator[None]:
             finally:
                 _ = signal.signal(stopped_by, signal.SIG_DFL)
                 signal.raise_signal(stopped_by)
-        raise SystemExit(128 + number)
+            return
+        else:
+            request = SystemExit(128 + number)
+        if loop_stop.mode is GateStopMode.DEFERRED_IN_JOB_LOOP:
+            loop_stop.request = request
+            return
+        raise request
 
     def write_interrupted_end() -> None:
         if interrupted_journal is not None and not interrupted_journal.end_write_finished:
@@ -2223,6 +2261,7 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         try:
             write_interrupted_end()
         finally:
+            _GATE_JOB_LOOP_STOP.reset(stop_token)
             restore_handlers()
 
 
@@ -2491,8 +2530,14 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     progress_profile.ProgressCounter("suites:1", progress_done, progress_total))
 
         publish_progress()
+        stop = _GATE_JOB_LOOP_STOP.get(GateJobLoopStop())
+        previous_stop_mode = stop.mode
+        # Python 3.13 leaves some loop jumps outside the exception table.
+        stop.mode = GateStopMode.DEFERRED_IN_JOB_LOOP
         try:
             while pending or running:
+                if isinstance(stop_request := stop.request, BaseException):
+                    raise stop_request
                 for job in running[:]:
                     reap_gate_job(job)
                     status = job.process.returncode
@@ -2620,7 +2665,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                        and (not rerunning or not running)):
                     if hold is not None and not hold.admits():
                         if not running:
-                            hold.wait_until_free()
+                            stop.interruptible_wait(hold.wait_until_free)
                         break
                     if isinstance(cpu_pool, SharedCPUPool):
                         slot = cpu_pool.try_acquire()
@@ -2629,12 +2674,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 break
                             cpu_pool.deadline = deadline + hold_seconds_now
                             try:
-                                slot = cpu_pool.acquire()
+                                slot = stop.interruptible_wait(cpu_pool.acquire)
                             except TimeoutError:
                                 break
                             if hold is not None and not hold.admits():
                                 slot.release()
-                                hold.wait_until_free()
+                                stop.interruptible_wait(hold.wait_until_free)
                                 break
                     else:
                         slot = cpu_pool
@@ -2698,6 +2743,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         finally:
             # Reap this runner's groups before the gate folder cleanup.
             with cancellation.defer_cleanup_signals():
+                stop.mode = previous_stop_mode
                 stop_gate_jobs(running)
                 for job in running:
                     job.output.close()
@@ -2709,6 +2755,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 save_measures(types_peaks_path, types_peaks)
                 save_measures(module_peaks_path, module_peaks)
                 save_measures(history_path, history)
+        if isinstance(stop_request := stop.request, BaseException):
+            raise stop_request
         if reservation is not None:
             reservation.status = int(any(result.returncode for result in results))
     hold_seconds = hold.seconds if hold is not None else 0.0
