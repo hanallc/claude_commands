@@ -2183,6 +2183,7 @@ class HostEvidenceWorker:
         with self.lock:
             if self.subscriptions.get(key) is not subscription:
                 return True
+            repeated = not guest and not dispatches_read and repeated_refusal(self.observations.get(key), evidence)
             if not guest:
                 self._publish_evidence(evidence, observed_monotonic)
             for attempt, probe, observed in dispatches_read:
@@ -2194,6 +2195,9 @@ class HostEvidenceWorker:
                 self.due[key] = time.monotonic() + self.interval
             if self.stopped.is_set():
                 return False
+            if repeated:
+                # The answer did not change, so the next due pass reads it without an early pass.
+                return True
             try:
                 os.eventfd_write(self.wake, 1)
             except OSError:
@@ -2206,6 +2210,16 @@ class HostEvidenceWorker:
         self.requested.set()
         if self.probe_controller is not None:
             self.probe_controller.close_captures()
+
+
+def repeated_refusal(previous: placement.HostEvidence | None, evidence: placement.HostEvidence) -> bool:
+    """Return whether a reading repeats the refusal before it, with only a new observation time.
+
+    A repeated refusal needs no early pass. A changed answer or an allowed host still wakes the loop at once.
+    """
+    return (isinstance(previous, placement.FreshHostEvidence) and isinstance(evidence, placement.FreshHostEvidence)
+            and not isinstance(evidence.eligibility, placement.AllowedHost)
+            and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
 def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
