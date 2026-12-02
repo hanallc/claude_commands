@@ -595,6 +595,7 @@ More stops at one time slowed the Herdr reads past each stop deadline, and then 
 The stop keeps each staff row and Codex thread, ends each open pass as canceled and closes only the pane.
 A closed worker gets a stop only when one of its runs has an open pass.
 The stop reads each run of a parent once for all its closed workers, and reads only the dispatch links of those workers.
+Its open-pass checks use the same run reads and the staff record of the pass, so a pass reads about 36 MB, not 416 MB.
 A pass over 818 closed workers with no open pass took 1 s of CPU; a read per worker took 68 s.
 An unreadable run of one parent makes only the closed workers of that parent faults.
 While the flag stays on, the quota pass starts `worker_capacity.py stop --repeat` every `no_worker_stop_repeat_minutes` (`config/accounts.conf`).

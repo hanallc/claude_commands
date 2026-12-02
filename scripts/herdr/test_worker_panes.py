@@ -1148,6 +1148,27 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(found[rows[1].id], (primary,))
         self.assertCountEqual(reads, set(reads))
 
+    def test_dispatch_checks_of_many_workers_read_staff_and_each_run_state_once(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        record = staff.snapshot()
+        expected = [tuple(progress_history.active_dispatch(row.id, run) for run in worker_panes.PassRuns(record).of(row))
+                    for row in rows]
+        reads: list[Path] = []
+        run_state = worker_panes.run_state
+
+        def counted(run: Path) -> dict[str, object]:
+            reads.append(run)
+            return run_state(run)
+
+        with (patch.object(worker_panes, "run_state", side_effect=counted),
+              patch.object(staff, "snapshot", side_effect=AssertionError("use the supplied staff"))):
+            pass_runs = worker_panes.PassRuns(record)
+            found = [pass_runs.dispatches(row) for row in rows]
+        self.assertEqual(found, expected)
+        self.assertEqual(len(found[0]), 2)
+        self.assertCountEqual(reads, set(reads))
+        self.assertLessEqual({primary, older}, set(reads))
+
     def test_one_worker_pass_lookup_reads_only_its_own_dispatch_link(self) -> None:
         rows, primary, _older = self.pass_run_workers()
         record = staff.snapshot()
