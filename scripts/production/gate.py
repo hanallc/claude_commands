@@ -112,7 +112,7 @@ from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
 from scripts.buildlog.store import host_name  # noqa: E402
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
-from scripts.lib.testing_folders import PreparedTestRunsParent, private_roots, test_run_folder
+from scripts.lib.testing_folders import PreparedTestRunsParent, gate_controller_test_environment, private_roots, test_run_folder
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import scratch  # noqa: E402
@@ -1643,6 +1643,7 @@ raise SystemExit(99)
             "HERDR_PANE_RECORD_DIR": str(root / "herdr-panes"),
             "BUILDLOG_DIR": str(buildlog),
             **private_roots(root),
+            **gate_controller_test_environment(root),
             "TEST_TIMES_OUT": str(root / "test-times.json"),
             "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(root / "live-memory-reads.jsonl"),
             "PATH": str(tools) + os.pathsep + environment.get("PATH", os.defpath)}

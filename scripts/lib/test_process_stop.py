@@ -15,6 +15,8 @@ import unittest
 from unittest.mock import ANY, MagicMock, patch
 
 from scripts.lib import file_lock, process_stop
+from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR
+from scripts.lib.testing_folders import gate_controller_test_environment
 
 
 LEADER = process_stop.ProcessLifetime(701, "11")
@@ -165,7 +167,8 @@ class ProcessStopTests(unittest.TestCase):
                     return subprocess.CompletedProcess(arguments, 0, "", "")
                 return gone if collected else active
 
-            environment = {"XDG_RUNTIME_DIR": str(root), process_stop.DETACHED_SLICE_ENV: run_slice.name,
+            environment = {**gate_controller_test_environment(root), "XDG_RUNTIME_DIR": str(root),
+                           process_stop.DETACHED_SLICE_ENV: run_slice.name,
                            "INVOCATION_ID": invocation}
             with (patch.dict(os.environ, environment),
                   patch.object(process_stop, "CGROUP_ROOT", cgroups),
@@ -232,7 +235,8 @@ class SliceStopWaitTests(unittest.TestCase):
         _ = (fixture.proc / str(LEADER.pid) / "cgroup").write_text(f"0::{relative}\n")
         stat = self.run_slice.stat()
         self.identity = {"path": relative, "unit": self.run_slice.name, "device": stat.st_dev, "inode": stat.st_ino}
-        self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}))
+        self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root),
+                                                **gate_controller_test_environment(self.root)}))
         _ = self.enterContext(patch.object(process_stop, "CGROUP_ROOT", cgroups))
         _ = self.enterContext(patch.object(process_stop, "PROC", fixture.proc))
         _ = self.enterContext(patch.object(os, "pidfd_open", side_effect=open_null))
@@ -244,7 +248,7 @@ class SliceStopWaitTests(unittest.TestCase):
         record = folder / "fixture.controller"
         _ = record.write_text(f'{{"unit": "{CONTROLLER_UNIT}", "timeout": {timeout}, "folder": "{folder}", '
                               + f'"slice": "{self.run_slice.name}"}}')
-        registry = self.root / "claude-gate-controllers" / self.run_slice.name
+        registry = self.root / GATE_CONTROLLER_REGISTRY_DIR / self.run_slice.name
         registry.mkdir(parents=True)
         (registry / record.name).symlink_to(record)
 
@@ -317,7 +321,7 @@ class GateControllerLockTests(unittest.TestCase):
     def test_a_record_its_holder_removed_after_the_listing_has_ended(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
         slice_name = "builds-detached-fixture.slice"
-        registry = root / "claude-gate-controllers" / slice_name
+        registry = root / GATE_CONTROLLER_REGISTRY_DIR / slice_name
         registry.mkdir(parents=True)
         removed = registry / "removed.controller"
         dangling = registry / "dangling.controller"

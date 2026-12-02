@@ -19,6 +19,7 @@ from typing import TypeGuard, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import atomic_file, cancellation, file_lock, process_start
+from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR, GATE_CONTROLLER_REGISTRY_ENV
 
 
 PROC = Path("/proc")
@@ -204,7 +205,9 @@ def read_user_unit(unit: str, timeout: float) -> UserUnitReading:
 def _gate_controllers(slice_name: str) -> Path:
     if not _is_run_slice_name(slice_name):
         raise SliceStopFailed(f"invalid run slice {slice_name!r}")
-    return Path(_user_runtime_directory(), "claude-gate-controllers", slice_name)
+    registry = os.environ.get(GATE_CONTROLLER_REGISTRY_ENV)
+    root = Path(registry) if registry else Path(_user_runtime_directory()) / GATE_CONTROLLER_REGISTRY_DIR
+    return root / slice_name
 
 
 def _gate_controller_records(slice_name: str) -> list[Path]:

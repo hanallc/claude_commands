@@ -5,13 +5,14 @@ from scripts.lib.process_supervisor import ManagedProcess, launch as launch_proc
 
 from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, chdir, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
 from hashlib import sha256
 from io import StringIO
+import atexit
 import base64
 import errno
 import faulthandler
@@ -63,10 +64,11 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import atomic_file, conf, limit_stops, process_stop
+from scripts.lib import atomic_file, conf, limit_stops, process_stop, testing_folders
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
 from scripts.lib.file_lock import LockResult
+from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR, GATE_CONTROLLER_REGISTRY_ENV
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.fork_test_support import forked_main
@@ -5323,21 +5325,50 @@ class GateDispatchJournalTests(unittest.TestCase):
         run_slice = 'builds-detached-fixture.slice'
         cgroup = Path('/builds.slice/builds-detached.slice') / run_slice / 'fixture.scope'
         invocation = 'b' * 32
-        for started, live in ((True, False), (False, False), (True, True)):
-            with self.subTest(started=started, live=live), TemporaryDirectory() as directory:
+        for started, live, boundary in (
+            (True, False, 'unmarked'), (False, False, 'unmarked'), (True, True, 'unmarked'),
+            (True, False, 'direct test'), (True, False, 'module test'), (True, False, 'real gate'),
+        ):
+            with (self.subTest(started=started, live=live, boundary=boundary),
+                  TemporaryDirectory() as directory, ExitStack() as fixture):
                 root = Path(directory)
                 dispatch = self.dispatch_fixture(root)
                 folder = root / ('a' * 32)
                 unit = cloud_gate.gate_unit(folder)
                 dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
                 runtime = root / 'old-runtime'
-                with (mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': str(runtime),
-                           process_stop.DETACHED_SLICE_ENV: run_slice}),
-                      mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup)):
+                _ = cast(object, fixture.enter_context(mock.patch.dict(os.environ, {
+                    'XDG_RUNTIME_DIR': str(runtime), process_stop.DETACHED_SLICE_ENV: run_slice,
+                })))
+                _ = os.environ.pop(GATE_CONTROLLER_REGISTRY_ENV, None)
+                registry_root = runtime
+                if boundary == 'direct test':
+                    registry_root = root / 'test-runs/r'
+                    registry_root.mkdir(parents=True)
+                    with (mock.patch.object(testing_folders, 'test_run_folder', return_value=nullcontext(registry_root)),
+                          mock.patch.object(testing_folders, '_prepared_parent', testing_folders.SELECT_PARENT_FROM_CHECKOUT),
+                          mock.patch.object(atexit, 'register') as register_exit):
+                        testing_folders.start_test_run()
+                    (finish,) = cast(tuple[Callable[[], None]], register_exit.call_args.args)
+                    _ = fixture.callback(finish)
+                elif boundary == 'module test':
+                    registry_root = root / 'module'
+                    registry_root.mkdir()
+                    os.environ.update(gate.test_module_environment(registry_root, dict(os.environ)))
+                elif boundary == 'real gate':
+                    checkout = root / 'test-runs'
+                    working_folder = checkout / 'build/test-runs/r'
+                    working_folder.mkdir(parents=True)
+                    os.environ[testing_folders.RUN_FOLDER_ENV] = str(working_folder)
+                    _ = fixture.enter_context(chdir(checkout))
+                with mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup):
                     controller = process_stop.GateController.register(unit, 10, folder)
                 self.assertEqual(controller.record.parent, folder)
                 self.assertFalse(controller.record.is_symlink())
-                index = runtime / 'claude-gate-controllers' / run_slice / controller.record.name
+                if registry_root != runtime:
+                    self.assertFalse((runtime / GATE_CONTROLLER_REGISTRY_DIR).exists())
+                index = registry_root / GATE_CONTROLLER_REGISTRY_DIR / run_slice / controller.record.name
+                self.assertTrue(index.is_symlink(), index)
                 self.assertEqual(index.resolve(strict=True), controller.record)
                 index.unlink()
                 if started:

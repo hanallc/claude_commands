@@ -39,8 +39,10 @@ from scripts.herdr import turn_end, worker_panes
 from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_group, process_start, process_stop, scratch
 from scripts.lib.build_steps import CommandUnreadable, live_process_arguments, read_step_names
 from scripts.lib.fork_test_support import forked_main
+from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.testing_folders import gate_controller_test_environment
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1626,6 +1628,12 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         target, table, member_scope = self.scoped_target()
         run, route = target.candidate, target.route
         self.assertEqual(kill_action.stop_route(run, target.recipient, table), route)
+        scope = process_stop.ScopeUnit(route.run_slice["unit"], member_scope.name)
+        with patch.object(process_stop, "command_slice", return_value=route.run_slice.copy()):
+            process_stop.publish_run_slice(route.record, scope)
+        self.assertEqual(worker_lifecycle.read_json_object(route.record)["command_slice"], route.run_slice)
+        offers, _ = kill_action.KillActions(self.root).options(15)
+        self.assertIn(run.reference, offers)
         other_slice = member_scope.parent.with_name("builds-detached-other.slice")
         step = kill_action.PROC / str(run.holder_pid)
         _ = (step / "cgroup").write_text(f"0::{other_slice / member_scope.name}\n")
@@ -1663,7 +1671,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         for unconfirmed in (False, True):
             with self.subTest(unconfirmed=unconfirmed):
                 self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}):
+                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root),
+                                             **gate_controller_test_environment(self.root)}):
                     self.check_detached_stop_result(unconfirmed=unconfirmed)
 
     def test_kill_keeps_cleanup_unconfirmed_when_a_controller_record_is_unreadable(self) -> None:
@@ -1673,7 +1682,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         for known_unit, record_state in cases:
             with self.subTest(known_unit=known_unit, record_state=record_state):
                 self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}):
+                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root),
+                                             **gate_controller_test_environment(self.root)}):
                     self.check_detached_stop_result(unconfirmed=known_unit, record_state=record_state)
 
     def check_detached_stop_result(
@@ -1699,7 +1709,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             _ = events.write_text("populated 0\n")
             unit = "cloud-gate-" + "a" * 32
             if unconfirmed or record_state != "none":
-                folder = self.root / "claude-gate-controllers" / target.route.run_slice["unit"]
+                folder = self.root / GATE_CONTROLLER_REGISTRY_DIR / target.route.run_slice["unit"]
                 folder.mkdir(parents=True)
                 if unconfirmed:
                     record = folder / "fixture.controller"
@@ -1768,11 +1778,12 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 return int(not cloud_gate.submit_attempt_cleanup(folder, self.root, client))
 
         environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
+                       **gate_controller_test_environment(self.root),
                        process_stop.DETACHED_SLICE_ENV: run_slice["unit"],
                        "AWS_TARGET_CONFIG": str(self.root / "aws_target.conf")}
         child = forked_main(abandoned_submission, (), environment, self.root, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(child.returncode, 73, child.stderr)
-        index, = (self.root / "claude-gate-controllers" / run_slice["unit"]).glob("*.controller")
+        index, = (self.root / GATE_CONTROLLER_REGISTRY_DIR / run_slice["unit"]).glob("*.controller")
         record = process_stop.GateController.read(index).record
         self.assertEqual(record.with_suffix(".started").read_text().strip(), invocation)
 
