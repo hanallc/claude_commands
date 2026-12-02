@@ -152,20 +152,22 @@ def _value(row: Row) -> str:
     return f'<span class="keyed" title="{html.escape(source, quote=True)}">{shown}</span>' if source else shown
 
 
-def row_html(row: Row) -> str:
+def row_html(row: Row, configs: registry.Configs) -> str:
     alert = row.alert
     opens = row.state is not State.WORKING
     name = html.escape(alert.name)
     opener = ((f'<button type="button" class="opener" aria-expanded="false" data-open="{alert.number}">'
                f'{CHEVRON}{name}</button>') if opens else f'<span class="opener"><i class="pad"></i>{name}</span>')
     program = html.escape(alert.program).replace("/", "/<wbr>")
-    sort = {"num": str(alert.number), "name": alert.name, "start": alert.starts,
-            "value": row.threshold, "to": alert.goes_to, "rep": row.repeats, "clear": alert.clears, "prog": alert.program}
+    starts = registry.row_text(alert.starts, configs)
+    goes_to = registry.row_text(alert.goes_to, configs)
+    sort = {"num": str(alert.number), "name": alert.name, "start": starts,
+            "value": row.threshold, "to": goes_to, "rep": row.repeats, "clear": alert.clears, "prog": alert.program}
     keys = "".join(f' data-sort-{key}="{html.escape(value.casefold(), quote=True)}"' for key, value in sort.items())
     return ((f'<tr id="alert-{alert.number}" data-state="{row.state.value}"{keys}>'
             f'<td class="dotcell"><i class="dot {row.state.value}"></i></td><td class="num">{alert.number}</td>'
-            f'<td class="name">{opener}</td><td>{html.escape(alert.starts)}</td>'
-            f'<td class="value">{_value(row)}</td><td>{html.escape(alert.goes_to)}</td>'
+            f'<td class="name">{opener}</td><td>{html.escape(starts)}</td>'
+            f'<td class="value">{_value(row)}</td><td>{html.escape(goes_to)}</td>'
             f'<td>{html.escape(row.repeats)}</td><td>{html.escape(alert.clears)}</td>'
              f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row))
 
@@ -189,13 +191,14 @@ def head() -> str:
     return f'<colgroup>{cols}</colgroup><thead><tr>{cells}</tr></thead>'
 
 
-def section_html(section: registry.Section, rows: list[Row]) -> str:
+def section_html(section: registry.Section, rows: list[Row], configs: registry.Configs) -> str:
     state = worst(rows)
     opened = " open" if state is State.ACTIVE else ""
     return (f'<details class="alerts-group" id="{slug(section.title)}" data-section{opened}>'
             f'<summary>{CHEVRON}<i class="dot {state.value}"></i><span class="title">{html.escape(section.title)}</span>'
             f'<span class="meta">{meta(rows)}</span></summary>'
-            f'<div class="alerts-wrap"><table class="alerts">{head()}<tbody>{"".join(row_html(row) for row in rows)}</tbody>'
+            f'<div class="alerts-wrap"><table class="alerts">{head()}<tbody>'
+            f'{"".join(row_html(row, configs) for row in rows)}</tbody>'
             f'</table></div></details>')
 
 
@@ -216,7 +219,7 @@ def content(now: float | None = None) -> str:
     return ((f'<ul class="alerts-roll">{"".join(roll)}</ul>'
              f'<div class="alerts-bar"><div class="alerts-legend" role="group" aria-label="Filter">{chips}</div>'
              f'<button type="button" data-fold>{EXPAND_ALL}Expand all</button></div>')
-            + "".join(section_html(section, rows) for section, rows in sections)
+            + "".join(section_html(section, rows, configs) for section, rows in sections)
             + '<p data-empty hidden>No alerts in this view.</p>')
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
+from functools import cached_property
 
 from scripts.lib import conf, machines
 
@@ -40,6 +41,12 @@ class Fixed:
 Part = Setting | Fixed
 
 
+@dataclass(frozen=True)
+class LinuxAlias:
+    before: str = ""
+    after: str = ""
+
+
 class Switch(enum.Enum):
     ON = "On"
     LOCKED = "Locked"
@@ -66,9 +73,9 @@ BUILT = Built()
 class Alert:
     number: int
     name: str
-    starts: str
+    starts: str | LinuxAlias
     threshold: tuple[Part, ...]
-    goes_to: str
+    goes_to: str | LinuxAlias
     repeats: tuple[Part, ...]
     clears: str
     program: str
@@ -101,6 +108,20 @@ class Configs:
             except (conf.Unusable, OSError, ValueError):
                 self._files[name] = None
         return self._files[name]
+
+    @cached_property
+    def linux_alias(self) -> str:
+        try:
+            workstations = machines.workstations()
+        except (conf.Unusable, OSError, ValueError):
+            return "—"
+        return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
+
+
+def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+    if isinstance(value, LinuxAlias):
+        return value.before + configs.linux_alias + value.after
+    return value
 
 
 def shown_value(unit: Unit, value: float) -> str:
@@ -183,8 +204,7 @@ def _fixed(text: str, source: str = "") -> tuple[Part, ...]:
 
 
 NIXOS = "A nixos module sends it; a switch needs a nixos change."
-LINUX_ALIAS = next(workstation.alias for workstation in machines.workstations()
-                   if workstation.platform == "linux")
+LINUX_ALIAS = LinuxAlias()
 
 SECTIONS: tuple[Section, ...] = (
     Section("Machines and power", (
@@ -195,7 +215,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(2, "Mac held but idle", "A unit block holds the Mac with no work",
               (_seconds("build_targets", "excluded_notice_seconds.mac"),), "bob, holder", _fixed("Once per block"),
               "Block ends", MACHINE_WATCH),
-        Alert(3, "Mac idle", f"No {LINUX_ALIAS} job reaches the Mac", (_seconds("mac_test", "alert_seconds"),),
+        Alert(3, "Mac idle", LinuxAlias("No ", " job reaches the Mac"), (_seconds("mac_test", "alert_seconds"),),
               "Phone · builds", (Setting("mac_test", "repeat_minutes", Unit.MINUTES, "Every "),), "Mac answers",
               "scripts/buildlog/mac_idle.py"),
         Alert(4, "Mac claim idle", "A Mac claim or block is idle", (_minutes("mac_test", "block_warn_minutes"),),
@@ -218,7 +238,7 @@ SECTIONS: tuple[Section, ...] = (
     Section("Disk", (
         Alert(10, "Disk floor", "Free space is below the phone line after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
-              f"{LINUX_ALIAS} · Phone", _fixed("Once per crossing"), "Space above floor", SWEEP),
+              LinuxAlias(after=" · Phone"), _fixed("Once per crossing"), "Space above floor", SWEEP),
         Alert(11, "Floor lock held", "A sweep holds the floor lock too long",
               (_minutes("lint", "floor_lock_alert_minutes"),), LINUX_ALIAS, _fixed("Once per holder"), "Lock released",
               SWEEP),
