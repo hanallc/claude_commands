@@ -14,7 +14,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
 from enum import IntEnum, StrEnum
@@ -25,11 +25,13 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.agents import catch_up
-from scripts.lib import atomic_file, conf, main_publish
+from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
-from scripts.production import behavior_request, investigation, producer_map, record_store, repeat_rule, staff, the_list
+from scripts.production import (
+    investigation, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list, worker_admission,
+)
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
 
 SOURCE = "nate via /new_item"
@@ -862,11 +864,25 @@ def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords
     if not session or os.environ.get("CODEX_THREAD_ID"):
         return new_item_dialog.FilingWords.FILER
     try:
-        path = catch_up.find_transcript("session:" + session)
+        source = catch_up.find_transcript("session:" + session).resolve()
+        if not transcripts.in_account_projects(source) or not source.is_file():
+            return new_item_dialog.FilingWords.FILER
+        prompt_record.wait_for_import(prompt_ledger.directory())
+        ledger = prompt_ledger.Index.current()
+        refreshed = False
         description = " ".join(description.split())
         matched = False
-        for turn in behavior_request.transcript_words(path):
-            matched |= description in " ".join(turn.text.split())
+        with closing(worker_admission.transcript_records(source)) as rows:
+            for turn in nate_turns.transcript_prompts(rows, all_ages=False):
+                words = nate_turns.typed_words(turn.text)
+                if description not in " ".join(words.split()):
+                    continue
+                recorded = ledger.has(session, turn.text, turn.time)
+                if isinstance(turn, nate_turns.QueuedNateWords) and not recorded and not refreshed:
+                    prompt_record.record_queued(source)
+                    ledger, refreshed = prompt_ledger.Index.current(), True
+                    recorded = ledger.has(session, turn.text, turn.time)
+                matched |= recorded
         return new_item_dialog.FilingWords.NATE if matched else new_item_dialog.FilingWords.FILER
     except (OSError, ValueError, RuntimeError, catch_up.NoSavedTranscript, subprocess.CalledProcessError):
         return new_item_dialog.FilingWords.FILER

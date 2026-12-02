@@ -32,7 +32,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
-from scripts.production.test_prompt_record import queued_row, typed_row
+from scripts.production.test_prompt_record import absorbed_row, queued_row, typed_row
 from scripts.review_links import (
     change_page, for_you, new_item, new_item_dialog, review_actions, review_items, review_page, review_submissions,
     test_new_item_dialog, test_review_submissions, test_serve,
@@ -375,6 +375,26 @@ class NewItemTests(ServerFixture):
         self.assertEqual((code, output), (0, "Bug \u2192 bob. List item 3.\n"))
         self.assertEqual(self.server.posts[0]["recipient_id"], BOB.id)
         self.assertEqual(self.server.posts[0]["assignee_id"], BOB.id)
+
+    def test_command_filing_attributes_only_words_typed_outside_a_paste(self) -> None:
+        transcript = self.folder / ".claude" / "projects" / "fixture" / "fixture-session.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = write_config_fixture(conf.path("prompt_ledger"), f"directory={self.folder / 'ledger'}\n")
+        now = datetime.now(UTC)
+        typed = "Keep the labels visible."
+        pasted = "Change the colors in the chart."
+        prompt = f"{typed}\n<pasted_content>\n{pasted}\n</pasted_content>"
+        _ = transcript.write_text(json.dumps(typed_row(prompt, now)) + "\n", encoding="utf-8")
+        prompt_ledger.append(transcript.stem, prompt, now)
+        with mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.folder))):
+            for description, author in ((typed, "nate"), (pasted, "filer")):
+                with self.subTest(description=description):
+                    code, _, errors = self.run_main("bug", "bob", description)
+                    self.assertEqual((code, errors), (new_item.Outcome.FILED, ""))
+                    self.assertEqual(self.server.posts[-1]["notice"], {
+                        "kind": "bug", "from_command": True,
+                        "filing": {"filer": {"session_id": "fixture-session"}, "words": author},
+                    })
 
     def test_a_showrunner_with_a_row_files_nate_extra_words_as_written(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -991,8 +1011,10 @@ class NewItemServerTests(unittest.TestCase):
         queued = "File a bug for morty. Keep the   axis visible."
         other = "Include the totals in the chart."
         without_transcript = "Keep the chart title visible."
+        command_id = str(uuid4())
         _ = transcript.write_text("\n".join(json.dumps(row) for row in (
-            typed_row(typed, now), queued_row(queued, now), typed_row(other, now))) + "\n", encoding="utf-8")
+            typed_row(typed, now), queued_row(queued, now, command_id), absorbed_row(command_id),
+            typed_row(other, now))) + "\n", encoding="utf-8")
         for text in (typed, queued):
             prompt_ledger.append(filer.current_session, text, now)
         prompt_ledger.append(owner.current_session, other, now)
