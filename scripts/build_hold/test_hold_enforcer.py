@@ -1539,7 +1539,9 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, "other-request"))
             if prune:
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
-                saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1)
+                # The run ended before the keep age of a director run.
+                saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1,
+                             finished_at="2026-11-10T21:00:00+00:00")
                 write_text_atomic(record, json.dumps(saved))
                 self.write_detached_run(runs / "newer.json", command_started=False)
                 with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())):
@@ -1964,7 +1966,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(decisions[21].process.cwd, "/build/claude/verify/1/target/test-runs/g-abcdefgh/m0001/tmp456")
         self.assertEqual(decisions[40].owner, OwningSession("detached-session"))
 
-    def test_waiting_merge_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
+    def test_waiting_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
         _ = self.process(30, "python3", argv=("python3", "gate.py", "--checkout", "/tree", "--tests-only"), session="gate")
         _ = self.process(20, "python3", parent=30, start=11_001, argv=("python3", "-m", "unittest", "suite"))
         _ = self.process(10, "rustc", parent=20, start=11_002)
@@ -1984,7 +1986,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual({row["pid"] for row in self.rows()}, {20, 21, 41})
         self.assertTrue(all(row["action"] == "stopped" for row in self.rows()))
 
-    def test_merge_gate_entry_points_wait_but_mentions_do_not_protect_tests(self) -> None:
+    def test_gate_entry_points_wait_but_mentions_do_not_protect_tests(self) -> None:
         for name in ("cloud_gate.py", "gate_box.py"):
             with self.subTest(name=name):
                 _ = self.process(30, "python3", argv=("python3", f"/tree/{name}"), session="other")
@@ -2241,148 +2243,54 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(sent, [(10, signal.SIGTERM), (20, signal.SIGTERM), (30, signal.SIGTERM)])
         self.assertEqual(stopper.terminating, {})
 
-    def test_run_reports_overdue_holds_once_across_restarts_and_retries_failed_sends(self) -> None:
+    def test_run_ends_a_hold_at_its_end_time_and_tells_the_holder(self) -> None:
         directory = self.root / "enforcer"
+        (directory / "overdue-notices").mkdir(parents=True)
         path = self.holders / "holder"
-        release = datetime(2026, 10, 28, 12, 1, tzinfo=timezone.utc)
-        current = release - timedelta(seconds=1)
-        attempts: list[tuple[datetime, str, str]] = []
-        expected_per_pass: tuple[int, ...] = ()
-        fail_next = False
-        signals: list[int] = []
-        _ = self.process(30, "cargo", argv=("cargo", "check"))
+        end = datetime(2026, 10, 28, 12, 1, tzinfo=timezone.utc)
+        current = end - timedelta(seconds=1)
+        releases: list[tuple[Path, str, datetime]] = []
+        messages: list[tuple[str, str]] = []
+        outcomes: list[str | OSError] = [build_hold.HOLD_CONTINUES, OSError("release lock busy"),
+                                         "released, builds may resume."]
         stopper = hold_enforcer.StopBuildsAndTests(
-            self.proc, signal_process=lambda pid, _signum: signals.append(pid), clock=lambda: self.now)
+            self.proc, signal_process=lambda _pid, _signum: None, clock=lambda: self.now)
+        _ = path.write_text(json.dumps({
+            "holder": "builder", "since": (end - timedelta(minutes=1)).isoformat(), "for": "timed test",
+            "release_eta": end.isoformat(), "keep": [],
+        }))
 
-        def publish(since: datetime, eta: datetime) -> None:
-            _ = path.write_text(json.dumps({
-                "holder": "builder", "since": since.isoformat(), "for": "timed test",
-                "release_eta": eta.isoformat(), "keep": [],
-            }))
+        def release(folder: Path, key: str, now: datetime) -> str:
+            releases.append((folder, key, now))
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, OSError):
+                raise outcome
+            if outcome.startswith("released"):
+                path.unlink()
+            return outcome
 
         def send(key: str, text: str) -> build_hold.HolderMessageSent | build_hold.HolderMessageFailed:
-            nonlocal fail_next
-            attempts.append((current, key, text))
-            if fail_next:
-                fail_next = False
-                return build_hold.HolderMessageFailed("sender unavailable")
+            messages.append((key, text))
             return build_hold.HolderMessageSent()
 
-        def passes(instants: tuple[datetime, ...], zones: tuple[str, ...] = ()) -> None:
+        def advance(seconds: float) -> None:
             nonlocal current
-            index = 0
-            current = instants[index]
-            before = path.read_bytes()
-            previous_attempts = list(attempts)
-            previous_markers = sorted((directory / "overdue-notices").glob("*"))
-            if zones:
-                os.environ["USER_ZONE"] = zones[index]
+            self.assertEqual(seconds, 1)
+            current += timedelta(seconds=30)
 
-            def advance(seconds: float) -> None:
-                nonlocal index, current
-                self.assertEqual(seconds, 1)
-                self.assertEqual(path.read_bytes(), before)
-                if expected_per_pass:
-                    self.assertEqual(len(attempts), expected_per_pass[index])
-                if os.environ.get("USER_ZONE") == "Invalid/Zone":
-                    self.assertEqual(attempts, previous_attempts)
-                    self.assertEqual(sorted((directory / "overdue-notices").glob("*")), previous_markers)
-                index += 1
-                if index == len(instants):
-                    raise InterruptedError("restart the fixture enforcer")
-                current = instants[index]
-                if zones:
-                    os.environ["USER_ZONE"] = zones[index]
-
-            with self.assertRaisesRegex(InterruptedError, "restart the fixture enforcer"):
-                _ = hold_enforcer.run(self.proc, self.holders, directory, uid=self.uid, enforcer_pid=999,
-                    stopper=stopper, sleep=advance, cgroup_root=self.root / "cgroup", send=send, clock=lambda: current)
-
-        publish(release - timedelta(minutes=1), release)
-        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
-            passes((release - timedelta(seconds=1),))
-            self.assertEqual(attempts, [])
-            passes((release, release + timedelta(seconds=1)))
-            self.assertEqual(len(attempts), 1)
-            self.assertEqual(attempts[0][:2], (release, "holder"))
-            for words in ("timed test", "12:01 UTC", "stays in force", "/build:hold release",
-                          "clear", "drain", "--release-eta"):
-                self.assertIn(words, attempts[0][2])
-            passes((release + timedelta(seconds=20), release + timedelta(seconds=30)))
-            self.assertEqual(len(attempts), 1)
-
-            next_release = release + timedelta(minutes=1)
-            publish(release + timedelta(seconds=30), next_release)
-            fail_next = True
-            errors = io.StringIO()
-            with redirect_stderr(errors):
-                passes((next_release - timedelta(seconds=1), next_release,
-                        next_release + timedelta(seconds=1), next_release + timedelta(seconds=59),
-                        next_release + timedelta(seconds=60), next_release + timedelta(seconds=61)))
-            self.assertEqual([attempt[0] for attempt in attempts],
-                             [release, next_release, next_release + timedelta(seconds=60)])
-            self.assertEqual(len(errors.getvalue().splitlines()), 1)
-            self.assertIn("sender unavailable", errors.getvalue())
-            passes((next_release + timedelta(seconds=62),))
-            self.assertEqual(len(attempts), 3)
-            self.assertEqual(signals, [30])
-
-            invalid_zone_release = next_release + timedelta(minutes=2)
-            publish(next_release + timedelta(minutes=1), invalid_zone_release)
-            _ = self.process(40, "cargo", argv=("cargo", "check"))
-            errors = io.StringIO()
-            with redirect_stderr(errors):
-                passes((invalid_zone_release, invalid_zone_release + timedelta(seconds=1),
-                        invalid_zone_release + timedelta(seconds=59), invalid_zone_release + timedelta(seconds=60)),
-                       ("Invalid/Zone", "UTC", "UTC", "UTC"))
-            self.assertEqual(len(attempts), 4)
-            self.assertEqual(attempts[-1][:2], (invalid_zone_release + timedelta(seconds=60), "holder"))
-            self.assertIn("Invalid/Zone", errors.getvalue())
-
-            for case in ("two holders", "failed first send", "failed marker write"):
-                with self.subTest(case=case):
-                    directory = self.root / case.replace(" ", "-")
-                    attempts.clear()
-                    publish(release - timedelta(minutes=1), release)
-                    second = self.holders / "second"
-                    second.unlink(missing_ok=True)
-                    fail_next = False
-                    if case == "failed marker write":
-                        directory.mkdir()
-                        _ = (directory / "overdue-notices").write_text("blocked marker directory\n")
-                        instants = (release, release + timedelta(seconds=60), release + timedelta(seconds=120))
-                        expected_per_pass = (1, 1, 1)
-                    else:
-                        _ = second.write_text(json.dumps({
-                            "holder": "second", "since": (release - timedelta(seconds=30)).isoformat(),
-                            "for": "second test", "release_eta": release.isoformat(), "keep": [],
-                        }))
-                        fail_next = case == "failed first send"
-                        instants = ((release, release + timedelta(seconds=1), release + timedelta(seconds=59),
-                                     release + timedelta(seconds=60), release + timedelta(seconds=61))
-                                    if fail_next else (release, release + timedelta(seconds=1)))
-                        expected_per_pass = (1, 2, 2, 3, 3) if fail_next else (1, 2)
-                    errors = io.StringIO()
-                    try:
-                        with redirect_stderr(errors):
-                            passes(instants)
-                    finally:
-                        second.unlink(missing_ok=True)
-                        if case == "failed marker write":
-                            (directory / "overdue-notices").unlink()
-                    if case == "failed marker write":
-                        self.assertEqual([attempt[1] for attempt in attempts], ["holder"])
-                        self.assertEqual(len(errors.getvalue().splitlines()), 1)
-                        self.assertIn("could not save overdue notice", errors.getvalue())
-                    else:
-                        self.assertEqual([attempt[1] for attempt in attempts],
-                                         ["holder", "second", "holder"] if case == "failed first send"
-                                         else ["holder", "second"])
-
-        self.assertEqual(signals, [30, 40])
-        path.unlink()
-        self.assertEqual(hold_enforcer.run(self.proc, self.holders, directory, uid=self.uid, enforcer_pid=999,
-            stopper=stopper, cgroup_root=self.root / "cgroup", send=send, clock=lambda: current), 0)
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}), redirect_stderr(errors):
+            result = hold_enforcer.run(self.proc, self.holders, directory, uid=self.uid, enforcer_pid=999,
+                stopper=stopper, sleep=advance, cgroup_root=self.root / "cgroup", send=send, release=release,
+                clock=lambda: current)
+        self.assertEqual(result, 0)
+        self.assertEqual(releases, [(self.holders, "holder", end + timedelta(seconds=seconds)) for seconds in (29, 59, 119)])
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0][0], "holder")
+        for words in ("timed test", "ended at its end time 12:01 UTC", "New natedev work may start"):
+            self.assertIn(words, messages[0][1])
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("could not end the hold of builder: release lock busy", errors.getvalue())
         self.assertFalse((directory / "overdue-notices").exists())
 
     def test_run_stops_descendants_once_then_exits_on_file_removal_without_reading_another_table(self) -> None:

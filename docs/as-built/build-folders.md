@@ -6,7 +6,56 @@ Editable source lives under `~/worktrees`. Cargo output lives under the configur
 
 The build root is `/build` on natedev and `~/build` on the Mac and the Hana AWS guest. The table uses `/build` for the build root.
 
+`config/build_folders.conf` selects the build folder form with `forms.build.<machine>`.
+`forms.build.natedev=per-unit` uses numbered copies at `/build/<repo>/<unit>/<number>`.
+`forms.build.mac=per-repository` selects the fixed folder at `~/build/<repo>/mac`.
+`forms.build.mac-linux=per-repository` selects `~/build/<repo>/mac-linux` for the guest.
+The form reader refuses an unknown value or a missing machine entry.
+
+`fixed_repository_build_folder` runs on the machine that owns the build root.
+It holds an exclusive folder lease and records the machine, repository, and run unit.
+When the lease ends, the folder stays available for the next run.
+The Mac has one test claim per repository.
+Native Mac offload and smoke runs share the same fixed folder and Cargo output.
+Offload saves the exact folder under the start fence for cleanup after a lost connection.
+The holder releases the start fence before the receiver and the test start.
+The probe, source receiver, test, fetch, and cleanup use the same start fence.
+The holder retires the start fence when it clears the folder.
+A busy start fence prevents folder clearance.
+A retained keep file prevents allocation until cleanup confirms clearance.
+The smoke runner preserves the Cargo output when it prepares the requested commit.
+An offload run replaces the content of the fixed folder with the sent source, as it does with the mirror on main. A file that a sender copied there is kept only if a smoke or guest run rescues it first; a KILL in that rescue can lose it.
+
+Allocation can create parent directories and lock files before it checks the registration state.
+
+If fixed checkout registration refuses, run the printed `git worktree list --porcelain` command.
+
+1. Check each listed path for work. Use `git -C <path> --no-optional-locks status` and `git -C <path> log -1` in each associated checkout.
+2. If the start mark has no associated checkout, list the fixed folder files and compare them with the source.
+3. If a check fails, stop and keep the registration.
+4. Save the work you want to keep.
+5. Stop Git and offload work on the repository.
+6. Clear each leftover, including the registration start mark in the lease.
+
+Each smoke upload uses its own directory.
+Cleanup renames the directory before deletion to prevent a late upload.
+Recovery can remove the renamed directory if deletion stops.
+The smoke worker saves its recovery record before the coordinator permits the keep file.
+Each smoke episode has its own Terminal launcher path.
+Verify checks the natedev folder form before it takes the local Cargo token.
+It supplies the selected route and the outer run identity to offload.
+It prints the binary path from the output folder that the runner reports.
+
+Native Mac offload checks the legacy mirror target while it holds the repository claim and the fixed folder lease.
+It moves a populated target to the fixed folder with one rename on the same volume.
+If the fixed target exists, the volumes differ, or the rename fails, the run declines with the disk reason.
+The run stays on natedev.
+If the legacy target is absent or empty, the run uses the fixed folder without a move.
+
 The Mac Linux guest uses the default build root `~/build` and the main checkout `~/.claude` for the `gate-runner` user.
+The guest gate and hand-made commands hold the fixed folder lease during the run.
+The guest gate replaces source from SSH offload and retains its Cargo output.
+Recovery clears the keep file for the saved folder after the guest proves the run ended.
 The route takes the Mac's repository claim through `mac_run.held` before it contacts the guest.
 The guest run holds a separate lock.
 The route waits up to `unreachable_wait_seconds` (`build_targets.conf`) for proof that the guest run ended.
@@ -20,6 +69,7 @@ Item 191 B3 will keep the Mac claim at the unreachable bound until the guest pro
 | Worktree | `~/worktrees/<repo>/<unit>/<short-name>` | `target` links to the worktree output. |
 | Worktree output | `/build/<repo>/<unit>/<short-name>` | The folder holds intermediate and final output. |
 | Numbered copy | `/build/<repo>/<unit>/<number>` | The copy holds the fixed source and a real `target` folder. |
+| Fixed repository folder | `~/build/<repo>/<machine>` | The folder holds the source and a real `target` folder. |
 | Main output | `/build/<repo>/main` | Local main checkouts link `target` here. The Hana guest creates no main checkout `target` link. |
 | CI | `/build/<repo>/ci/<number>` | Each number has a runner folder that also holds the runner's home. |
 
@@ -29,6 +79,7 @@ The Hana guest stores its shell cache under `<build root>/hana/main/shells`.
 The Mac Linux guest stores its affected-module fact cache under `<build root>/claude/main/gate/affected-module-facts.sqlite` and holds the main output lease during use.
 The guest copies the cache through the default gate state folder in the run. It skips the cache when `GATE_STATE_DIR` is set.
 Each numbered copy uses its own real `target` directory.
+Each `r*` test run folder lives in `test-runs` in the checkout's build output, for example `/build/claude/main/test-runs` for `~/.claude` on natedev; a checkout without a model output uses `$TMPDIR/test-runs` (see `merge-gate-and-test-speed.md`).
 
 The unit word names the unit. Use a unit word for only one active unit. A new unit can reuse a retired unit's word. The folder rules reserve `main` and `ci`.
 
@@ -274,6 +325,15 @@ The kernel lock determines when the copy is free.
 The owner passes the lock descriptor to children.
 The last holder releases the lock when it closes the descriptor.
 
+The held copy inventory skips a free copy without reading its lease.
+It reports an unknown lease when it cannot check the lock, the folder, or a held copy's lease.
+Using a copy still requires a prepared source record.
+
+A copy folder can be gone while its lock and lease files stay, for example after a hand removal or a killed maker.
+That pair uses no Git objects, so the borrower scan skips it when its lock is free and the lease marks no removal.
+A pair whose lock is held stays an unreadable record, because a maker can be creating the copy.
+A lease marked `removing` stays a pending removal record, because its Git directory can remain.
+
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
 The Hana AWS guest fetches verified bundles into its main checkout at `~/rust/hana`.
@@ -282,6 +342,51 @@ Each copy keeps its Cargo output under `target`.
 The guest keeps the shell cache under `~/build/hana/main/shells` and holds the main output lock during use.
 
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents. The nightly gate invokes the sweep.
+The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
+The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
+A worktree that exists keeps its output, because the next phase of the unit builds there.
+The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
+The removal guard reads the repository names from producer and unit worktrees in the staff record.
+It uses the Git files to find the shared Git directory for each worktree.
+It reads the origin once per shared Git directory and applies the configured alias.
+The origin lookup clears inherited Git variables and uses the configured Git timeout.
+The guard applies the same build forms to `claude` as to other repositories.
+The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`.
+The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
+
+1. The folder or a child holds a build folder lease.
+2. A process holds a Cargo lock of a build tree in the folder. `/proc/locks` hides a holder in another process namespace, so the sweep tries each lock.
+3. A process runs from, works in or maps a file in the folder. One `/proc` scan serves all finished folders.
+4. A build hold, a Mac claim or a live temporary entry uses the folder.
+
+Without `--dry-run`, the sweep writes each free finished folder to a removal list with the reason `finished build folder` and a fingerprint.
+`removal.mode` in `config/build_folders.conf` sets what happens next. The default `report` removes nothing.
+With `remove`, the sweep applies the published list through `removal_guard.remove_list`. The published list is the record, and it exists before the first removal.
+Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.
+`scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap with private `/build` and home folders.
+
+In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
+It checks expiry again under the copy claim and records each removal with the cause `copy release`.
+
+The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
+`finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.
+A worktree is finished when all of these are true:
+
+1. It is not a unit home in staff, and it belongs to the unit.
+2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
+3. No process has its working folder in it.
+   On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
+   The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
+   With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
+4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
+   This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
+
+Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
+The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
+
+The sweep lists idle numbered copies for review in both modes.
+Only `removal.mode=remove` uses the numbered copy claim to check and remove them.
 
 Use `build_copies.unused_build_folders` to list free numbered copies.
 The inventory also lists gone unit folders when all their numbered copies are free and the unit folder holds no other file.
@@ -304,9 +409,22 @@ Code that starts work inside a claimable folder takes the lock in shared mode.
 Folder creation takes shared claim locks from the first folder under the build root to the target folder.
 A nested temporary claim prevents lease creation on a parent with a temporary folder name.
 Git source setup takes the shared lock for the folders that hold the source's object directory, its alternates, or a link to a Git directory.
+Shared clone and worktree creation also hold the busy marks of Git directories that contain those paths.
 The SSH source holds the shared lock through its fetch.
 The claim checks lease locks, lease owners, busy marks, mounts, and current borrowers under the exclusive lock.
 The borrower scan checks Git directories, Git directory links, and alternates for scratch and numbered copies.
+The scan records the absolute path of a missing alternate when it can verify the existing parent folders.
+An object store inside the removal tree keeps the folder even if the store is absent.
+The borrower check verifies that a missing alternate is still absent before it approves removal.
+Numbered-copy removal keeps the missing paths from the claim and checks them again under the deletion locks.
+Each path must still be absent and outside the original removal tree.
+Each existing ancestor must be a real folder.
+Removal records the stage name and checkout identity in the copy lease before it renames the checkout.
+A retry locks and removes the recorded stage before it clears the Git registration and copy lease.
+Normal removal, unit release, and recovery delete only the recorded Git registration.
+Each path scans for borrowers again under the copy claim, copy lease and Git registration busy lock.
+The record stays if the final check keeps the Git registration.
+Broken links and unreadable alternate paths or files still leave the borrow evidence unknown.
 If a scratch checkout has no default object store, the scan keeps any Git objects it could use.
 The scan accepts a missing local store if a removal record identifies the checkout and the checkout is idle.
 One walk checks child leases and busy marks, including marks in external Git directories.
@@ -324,13 +442,17 @@ If that checkout's `objects/pack` folder is a symbolic link into a numbered copy
 Removal then breaks the outside checkout.
 Only a hand-made link of a Git metadata file or folder makes these cases. No Git command makes them.
 
+Known limit: the build root lookup opens the root to read it (`build_folders._build_root_path`). A build root without read access is refused, also at mirror receive.
+
 Automatic owner cleanup for these temporary folders takes the exclusive claim lock without waiting.
 Cleanup keeps the folder and lease record if a reader holds the lock or the borrower check cannot confirm that the folder is unused.
 Cleanup also keeps review-only temporary folders.
 The inventory can list the folder after the owner ends and all borrowers release it.
 
-Run `scripts/lib/py scripts/lint/sweep.py --switch-removal-list` to list the former build folders at the switch.
-The list uses the `removal_guard.py` format. Legacy paths require manual review because they do not match the templates in `removal.path_templates.<machine>`.
+The guard excludes the legacy roots `cargo`, `paths`, `hana-ci`, and `session`.
+The sweep lists `cargo`, `paths`, and `hana-ci` for manual review.
+Run `scripts/lib/py scripts/lint/sweep.py --switch-removal-list` to list `cargo`, `paths`, `hana-ci`, and `old-claude` for manual review.
+The list uses the `removal_guard.py` format.
 
 ### Kept numbered copies
 
@@ -384,11 +506,20 @@ The Mac slot folder is list-only. Bob handles its removal by hand.
 Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
 Worktrees use their output name in place of the copy number.
 The main checkout uses `<build root>/test-runs/<repo>/main`.
-The Mac Linux guest gate uses `/build/test-runs/<repo>/<unit>/<copy>`.
+Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
+Worktrees use their output name in place of the copy number.
+The main checkout uses `<build root>/test-runs/<repo>/main`.
+The Mac Linux guest gate uses `<roots.gate.mac-linux>/test-runs/<repo>/mac-linux`.
 The guest runner reads `roots.gate.mac-linux` by its exact key. Bubblewrap binds the parent at the same path.
-Direct tests on a guest numbered copy use `<copy>/target/test-runs`.
+Direct tests in the fixed guest checkout use `<checkout>/target/test-runs`.
 A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
 Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
+A test run keeps its run folder in the process as well as in `DEVTOOLS_TEST_RUN_FOLDER`, because a test can clear the environment.
+When `CONF_DIR` names a fixture, `build_root()` refuses a root that holds the run folder and keeps the repository value of `roots.build`.
+That root is the live build root (List 431). A private fixture root that holds a run folder stays usable.
+The refusal is `LiveBuildRootInTest`. Give the fixture a private build root.
+A claim or removal check of a path outside the root does not use the root, so it gets no refusal. A test socket folder under `roots.system` is such a path (List 431 base red on natedev).
+A claim or removal check of a path in the test run folder or the gate module folder (`MERGE_GATE_MODULE_DIR`) gets no refusal either. On natedev both folders, and the `TMPDIR` in them, are under `/build`. A direct run uses the run folder; a queue gate run gives each module its own folder.
 The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
 The gate keeps the folders and recovery records of earlier runs.
 The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).

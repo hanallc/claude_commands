@@ -257,6 +257,12 @@ function updateEmptyResult(table,{empty,noun='item',search='',labels=[],clearSea
 '''
 
 
+
+def with_empty_result(source: str) -> str:
+    """Include the shared empty row in a published page."""
+    return source.replace('</head>', EMPTY_RESULT_STYLE + '<script>' + EMPTY_RESULT_SCRIPT + '</script></head>', 1)
+
+
 STYLE = EMPTY_RESULT_STYLE + '''<style>
 [hidden]{display:none!important}body{background:var(--bg);color:var(--ink)}
 main{font-size:15px;line-height:1.5}
@@ -306,7 +312,6 @@ font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
 .list-chevron{font-size:22px;line-height:1;transition:transform .12s}.list-toggle[aria-expanded=true] .list-chevron{transform:rotate(90deg)}
 .list-state{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}
 .warning{color:var(--warning)}.error{color:var(--error)}.accent{color:var(--accent)}.room{color:var(--room)}.muted{color:var(--ink-3)}
-.list-dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--accent)}
 .list-table td:last-child{text-align:center}[data-detail]>td{padding:0;background:var(--hover)}
 .list-panel{display:grid;grid-template-columns:1fr 1fr;gap:32px;padding:4px 24px 24px;border-left:3px solid var(--accent);text-align:left}
 .list-panel h3{font-size:12px;letter-spacing:.03em;text-transform:uppercase;color:var(--ink-3);margin:16px 0 5px}
@@ -1071,7 +1076,7 @@ function filterSelection(name){
   return {
    set(value,fallback='all'){
     const stored=isStaffChipFilter(name) ? encodeIdentity(value) : value;
-    const allowHidden=name!=='show' || Boolean(options.selectShow);
+    const allowHidden=name!=='show' || Boolean(options.selectShow) || Boolean(options.keepHiddenShow?.(value,type));
     return filterValue(filterControl.select(row,filterChipValue(name,stored),{allowHidden,fallback}));
    },
    bind(change){filterControl.bind(row,value=>change(filterValue(value)));},
@@ -1356,7 +1361,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;
@@ -1659,7 +1664,8 @@ function bind(){
   // A keyboard click (detail 0) has no press of its own.
   const fromField=pressedInField && event.detail>0;pressedInField=false;
   const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item || fromField) return;
-  if(event.target.closest('a') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
+  // A click in a field of the row, such as the tag field, edits; it does not toggle the row.
+  if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
   if(expanded) openCard(key);else closeCard(key,{write:false});
   apply(true,{animate:true});

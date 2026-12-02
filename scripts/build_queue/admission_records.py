@@ -12,8 +12,8 @@ import math
 import os
 import re
 from types import MappingProxyType
-from typing import Callable, Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, assert_never, cast, override
-from zoneinfo import ZoneInfo
+from typing import (TYPE_CHECKING, Callable, Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, assert_never,
+                    cast, override)
 
 import sys
 from pathlib import Path
@@ -39,11 +39,13 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.lib.showrunner_state import state_root
 from scripts.production import staff
 from scripts.production.staff import StaffId
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
+
+if TYPE_CHECKING:
+    from zoneinfo import ZoneInfo
 
 GIB = 1 << 30
 DIRECT_CARGO = LocalRequired("a direct cargo command runs where it starts")
@@ -151,6 +153,7 @@ class SavedPlacementAssignment:
     confirmed_guest_start: ConfirmedGuestStart | GuestStartNotRecorded = GuestStartNotRecorded()
     guest_start: execution_identity.GuestExecution | GuestStartNotReported = GuestStartNotReported()
     guest_settlement_requested_by_coordinator: bool = False
+    aws_refusal: Literal["none", "worker", "caller"] = "none"
 
 # Historical multiplier for saved dev bases from the Phase 24 replay.
 DEV_HEADROOM = 4.2034275337646125
@@ -753,6 +756,7 @@ class Waiter(TypedDict):
     build_history_current: NotRequired[bool]
     fresh_test: NotRequired[bool]
     memory_kill_retry: NotRequired[bool]
+    gpu_claim: NotRequired[str]
     repo_identity: NotRequired[str]
     repository_name: NotRequired[str]
     legacy_name: NotRequired[str]
@@ -1042,7 +1046,6 @@ class MemoryRoom:
     used: int
     kept: int
     signed_room: int
-    cap: int | CapUnavailable
     runs: tuple[RunKeepAside, ...]
     total: int | UnknownHostTotal = field(default_factory=UnknownHostTotal, kw_only=True)
     ci_use: int = field(default=0, kw_only=True)
@@ -1054,6 +1057,27 @@ class MemoryRoom:
     def cap_use(self) -> int:
         """Return the swap-backed use and CI use shown inside the cap."""
         return self.used + self.ci_use
+
+    @property
+    def unavailable_runs(self) -> tuple[RunMemory, ...]:
+        return tuple(run.memory for run in self.runs if isinstance(run.memory.use, RunUseUnavailable))
+
+    @property
+    def safety_covered(self) -> int:
+        return min(self.safety, self.available)
+
+    @property
+    def swap_covered(self) -> int:
+        return min(self.agent_swap_demand, max(0, self.available - self.safety))
+
+    @property
+    def build_covered(self) -> int:
+        """Return the build reserve that fits after the system reserves."""
+        return min(self.kept, max(0, self.available - self.safety - self.agent_swap_demand))
+
+    def build_cap_bytes(self, tool_use: int) -> int:
+        """Add queued use, CI, other build tools, covered build reserve, and free room."""
+        return self.cap_use + tool_use + self.build_covered + self.room
 
     @property
     def room(self) -> int:
@@ -1494,6 +1518,8 @@ class RunningStep:
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    # The copies.py run that owns a remote step; the Builds page stops the run through it (List 1010).
+    owner_run: LiveBuildRun | NoLiveBuildRun = field(default=NoLiveBuildRun(), kw_only=True)
 
 
 def execution_host(step: RunningStep, local_host: str) -> str:
@@ -1693,6 +1719,8 @@ class QueueInputs:
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)
+    # Waiting rows whose queue client stopped asking (List 1188). They keep their place but hold no row behind them.
+    stopped_clients: frozenset[str] = field(default=frozenset(), kw_only=True)
     local_waits: dict[str, placement.EvidenceNeeded] = field(default_factory=dict, kw_only=True)
     build_space: BuildSpaceHold | NoBuildSpaceHold = field(default=NoBuildSpaceHold(), kw_only=True)
     local_machine: str = field(default="natedev", kw_only=True)
@@ -1951,6 +1979,7 @@ class MemoryConfig:
     query_timeout_seconds: float
     replay_retention_seconds: float
     ended_placement_seconds: float
+    remote_decline_wait_seconds: float
     reconnect_seconds: float
     silence_seconds: float
     outage_notice_seconds: float
@@ -2071,6 +2100,7 @@ def read_memory_config(*, report: bool = True) -> MemoryConfig:
                 wait_reply_seconds=number("wait_reply_seconds"), query_timeout_seconds=number("query_timeout_seconds"),
                 replay_retention_seconds=number("replay_retention_seconds"),
                 ended_placement_seconds=number("ended_placement_seconds"),
+                remote_decline_wait_seconds=number("remote_decline_wait_seconds"),
                 reconnect_seconds=number("reconnect_seconds"), silence_seconds=number("silence_seconds"),
                 outage_notice_seconds=number("outage_notice_seconds"),
                 reading_alert_seconds=number("reading_alert_seconds"),
@@ -2308,6 +2338,8 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
         # macOS has no /proc. The caller is the user's terminal.
         return TERMINAL_OWNER
     scripts = [process.script for process in family if process.script is not None]
+    from scripts.lib.showrunner_state import state_root
+
     state = state_root()
     for script in scripts:
         if script.is_relative_to(state) and len(parts := script.relative_to(state).parts) > 1:

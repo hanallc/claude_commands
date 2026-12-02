@@ -26,6 +26,7 @@ from enum import Enum
 from functools import cache
 
 from scripts.agents import remote
+from scripts.alerts import switch
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_group import run_process_group
@@ -378,8 +379,14 @@ def failure_alert() -> tuple[str, ...]:
             "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")), "--text", FAILURE_ALERT_TEXT)
 
 
+# The Production backup row on the Alerts page (scripts/alerts/registry.py).
+BACKUP_ALERT = 43
+
+
 def alert_failure() -> None:
     """Tell the configured session while the hourly backup fails; a failed send prints one line."""
+    if not switch.allowed(BACKUP_ALERT):
+        return
     scripts = Path(__file__).resolve().parents[1]
     try:
         result = limited((str(scripts / "lib/py"), str(scripts / "message/send.py"), *failure_alert()))

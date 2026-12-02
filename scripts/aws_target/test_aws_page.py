@@ -21,7 +21,7 @@ from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledge
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom
 
 
@@ -302,7 +302,7 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
         self.assertEqual([(row['kind'], row['cells'][:4]) for row in hours['rows']],
                          [('compared', [size, 'us-east-1', '2.0', '0.0'])])
 
-    def test_spend_shows_the_settled_summary_and_changed_amounts(self) -> None:
+    def test_late_bill_changes_go_to_their_own_section_and_spend_names_only_a_day_over_the_limit(self) -> None:
         self.text_setting('accounting_zone', 'America/Los_Angeles')
         checked = ledger_test_support.instant('2026-11-19T00:15:00Z')
         start = ledger_test_support.instant('2026-11-04T00:00:00Z')
@@ -313,13 +313,13 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
         unsettled = ledger.ChargeRead('2026-11-13', checked, end, end + 86400, settled, Decimal(0), Decimal(0))
         _ = (charges / '2026-11-13.json').write_text(json.dumps(ledger.charge_record(unsettled)))
 
-        def settled_notes() -> list[str]:
+        def late_bill() -> tuple[aws_page.LateBillData, list[str]]:
             page = aws_page.publish(self.state, checked, self.root / 'page', settings_path=self.settings)
             payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
             data = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))
-            return data['settled_notes']
+            return data['late_bill'], data['limit_notes']
 
-        self.assertEqual(settled_notes(), [])
+        self.assertEqual(late_bill(), (aws_page.NO_LATE_BILL, []))
         reads = ledger_test_support.charge_readings(start, end, settled, Decimal(0))
         for bill in reads:
             record = ledger.charge_record(replace(bill, at=checked - 86400))
@@ -328,19 +328,26 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
                 {'at': checked - 86400, 'actual_usd': '7.73'},
             ]
             _ = (charges / (bill.day + '.json')).write_text(json.dumps(record))
-        self.assertEqual(settled_notes(), [
-            'Settled AWS amounts: 9 of 9 did not change after they settled (checked Nov 19).',
-        ])
+        # No settled day changed, so the page hides the section.
+        self.assertEqual(late_bill(), (aws_page.NO_LATE_BILL, []))
 
-        path = charges / '2026-11-12.json'
-        changed = ledger.mapping(cast(object, json.loads(path.read_text())))
-        changed.update(at=checked, actual_usd='7.81')
-        changed['amount_reads'] = [*ledger.rows(changed, 'amount_reads'), {'at': checked, 'actual_usd': '7.81'}]
-        _ = path.write_text(json.dumps(changed))
-        self.assertEqual(settled_notes(), [
-            'Settled AWS amounts: 8 of 9 did not change after they settled (checked Nov 19).',
-            '2026-11-12 changed from USD 7.73 to USD 7.81 (+0.08).',
-        ])
+        def change(day: str, usd: str) -> None:
+            path = charges / f'{day}.json'
+            changed = ledger.mapping(cast(object, json.loads(path.read_text())))
+            changed.update(at=checked, actual_usd=usd)
+            changed['amount_reads'] = [*ledger.rows(changed, 'amount_reads'), {'at': checked, 'actual_usd': usd}]
+            _ = path.write_text(json.dumps(changed))
+
+        change('2026-11-12', '7.81')
+        change('2026-11-05', '7.60')
+        self.assertEqual(late_bill(), ({
+            'summary': '2 of 9 settled days changed later: -0.05 in total, the largest -0.13 on 2026-11-05.',
+            'rows': [['2026-11-05', '7.73', '7.60', '-0.13'], ['2026-11-12', '7.73', '7.81', '+0.08']]}, []))
+        # A late change that puts a day over the daily limit is the one line in Spend.
+        limit = Decimal(conf.read(self.settings).text('daily_limit_usd'))
+        change('2026-11-06', f'{limit + 1:.2f}')
+        self.assertEqual(late_bill()[1], [f'2026-11-06 went over the daily limit after AWS settled it: USD {limit + 1:.2f} '
+                                          + f'against {limit:.2f}. Look at the AWS bill for that day.'])
 
 
 @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS table checks")
@@ -410,7 +417,7 @@ class AwsCombinedTableTests(PageCostFixture):
             **({'quota_requests': quota_history} if quota_history else {}),
         }))
         events: list[dict[str, object]] = []
-        for mode, times in (('merge-gate', (3600, 360)), ('targeted-test', (600, 1800))):
+        for mode, times in (('gate', (3600, 360)), ('test-affected', (600, 1800))):
             for index, (size, seconds) in enumerate(zip(standard, times, strict=True)):
                 run = {'attempt': f'{mode}-{index}', 'instance_type': size, 'mode': mode, 'region': regions[0]}
                 events.extend(({**run, 'time': now - 60 - seconds, 'result': 'launched'},
@@ -621,6 +628,36 @@ class AwsCombinedTableTests(PageCostFixture):
             {'region': 'eu-west-1', 'standard': {'state': 'no_request'}, 'gpu': gpu},
         ))
 
+    def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
+        self.run_browser_checks("", """
+    const click = selector => document.querySelector(selector).click();
+    click("#regions button:last-child");
+    const table = () => document.querySelector("#price-table table");
+    const empty = () => table().querySelector("[data-empty-result]");
+    const message = () => empty().querySelector('[role="status"]').textContent;
+    check(message() === "No item matches Regions: none.",
+          "The empty table names the region filter");
+    click("#show [data-measure='quota']");
+    click("#runs-chips [data-scope='both']");
+    check(message().includes("Show:") && message().includes("Runs: Both"),
+          "The empty Standard table names the Show and Runs filters");
+    click("#types [data-types='gpu']");
+    check(message().includes("Types: GPU") && !message().includes("Runs:"),
+          "The empty GPU table omits the Runs filter");
+    check(localStorage.getItem("aws-prices-regions") === "[]", "None saves an empty selection");
+    empty().querySelector("[data-reset-empty-filters]").click();
+    check(!table().querySelector("[data-empty-result]") && table().tBodies[0].rows.length === 3,
+          "Show all items restores the price rows");
+    check(document.activeElement === document.querySelector("#geographies button"),
+          "Show all items focuses the first filter");
+    check(localStorage.getItem("aws-prices-regions") === null, "Show all items clears the saved selection");
+    const params = new URLSearchParams(location.search);
+    check([...params.keys()].sort().join() === "runs,show,types", "The URL has no region selection");
+    check(params.get("show") === "spot,cost,quota", "Show all items restores all Show choices");
+    check(params.get("types") === "standard", "Show all items restores Standard types");
+    check(params.get("runs") === "gate", "Show all items restores the Gates run scope");
+""")
+
     def test_default_table_marks_and_shared_filters(self) -> None:
         self.run_browser_checks('?prices=cost', """
     check(scope === null && scopeCosts().scope === "gate", "The default scope shows gate prices");
@@ -684,23 +721,29 @@ class AwsCombinedTableTests(PageCostFixture):
     check(innerWidth === 760 && scroller().scrollWidth > scroller().clientWidth, "Narrow scroll container");
     scroller().scrollLeft = 150;
     check(scroller().scrollLeft === 150, "Set scroll position before refresh");
-    const settled = document.getElementById("settled-notes");
-    check(settled.children.length === 0, "No settled notes on the first render");
-    const notes = ["Settled AWS amounts: 8 of 9 did not change after they settled (checked Nov 19).",
-                   "2026-11-12 changed from USD 7.73 to USD 7.81 (+0.08)."];
+    const limits = document.getElementById("limit-notes");
+    const late = document.getElementById("late-bill");
+    check(limits.children.length === 0 && late.hidden, "No limit notes and no late bill section on the first render");
+    const notes = ["2026-11-12 went over the daily limit after AWS settled it: USD 21.00 against 20.00. Look at the AWS bill for that day."];
+    const lateBill = {summary: "1 of 9 settled days changed later: +13.27 in total, the largest +13.27 on 2026-11-12.",
+                      rows: [["2026-11-12", "7.73", "21.00", "+13.27"]]};
     const prices = JSON.parse(document.getElementById("aws-prices-data").textContent);
-    let refreshed = JSON.stringify({...prices, render_seconds: 12, settled_notes: notes});
+    let refreshed = JSON.stringify({...prices, render_seconds: 12, limit_notes: notes, late_bill: lateBill});
     const gateTime = document.getElementById("aws-gate-time-data").textContent;
     window.fetch = async () => ({ok: true, text: async () =>
       `<script type="application/json" id="aws-prices-data">${refreshed}</scr` + "ipt>"
       + `<script type="application/json" id="aws-gate-time-data">${gateTime}</scr` + "ipt>"});
     const status = await loadAws();
     check(status.renderSeconds === 12 && scroller().scrollLeft === 150, "Refresh keeps scroll position");
-    check(settled.innerHTML === notes.map(note => '<p class="note">' + note + '</p>').join(""),
-          "Refresh renders the settled notes in Spend");
-    refreshed = JSON.stringify({...data, settled_notes: []});
+    check(limits.innerHTML === notes.map(note => '<p class="note">' + note + '</p>').join(""),
+          "Refresh renders the limit notes in Spend");
+    const days = document.getElementById("late-bill-days");
+    const cells = [...document.querySelectorAll("#late-bill-table td")].map(cell => cell.textContent);
+    check(!late.hidden && !days.open && document.getElementById("late-bill-summary").textContent === lateBill.summary
+          && cells.join(",") === lateBill.rows[0].join(","), "Refresh renders the late bill section, closed");
+    refreshed = JSON.stringify({...data, limit_notes: [], late_bill: {summary: "", rows: []}});
     await loadAws();
-    check(settled.children.length === 0, "Refresh removes obsolete settled notes");
+    check(limits.children.length === 0 && late.hidden, "Refresh removes obsolete limit notes and the late bill section");
     check(params().get("show") === "spot,cost" && params().get("types") === "standard"
           && params().get("runs") === "test-affected", "Refresh keeps the filter URL");
     const pressed = id => [...document.querySelectorAll(`#${id} [aria-pressed='true']`)].map(chip => chip.textContent).join(",");
@@ -712,9 +755,11 @@ class AwsCombinedTableTests(PageCostFixture):
     }
 """)
 
-    def test_old_merge_gate_url_selects_the_gate_scope(self) -> None:
-        self.run_browser_checks('?prices=cost&runs=merge-gate', """
-    check(scope === "gate" && scopeCosts().scope === "gate", "The old URL selects the gate scope");
+    def test_run_url_selects_the_saved_scope(self) -> None:
+        for scope_name in ("gate", "test-affected"):
+            with self.subTest(scope=scope_name):
+                self.run_browser_checks(f'?prices=cost&runs={scope_name}', f"""
+    check(scope === "{scope_name}" && scopeCosts().scope === "{scope_name}", "The URL selects the run scope");
 """)
 
     def test_cost_switch_uses_the_configured_gate_name_without_standard_types(self) -> None:
@@ -1270,7 +1315,7 @@ function words(node) {
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
         node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
-        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + script + check
+        source = f'const first = {json.dumps(first)};\nconst second = {json.dumps(second)};\n' + fixture + record_table.EMPTY_RESULT_SCRIPT + script + check
         result = subprocess.run([node, '-'], input=source, capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

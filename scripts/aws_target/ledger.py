@@ -28,7 +28,8 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf, user_zone
+from scripts.lib import conf, machines, user_zone
+from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
@@ -40,6 +41,7 @@ SpendingPurpose = Literal["deployment", "start", "admission"]
 ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation"]
 
 LEDGER_VERSION = 2
+LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 
 
 @dataclass(frozen=True)
@@ -579,12 +581,21 @@ def write_spot_prices(directory: Path, prices: Sequence[RegionalSpotPrice]) -> N
 GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
 # The wall time at which the worker started the attempt (List 781).
 GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
+# The named local steps of the attempt before its box starts (List 781).
+GATE_LOCAL_STEPS_FIELD = 'local_steps'
 
 
 @dataclass(frozen=True)
 class GateAwsCliCall:
     service: str
     operation: str
+    started_at: float
+    ended_at: float
+
+
+@dataclass(frozen=True)
+class GateLocalStep:
+    name: str
     started_at: float
     ended_at: float
 
@@ -599,6 +610,7 @@ class GateAwsCliCallBatch:
     attempt: str
     calls: tuple[GateAwsCliCall, ...]
     attempt_started_at: float | AttemptStartNotRecorded = AttemptStartNotRecorded()
+    local_steps: tuple[GateLocalStep, ...] = ()
 
 
 def _gate_launch_journal_newest_first(directory: Path) -> Iterator[tuple[float, dict[str, object]]]:
@@ -629,6 +641,7 @@ def _gate_launch_journal_newest_first(directory: Path) -> Iterator[tuple[float, 
 def _strip_gate_timings(row: dict[str, object]) -> dict[str, object]:
     _ = row.pop(GATE_CLI_CALLS_FIELD, None)
     _ = row.pop(GATE_ATTEMPT_STARTED_FIELD, None)
+    _ = row.pop(GATE_LOCAL_STEPS_FIELD, None)
     return row
 
 
@@ -653,8 +666,10 @@ def offline_gate_aws_cli_calls(directory: Path) -> Iterator[GateAwsCliCallBatch]
                           for call in rows(row, GATE_CLI_CALLS_FIELD))
             started = (float(str(row[GATE_ATTEMPT_STARTED_FIELD])) if GATE_ATTEMPT_STARTED_FIELD in row
                        else AttemptStartNotRecorded())
+            steps = tuple(GateLocalStep(text(step, 'name'), float(str(step['started_at'])), float(str(step['ended_at'])))
+                          for step in rows(row, GATE_LOCAL_STEPS_FIELD)) if GATE_LOCAL_STEPS_FIELD in row else ()
             if calls and all(isfinite(call.started_at) and isfinite(call.ended_at) for call in calls):
-                yield GateAwsCliCallBatch(text(row, 'attempt'), calls, started)
+                yield GateAwsCliCallBatch(text(row, 'attempt'), calls, started, steps)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             continue
 
@@ -747,12 +762,6 @@ class ChargeReadError(ValueError):
         self.query_usd: Decimal = query_usd
 
 
-class AfterFailedRead(Enum):
-    """What a charge refresh does when the last Cost Explorer read failed."""
-    REUSE_LAST_GOOD = 'reuse last good'
-    READ_AGAIN = 'read again'
-
-
 class InvalidChargeFilePolicy(Enum):
     SKIP = 'skip'
     REJECT = 'reject'
@@ -818,7 +827,6 @@ class AccruedCost:
     cost: Decimal
     limit_count: Decimal | CostEvidenceUnavailable
     reserves: Decimal
-    headroom: Decimal
     days: tuple[AccruedDay, ...]
 
 
@@ -898,7 +906,37 @@ class LimitEvent:
     def period_has_ended(self, at: float, zone: ZoneInfo) -> bool:
         day = datetime.fromtimestamp(at, zone).date().isoformat()
         period, _, key = self.event_id.partition(":")
-        return (period == "daily" and key < day) or (period == "monthly" and key < day[:7])
+        return (period in ("daily", HANA_DAILY_PERIOD) and key < day) or (period == "monthly" and key < day[:7])
+
+
+# The limit period of the Hana daily budget; the limit notice names it (List 1025).
+HANA_DAILY_PERIOD = "daily Hana"
+
+
+@dataclass(frozen=True)
+class LimitBreach:
+    """The count under check reaches a spending limit."""
+
+    period: Literal["daily", "monthly"]
+    key: str
+    count: Decimal
+    limit: Decimal
+
+    @property
+    def reason(self) -> str:
+        return f"{self.period}_limit"
+
+
+@dataclass(frozen=True)
+class WithinLimits:
+    """The count under check reaches no spending limit."""
+
+
+def breach_reason(breach: LimitBreach | WithinLimits) -> str:
+    return breach.reason if isinstance(breach, LimitBreach) else ""
+
+
+LIMIT_REASONS = frozenset({"daily_limit", "monthly_limit"})
 
 
 @dataclass
@@ -992,6 +1030,10 @@ class LedgerUnavailable(ValueError):
 
 class SpendingInputsChanged(LedgerUnavailable):
     """A cost file changed while the spending check read it, so a new read gives the answer."""
+
+
+class _GateLaunchJournalGrew(SpendingInputsChanged):
+    """The launch journal grew during the ranking read."""
 
 
 class LedgerLockBusy(LedgerUnavailable):
@@ -1841,8 +1883,15 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
     return {conf.decimal(text(row, 'actual_usd')) for row in rows(record, 'settled_change_notices_sent')}
 
 
+# The Cost read limit and Settled cost changed rows on the Alerts page (scripts/alerts/registry.py).
+COST_READS_ALERT = 25
+SETTLED_CHANGE_ALERT = 26
+
+
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
-    """Send one keyed notice for the current changes."""
+    """Send one keyed notice for the current changes. A switched-off alert counts as sent."""
+    if not switch.allowed(SETTLED_CHANGE_ALERT):
+        return True
     identities = tuple((notice.day, notice.change.newest_usd.as_integer_ratio()) for notice in changes)
     key = 'aws-settled-changes:' + sha256(repr(identities).encode()).hexdigest()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
@@ -1860,6 +1909,8 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                            last_good: ChargeRead | MeasurementUnavailable) -> bool:
     """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
+    if not switch.allowed(COST_READS_ALERT):
+        return True
     day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     message = (f'AWS paid calls: get-cost-and-usage made {reads} calls today (UTC), at the limit of '
@@ -1931,10 +1982,14 @@ def spend_group(usage_type: str) -> str:
     return 'other'
 
 
+def _cost_explorer_request_usage(usage_type: str) -> bool:
+    return usage_type.rsplit('-', 1)[-1] == 'APIRequest'
+
+
 def _run_related_usage(usage_type: str) -> bool:
     usage = usage_type.lower()
     return spend_group(usage_type) == 'data transfer' or any(marker in usage for marker in (
-        'spotusage:', 'boxusage:', 'publicipv4:inuseaddress', 'requests-tier', 'costexplorer-apirequest',
+        'spotusage:', 'boxusage:', 'publicipv4:inuseaddress', 'requests-tier',
     ))
 
 
@@ -1942,8 +1997,11 @@ def _carried_bill_groups(bill: ChargeRead, *, idle: bool) -> tuple[SpendGroupCos
     """Carry saved usage amounts and retain unknown usage."""
     groups: dict[str, Decimal] = dict.fromkeys(SPEND_GROUPS, Decimal(0))
     for row in bill.usage_types:
-        if 'SpotUsage:' not in row.usage_type and not (idle and _run_related_usage(row.usage_type)):
-            groups[spend_group(row.usage_type)] += row.usd
+        usage_type = row.usage_type
+        if 'SpotUsage:' in usage_type or _cost_explorer_request_usage(usage_type):
+            continue
+        if not idle or not _run_related_usage(usage_type):
+            groups[spend_group(usage_type)] += row.usd
     groups['other'] += bill.actual_usd - sum((row.usd for row in bill.usage_types), Decimal(0))
     return tuple(SpendGroupCost(group, usd) for group, usd in groups.items())
 
@@ -2486,19 +2544,14 @@ class _LimitAmount:
     adjusted_usage: Decimal
     adjustment: Decimal
     reserves: Decimal
-    headroom: Decimal
-
-    @property
-    def before_headroom(self) -> Decimal:
-        return self.adjusted_usage + self.reserves
 
     @property
     def limit_count(self) -> Decimal:
-        return self.before_headroom + self.headroom
+        return self.adjusted_usage + self.reserves
 
 
-def _limit_amount(old_usage: Decimal, adjustment: Decimal, reserves: Decimal, headroom: Decimal) -> _LimitAmount:
-    return _LimitAmount(old_usage + adjustment, adjustment, reserves, headroom)
+def _limit_amount(old_usage: Decimal, adjustment: Decimal, reserves: Decimal) -> _LimitAmount:
+    return _LimitAmount(old_usage + adjustment, adjustment, reserves)
 
 
 @dataclass(frozen=True)
@@ -2532,7 +2585,7 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
     def for_window(old_usage: Decimal, reserves: Decimal, bounds: tuple[int, int]) -> _GuardAccrual:
         adjustments = _complete_day_adjustments(complete_days, costs.intervals, state.gate_reservations, *bounds)
         adjustment = sum((usd for _, usd in adjustments), Decimal(0))
-        amount = _limit_amount(old_usage, adjustment, reserves, settings.limit_reserve_usd)
+        amount = _limit_amount(old_usage, adjustment, reserves)
         return _GuardAccrual(amount, bounds, adjustments)
 
     # The daily count leaves out the runs outside the daily limit; the monthly count keeps them.
@@ -2581,17 +2634,62 @@ def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate
     return tuple(days)
 
 
+# The Spending limit row on the Alerts page (scripts/alerts/registry.py).
+SPENDING_ALERT = 21
+
+
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
     # Keep the key active across every date that the message interface can represent.
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     _, _, period_key = event.event_id.partition(":")
+    notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
+              + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}.")
+    if not switch.allowed(SPENDING_ALERT):
+        record_limit_alert(event, notice)
+        return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
-                             f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
-                             + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}."),
-                            capture_output=True, text=True, timeout=event.timeout_s, check=False)
-    return send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+                             notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
+    delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    if delivered:
+        record_limit_alert(event, notice)
+    return delivered
+
+
+def limit_period_end(event: LimitEvent, zone: ZoneInfo) -> int:
+    """The end of the day or month that the limit event names, in the accounting zone."""
+    period, _, key = event.event_id.partition(":")
+    if period == "daily":
+        return period_bounds(date.fromisoformat(key), zone)[1]
+    year, month = (int(part) for part in key.split("-"))
+    return int(datetime(year + month // 12, month % 12 + 1, 1, tzinfo=zone).timestamp())
+
+
+def record_limit_alert(event: LimitEvent, notice: str) -> None:
+    """Show the spending limit as active on the Alerts page until its period ends."""
+    try:
+        zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
+        linux_alias = next((workstation.alias for workstation in machines.workstations()
+                            if workstation.platform == "linux"), None)
+        if linux_alias is None:
+            raise ValueError("machines.conf has no Linux workstation")
+        active.record(SPENDING_ALERT, active.ActiveAlert(
+            happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd} of ${event.limit_usd}.",
+            since=event.at, action=f"New AWS work drains to {linux_alias}. Runs on AWS finish.", notice=notice,
+            sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
+            until=limit_period_end(event, zone)))
+    except (OSError, ValueError, conf.Unusable) as error:
+        print(f"ledger: cannot record the Alerts page state: {error}", file=sys.stderr)
+
+
+def record_limit_event(state: LedgerEvidence, settings: SpendingSettings, period: str, key: str,
+                       count: Decimal, limit: Decimal, now: int) -> None:
+    """Save one pending limit notice for each limit and period."""
+    event_id = f"{period}:{key}"
+    if not any(event.event_id == event_id for event in state.events):
+        state.events.append(LimitEvent(event_id, now, period, count, limit,
+                                       settings.notification_recipient, settings.notification_timeout_s))
 
 
 def decision_record(decision: SpendingDecision) -> dict[str, object]:
@@ -2618,8 +2716,7 @@ def decision_record(decision: SpendingDecision) -> dict[str, object]:
         record["costs_unavailable"] = evidence.costs.reason
     if isinstance(evidence.policy, SpendingSettings):
         record.update({"daily_limit_usd": str(evidence.policy.daily_limit_usd),
-                       "monthly_limit_usd": str(evidence.policy.monthly_limit_usd),
-                       "reserve_usd": str(evidence.policy.limit_reserve_usd)})
+                       "monthly_limit_usd": str(evidence.policy.monthly_limit_usd)})
     return record
 
 
@@ -2871,7 +2968,7 @@ class CostLedger:
 
     def accrued_cost(self, settings_path: Path, now: int, *,
                      window: Literal['day', 'month']) -> AccruedCost:
-        """Return the admission guard's limit_count, equal to cost plus reserves and headroom."""
+        """Return the admission guard's limit_count, equal to cost plus reserves."""
         state = self.read_snapshot()
         settings = read_settings(settings_path)
         pricing_reads: list[ChargeRead] = []
@@ -2927,10 +3024,19 @@ class CostLedger:
         cost = amount.adjusted_usage
         limit_count = amount.limit_count if unavailable is None else unavailable
         days = _accrued_days(cost, accrual, estimates, aws_amounts_so_far, final_days)
-        return AccruedCost(cost, limit_count, amount.reserves, amount.headroom, days)
+        return AccruedCost(cost, limit_count, amount.reserves, days)
 
-    def reserve_gate(self, settings_path: Path, request: GateReservation) -> GateReserved | GateCapReached | GateAttemptEnded:
-        """Reserve gate costs under the shared Rust accounting lock."""
+    def reserve_gate(self, settings_path: Path, request: GateReservation,
+                     notify: Callable[[LimitEvent], bool] | None = None
+                     ) -> GateReserved | GateCapReached | GateAttemptEnded:
+        """Reserve gate costs under the shared Rust accounting lock. A limit refusal sends the limit notice."""
+        result = self._reserve_gate_locked(settings_path, request)
+        if isinstance(result, GateCapReached) and result.reason in LIMIT_REASONS:
+            self.deliver_limit_notices(settings_path, request.at, notify)
+        return result
+
+    def _reserve_gate_locked(self, settings_path: Path, request: GateReservation
+                             ) -> GateReserved | GateCapReached | GateAttemptEnded:
         with self._locked() as state:
             for previous in state.gate_reservations:
                 if previous.attempt == request.attempt:
@@ -2953,23 +3059,26 @@ class CostLedger:
                 total = sum((trial_gate_cost(row, settings.box_minimum_seconds) for row in scoped), Decimal(0))
                 if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
                     return GateCapReached('gpu_size_trial_limit_usd')
-            reason = self._book_gate(state, settings, request)
+            breach = self._book_gate(state, settings, request)
+            if isinstance(breach, LimitBreach):
+                record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, request.at)
             self._save(state)
-            if reason:
-                return GateCapReached(reason)
+            if isinstance(breach, LimitBreach):
+                return GateCapReached(breach.reason)
             return GateReserved(state.gate_reservations[-1])
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation) -> str:
         """Project the booking against local account evidence without changing the ledger."""
-        return self._book_gate(snapshot, read_settings(settings_path), request)
+        return breach_reason(self._book_gate(snapshot, read_settings(settings_path), request))
 
-    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation) -> str:
+    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation
+                   ) -> LimitBreach | WithinLimits:
         costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
         state.gate_reservations.append(request)
-        reason = self.reservation_cap(state, settings, request.at, costs, daily_limit=request.daily_limit)
-        if reason:
+        breach = self.reservation_breach(state, settings, request.at, costs, daily_limit=request.daily_limit)
+        if isinstance(breach, LimitBreach):
             _ = state.gate_reservations.pop()
-        return reason
+        return breach
 
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
         """Check the pending booking against the current account bill."""
@@ -3028,17 +3137,29 @@ class CostLedger:
     def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
                         daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> str:
         """Refresh prices and apply the account bill cap to the proposed reservations."""
+        return breach_reason(self.reservation_breach(state, settings, now, costs, daily_limit=daily_limit))
+
+    def reservation_breach(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
+                           daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> LimitBreach | WithinLimits:
         readings = self.read_bills()
         self.price_gates(state, readings, now)
         complete_days = self.read_complete_day_amounts(settings, now)
-        return self.priced_reservation_cap(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
-                                readings, complete_days, daily_limit=daily_limit)
+        return self.priced_reservation_breach(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
+                                              readings, complete_days, daily_limit=daily_limit)
 
     @staticmethod
     def priced_reservation_cap(state: LedgerEvidence, settings: SpendingSettings, now: int,
                                fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
                                complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
                                daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> str:
+        return breach_reason(CostLedger.priced_reservation_breach(state, settings, now, fixed, readings, complete_days, memory,
+                                                                  daily_limit=daily_limit))
+
+    @staticmethod
+    def priced_reservation_breach(state: LedgerEvidence, settings: SpendingSettings, now: int,
+                                  fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
+                                  complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
+                                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> LimitBreach | WithinLimits:
         """Apply the account bill cap to the priced resource reservations.
 
         daily_limit is the scope of the booking under check: a booking outside the daily limit meets only the
@@ -3052,22 +3173,22 @@ class CostLedger:
         daily, monthly = spending_periods(intervals, zone)
         outside = outside_daily_limit_sources(state.gate_reservations)
         counted, _months = spending_periods(tuple(charge for charge in intervals if charge.source not in outside), zone)
-        reason = ''
         for day in daily if isinstance(daily_limit, CountedInDailyLimit) else ():
             amount = counted.get(day, Decimal(0))
             if day >= today:
                 bounds = period_bounds(date.fromisoformat(day), zone)
                 adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations, *bounds)
-                count = _limit_amount(amount, adjustment, fixed_daily, settings.limit_reserve_usd).limit_count
+                count = _limit_amount(amount, adjustment, fixed_daily).limit_count
                 if count >= settings.daily_limit_usd:
-                    reason = 'daily_limit'
-        if not reason and any(_limit_amount(
-                amount, complete_day_adjustment(complete_days, intervals, state.gate_reservations,
-                                                *_month_bounds(date.fromisoformat(month + '-01'), zone)),
-                fixed_monthly, settings.limit_reserve_usd).limit_count >= settings.monthly_limit_usd
-                for month, amount in monthly.items() if month >= today[:7]):
-            reason = 'monthly_limit'
-        return reason
+                    return LimitBreach('daily', day, count, settings.daily_limit_usd)
+        for month, amount in monthly.items():
+            if month >= today[:7]:
+                adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations,
+                                                     *_month_bounds(date.fromisoformat(month + '-01'), zone))
+                count = _limit_amount(amount, adjustment, fixed_monthly).limit_count
+                if count >= settings.monthly_limit_usd:
+                    return LimitBreach('monthly', month, count, settings.monthly_limit_usd)
+        return WithinLimits()
 
 
     def require_gate_launchable(self, attempt: str) -> None:
@@ -3255,12 +3376,42 @@ class CostLedger:
         state.charge_refresh_at = max(state.charge_refresh_at, reading.at)
         self._save(state)
 
-    def refresh_charges(self, settings_path: Path, now: int, fetch: Callable[[int, int], Sequence[ChargeRead]], *,
-                        after_failure: AfterFailedRead = AfterFailedRead.REUSE_LAST_GOOD) -> ChargeRead | MeasurementUnavailable:
+    def _recover_saved_bills(self, state: LedgerEvidence,
+                             settings: SpendingSettings) -> tuple[ChargeRead | MeasurementUnavailable, bool]:
+        """Reconcile each day of the last query from its saved file; name the last good bill and if all days are saved."""
+        newest = max((self.directory / 'charges').glob('*.json'), default=None)
+        if newest is None:
+            return MeasurementUnavailable('No account bill was read'), False
+        previous = read_charge(newest)
+        if not previous.account_bill:
+            return MeasurementUnavailable('No account bill was read'), False
+        complete = True
+        for offset in range(settings.cost_explorer_lookback_days):
+            saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)
+            path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'
+            if path.exists():
+                reading = read_charge(path)
+                if reading.account_bill and reading.at == previous.at:
+                    self._reconcile_charge(state, reading)
+                else:
+                    complete = False
+            else:
+                complete = False
+        return previous, complete
+
+    def saved_charges(self, settings_path: Path) -> ChargeRead | MeasurementUnavailable:
+        """Reconcile the saved bills and make no paid read; only the hourly refresh reads Cost Explorer."""
+        settings = read_settings(conf.read(settings_path))
+        with self._locked() as state:
+            last_good, _complete = self._recover_saved_bills(state, settings)
+        return last_good
+
+    def refresh_charges(self, settings_path: Path, now: int,
+                        fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
         """Refresh recent account bills through the shared schedule and recovery lock.
 
-        A failed read is saved with its fee. A REUSE_LAST_GOOD caller (a gate start) then gets the last good bill
-        and makes no paid read until a read succeeds. A READ_AGAIN caller (the account refresh) gets the error.
+        Only the hourly account refresh calls this. A failed read is saved with its fee, and the caller gets the error,
+        so a refused key still stops every later call. The saved bills stay the last good bill.
         """
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
@@ -3269,29 +3420,9 @@ class CostLedger:
         lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
         start -= (settings.cost_explorer_watch_days - 1) * 86400
         with self._locked() as state:
-            newest = max((self.directory / 'charges').glob('*.json'), default=None)
-            last_good: ChargeRead | MeasurementUnavailable = MeasurementUnavailable('No account bill was read')
-            if newest is not None:
-                previous = read_charge(newest)
-                if previous.account_bill:
-                    last_good = previous
-                    # Recover every day from the last query before applying its schedule.
-                    complete = True
-                    for offset in range(settings.cost_explorer_lookback_days):
-                        saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)
-                        path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'
-                        if path.exists():
-                            reading = read_charge(path)
-                            if reading.account_bill and reading.at == previous.at:
-                                self._reconcile_charge(state, reading)
-                            else:
-                                complete = False
-                        else:
-                            complete = False
-                    if complete and now < previous.at + settings.cost_explorer_interval_seconds:
-                        return previous
-            failed_at = max((row.at for row in state.charge_read_failures), default=0)
-            if after_failure is AfterFailedRead.REUSE_LAST_GOOD and failed_at > state.charge_refresh_at:
+            # Recover every day from the last query before applying its schedule.
+            last_good, complete = self._recover_saved_bills(state, settings)
+            if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
                 return last_good
             # Each read today counts, good or failed, and a read past the daily limit is refused.
             state.cost_explorer_reads = [at for at in state.cost_explorer_reads if at >= now - now % 86400]
@@ -3312,11 +3443,8 @@ class CostLedger:
                 query_usd = error.query_usd if isinstance(error, ChargeReadError) else Decimal(0)
                 state.charge_read_failures.append(ChargeReadFailure(now, str(error) or type(error).__name__, query_usd))
                 self._save(state)
-                if after_failure is AfterFailedRead.READ_AGAIN:
-                    # The account refresh reports the error itself, so a refused key still stops every later call.
-                    raise
-                print(f'aws_target: Cost Explorer read failed: {error!r}', file=sys.stderr)
-                return last_good
+                # The account refresh reports the error itself, so a refused key still stops every later call.
+                raise
             estimate_state = replace(state)
             saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                             for reading in readings if reading.day >= lookback_day]
@@ -3449,10 +3577,7 @@ class CostLedger:
                 if amount.limit_count < limit:
                     continue
                 reason = reason or f"{period}_limit"
-                event_id = f"{period}:{key}"
-                if not any(event.event_id == event_id for event in state.events):
-                    state.events.append(LimitEvent(event_id, now, period, amount.before_headroom, limit,
-                                                   settings.notification_recipient, settings.notification_timeout_s))
+                record_limit_event(state, settings, period, key, amount.limit_count, limit, now)
             if not reason and placement_preview:
                 reason = self.priced_reservation_cap(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
                                 readings, complete_days)
@@ -3461,6 +3586,19 @@ class CostLedger:
             return SpendingUnavailable(now, str(error), GuardEvidence(purpose, error.limits, evidence.costs))
         except (OSError, ValueError, ArithmeticError) as error:
             return SpendingUnavailable(now, str(error), evidence)
+
+    def deliver_limit_notices(self, settings_path: Path, now: float,
+                              notify: Callable[[LimitEvent], bool] | None = None) -> None:
+        """Send the pending limit notices after the ledger lock is released."""
+        clock_started = time.monotonic()
+
+        def delivery_time() -> float:
+            return now + (time.monotonic() - clock_started)
+
+        try:
+            self._deliver_pending(settings_path, delivery_time, notify or send_limit_event)
+        except (OSError, ValueError, ArithmeticError) as error:
+            print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
 
     def _deliver_pending(self, settings_path: Path, clock: Callable[[], float],
                          notify: Callable[[LimitEvent], bool]) -> None:
@@ -3725,6 +3863,10 @@ class GateLaunchHistory:
         ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
         return [(at, self.records[position]) for at, position in ordered]
 
+    def span(self, since: float, before: float) -> tuple[int, int]:
+        """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
+        return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))
+
     def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
         """Index the new rows and keep the original snapshot available."""
         indexed = _launch_index(rows, self.index)
@@ -3827,6 +3969,17 @@ class GateSpendingReader:
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
+    def read_ranking_launch_history(self, expires: int, clock: Callable[[], float]) -> GateLaunchHistory:
+        """Read the journal again after growth until the gate request expires."""
+        while True:
+            try:
+                saved = self._read_launch_history(for_ranking=True)
+            except _GateLaunchJournalGrew:
+                if clock() >= expires:
+                    raise
+            else:
+                return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
     def startup_launches(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
         """Read startup samples in newest-first journal order."""
         try:
@@ -3842,7 +3995,7 @@ class GateSpendingReader:
             yield from reversed(saved.value.window(since, through))
 
     def _read_launch_history(
-        self, *, keep_snapshot_on_append: bool = False,
+        self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False,
     ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
         path = self._book.launch_history_path.absolute()
         versions = _gate_launch_cache.versions
@@ -3864,10 +4017,20 @@ class GateSpendingReader:
                     _ = stream.seek(0)
             content = stream.read()
             after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            changed = f'{path.name} changed during the spending check'
+            if for_ranking:
+                current_path = _spending_file_version(path)
+                if current_path != after:
+                    if isinstance(current_path, _SpendingFileMissing) or not current_path.grew_from(after):
+                        raise SpendingInputsChanged(changed)
+                    after = current_path
             if len(content) != version.size - start or after != version:
-                if keep_snapshot_on_append and saved is not None and start > 0 and after.grew_from(version):
-                    return saved.history
-                raise SpendingInputsChanged(f'{path.name} changed during the spending check')
+                if after.grew_from(version):
+                    if keep_snapshot_on_append and saved is not None and start > 0:
+                        return saved.history
+                    if for_ranking:
+                        raise _GateLaunchJournalGrew(changed)
+                raise SpendingInputsChanged(changed)
         current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
@@ -3996,7 +4159,7 @@ def decode_permission(value: object) -> AdmissionPermission:
             raise LedgerUnavailable('live spending limits are missing')
         _ = instant(row, 'inventory_at')
         _ = instant(row, 'observation_at')
-        for key in ('daily_usd', 'monthly_usd', 'daily_limit_usd', 'monthly_limit_usd', 'reserve_usd'):
+        for key in ('daily_usd', 'monthly_usd', 'daily_limit_usd', 'monthly_limit_usd'):
             _ = money(text(row, key))
         return PermissionAllowed(at, row)
     except (KeyError, TypeError, ValueError, ArithmeticError) as error:

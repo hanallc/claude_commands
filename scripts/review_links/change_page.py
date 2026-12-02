@@ -44,7 +44,7 @@ from scripts.message import send_result
 from scripts.production import change_review as change_review
 from scripts.production import investigation, proposal_issue, session_staff, unit_lookup, record_store
 from scripts.production.issues import Issue
-from scripts.production import update_registration
+from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, next_item, showrunners, staff
 from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
@@ -58,8 +58,8 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.production_doc import Refusal as Refusal, read_production
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
-from scripts.review_links import (console_theme, image_store, new_item_dialog, page_frame, question_record, review_events,
-                                  reply_tokens, review_link, staff_names)
+from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame,
+                                  question_record, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.review_links.review_items import (
     CompletedFeedback as CompletedFeedback, OpenFeedback as OpenFeedback, ReviewItem, NO_SAVED_CHANGE_ANSWERER,
@@ -1090,6 +1090,8 @@ def run_question_delivery[Recipient, Result](
                 break
     except Exception as error:
         return QuestionRun(results, error, attempts)
+    if remaining:
+        delivery_stops.record(tries, "Review question delivery", len(remaining))
     return QuestionRun(results, None, attempts)
 
 
@@ -3103,6 +3105,8 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
         remaining = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))
         if remaining and attempt + 1 < tries:
             time.sleep(pause)
+    if remaining:
+        delivery_stops.record(tries, f"Review delivery {key}", len(remaining))
     return failures
 
 
@@ -4118,9 +4122,11 @@ def main(arguments: list[str]) -> int:
         _ = parser.add_argument("--question", default="")
         _ = parser.add_argument("--machine", default="")
         _ = parser.add_argument("--text", required=True)
+        _ = parser.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
         args = parser.parse_args(arguments[1:])
         try:
-            key, words, token = cast(str, args.item), cast(str, args.text), cast(str, args.question)
+            key, token = cast(str, args.item), cast(str, args.question)
+            words = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item))
             machine = cast(str, args.machine)
             scoped = key.startswith(new_item_dialog.KEY_PREFIX)
             if machine:
@@ -4152,8 +4158,7 @@ def main(arguments: list[str]) -> int:
                 item = _change_answer_item(status, page, page.rows[0], staff.snapshot())
                 if item is not None:
                     author = item.owner
-            changed = _save_and_file_change_reply(status, page, page.rows[0], cast(str, args.question),
-                                                 cast(str, args.text), author)
+            changed = _save_and_file_change_reply(status, page, page.rows[0], cast(str, args.question), words, author)
         except (OSError, ValueError, change_review.ChangeReviewError, Refusal, subprocess.SubprocessError,
                 update_registration.RegistrationFailure) as error:
             print(f"change page: {error}", file=sys.stderr)

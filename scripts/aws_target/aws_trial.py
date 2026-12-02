@@ -179,7 +179,7 @@ def sweep_trial_branches(repo: Path, clone_url: str, prefix: str, now: int) -> N
 def module_request(trial: PairedTrialRequest, module: str, attempt: str, expires: int) -> dict[str, object]:
     return {'task': 'paired', 'attempt': attempt, 'base': asdict(trial.base), 'changed': asdict(trial.changed),
             'commit': trial.changed.commit, 'tree': trial.changed.tree, 'head': trial.changed.commit,
-            'origin': trial.clone_url, 'clone_url': trial.clone_url, 'mode': 'targeted-test',
+            'origin': trial.clone_url, 'clone_url': trial.clone_url, 'mode': 'test-affected',
             'module': module, 'modules': ['scripts/' + module], 'rounds': trial.rounds, 'source_key': '',
             'expires': expires, 'gate_job': snapshot_codec.snapshot_value(PAIRED_TRIAL_JOB),
             'module_time_limit_s': cloud_gate.settings().number('module_time_limit_s'),
@@ -208,13 +208,13 @@ def module_summary(module: str, rounds: int, runs: Sequence[dict[str, object]]) 
 
 
 def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]],
-                  record_query: Callable[[Decimal], None] = lambda _fee: None, *,
+                  *,
                   check_workers: Callable[[], None] = lambda: None) -> None:
     """Reserve every box before the coordinator permits any launch."""
     check_workers()
     worker.reconcile()
     check_workers()
-    worker.charges(record_query)
+    worker.charges()
     check_workers()
     fallback = Decimal(str(cloud_gate.settings().number('spot_max_usd_per_hour')))
     readings = worker.book.read_bills()
@@ -226,8 +226,8 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
     now = int(worker.clock())
     costs = ledger.costs_from_evidence(state, policy, now)
     daily_future, monthly_future = ledger.gate_future_costs(state, policy, now)
-    daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future - policy.limit_reserve_usd
-    monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future - policy.limit_reserve_usd
+    daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future
+    monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future
     estimate = sum((ledger.box_cost(ledger.BoxRate(rate, 'trial reserve'), ledger.instant(row, 'expires') - now,
                    policy.box_minimum_seconds) + Decimal(str(cloud_gate.settings().number('attempt_allowance_usd')))
                     for row in requests), Decimal(0))
@@ -383,12 +383,8 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
     launched_count = 0
     abort_sent = False
     failed = False
-    fee_path = folder / 'query-cost.json'
+    # A trial makes no Cost Explorer read now; an older trial keeps the fee it saved.
     query_fee = trial_query_cost(folder)
-    def record_query(fee: Decimal) -> None:
-        nonlocal query_fee
-        query_fee += fee
-        cloud_gate.save(fee_path, {'usd': str(query_fee)})
 
     def check_workers() -> None:
         # A worker sends no more messages after it reports ready.
@@ -474,7 +470,7 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                 request['expires'] = expires
                 cloud_gate.save(folder / ledger.text(request, 'attempt') / 'request.json', request)
             check_caller(trial_caller)
-            reserve_trial(worker, pending, record_query, check_workers=check_workers)
+            reserve_trial(worker, pending, check_workers=check_workers)
         check_workers()
         try:
             for _process, connection in children:

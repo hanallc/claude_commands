@@ -39,6 +39,7 @@ from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami.note_file import canonical_label
 from scripts.whoami import usage_store
+from scripts.whoami.run_out import WEEK
 from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next_move_line, blocked_next_move_reason_key, notify_blocked_next_move,  # pyright: ignore[reportPrivateUsage]
                          BlockedHeadReason as BlockedHeadReason, NoTargetReading as NoTargetReading,
                          TargetReadingUnavailable as TargetReadingUnavailable,
@@ -92,7 +93,8 @@ class ContinuationNotDelivered:
 
 
 class LiveSessionMessenger(Protocol):
-    def send_message(self, recipient: str, summary: str, text: str, *, key: str = "") -> Mapping[str, str]: ...
+    def send_message(self, recipient: str, summary: str, text: str, *, key: str = "",
+                     repeat_minutes: int = 0) -> Mapping[str, str]: ...
     def message_was_delivered(self, outcome: Mapping[str, object]) -> bool: ...
 
 
@@ -247,11 +249,12 @@ class AutoMoveRule:
     to: str
     when: LeftAtMost
     fallback_targets: tuple[str, ...] = ()
+    at_reset: next_moves.TargetReset | next_moves.NoTargetReset = next_moves.NO_TARGET_RESET
 
     @classmethod
     def from_entry(cls, entry: next_moves.ClaudeGroupMove) -> AutoMoveRule:
         return cls(entry.id, entry.group, entry.to, LeftAtMost(entry.at_percent, entry.hold_mode, entry.measure),
-                   entry.fallback_targets)
+                   entry.fallback_targets, entry.at_reset)
 
 
 @dataclass(frozen=True)
@@ -949,15 +952,26 @@ def _set_transition(state: WatchState, session_id: str, entry_id: str, transitio
     state["sessions"][session_id] = current
 
 
+CONTINUATION_HELD = frozenset(("kept", "queued", "replaced"))
+# A continue key lives at most one weekly window; send.py skips a resend inside it.
+CONTINUATION_REPEAT_MINUTES = int(WEEK.total_seconds() // 60)
+
+
 def _continue_session(session_id: str, entry_id: str) -> ContinuationDelivered | ContinuationNotDelivered:
     # Shutdown imports this watcher for its hold and cancellation; resolve its delivery boundary at use.
     messenger = cast(LiveSessionMessenger, cast(object, import_module("scripts.agents.restart_support")))
+    key = f"quota-continue-{session_id}-{entry_id}"
     try:
         delivery = messenger.send_message(f"session:{session_id}", "Quota wait ended", "Continue where you stopped.",
-            key=f"quota-continue-{session_id}-{entry_id}")
+            key=key, repeat_minutes=CONTINUATION_REPEAT_MINUTES)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         return ContinuationNotDelivered(str(error).splitlines()[0] if str(error) else type(error).__name__)
-    if messenger.message_was_delivered(delivery):
+    from scripts.message import send as message_send
+
+    # A kept, queued or replaced send waits in the message service and reaches the session later.
+    # send.py skips this key only after a sent or kept copy, so that skip is no reason to send again.
+    if (messenger.message_was_delivered(delivery) or delivery["kind"] in CONTINUATION_HELD
+            or delivery["kind"] == "window skipped" and message_send.is_key_window_skip(delivery.get("reason", ""), key)):
         return ContinuationDelivered()
     return ContinuationNotDelivered((delivery.get("reason", "send not delivered").splitlines() or ["queued"])[0])
 
@@ -1750,8 +1764,8 @@ def _remove_auto_move_entries(entry_ids: frozenset[str]) -> None:
         if isinstance(entry, next_moves.ClaudeGroupMove):
             positions[entry.group] += 1
             if entry.id in entry_ids:
-                threshold = next_moves.format_next_move_threshold(entry.at_percent, entry.measure)
-                lines.append(f"Removed next move {entry.group} {positions[entry.group]} at {threshold} to {entry.to}.")
+                trigger = next_moves.format_next_move_trigger(entry)
+                lines.append(f"Removed next move {entry.group} {positions[entry.group]} at {trigger} to {entry.to}.")
                 continue
         remaining.append(entry)
     if lines:
@@ -1801,6 +1815,10 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
         return AutoMoveCheck(AutoMoveTargetSelected(), NoActiveAutoHold())
     if isinstance(selection.account, accounts.GroupNotConfigured) or rule.group in moved_groups:
         return AutoMoveCheck(AutoMoveNotDue(), hold)
+    if isinstance(rule.at_reset, next_moves.TargetReset):
+        if now < rule.at_reset.at:
+            return AutoMoveCheck(AutoMoveNotDue(), NoActiveAutoHold())
+        return _chosen_auto_move(rule, selection.account, now, account_config, NoActiveAutoHold(), dry_run=dry_run)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
     if isinstance(source_readings, ReadLocalAutoMoveSources):
         login = accounts.claude_login(accounts.claude_account_dir(selection.account))
@@ -1827,9 +1845,14 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
         if (isinstance(hold.duration, next_moves.ResolvedHold)
                 and (now - hold.at).total_seconds() / 60 < hold.duration.minutes):
             return AutoMoveCheck(AutoMoveNotDue(), hold)
-    chosen = (_choose_auto_move_target(rule, selection.account, now, account_config, dry_run=True) if dry_run
-              else _choose_auto_move_target(rule, selection.account, now, account_config))
-    if isinstance(chosen, AutoMoveRule) and chosen.to == selection.account:
+    return _chosen_auto_move(rule, selection.account, now, account_config, hold, dry_run=dry_run)
+
+
+def _chosen_auto_move(rule: AutoMoveRule, account: str, now: datetime, account_config: conf.ConfigRead,
+                      hold: HoldStarted | NoActiveAutoHold, *, dry_run: bool) -> AutoMoveCheck:
+    chosen = (_choose_auto_move_target(rule, account, now, account_config, dry_run=True) if dry_run
+              else _choose_auto_move_target(rule, account, now, account_config))
+    if isinstance(chosen, AutoMoveRule) and chosen.to == account:
         return AutoMoveCheck(AutoMoveTargetSelected(), NoActiveAutoHold())
     return AutoMoveCheck(chosen, hold)
 
@@ -1880,8 +1903,9 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
             _ = state.get("auto_move_holds", {}).pop(rule.entry_id, None)
             _save_state(state)
             ids = tuple(member.session_id for member in members.get(rule.group, ()))
-            threshold = next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)
-            outcomes = accounts.move_sessions(ids, action.to, why=f"{selection.account} at {threshold}", cause="auto",
+            trigger = (f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
+                       f"{selection.account} at {next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)}")
+            outcomes = accounts.move_sessions(ids, action.to, why=trigger, cause="auto",
                                               intent=moves.FollowGroupAccount(rule.group)) if ids else ()
             return [f"{rule.group}: {why}; move from {selection.account} to {action.to}",
                     *(accounts.move_result_line(outcome) for outcome in outcomes)]
@@ -2001,13 +2025,12 @@ def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.C
             continue
         result = accounts.renew_login(named.label, account_config=account_config)
         attempts[named.label] = accounts.LoginRenewalAttempt(now, result)
-        _atomic_json(accounts.login_renewals_file(), {
-            label: {"at": attempt.at.isoformat(),
-                    "outcome": "renewed" if isinstance(attempt.result, accounts.LoginRenewed) else "failed",
-                    "detail": attempt.result.detail if isinstance(attempt.result, accounts.LoginRenewalFailed) else ""}
-            for label, attempt in attempts.items()})
+        _atomic_json(accounts.login_renewals_file(),
+                     {label: accounts.login_renewal_record(attempt) for label, attempt in attempts.items()})
         lines.append(f"{named.label} login renewed" if isinstance(result, accounts.LoginRenewed)
-                     else f"{named.label} login renewal failed: {result.detail}")
+                     else f"{named.label} login renewal failed: {result.detail}"
+                     if isinstance(result, accounts.LoginRenewalFailed)
+                     else f"{named.label} login probe refused: {result.detail}")
     return lines
 
 

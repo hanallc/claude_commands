@@ -35,10 +35,10 @@ from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
 from scripts.accounts import accounts
-from scripts.lib import conf, models_registry, nix_env, operation_deadline, unit_runs, resume_message
+from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
-from scripts.agents import member_account, shutdown_record, pane_record
+from scripts.agents import code_mode, member_account, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
 from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
@@ -910,16 +910,21 @@ def stop_row(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float = math
 
 
 def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
-                  record: staff.StaffSnapshot | pane_launch.StaffSnapshotRead = pane_launch.StaffSnapshotRead.CURRENT) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
+                  record: staff.StaffSnapshot | pane_launch.StaffSnapshotRead = pane_launch.StaffSnapshotRead.CURRENT,
+                  configuration: models_registry.LaunchModelConfiguration | None = None
+                  ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     record = staff.initial_snapshot() if isinstance(record, pane_launch.StaffSnapshotRead) else record
     projected = pane_launch.current_launch(entry, record)
     if "staff_id" not in projected:
         projected["session_id"] = identity
         projected["name"] = name
     kind = pane_launch.saved_kind(projected)
-    configuration = models_registry.optional_launch_snapshot() if kind == "claude" else None
-    arguments = pane_record.resume_arguments(projected, record=record, configuration=configuration)
-    environment = configuration.environment({}) if configuration is not None else {}
+    if kind == "claude" and configuration is None:
+        configuration = models_registry.optional_launch_snapshot()
+    mode = pane_record.claude_resume_mode(projected, record) if kind == "claude" else staff.NoCodeMode()
+    arguments = pane_record.resume_arguments(projected, record=record, configuration=configuration, mode=mode)
+    environment = configuration.environment({}) if kind == "claude" and configuration is not None else {}
+    environment = code_mode.launch_environment(mode, environment)
     home = pane_launch.config_home(projected, record=record)
     if isinstance(home, staff.HomeUnknown):
         print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
@@ -936,12 +941,15 @@ def producer_first_arguments(name: str) -> tuple[Literal["claude", "codex"], lis
 
 
 def producer_arguments(name: str, settings: models_registry.LaunchSettings,
-                       configuration: models_registry.LaunchModelConfiguration) -> list[str]:
+                       configuration: models_registry.LaunchModelConfiguration, *,
+                       mode: staff.CodeMode | staff.NoCodeMode = pane_record.NORMAL_CLAUDE_RESUME) -> list[str]:
     """Build arguments for a producer from one launch configuration."""
     if settings.kind == "codex":
         arguments = models_registry.codex_model_arguments(settings)
     else:
-        arguments = ["--name", name, "--remote-control", name,
+        naming = (code_mode.launch_form(mode, name, remote_control=True) if isinstance(mode, staff.CodeMode)
+                  else ["--name", name, "--remote-control", name])
+        arguments = [*naming,
                      "--model", settings.model, "--effort", settings.effort,
                      *models_registry.compact_window_arguments("producer", configuration=configuration),
                      "--settings", '{"disableAgentView": true}']
@@ -953,13 +961,16 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
     """Resume the producer's current conversation with its configured settings."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
     settings = models_registry.launch_settings("producers", row.name, configuration=configuration)
-    arguments = producer_arguments(row.name, settings, configuration)
+    mode = code_mode.resume_mode(row, row.current_session, {}) if settings.kind == "claude" else staff.NoCodeMode()
+    arguments = producer_arguments(row.name, settings, configuration, mode=mode)
     environment = configuration.environment({}) if settings.kind == "claude" else {}
+    environment = code_mode.launch_environment(mode, environment)
     return settings.kind, environment, ["resume" if settings.kind == "codex" else "--resume", str(row.current_session), *arguments]
 
 
 def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
-                    configuration: models_registry.LaunchModelConfiguration | None = None
+                    configuration: models_registry.LaunchModelConfiguration | None = None,
+                    mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Keep saved launch options with the producer's current model settings; a Claude producer runs with Remote Control."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
@@ -967,9 +978,15 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
     if settings.kind == "claude":
         entry = entry.copy()
         entry["remote_control"] = True
+    if settings.kind != "claude":
+        mode = staff.NoCodeMode()
+    elif isinstance(mode, pane_record.ResumeModeSource):
+        record = staff.StaffSnapshot((row,))
+        mode = pane_record.claude_resume_mode(pane_launch.current_launch(entry, record), record)
     environment = configuration.environment({}) if settings.kind == "claude" else {}
+    environment = code_mode.launch_environment(mode, environment)
     return settings.kind, environment, pane_record.configured_resume_arguments(
-        entry, str(row.current_session), row.name, settings, configuration=configuration)
+        entry, str(row.current_session), row.name, settings, configuration=configuration, mode=mode)
 
 
 def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
@@ -982,9 +999,14 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
         return _saved_launch(entry, identity, name)
     for directory in sessions.config_dirs():
         if transcript_paths(directory / "projects", f"*/{identity}.jsonl"):
+            owner = staff.initial_snapshot().by_member_reference(identity)
+            mode = code_mode.resume_mode(owner, identity, {}, directory)
             turn = pane_record.claude_turn_settings(identity, directory)
-            arguments = ["--resume", identity, "--name", name, *pane_record.claude_resume_settings(turn).arguments()]
-            return "claude", named_account_environment(directory), arguments
+            settings = pane_record.configured_director_settings(owner, pane_record.claude_resume_settings(turn))
+            naming = (code_mode.launch_form(mode, name, remote_control=False) if isinstance(mode, staff.CodeMode)
+                      else ["--name", name])
+            return "claude", code_mode.launch_environment(mode, named_account_environment(directory)), [
+                "--resume", identity, *naming, *settings.arguments()]
     for directory in codex_transcript_homes():
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
             return "codex", {"CODEX_HOME": str(directory)}, ["resume", identity]
@@ -1110,14 +1132,12 @@ def _place_conversation(row: staff.StaffRow, folder: Path) -> None:
     """Move a stopped Claude conversation into its launch folder's project before the resume."""
     from scripts.worktree import worktree_links
 
-    try:
-        move = worktree_links.conversation_move(str(row.current_session), folder)
-        move.apply()
-    except (OSError, ValueError) as error:
-        _anomaly(row, f"conversation file kept in place: {_error_reason(error)}")
-        return
-    if move.steps:
-        print(f"{row.name}: conversation moved to the project folder of {folder}")
+    match worktree_links.place_conversation(str(row.current_session), folder):
+        case worktree_links.ConversationKept(reason=reason):
+            _anomaly(row, f"conversation file kept in place: {reason}")
+        case worktree_links.ConversationPlaced(moved=moved):
+            if moved:
+                print(f"{row.name}: conversation moved to the project folder of {folder}")
 
 
 def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
@@ -1163,7 +1183,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             kind, environment, arguments = (producer_resume(row, original, configuration=configuration)
                 if original is not None else producer_launch(row, configuration=configuration))
         else:
-            kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record)
+            kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record,
+                                                            configuration=configuration)
                 if original is not None else session_launch(str(row.current_session), row.name))
             if original is None and kind == "claude":
                 configuration = models_registry.optional_launch_snapshot()
@@ -1173,6 +1194,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                         row.kind, session_id=row.current_session, configuration=configuration)]
         if kind == "claude":
             _place_conversation(row, Path(folder))
+        mode = staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode()
         selected = member_account.resume_account(kind, row, to=target_account)
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
                     if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)
@@ -1191,6 +1213,10 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             environment = implicit.environment(environment)
             remove = frozenset({"CLAUDE_CONFIG_DIR"})
+        if kind == "claude":
+            if isinstance(mode, staff.NoCodeMode) and code_mode.CODE_MODE_ENV in environment.keys() | os.environ.keys():
+                remove |= {code_mode.CODE_MODE_ENV}
+            environment = code_mode.launch_environment(mode, environment)
         settings = conf.read("shutdown")
         start_seconds = settings.number("start_seconds")
         reuse_deadline = time.monotonic() + operation_deadline.remaining(start_seconds)
@@ -1207,6 +1233,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             prepared = replace(prepared, env=implicit.environment(prepared.env), claude_home=implicit,
                                unset_environment=(prepared.unset_environment | remove) - {"HOME"})
+        if kind == "claude":
+            launch_environment = code_mode.launch_environment(mode, prepared.env)
+            unset = prepared.unset_environment
+            if code_mode.CODE_MODE_ENV in prepared.env and code_mode.CODE_MODE_ENV not in launch_environment:
+                unset |= {code_mode.CODE_MODE_ENV}
+            prepared = replace(prepared, env=launch_environment, unset_environment=unset)
         target: herdr.NewTab | herdr.ExistingPane = destination
         source_pane: pane_launch.ResumeSourcePane | pane_launch.ResumeSourceAbsent = pane_launch.ResumeSourceAbsent.CURRENT
         exiting_source: RetainedRestartPane | pane_launch.ResumeSourceAbsent = pane_launch.ResumeSourceAbsent.CURRENT
@@ -1274,6 +1306,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                       else agent_accounts.ClaudeConfigLayout.EXPLICIT)
             accounts.check_claude_launch_credit(agent_accounts.ClaudeConfigHome(selected_home, layout),
                                                 datetime.now(timezone.utc))
+            code_mode.ensure_launch(environment)
         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT
         if isinstance(opening, herdr.OpeningPrompt):
             transcript = herdr.SessionTranscript(selected_home, str(row.current_session))
@@ -1303,13 +1336,25 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         with scope:
             launch_seconds = (max(start_seconds, settings.number("opening_prompt_seconds"))
                               if kind == "claude" and isinstance(opening, herdr.OpeningPrompt) else start_seconds)
-            result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
-                trust_arguments(kind, str(folder), arguments),
-                opening if kind == "claude" else NO_RESTART_MESSAGE,
-                int(operation_deadline.remaining(launch_seconds) * 1000), agent=row.name,
-                reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
-                                  live.reason if isinstance(live, herdr.UnknownConversation) else ""),
-                codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client)
+            launch_limit = limit_stops.ConfigLimit(
+                "shutdown", "start_seconds" if launch_seconds == start_seconds else "opening_prompt_seconds")
+            launch_work = f"restart of {row.name}: {kind} start not confirmed"
+            allowed = operation_deadline.remaining(launch_seconds)
+            began = time.monotonic()
+            try:
+                result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
+                    trust_arguments(kind, str(folder), arguments),
+                    opening if kind == "claude" else NO_RESTART_MESSAGE,
+                    int(allowed * 1000), agent=row.name,
+                    reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
+                                      live.reason if isinstance(live, herdr.UnknownConversation) else ""),
+                    codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client)
+            except Exception:
+                limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
+                raise
+        if (not isinstance(result.outcome, (herdr.PromptSubmissionNotRequired, herdr.ClaudeTrustNotWritten))
+                and result.outcome.state != "confirmed"):
+            limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
         if isinstance(result.outcome, herdr.ClaudeTrustNotWritten):
             raise ClaudeTrustWriteFailed(result.outcome.reason)
         if not isinstance(result.outcome, herdr.PromptSubmissionNotRequired) and result.outcome.publication_error is not None:

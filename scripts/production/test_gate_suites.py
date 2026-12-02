@@ -925,36 +925,45 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
     @gate_suites("lib")
     def test_whole_machine_uses_all_cpus_without_shared_admission_or_holds(self) -> None:
-        self.write(self.state / "barrier", "two")
-        output = io.StringIO()
-        with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(os, "cpu_count", return_value=2),
-              mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
-              mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
-              contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
-            for name in ("BuildHoldWait", "gate_reservation", "queue_place", "shared_cpu_pool",
-                         "suite_scope_prefix", "merge_gate_governor_gib", "SampledRSSAdmission",
-                         "PassedTreeLedger", "clean_test_tree", "process_memory_mib"):
-                _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
-            run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1,
-                                       machine=gate.WholeMachine())
-        self.assertTrue(run.passed, output.getvalue())
-        self.assertEqual(len(run.jobs), 3)
-        self.assertIn("at most 2 modules at once", output.getvalue())
-        self.assertIn("One-minute load: start=1.25 max=2.50 end=2.50", output.getvalue())
-        active: set[int] = set()
-        peak = 0
-        for event in self.module_events():
-            if event["event"] == "start":
-                active.add(event["pid"])
-            else:
-                active.remove(event["pid"])
-            peak = max(peak, len(active))
-        self.assertEqual(peak, 2)
-        self.assertEqual(active, set())
-        self.assertFalse(any(call["tool"] in ("systemd-run", "ssh") for call in self.calls()))
-        for job in run.jobs:
-            self.assertIn(f"{job.suite}/{job.module} exit=0 seconds=", output.getvalue())
+        def read_memory(roots: set[int]) -> dict[int, float]:
+            return dict.fromkeys(roots, 6144.0)
+
+        cases = ((gate.WholeMachine(), AssertionError("process_memory_mib")),
+                 (gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8)), read_memory))
+        for index, (machine, sample) in enumerate(cases):
+            with self.subTest(machine=machine):
+                if index:
+                    self.restore_fixture(("lib",))
+                self.write(self.state / "barrier", "two")
+                output = io.StringIO()
+                with (mock.patch.dict(os.environ, self.environment),
+                      mock.patch.object(os, "cpu_count", return_value=2),
+                      mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
+                      mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
+                      mock.patch.object(gate, "process_memory_mib", side_effect=sample),
+                      contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
+                    for name in ("BuildHoldWait", "gate_reservation", "queue_place", "shared_cpu_pool",
+                                 "suite_scope_prefix", "gate_memory_limit_gib", "SampledRSSAdmission",
+                                 "PassedTreeLedger", "clean_test_tree"):
+                        _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
+                    run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1, machine=machine)
+                self.assertTrue(run.passed, output.getvalue())
+                self.assertEqual(len(run.jobs), 3)
+                self.assertIn("at most 2 modules at once", output.getvalue())
+                self.assertIn("One-minute load: start=1.25 max=2.50 end=2.50", output.getvalue())
+                active: set[int] = set()
+                peak = 0
+                for event in self.module_events():
+                    if event["event"] == "start":
+                        active.add(event["pid"])
+                    else:
+                        active.remove(event["pid"])
+                    peak = max(peak, len(active))
+                self.assertEqual(peak, 2)
+                self.assertEqual(active, set())
+                self.assertFalse(any(call["tool"] in ("systemd-run", "ssh") for call in self.calls()))
+                for job in run.jobs:
+                    self.assertIn(f"{job.suite}/{job.module} exit=0 seconds=", output.getvalue())
 
     @gate_suites("hooks")
     def test_whole_machine_does_not_rerun_a_failed_module(self) -> None:

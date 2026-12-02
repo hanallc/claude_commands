@@ -26,7 +26,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, call, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -35,7 +35,7 @@ from scripts.accounts import accounts, login_sittings, moves, next_moves, role_a
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, live_settings, main_publish, tune, waiting_rows
+from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
@@ -141,6 +141,7 @@ class ProducerRoleColorTests(unittest.TestCase):
         use_fixture_history(self, configuration)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS)
         _ = write_config_fixture(configuration / "statusline.conf", "role.producer=pink\n")
+        _ = write_config_fixture(configuration / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         reading = accounts.StatusReading((replace(status_row("plain-account"), roles=("producers",)),), (), (),
                                          timezone.utc, AT)
@@ -160,8 +161,9 @@ class MovesBoardTests(unittest.TestCase):
             interrupted, = moves.read_move_progress()
         self.assertFalse(interrupted.active)
         self.assertEqual(interrupted.members[:2], move.members[:2])
-        failures = [row.state.reason for row in interrupted.members[2:] if isinstance(row.state, moves.MemberMoveFailed)]
-        self.assertEqual(failures, ["The move ended before it recorded a result."] * 2)
+        failures = [(row.state.reason, row.state.failure_kind) for row in interrupted.members[2:]
+                    if isinstance(row.state, moves.MemberMoveFailed)]
+        self.assertEqual(failures, [(moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED)] * 2)
 
     def test_current_move_shows_its_origin_progress_order_and_failures(self) -> None:
         move = move_progress_fixture()
@@ -171,7 +173,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("by hand · brain session · started Sun 07:00 PST", board)
         self.assertIn('aria-label="1 of 4 moved"', board)
         self.assertIn("about 1 min left", board)
-        self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
+        self.assertIn('<span class="next-muted">Now:</span> fastest stops.', board)
         self.assertIn('<span class="next-muted">Next:</span> report.', board)
         self.assertIn("<summary>All 4 units</summary>", board)
         self.assertIn("praxis did not start on claude1.", board)
@@ -181,6 +183,42 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn(f'data-retry-move="{move.batch_id}" data-move-member="member-2">Move praxis again', board)
         self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
         self.assertNotIn("Earlier moves", board)
+
+    def test_a_running_move_counts_stopped_members_apart_from_stopping_members(self) -> None:
+        move = move_progress_fixture()
+        stopped = replace(move.members[2], state=moves.MemberMoving(AT, "claude1", stopped=True))
+        stopping = replace(move.members[3], state=moves.MemberMoving(AT, "claude1"))
+        move = replace(move, members=(*move.members[:2], stopped, stopping))
+        board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn('aria-label="1 of 4 moved, 1 stopped"', board)
+        self.assertIn('<span class="next-muted">1 stopped</span>', board)
+        self.assertIn('class="mv-stopped" style="width:25.000%"', board)
+        self.assertIn('class="mv-now" style="width:25.000%"', board)
+        self.assertIn('<span class="next-muted">Now:</span> report stops.', board)
+        self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
+        self.assertIn('<td class="left">report</td><td class="left"><span class="mv-starting">stops</span>', board)
+        self.assertIn('<td class="left">fastest</td><td class="left"><span class="mv-starting">starts on claude1</span>',
+                      board)
+        self.assertIn('<div class="mv-current" data-move-active>', board)
+
+    def test_an_ended_move_does_not_ask_for_the_move_refresh(self) -> None:
+        move = move_progress_fixture()
+        ended = replace(move, members=move.members[:2])
+        board = accounts_page.moves_board((ended,), AT + timedelta(minutes=2), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn('<div class="mv-current">', board)
+        self.assertNotIn("data-move-active", board)
+
+    def test_a_move_by_hand_that_waits_for_the_quota_check_says_so(self) -> None:
+        row = moves.MoveMemberProgress(moves.MoveMember("producers", "producers"),
+                                       moves.MemberWaiting(AT, "the quota check", "claude7"), moves.MoveMemberKind.REQUEST)
+        waiting = moves.MoveProgress("d" * 32, "producers", "claude7", "", moves.MoveInitiator.CONSOLE, AT, (row,))
+        board = accounts_page.moves_board((waiting,), AT + timedelta(seconds=5), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn("data-move-active", board)
+        self.assertIn('<span class="next-muted">Now:</span> Waits for the quota check to end.', board)
+        self.assertNotIn("Another move is in progress", board)
 
     def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -238,7 +276,7 @@ class MovesBoardTests(unittest.TestCase):
 
     def test_now_uses_moving_when_the_destination_is_unknown(self) -> None:
         move = move_progress_fixture()
-        row = replace(move.members[2], state=moves.MemberMoving(AT))
+        row = replace(move.members[2], state=moves.MemberMoving(AT, stopped=True))
         move = replace(move, target=moves.MoveDestinationUnselected(), members=(row,))
         board = accounts_page.moves_board((move,), AT, timezone.utc, 75)
         self.assertIn('<span class="next-muted">Now:</span> fastest is moving.', board)
@@ -248,7 +286,7 @@ class MovesBoardTests(unittest.TestCase):
         refusal = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
             moves.MemberMoveFailed(AT, timedelta(), "Fixture target refused.", "claude1"), moves.MoveMemberKind.REQUEST)
         refused = replace(move, batch_id="e" * 32, members=(refusal,))
-        self.assertEqual(accounts_page.moves_board((refused,), AT, timezone.utc, 75), "")
+        self.assertEqual(accounts_page.moves_board((refused,), AT, timezone.utc, 75, shown_after_end=timedelta()), "")
         board = accounts_page.moves_dialog((refused,), timezone.utc, 75)
         self.assertIn("The retry did not start. Try again.", board)
         self.assertNotIn("Fixture target refused.", board)
@@ -292,7 +330,11 @@ class MovesBoardTests(unittest.TestCase):
             ("Another move is in progress.", moves.MoveFailureKind.OTHER, "The retry did not start. Try again."),
             ("Another move is in progress.", None, "Another move is in progress. Try again when it ends."),
             ("No saved session was found.", None, "fixture &lt;4&gt; has no saved session."),
-            ("Another operation held this row.", None, "The retry did not start. Try again."),
+            ("Another operation held this row.", None, "Another task held its row. Try again when it ends."),
+            ("Another operation held this row.", moves.MoveFailureKind.OTHER,
+             "Another task held its row. Try again when it ends."),
+            ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row. Try again when it ends."),
+            ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row. Try again."),
             ("No saved session was found.", "fixture future kind", "The retry did not start. Try again."),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -327,6 +369,52 @@ class MovesBoardTests(unittest.TestCase):
             self.assertTrue(line.endswith(message), line)
             self.assertNotIn(f"</span> {reason}</p>", line)
 
+    def test_a_held_row_shows_moved_once_its_row_starts_on_the_target(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        held = moves.MemberMoveFailed(AT, timedelta(milliseconds=10), moves.ROW_HELD_REASON, "claude6",
+                                      failure_kind=moves.MoveFailureKind.ROW_HELD)
+        move = replace(move_progress_fixture(), members=tuple(
+            moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
+            for reference in ("started-on-target", "still-elsewhere", "no-home")))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
+        homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
+                      + [Mock(id="no-home", home=staff.HomeUnknown())])
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            saved, = moves.read_move_progress()
+        states = [row.state for row in saved.members]
+        self.assertEqual(states[0], moves.MemberMoved(AT, timedelta(milliseconds=10), target="claude6", later=True))
+        self.assertEqual(states[1:], [held, held])
+        board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
+        self.assertIn("1 of 3 moved", board)
+        # While another member still waits, the card names the past start; the label is not a forecast.
+        waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
+        self.assertIn('<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>',
+                      accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75))
+
+    def test_an_ended_move_shows_each_unfinished_row_by_where_it_started_after(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        move = replace(move_progress_fixture(), target="claude6", members=(
+            moves.MoveMemberProgress(moves.MoveMember("moved-later", "lfo"), moves.MemberMoving(AT, "claude6"),
+                                     moves.MoveMemberKind.STAFF),
+            moves.MoveMemberProgress(moves.MoveMember("still-source", "report"), moves.MoveQueued(),
+                                     moves.MoveMemberKind.STAFF)))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT + timedelta(seconds=30)))
+        homes = {"moved-later": Path("/fixture/.claude6"), "still-source": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()])
+        with (patch.object(moves, "_claim_owner_is_live", return_value=False),
+              patch.object(staff, "initial_snapshot", return_value=record)):
+            ended, = moves.read_move_progress()
+        self.assertFalse(ended.active)
+        moved, failed = (row.state for row in ended.members)
+        self.assertEqual(moved, moves.MemberMoved(AT + timedelta(seconds=30), timedelta(seconds=30), target="claude6",
+                                                  later=True))
+        assert isinstance(failed, moves.MemberMoveFailed)
+        self.assertEqual((failed.reason, failed.failure_kind), (moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED))
+        self.assertIn("1 of 2 moved", accounts_page.moves_dialog((ended,), timezone.utc, 75))
+
     def test_saved_move_uses_plain_labels_for_old_name_and_holder_fallbacks(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
@@ -347,6 +435,26 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("a hung task held unnamed session.", board)
         self.assertIn("after a hung task", board)
 
+    def test_an_ended_move_by_hand_or_automatic_stays_in_the_card_for_the_shown_time(self) -> None:
+        move = move_progress_fixture()
+        ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
+        automatic = replace(move, members=ended, group="producers", initiator=moves.MoveInitiator.AUTOMATIC,
+                            reason="claude3 at 0%")
+        by_hand = replace(automatic, batch_id="a" * 32, initiator=moves.HandMoveSession("brain"), reason="")
+        end = AT + timedelta(minutes=1)
+        for move in (automatic, by_hand):
+            with self.subTest(move=move.batch_id):
+                board = accounts_page.moves_board((move,), end + timedelta(minutes=2), timezone.utc, 75,
+                                                  shown_after_end=timedelta(minutes=3))
+                self.assertIn('<section class="card mv-card" aria-label="Moves">', board)
+                self.assertIn(f"ended {end:%a %H:%M} UTC", board)
+                self.assertNotIn(" left</span>", board)
+                self.assertIn("<summary>All 2 producers</summary>", board)
+                self.assertEqual(accounts_page.moves_board((move,), end + timedelta(minutes=3), timezone.utc, 75,
+                                                           shown_after_end=timedelta(minutes=3)), "")
+        self.assertIn("automatic · claude3 at 0%", accounts_page.moves_board(
+            (automatic,), end, timezone.utc, 75, shown_after_end=timedelta(minutes=3)))
+
     def test_completed_moves_show_the_duration_and_origins_in_earlier_moves(self) -> None:
         move = move_progress_fixture()
         ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
@@ -356,7 +464,8 @@ class MovesBoardTests(unittest.TestCase):
         automatic = replace(earlier, batch_id="b" * 32, group="units", target="claude4",
                             initiator=moves.MoveInitiator.AUTOMATIC, reason="claude3 at 0%")
         zone = ZoneInfo("America/Los_Angeles")
-        self.assertEqual(accounts_page.moves_board((finished, earlier, automatic), AT, zone, 75), "")
+        self.assertEqual(accounts_page.moves_board((finished, earlier, automatic), AT + timedelta(minutes=3), zone, 75,
+                                                   shown_after_end=timedelta(minutes=1)), "")
         board = accounts_page.moves_dialog((finished, earlier, automatic), zone, 75)
         self.assertIn('<table aria-label="Earlier moves">', board)
         self.assertIn('id="accounts-moves-dialog"', board)
@@ -393,40 +502,61 @@ MOVE_DIALOG_PROBE = '''<script>
  const button=group=>document.querySelector('[data-next-button][data-move-group="'+group+'"]');
  const target=value=>form.querySelector('[name="target"][value="'+value+'"]');
  const measure=value=>form.querySelector('[name="measure"][value="'+value+'"]');
+ const when=value=>form.querySelector('[name="when"][value="'+value+'"]');
  const percent=form.elements.namedItem('percent'), save=form.querySelector('[data-move-submit]');
- const cancel=form.querySelector('[data-move-cancel]'), now=form.querySelector('[data-move-now]');
- const error=form.querySelector('[data-move-error]');
+ const cancel=form.querySelector('[data-move-cancel]'), whenSet=form.querySelector('[data-move-when]');
+ const resetName=form.querySelector('[data-move-reset-name]'), resetTime=form.querySelector('[data-move-reset-time]');
+ const reason=form.querySelector('[data-move-reset-reason]'), error=form.querySelector('[data-move-error]');
+ const hint=()=>form.querySelector('[data-move-hint]').textContent;
  let nativeValidation=0;form.addEventListener('invalid',()=>nativeValidation++,true);
- const fields=index=>Object.fromEntries(new URLSearchParams(saves[index].options.body));
+ const fields=index=>JSON.stringify(Object.fromEntries(new URLSearchParams(saves[index].options.body)));
  const reply=(index,ok,result)=>saves[index].resolve({ok,json:async()=>result});
  const key=(name,shiftKey=false)=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
   {key:name,bubbles:true,cancelable:true,shiftKey}));
  const starts=group=>{button(group).focus();key('Enter');};
  try{
   if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
-  frameElement.style.width='800px';frameElement.style.height='480px';await flush();
+  frameElement.style.width='800px';frameElement.style.height='560px';await flush();
   const state=()=>document.querySelector('[data-page-status]').dataset.state;
   starts('units');
   check(dialog.open && button('units').getAttribute('aria-haspopup')==='dialog','Enter opens a dialog');
   check(dialog.querySelector('#move-title').textContent==='Next move of units' &&
    dialog.querySelector('[data-move-current]').textContent==='The units run on claude1 now.','the form names the role and account');
-  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked,'the form reads the units settings');
-  check(target('claude2').parentElement.textContent==='claude260% left' &&
-   target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows quota and account color');
+  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
+   'the form reads the units settings');
+  check(target('claude2').parentElement.textContent==='claude260.0%—' &&
+   target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows both quotas and account color');
+  check(resetName.textContent==='claude2' && resetTime.textContent==='Mon 11-16 15:00 UTC' && !when('reset').disabled
+   && reason.hidden,'the reset choice names the target and its reset time');
+  check(hint()==='Save moves the units to claude2 when claude1 has 4.5% left of Fable.','the hint names the percent choice');
+  when('reset').click();check(hint()==='Save moves the units to claude2 when claude2 resets.','the hint names the reset choice');
+  when('now').click();check(hint()==='Save moves the units to claude2 now.','the hint names the now choice');
+  percent.value='6';percent.dispatchEvent(new Event('input',{bubbles:true}));
+  check(hint()==='Save moves the units to claude2 when claude1 has 6% left of Fable.','a typed percent changes the hint');
+  target('').click();check(hint()==='Save removes the next move.','No next move names the removal');
+  key('Escape');starts('units');
   check(!target('claude1') && !target('codex1'),'the current and Codex accounts are excluded');
   check(document.activeElement===target('claude2') && state()==='Paused','focus enters the dialog and refresh pauses');
   key('Tab',true);check(document.activeElement===save,'Shift+Tab wraps to Save');
   key('Tab');check(document.activeElement===target('claude2'),'Tab wraps to the selected target');
-  target('claude3').click();measure('all-models').click();percent.value='7.5';
+  when('reset').click();target('claude3').click();
+  check(when('reset').disabled && when('percent').checked && !reason.hidden &&
+   reason.textContent==='claude3 has no known reset time.','a target with no reset turns off the reset choice and says why');
+  when('now').click();measure('all-models').click();
+  check(when('percent').checked,'a click on a measure picks the percent choice');
+  when('now').click();percent.value='7.5';percent.dispatchEvent(new Event('input',{bubbles:true}));
+  check(when('percent').checked,'a typed percent picks the percent choice');
   check(saves.length===0,'editing sends no request');
   key('Escape');
   check(!dialog.open && document.activeElement===button('units'),'Escape returns focus to the next cell');
   starts('showrunners');
-  check(percent.value==='2' && measure('all-models').checked && target('claude1').checked,'the form reads the other role settings');
+  check(percent.value==='3' && measure('all-models').checked && target('claude1').checked && when('reset').checked
+   && resetTime.textContent==='Sun 11-15 17:00 UTC','the dialog shows a saved reset entry checked with its time');
   cancel.click();
   check(!dialog.open && saves.length===0 && document.activeElement===button('showrunners'),'Cancel sends no request');
   starts('units');
-  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked,'reopening discards local edits');
+  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
+   'reopening discards local edits');
   const saveFailure='The settings were not saved. Try again.';
   target('claude3').click();
   for(const invalid of ['101','-1','']){
@@ -436,7 +566,7 @@ MOVE_DIALOG_PROBE = '''<script>
     'invalid percent shows the form message and keeps the edit: '+invalid);
   }
   percent.value='9.25';save.click();
-  check(JSON.stringify(fields(0))===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
+  check(fields(0)===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
    'Save sends the target, percent, and measure');
   const saveReason='The queue is busy.';
   reply(0,false,{reason:saveReason});await flush();
@@ -446,36 +576,43 @@ MOVE_DIALOG_PROBE = '''<script>
   save.click();reply(1,true,{state:'saved'});await flush();await flush();
   check(!dialog.open && document.activeElement===button('units'),'Save closes the dialog and keeps focus across a refresh');
   starts('units');
-  target('claude3').click();percent.value='88';measure('all-models').click();now.click();
-  check(JSON.stringify(fields(2))===JSON.stringify({group:'units',move_now:'claude3'}),
-   'Move now posts only the role and target');
-  saves[2].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
+  when('reset').click();save.click();
+  check(fields(2)===JSON.stringify({group:'units',to:'claude2',reset:'2026-11-16T15:00:00+00:00'}),
+   'Save sends the reset time of the target');
+  const passed='The reset time has passed. Reload the page.';
+  reply(2,false,{reason:passed});await flush();
+  check(dialog.open && error.textContent===passed && when('reset').checked,'a reset refusal shows the server reason');
+  cancel.click();
+  starts('units');
+  target('claude3').click();percent.value='88';measure('all-models').click();when('now').click();save.click();
+  check(fields(3)===JSON.stringify({group:'units',move_now:'claude3'}),'now posts only the role and target');
+  saves[3].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
   await flush();
   check(dialog.open && error.textContent==='Another move is in progress. Try again when it ends.',
-   'Move now shows the in-progress message');
-  now.click();reply(3,false,{reason:'private launcher error'});await flush();
+   'now shows the in-progress message');
+  save.click();reply(4,false,{reason:'private launcher error'});await flush();
   check(dialog.open && error.textContent===moveFailure,'a launch refusal shows the move message');
-  now.click();saves[4].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
-  check(dialog.open && error.textContent===moveFailure,'a Move now timeout shows the move message');
-  now.click();reply(5,true,{state:'saved'});await flush();await flush();
+  save.click();saves[5].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
+  check(dialog.open && error.textContent===moveFailure,'a move timeout shows the move message');
+  save.click();reply(6,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='4.5' && measure('fable').checked,'Move now did not save the edits');
-  target('').click();check(now.disabled && saves.length===6,'No next move disables Move now and sends no request');
+  check(percent.value==='4.5' && measure('fable').checked && when('percent').checked,'now did not save the edits');
+  target('').click();check(whenSet.disabled && saves.length===7,'No next move turns off the When choices and sends no request');
   percent.value='';save.click();
-  check(JSON.stringify(fields(6))===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
+  check(fields(7)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
   const clearReason='The group has no next move.';
-  reply(6,false,{reason:clearReason});await flush();
-  check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked,
+  reply(7,false,{reason:clearReason});await flush();
+  check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked && whenSet.disabled,
    'Clear failure keeps the dialog and selection and shows the server reason');
-  save.click();saves[7].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
+  save.click();saves[8].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
   check(dialog.open && error.textContent===saveFailure,'a bad Clear reply shows the save message');
-  save.click();saves[8].reject(new TypeError('fixture network error'));await flush();
+  save.click();saves[9].reject(new TypeError('fixture network error'));await flush();
   check(dialog.open && error.textContent===saveFailure,'a Clear network error shows the save message');
   save.click();
   freshPage=EMPTY_PAGE;
-  reply(9,true,{state:'saved'});await flush();await flush();
+  reply(10,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='3' && measure('all-models').checked && target('').checked && now.disabled,
+  check(percent.value==='3' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
   const edge=dialog.getBoundingClientRect();
   check(edge.left>=7.5 && edge.top>=7.5 && edge.right<=innerWidth-7.5 && edge.bottom<=innerHeight-7.5,
@@ -487,10 +624,10 @@ MOVE_DIALOG_PROBE = '''<script>
   const unavailable=form.querySelector('[data-move-unavailable]');
   check(dialog.open && !unavailable.hidden && unavailable.textContent==='The next moves cannot be read now.',
    'the dialog names an unavailable queue');
-  check(save.disabled && now.disabled && percent.matches(':disabled') && document.activeElement===cancel,
-   'an unavailable queue disables both actions and focuses Cancel');
+  check(save.disabled && whenSet.disabled && percent.matches(':disabled') && document.activeElement===cancel,
+   'an unavailable queue disables Save and the choices and focuses Cancel');
   key('Tab');check(document.activeElement===cancel,'focus stays in the unavailable dialog');
-  now.click();save.click();check(saves.length===10,'an unavailable queue sends no POST');
+  save.click();check(saves.length===11,'an unavailable queue sends no POST');
   cancel.click();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -509,7 +646,7 @@ class AccountsPageTests(unittest.TestCase):
         self.reminder_state = scratch / "login_sittings.json"
         _ = self.enterContext(patch.object(login_sittings, "reminder_state_path", return_value=self.reminder_state))
         _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
-        _ = self.enterContext(patch.object(remote, "sys", SimpleNamespace(platform="linux")))
+        _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", configuration)
@@ -541,7 +678,8 @@ class AccountsPageTests(unittest.TestCase):
         self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
-    def test_refresh_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
+    def test_refresh_with_no_shown_time_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.MOVES_SHOWN_AFTER_END_KEY}=0\n")
         move = move_progress_fixture()
         active = replace(move, members=move.members[2:])
         finished = replace(move, members=move.members[:1])
@@ -878,7 +1016,7 @@ window.fetch=(url,options)=>{{
         mac_rows = tuple(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
                          for end in state.peer)
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
-              patch.object(remote, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(machines, "sys", SimpleNamespace(platform="darwin")),
               patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
               patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
             self.assertEqual(remote.local_machine(), "fixture-mac-host")
@@ -996,6 +1134,21 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
         self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
+
+    def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.FABLE_DIM_LEFT_KEY}=3\n")
+        reading = replace(sort_reading(), rows=(
+            replace(status_row("claude1"), weekly_left_percent=3, fable_left_percent=40),
+            replace(status_row("claude2"), weekly_left_percent=4, fable_left_percent=40),
+            replace(status_row("claude3"), weekly_left_percent=0),
+        ))
+        page = accounts_page.board(reading)
+        cells = {label: re.findall(r"<td[^>]*>(.*?)</td>", page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0])[4]
+                 for label in ("claude1", "claude2", "claude3")}
+        title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
+        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}">40%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
+        self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
 
     def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
         reading = replace(sort_reading(), rows=(
@@ -1215,7 +1368,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                     _ = write_config_fixture(conf.path("review_links"),
                         f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
                     content = accounts_page.page().decode()
-                    self.assertIn(">4%</span>", content)
+                    self.assertIn(">4.0%</span>", content)
                     self.assertEqual(content.count(f"<li>{html.escape(error)}</li>"), 1)
                     self.assertNotIn('data-quota-account="claude1"', content)
 
@@ -1293,7 +1446,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   for(let wait=0;wait<5;wait++) await paint();
   check(panel.hidden && !button.isConnected,'Clear closes the panel and removes the button');
   check(!document.querySelector('[data-quota-account=claude1]'),'a refresh from before the clear does not bring the alert back');
-  check(percent.isConnected && percent.textContent==='4%' && getComputedStyle(percent).color===color,
+  check(percent.isConnected && percent.textContent==='4.0%' && getComputedStyle(percent).color===color,
    'the percentage keeps its color');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1304,6 +1457,7 @@ window.fetch=(url,options)=>options?.method==='POST'
     def test_board_draws_the_table_and_only_hand_steps_without_the_upcoming_list(self) -> None:
         config = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='accounts-board-config-')))
         _ = write_config_fixture(config / "accounts.conf", ACCOUNT_SETTINGS)
+        _ = write_config_fixture(config / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = (config / 'statusline.conf').write_text('account.claude1=brown\nrole.unit-director=yellow\nrole.worker=#c0c0c0\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
         reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>", "* <login>"), (), timezone.utc, AT,
@@ -1317,7 +1471,7 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="success">60%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success">60.0%</span></td>', account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
@@ -1994,6 +2148,31 @@ window.fetch=(url,options)=>{
         producers = roles_table.split(">producers</span>", 1)[1].split("</tr>", 1)[0]
         self.assertNotIn("data-role-counts", producers)
 
+    def test_roles_count_no_workers_when_workers_have_no_capacity(self) -> None:
+        rows = (replace(status_row("claude1"), selected_roles=("units",),
+                        role_counts=(accounts.RoleSessionCounts(2, 3, 0, 0),)),
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",),
+                        role_counts=(accounts.RoleSessionCounts(0, 17, 0, 0),)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=accounts.FirstNextMoveEntries())
+
+        def table(no_workers: bool) -> tuple[str, list[str], list[str]]:
+            with patch.object(quota_state, "no_worker_mode", return_value=no_workers):
+                roles_table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+            workers = roles_table.split(">workers</span>", 1)[1].split("</tr>", 1)[0]
+            total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
+            counts = [re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", row)) for row in (workers, total)]
+            return workers, counts[0], counts[1]
+
+        workers, counts, total = table(False)
+        self.assertIn("codex1", workers)
+        self.assertEqual((counts, total), (["0", "17", "17"], [f'<span class="default">{n}</span>' for n in (2, 20, 22)]))
+        # The 17 leftover Codex processes are not workers when workers have no capacity.
+        workers, counts, total = table(True)
+        self.assertIn('<td class="left"><span class="next-muted">no capacity</span></td>'
+                      + '<td class="left next-cell"><span class="next-muted">—</span></td>', workers)
+        self.assertNotIn("codex1", workers)
+        self.assertEqual((counts, total), (["0", "0", "0"], [f'<span class="default">{n}</span>' for n in (2, 3, 5)]))
+
     def test_roles_count_sorts_rank_the_whole_role(self) -> None:
         rows = (
             replace(status_row("claude1"), selected_roles=("units",),
@@ -2454,8 +2633,8 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn(f'<span class="{tone}">{left}%</span>', line)
-                self.assertIn(f'<td class="left"><time datetime="{at.isoformat()}" class="{tone}" '
+                self.assertIn(f'<span class="{tone}">{left:.1f}%</span>', line)
+                self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
 
@@ -2525,6 +2704,100 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn("600.0 credits</td>", codex2)
         self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}" class="error">17:00</time>', codex2)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["empty at"], [1, 0])
+
+    def test_weekly_left_shows_one_decimal_estimated_from_the_last_change(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude1"), weekly_left_percent=60)
+        records = ({"account": "claude1", "at": (AT - timedelta(minutes=age)).isoformat(), "remaining": remaining}
+                   for age, remaining in ((60, 62), (50, 62), (40, 61), (30, 61), (20, 60), (10, 60)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        # Two points in the last hour; the value last changed 20 minutes ago, so 0.7 points are gone.
+        self.assertIn("2.0%</td>", claude1)
+        self.assertIn('<span class="success">59.3%</span>', claude1)
+        self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
+
+    def _fable_status_row(self, label: str, *, observed: datetime, reset: datetime | note_file.NoResetKnown,
+                          left: int = 42) -> accounts.StatusRow:
+        home = self.review_root.parent / "home" / f".{label}"
+        status = accounts.AccountStatus(f"~/.{label}", home, True, True, True, label,
+                                        f"{label}@example.invalid", "", (), (), accounts.McpServerDifferences())
+        stored = usage_store.StoredUsage(
+            weekly=usage_store.StoredWindow(left=60, resets=(AT + timedelta(days=1)).isoformat(), at=AT.isoformat()),
+            weekly_fable=usage_store.StoredWindow(left=left, at=observed.isoformat(),
+                                                  resets=reset.isoformat() if isinstance(reset, datetime) else ""),
+        )
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        return make_row(status, stored, AT, ("units",))
+
+    def _fable_rate_fixture(self, earlier_left: int = 43) -> accounts.StatusReading:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
+        reset = AT + timedelta(days=2)
+        records = ({"account": label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "fable_remaining": left, "fable_reset": reset.isoformat()}
+                   for age in (39, 30, 21, 12, 3)
+                   for label, left in (("claude1", earlier_left if age > 12 else 42), ("claude2", 42)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        return accounts.StatusReading(tuple(
+            self._fable_status_row(label, observed=AT, reset=reset) for label in ("claude1", "claude2")
+        ), (), (), timezone.utc, AT)
+
+    def test_fable_left_estimates_and_shares_the_text_with_move_targets(self) -> None:
+        for earlier_left, expected in ((43, "41.7%"), (47, "41.1%")):
+            with self.subTest(earlier_left=earlier_left):
+                markup = accounts_page.board(self._fable_rate_fixture(earlier_left))
+                encoded = re.search(r'data-move-targets="([^"]+)"', markup)
+                assert encoded is not None
+                targets = cast(list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))
+                for label, text in (("claude1", expected), ("claude2", "42%")):
+                    row = markup.split(f'data-account-row="{label}"', 1)[1].split("</tr>", 1)[0]
+                    self.assertIn(f'<span class="success">{text}</span>', row)
+                    self.assertEqual(next(target[4] for target in targets if target[0] == label), text)
+                orders = rendered_sort_orders(markup, "accounts")
+                self.assertEqual(orders["Fable left"], [0, 1])
+                self.assertEqual(orders["Fable left-reverse"], [1, 0])
+
+    def test_fable_left_uses_whole_percent_without_current_window_history(self) -> None:
+        fixture = self._fable_rate_fixture()
+        for observed, reset, expected in (
+            (AT - run_out.MAX_GAP - timedelta(seconds=1), AT + timedelta(days=2), "42%"),
+            (AT - timedelta(minutes=2), AT + run_out.WEEK - timedelta(minutes=1), "42%"),
+            (AT, AT + run_out.WEEK - timedelta(minutes=1), "42%"),
+            (AT - timedelta(minutes=2), AT, "—"),
+        ):
+            with self.subTest(observed=observed, reset=reset):
+                row = self._fable_status_row("claude1", observed=observed, reset=reset)
+                markup = accounts_page.board(replace(fixture, rows=(row,)))
+                cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn(f">{expected}</span></td>", cell)
+                self.assertNotIn(">41.", cell)
+
+    def test_fable_left_uses_whole_percent_when_the_reset_cannot_be_verified(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
+        reset = AT + timedelta(days=2)
+        previous_reset = AT - timedelta(minutes=23)
+        unknown = note_file.NoResetKnown()
+        for current_reset, earlier_reset in ((unknown, previous_reset), (reset, previous_reset), (reset, unknown)):
+            with self.subTest(current_reset=current_reset, earlier_reset=earlier_reset):
+                records: list[dict[str, str | int]] = []
+                for age, left in ((39, 60), (28, 58), (18, 100), (8, 100)):
+                    record: dict[str, str | int] = {"account": "claude1", "fable_remaining": left,
+                                                   "at": (AT - timedelta(minutes=age)).isoformat()}
+                    sample_reset = earlier_reset if age > 23 else reset
+                    if isinstance(sample_reset, datetime):
+                        record["fable_reset"] = sample_reset.isoformat()
+                    records.append(record)
+                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records),
+                                                    encoding="utf-8")
+                row = self._fable_status_row("claude1", observed=AT, reset=current_reset, left=100)
+                reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+                markup = accounts_page.board(reading)
+                cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn('<span class="success">100%</span>', cell)
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -3484,6 +3757,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "statusline.conf"
             _ = write_config_fixture(config.parent / "accounts.conf", ACCOUNT_SETTINGS)
+            _ = write_config_fixture(config.parent / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
             for value, expected in (("brown", "#af875f"), ("magenta", "#800080"),
                                     ("#A0522D", "#A0522D"), ("#af875f", "#af875f"), ("", ""),
                                     ('red;position:fixed', ""), ('\"><script>alert(1)</script>', "")):
@@ -3741,18 +4015,33 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             run.assert_not_called()
 
     def test_board_marks_the_selected_claude_group_lines_and_lists_the_claude_targets(self) -> None:
-        rows = (replace(status_row("claude1"), selected_roles=("units",)), replace(status_row("claude2"), weekly_left_percent=12.4),
+        rows = (replace(status_row("claude1"), selected_roles=("units",)),
+                replace(status_row("claude2"), weekly_left_percent=12.4, fable_left_percent=8.4, resets_at=AT),
                 replace(status_row("codex1"), tool="codex", selected_roles=("units",)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
         markup = accounts_page.board(reading)
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
-        targets = json.dumps([["claude1", "60%", "#af875f", "success"], ["claude2", "12%", "#b294bb", "warning"]])
+        # A reset at the reading time has passed, so claude2 offers no reset.
+        targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
+                               "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
+                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""]])
         self.assertIn('data-move-percent="1"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))
+
+    def test_table_and_dialog_round_a_weekly_reset_to_the_same_minute(self) -> None:
+        reset = AT + timedelta(days=1, microseconds=-400_000)
+        rows = (replace(status_row("claude1"), selected_roles=("units",)),
+                replace(status_row("claude2"), resets_at=reset))
+        markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
+        # The table and the move dialog show one time for the reset, a day after the reading.
+        self.assertIn('<span class="default">Mon 15:00</span>', markup)
+        self.assertIn("Mon 11-16 15:00 UTC", markup)
+        self.assertNotIn("Mon 14:59", markup)
+        self.assertNotIn("11-16 14:59", markup)
 
     def test_selected_claude_producers_have_an_editable_next_cell(self) -> None:
         rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",)),
@@ -3925,7 +4214,9 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(accounts.main(["console-group-move", "--log", str(output),
                                                 "--requester", "", "units", "claude2"]), 0)
             select.assert_called_once_with("units", "claude2", why="units moved by hand",
-                                           keep_claim=ANY, reuse_current=True, prepare=ANY)
+                                           keep_claim=ANY, reuse_current=True, prepare=ANY, hand_wait=ANY)
+            wait = cast(moves.HandMoveWait, select.call_args.kwargs["hand_wait"])
+            self.assertEqual((wait.group, wait.target, wait.initiator), ("units", "claude2", moves.MoveInitiator.CONSOLE))
             self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
 
     def test_two_detached_group_starts_refuse_the_second_before_selection(self) -> None:
@@ -4028,6 +4319,15 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                         status, body = post({**settings, **invalid})
                         self.assertEqual((status, json.loads(body)), (400, {"reason": reason}))
                         self.assertEqual(errors.getvalue().count(reason), 1)
+                reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+                self.assertEqual(post({"to": "claude3", "reset": reset.isoformat()})[0], 200)
+                first = next_moves.read_next_moves()[0]
+                assert isinstance(first, next_moves.ClaudeGroupMove)
+                self.assertEqual((first.to, first.at_percent, first.at_reset, first.hold_mode, first.fallback_targets),
+                                 ("claude3", 0, next_moves.TargetReset(reset), next_moves.FixedHold(0), ()))
+                status, body = post({"to": "claude3", "reset": (reset - timedelta(days=2)).isoformat()})
+                self.assertEqual((status, json.loads(body)), (400, {"reason": "The reset time has passed. Reload the page."}))
+                self.assertEqual(post({**settings, "reset": reset.isoformat()})[0], 400)
                 self.assertEqual(post({**settings, "move_now": "claude4"})[0], 400)
                 self.assertEqual(post({"to": "claude4"})[0], 400)
                 before = next_moves.next_moves_file().read_bytes()
@@ -4057,16 +4357,33 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 server.shutdown()
                 worker.join(TEST_HANG_GUARD_SECS)
 
+    def test_reset_entry_shows_at_reset_in_the_next_cell_and_offers_its_time_until_it_passes(self) -> None:
+        rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"))
+        entry = next_moves.ClaudeGroupMove("unit-fixture", "units", 0, 0, "claude2", AT,
+                                         at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
+        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
+        for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
+                                  (AT + timedelta(hours=3), ["", ""])):
+            with self.subTest(checked_at=checked_at), patch.object(
+                    accounts, "read_status", return_value=replace(reading, checked_at=checked_at)):
+                page = accounts_page.page().decode()
+                self.assertIn('<span class="next-muted" title="Moves when claude2 resets, Sun 11-15 17:00 UTC">'
+                              + "at reset</span>", page)
+                self.assertIn(html.escape(json.dumps({"units": ["3", "all-models", *saved]}), quote=True), page)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",)),
-                replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable")),
+                replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable"),
+                        resets_at=accounts.StatusUnavailable("unavailable")),
                 replace(status_row("codex1"), tool="codex"))
         units = next_moves.ClaudeGroupMove("unit-fixture", "units", 4.5, 0, "claude2", AT,
                                          measure=next_moves.QuotaMeasure.FABLE)
-        runners = next_moves.ClaudeGroupMove("runner-fixture", "showrunners", 2, 0, "claude1", AT)
+        runners = next_moves.ClaudeGroupMove("runner-fixture", "showrunners", 0, 0, "claude1", AT,
+                                           at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
             first_next_moves=first_moves(units, runners))
         with patch.object(accounts, "read_status", return_value=reading):
@@ -4093,7 +4410,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             write_machine_config(Path(temporary))
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
-                    _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\n")
+                    _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
                           patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
                         page = accounts_page.page().decode()
@@ -4106,9 +4423,10 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(page.count(page_frame.BUTTON_STATES), 1)
                     self.assertIn('<h1 class="page-title">Accounts</h1>', page)
                     self.assertIn("'console-shown'", page)
-                    self.assertIn(f'data-refresh-seconds="{float(seconds)}"', page)
+                    self.assertIn(f'data-refresh-seconds="{float(seconds)}" data-move-refresh-seconds="3.0"', page)
                     self.assertEqual(page.count(page_frame.REFRESH_SCRIPT), 1)
-                    self.assertIn("createPageRefresh(refresh, () => document.querySelector('main').dataset.refreshSeconds, hold)", page)
+                    self.assertIn("createPageRefresh(refresh, movePeriod, hold)", page)
+                    self.assertIn("view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds", page)
                     self.assertNotIn('<input type="color"', page)
                     self.assertNotIn('showPicker', page)
                     self.assertIn('data-color-area role="slider"', page)

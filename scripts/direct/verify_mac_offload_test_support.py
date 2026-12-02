@@ -2,20 +2,9 @@
 
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
-
-from scripts.build_queue.admission_test_support import (
-    PrivateHostEvidence, caller_admission, caller_provider_controls, private_provider_evidence,
-)
-from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
-from scripts.mac_test import claim_state, eligibility
 from scripts.lib.berth_test_support import write_unconfigured_berth
-from scripts.lib.checkout_test_support import python_tool_source, write_python_tool
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
-from scripts.copies.copies_test_support import copies_environment
-from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, config_environment, copy_config_fixture,
-                                              write_config_fixture, write_pressure_reading)
 from scripts.lib.build_folders_test_support import tool_folders
 
 import json
@@ -38,25 +27,51 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from secrets import token_hex
-from typing import ClassVar, NotRequired, TypedDict, cast, override
+from typing import TYPE_CHECKING, ClassVar, NotRequired, TypedDict, cast, override
 from unittest import mock
 
-from scripts.build_hold import build_hold
+# Each function imports the admission, copies and memory helpers that it uses.
+# Tests that use only the stubs or the process helpers load none of them.
 from scripts.lib.release_waiter import RELEASE_CHANGES, LocalReleaseEvents, local_release_waiter
 from scripts.lib import inotify
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
-from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
+
+if TYPE_CHECKING:
+    from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 
 
 VERIFY = Path(__file__).with_name("verify.sh")
 
 
-_REACHABLE_SSH_STUB = b'#!/bin/sh\nprintf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"\n'
+_REACHABLE_SSH_STUB = b'''#!/bin/sh
+for command do :; done
+case "$command" in
+    *'mac_queue_run.py hold-offload-folder '*) exec "${0%/*}/fixed-folder-holder" "$command" ;;
+esac
+printf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"
+'''
+
+FIXED_FOLDER_HOLDER = '''
+from pathlib import Path
+import shlex
+import sys
+from unittest.mock import patch
+
+from scripts.agents import remote
+from scripts.mac_test import mac_queue_worker
+
+_, _, _, machine, repository, unit, record = shlex.split(sys.argv[1])
+with patch.object(remote, "this_machine", return_value="mac"):
+    sys.exit(mac_queue_worker.hold_offload_folder(machine, repository, unit, Path(record)))
+'''
 
 
 def drop_released_mac_claim(reader: service.HostEvidenceReader, claim: placement.ProviderClaimReference) -> None:
+    from scripts.build_queue import placement
+    from scripts.build_queue.admission_test_support import PrivateHostEvidence
+
     worker, key = reader.worker, reader.key
     with worker.lock:
         cached = worker.observations.get(key)
@@ -80,6 +95,7 @@ def drop_released_mac_claim(reader: service.HostEvidenceReader, claim: placement
 def invoke_mac_claim(arguments: list[str], environment: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
     """Run the real claim CLI; its copy signals still cross the process boundary."""
     from scripts.mac_test import mac_test
+    from scripts.production.cli_fixture import invoke_cli
     return invoke_cli(mac_test, mac_test.main, arguments, environment, cwd)
 
 
@@ -217,6 +233,8 @@ class HoldRecorderStart:
 @contextmanager
 def hold_recorder_exits(timeout: float = TEST_HANG_GUARD_SECS) -> Generator[None, None, None]:
     """Wait for hold recorders before their fixture environment is restored."""
+    from scripts.lib.helper_tree_test_support import verify_test_environment
+
     children: list[subprocess.Popen[bytes]] = []
     starts: list[HoldRecorderStart] = []
     launch = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
@@ -388,7 +406,9 @@ if arguments[:2] == ["nextest", "run"] and os.environ.get("TEST_CARGO_HOLD") == 
     root = Path(os.environ["TEST_RUNNER_STATE"])
 
     def stop(signal_number: int, _frame: object) -> None:
-        (root / "cargo-stopped").write_text(str(signal_number), encoding="utf-8")
+        # Publish by rename: verify.sh can end the call before this handler ends.
+        (root / "cargo-stopped.new").write_text(str(signal_number), encoding="utf-8")
+        os.replace(root / "cargo-stopped.new", root / "cargo-stopped")
         raise SystemExit(128 + signal_number)
 
     signal.signal(signal.SIGTERM, stop)
@@ -407,6 +427,8 @@ raise SystemExit(0)
 
 def install_fixed_cargo(path: Path) -> None:
     """Install shell replies for an unchanged Python Cargo stub."""
+    from scripts.lib.checkout_test_support import python_tool_source
+
     python_source = python_tool_source(CARGO_STUB)
     if path.read_text(encoding="utf-8") != python_source:
         return
@@ -1045,10 +1067,18 @@ class VerifyMacOffloadFixture(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.build_hold import build_hold
+        from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+        from scripts.build_queue.admission_test_support import (
+            caller_admission, caller_provider_controls, private_provider_evidence,
+        )
+        from scripts.mac_test import claim_state
+
         self.provider_observations = []
         if "fixture_seed" in type(self).__dict__:
             self.root = self.fixture_root
             self.addCleanup(shutil.rmtree, self.root)
+            self.addCleanup(self.remove_build_root)
             _ = shutil.copytree(self.fixture_seed, self.root, symlinks=True)
             self.fixture_paths()
             self.environment = self.fixture_environment.copy()
@@ -1058,7 +1088,9 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         else:
             # Standalone consumers own their fixture through doCleanups().
-            self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            # The case folder keeps its sibling build root inside the private folder, as the class fixture does.
+            self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "case"
+            self.root.mkdir()
             self.build_fixture()
         self.addCleanup(self.assert_nothing_outlives)
         admission = caller_admission(self, self.root, self.environment)
@@ -1098,11 +1130,13 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                     attempt = cast(int, recorded["attempt"])
                     gate = (f"continue-sleep-{attempt}" if self.placement_policy.get("TEST_STEP_ROUTING_SLEEP") == "1"
                             else "continue-sleep")
+                    # A test that releases the hold removes it before it writes the gate.
+                    gate_open = (self.runner_state / gate).exists()
                     directory = Path(self.environment["BUILD_HOLD_DIR"])
                     request = admission.server.host_requests[key]
                     lineage = build_targets.read_caller_lineage(admission.proc.path, request.owner.pid, request.owner.start_time)
                     holding = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
-                    allow_runner_refusal = ((self.runner_state / gate).exists()
+                    allow_runner_refusal = (gate_open
                         and not isinstance(holding, build_targets.NoBlockingHold)
                         and self.placement_policy.get("TEST_RUNNER_BUSY_REASON") != "blocked")
                 if self.placement_policy.get("TEST_FREE_NOW_ONCE"):
@@ -1189,8 +1223,22 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         self.cargo_events_path = self.root / "cargo-events.jsonl"
         self.runner = self.root / "runner.py"
 
+    @property
+    def build_root(self) -> Path:
+        return self.root.with_name(f"{self.root.name}-build")
+
+    def remove_build_root(self) -> None:
+        if self.build_root.is_dir():
+            shutil.rmtree(self.build_root)
+
     def build_fixture(self) -> None:
+        from scripts.copies.copies_test_support import copies_environment
+        from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+        from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, config_environment, copy_config_fixture,
+                                                      write_config_fixture, write_pressure_reading)
+
         self.fixture_paths()
+        self.addCleanup(self.remove_build_root)
         self.home.mkdir()
         claude = self.home / ".claude"
         scripts = claude / "scripts"
@@ -1215,6 +1263,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.write_executable(self.bin_directory / name, blocker)
         write_unconfigured_berth(self.bin_directory)
         self.write_executable(self.bin_directory / "ssh", _REACHABLE_SSH_STUB.decode("utf-8"))
+        self.write_executable(self.bin_directory / "fixed-folder-holder", FIXED_FOLDER_HOLDER)
         reader = self.root / "lint-config.sh"
         _ = reader.write_text(
             "lint_config_enabled() { return 1; }\n"
@@ -1334,16 +1383,22 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         configuration = Path(self.environment["CONF_DIR"])
         settings_source = Path(private["CONF_DIR"]) / "build_folders.conf"
         _ = shutil.copy2(settings_source.with_name("copies.conf"), configuration / "copies.conf")
-        settings_lines = [
-            line for line in settings_source.read_text(encoding="utf-8").splitlines()
-            if (key := line.partition("=")[0].strip()) != "patterns.tool" and not key.startswith("patterns.tool.")
-        ]
+        settings_lines: list[str] = []
+        for line in settings_source.read_text(encoding="utf-8").splitlines():
+            key = line.partition("=")[0].strip()
+            if key == "patterns.tool" or key.startswith("patterns.tool."):
+                continue
+            if key == "roots.build" or key.startswith("roots.build."):
+                line = f"{key}={self.build_root}"
+            settings_lines.append(line)
         settings_lines.append("patterns.tool={purpose}{suffix}")
         _ = (configuration / settings_source.name).write_text("\n".join(settings_lines) + "\n", encoding="utf-8")
         self.environment.update({key: value for key, value in private.items() if key not in ("HOME", "CONF_DIR")})
         seed_interpreter_cache(self.root / "cache")
 
     def write_executable(self, path: Path, source: str) -> None:
+        from scripts.lib.checkout_test_support import write_python_tool
+
         # Private tools may start as links; replacing one must never edit its target.
         if path.is_symlink():
             path.unlink()
@@ -1356,7 +1411,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
     def assigned_remote(self, target: str, verb: str, kind: str = "test") -> Path:
         """Request a real assignment for a private runner boundary."""
         from scripts.build_queue import admission_client, admission_protocol
-        from scripts.mac_test import offload
+        from scripts.mac_test import eligibility, offload
 
         path = self.runner_state / f"direct-{target}-{verb}.assignment"
         settings = self.root / ("linux.conf" if target == "peer" else "mac settings.conf")
@@ -1481,6 +1536,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def capture_queue_state(self) -> None:
         """Keep the private queue state before process cleanup changes it."""
+        from scripts.build_queue.admission_test_support import caller_admission
+
         admission = caller_admission(self, self.root, self.environment)
         with admission.loop_turn():
             state = dict(requests=admission.server.placement_requests,
@@ -1569,6 +1626,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         self.environment["VERIFY_LOCAL_RELEASE_WAIT_SCRIPT"] = str(routing_wait)
 
     def routing_fixture(self) -> Path:
+        from scripts.build_hold import build_hold
+
         wrapper = self.root / "targets-wrapper.py"
         self.write_executable(wrapper, TARGETS_WRAPPER)
         self.route_waits_through_sleep()
@@ -1610,6 +1669,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     @contextmanager
     def hold_environment(self, timeout: float = TEST_HANG_GUARD_SECS) -> Generator[None, None, None]:
+        from scripts.build_hold import build_hold
+
         with mock.patch.dict(os.environ, {name: self.environment[name] for name in (
             "HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
             "BUILD_HOLD_DIR", "BUILD_HOLD_RELEASE_DIR",
@@ -1622,6 +1683,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             yield
 
     def release_local_hold(self) -> None:
+        from scripts.build_hold import build_hold
+
         with self.hold_environment():
             _ = build_hold.release_cycle(Path(self.environment["BUILD_HOLD_DIR"]), "hana")
 
@@ -1678,12 +1741,20 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         return process
 
     def assert_no_pending_calls(self, cycle_path: Path) -> None:
+        from scripts.build_hold import build_hold
+
         cycle = cast(build_hold.HoldCycle, json.loads(cycle_path.read_text()))
         self.assertEqual(cycle["entries"], [])
 
     def resume_routing_sleep(self, step: int) -> None:
         _ = (self.runner_state / f"continue-sleep-{step}").write_text("continue\n")
         self.wait_for_path(self.runner_state / f"routing-sleep-{step + 1}")
+
+    def natedev_stop_signal(self) -> str:
+        """Read the signal that stopped the natedev cargo; its handler can end after verify.sh exits."""
+        stopped = self.runner_state / "cargo-stopped"
+        self.wait_until(stopped.exists, "the natedev cargo stop record", directory=self.runner_state)
+        return stopped.read_text()
 
     def wait_until(self, condition: Callable[[], bool], what: str,
                    processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]] = (),
@@ -1726,7 +1797,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def wait_for_memory_wait(self, process: ManagedProcess[str]) -> None:
         """Wait for a held reply from this fixture's service."""
-        from scripts.build_queue import admission_client
+        from scripts.build_queue import admission_client, admission_protocol as wire
 
         def delivered() -> bool:
             for path in (wait for hold in tool_folders(self.root / "tmp", "verify", pid=process.pid)
@@ -1743,6 +1814,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def hold_memory(self) -> Path:
         """Hold admission through its private memory reading. Preserve unrelated sleep commands."""
+        from scripts.build_queue.admission_test_support import caller_admission
+
         _ = caller_admission(self, self.root, self.environment).occupy_host()
         meminfo = Path(self.environment["BUILDLOG_MEMINFO"])
         _ = meminfo.write_text("MemAvailable: 0 kB\n", encoding="utf-8")
@@ -1783,7 +1856,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def wait_for_retry_probe(self, clock: int, process: ManagedProcess[str]) -> None:
         """Advance the queue to the requested retry observation."""
-        from scripts.build_queue import admission_client
+        from scripts.build_queue import admission_client, admission_protocol as wire, placement
+        from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 
         admission = caller_admission(self, self.root, self.environment)
         controls = caller_provider_controls(self, admission)
@@ -1817,6 +1891,10 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def check_temporary_mac_decline(self, wait_kind: str, mode: str, reason: str,
                                     *, repeat_decline: bool = True) -> None:
+        from scripts.build_hold import build_hold
+        from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+        from scripts.build_queue.admission_test_support import caller_admission
+
         clock = self.control_routing_clock()
         meminfo = Path(self.environment["BUILDLOG_MEMINFO"])
         admission = caller_admission(self, self.root, self.environment)
@@ -1911,6 +1989,10 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
     def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int]:
         """Start a call the busy Mac sends to natedev, where its step compiles
         until cargo-release; return it with the pid of the Mac copy it starts."""
+        from scripts.build_queue import admission_protocol as wire, admission_service as service
+        from scripts.build_queue.admission_test_support import caller_admission
+        from scripts.mac_test import claim_state
+
         admission = caller_admission(self, self.root, self.environment)
         identity = ["--claim-id", "fixture-busy-claim", "--episode", "fixture-busy-episode",
                     "--attempt", "fixture-busy-attempt"]

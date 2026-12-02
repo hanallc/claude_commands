@@ -142,6 +142,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
     def test_suites_report_old_gate_folders_and_keep_their_records(self) -> None:
         parent = self.root / "gate-test-runs"
         fixture_parent = gate.gate_test_parent(parent / "mg-fixture")
+        self.assertEqual(fixture_parent, parent / "mg-fixture" / "gate-tests")
         fixture_parent.mkdir(parents=True)
         held = build_folders.create_build_folder(build_folders.UniqueBuildFolder(
             "merge-gate-test-", build_folders.ExplicitBuildParent(fixture_parent)))
@@ -689,7 +690,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                      governor_mib: int = 4096,
                      type_dirs: tuple[str, ...] = ()) -> AdmissionRun:
         """Hold real jobs until a controlled sample, then release them through fixture events."""
-        self.configure_gate(f"merge_gate_governor_gib={governor_mib / 1024}")
+        self.configure_gate(f"gate_memory_limit_gib={governor_mib / 1024}")
         self.write(self.state / "concurrency-barrier", "held")
         if type_dirs:
             self.write(self.state / "types-hold", "held")

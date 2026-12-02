@@ -17,6 +17,7 @@ import subprocess
 import sys
 from typing import Literal, cast
 
+from scripts.alerts import switch
 from scripts.build_queue import admission_records as records
 from scripts.build_queue.queue_evidence import gib
 from scripts.build_queue.queue_snapshot import QueueSnapshot, read_queue_snapshot
@@ -26,6 +27,10 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lint import memory_admit as gate
 
 SENDER = "head-stall watch"
+# The Queue head stall, /build space low and /build space clear rows on the Alerts page (scripts/alerts/registry.py).
+STALL_ALERT = 16
+SPACE_LOW_ALERT = 56
+SPACE_CLEAR_ALERT = 57
 PROC = gate.PROC
 
 type AlertRecipient = Literal["builds", "bob"]
@@ -331,7 +336,9 @@ def _already_alerted(value: float | str, last_start: float) -> bool:
 
 
 def send_alert(stall: HeadStall, state: Path, now: float, run: Callable[[list[str], str], bool]) -> None:
-    """Record each accepted alert before sending to the next recipient."""
+    """Record each accepted alert before sending to the next recipient. A switched-off alert sends nothing."""
+    if not switch.allowed(STALL_ALERT):
+        return
     delivered = _delivered_stalls(state)
     record = _state_record(state)
     text = builds_text(stall)
@@ -414,6 +421,12 @@ def watch_space(hold: SpaceHold | NoSpaceHold, state: Path, now: float,
             return
         text, key, sent = space_clear_text(saved.floor_gib), f"build-space-clear-{saved.since}", saved.cleared
     else:
+        return
+    if not switch.allowed(SPACE_LOW_ALERT if isinstance(hold, SpaceHold) else SPACE_CLEAR_ALERT):
+        # A low alert that is off records no recipient, so no clear line follows it.
+        # A clear line that is off ends the period now.
+        if isinstance(hold, NoSpaceHold):
+            _write_space_alert(state, record, NoSpaceAlert())
         return
     write_errors: list[OSError] = []
     for recipient in due:

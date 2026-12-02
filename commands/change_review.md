@@ -26,6 +26,7 @@ A showrunner answer, feedback action or fault returns the change to Open.
 A works result moves the change to Done without a notice.
 Ask question sends the words to the owner and returns the item after the owner answers.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 Use the question ID from the request message.
 Later keeps the state and hides the item from Review, the For you count and `/next` until its time.
 A change hand-off clears the saved Later time.
@@ -194,10 +195,10 @@ Click the thumbnail to zoom over the page.
 Press Escape or click the zoom to return.
 Shift-click or use the right-click menu to open the full image in a new tab.
 A landing or return verdict deletes the image and clears its cell.
-Change images use `change-images/` and never appear on the Images page.
-`| image <id>` accepts a change image id or an Images page id.
-An Images page id copies its file into `change-images/` and uses the new id in the row.
-For a pair, it copies the after image. The source stays on the Images page.
+Change images use `change-images/` and never appear on the Mockups page.
+`| image <id>` accepts a change image id or a Mockups page id.
+An Mockups page id copies its file into `change-images/` and uses the new id in the row.
+For a pair, it copies the after image. The source stays on the Mockups page.
 The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
 
 ## list-ready and live
@@ -400,7 +401,8 @@ At startup, the server scans the review lists and resumes pending records with t
 It ignores legacy page context and reads the current owner and production document through the same function as the browser.
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
-The router alerts `unrouted_alert_recipient` once for each unrouted row and reason.
+The console server logs each unrouted row and sends no alert.
+A command outside the server alerts `unrouted_alert_recipient` once for each unrouted row and reason.
 It alerts only for a list in the real change-review folder; a list elsewhere never alerts.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
 This config key starts at `natedev`.

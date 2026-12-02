@@ -14,7 +14,7 @@ import secrets
 import time
 from datetime import datetime
 from enum import Enum
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
@@ -32,7 +32,7 @@ from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, page_frame, page_version, record_table
-from scripts.review_links import review_items, review_link
+from scripts.review_links import answer_sources, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
@@ -68,6 +68,7 @@ LABELS = {ReviewType.QUESTION: 'Questions', ReviewType.CHANGE: 'Changes', Review
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)', re.DOTALL)
 CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not available.</p>'
 NO_SEND_RECEIVERS: Mapping[str, page_frame.SendReceiver] = MappingProxyType({})
+NO_LINKED_CHANGE_KEYS: frozenset[str] = frozenset()
 REVIEW_REVISION_CHANGED = 'this item changed while Review was open.'
 REVIEW_DRAFT_CHOICE_CHANGED = 'this item changed. Open the card to choose again.'
 
@@ -220,10 +221,47 @@ class ReviewIndexResponse:
 
 
 @dataclass(frozen=True)
+class SnapshotListHandoffs:
+    """Keep the List lookup keys and the rows from the last complete Review read."""
+    keys: answer_sources.ReviewHandoffKeys
+    rows: dict[str, answer_sources.ReviewHandoffRows]
+
+
+class NoSnapshotListHandoffs(Enum):
+    UNAVAILABLE = 'The snapshot has no complete List handoff read.'
+
+
+@dataclass(frozen=True, eq=False)
+class ReviewCardRecords(Mapping[str, ReviewItem]):
+    """Give the console the Review cards and a lookup for List detail."""
+    cards: dict[str, ReviewItem]
+    list_detail_records: Mapping[str, ReviewItem]
+
+    @override
+    def __getitem__(self, key: str) -> ReviewItem:
+        return self.cards[key]
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.cards)
+
+    @override
+    def __len__(self) -> int:
+        return len(self.cards)
+
+    def copy(self) -> ReviewCardRecords:
+        return ReviewCardRecords(self.cards.copy(), self.list_detail_records)
+
+    def for_list_detail(self, keys: Iterable[str]) -> dict[str, ReviewItem]:
+        return {key: item for key in keys
+                if (item := self.cards.get(key) or self.list_detail_records.get(key)) is not None}
+
+
+@dataclass(frozen=True)
 class ReviewSnapshot:
     """Own the current records, compact index and shell until the next complete update."""
     version: str
-    records: dict[str, ReviewItem]
+    records: dict[str, ReviewItem] | ReviewCardRecords
     entries: list[ReviewIndexEntry]
     members: staff.StaffSnapshot
     browser: change_page.ReviewBrowser
@@ -252,6 +290,21 @@ class ReviewSnapshot:
     delivery_window_seconds: int = record_table.DELIVERY_WINDOW_SECONDS
     submission_keys: dict[str, str] = field(default_factory=dict)
     partial: bool = False
+    source_checks: record_store.SourceChecks = record_store.SourceChecks()
+    list_handoffs: SnapshotListHandoffs | NoSnapshotListHandoffs = NoSnapshotListHandoffs.UNAVAILABLE
+    list_detail_records: Mapping[str, ReviewItem] = field(default_factory=dict[str, ReviewItem])
+    list_detail_sources: frozenset[Path] = frozenset()
+
+    def __post_init__(self) -> None:
+        # The console passes records to List detail. Keep its lookup on the same publication.
+        records = self.records
+        if isinstance(records, ReviewCardRecords):
+            if records.list_detail_records is self.list_detail_records:
+                return
+            records = records.cards
+        if self.list_detail_records:
+            records = ReviewCardRecords(records, self.list_detail_records)
+        object.__setattr__(self, 'records', records)
 
     def facts(self) -> dict[str, float | str]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
@@ -444,6 +497,10 @@ def retain_record_assets(item: ReviewItem, status: change_page.DeliveryStatus,
     """Keep the assets and delivery notice for one Review record."""
     assets: dict[str, str] = {}
     retain_asset(item, assets)
+    source = item.source
+    if isinstance(source, review_items.ChangeSource) and (image := source.row.get('Image')):
+        # An image record write replaces a file in the image's own folder.
+        sources.append(change_routing.review_root() / image_store.CHANGE_FOLDER / image)
     retain_question_delivery(item, assets, status, sources)
     return assets
 
@@ -572,6 +629,32 @@ def pack_snapshot(snapshot: ReviewSnapshot, index: str, started: float) -> Revie
                    full_index=full_index, legacy_index=legacy_index)
 
 
+def pack_complete_snapshot(snapshot: ReviewSnapshot, started: float) -> ReviewSnapshot:
+    """Name the complete snapshot by what its readers see."""
+    index = index_json(snapshot.entries)
+    records = snapshot.records
+    cards = records.cards if isinstance(records, ReviewCardRecords) else records
+    retained = repr((cards, snapshot.assets, snapshot.members.rows, snapshot.browser,
+                     snapshot.words_rows, snapshot.refresh_seconds, snapshot.request_timeout_seconds,
+                     snapshot.card_motion, snapshot.zone.key, snapshot.notices, snapshot.action_notices,
+                     sorted(snapshot.unavailable_cards), snapshot.later, snapshot.title_limit,
+                     snapshot.delivery_window_seconds, snapshot.names.colors, snapshot.log_max_height_rem,
+                     snapshot.undo_enabled))
+    version = hashlib.sha256((index+retained).encode()).hexdigest()[:20]
+    return pack_snapshot(replace(snapshot, version=version), index, started)
+
+
+def track_list_folders(sources: ReviewSourceStamps) -> None:
+    """Watch for handoffs in existing owners' List folders."""
+    root = state_root()
+    for name, _ in sorted(sources.entries.get(root, ())):
+        owner = root / name
+        if owner.is_dir() and not owner.is_symlink():
+            folder = the_list.folder(staff.StaffId(name))
+            if name != 'counts' or folder.exists():
+                sources.append(folder)
+
+
 def moved_report_evidence(members: staff.StaffSnapshot, sources: ReviewSourceStamps, zone: ZoneInfo
                           ) -> list[ReviewItem]:
     """Retain image access for moved reports without reading other Done records."""
@@ -589,6 +672,105 @@ def moved_report_evidence(members: staff.StaffSnapshot, sources: ReviewSourceSta
     return items
 
 
+def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
+    """Name the linked Review records that the List item displays."""
+    if item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+        return ()
+    origin = item.native_question
+    if isinstance(origin, the_list.NativeQuestionItem) and origin.kind is the_list.QuestionItemKind.TO_NATE:
+        return tuple(key for key in item.reviews if key != origin.source_key)
+    return item.reviews
+
+
+def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS) -> tuple[str, ...]:
+    keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
+    report = item.report
+    if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
+        return (*keys, report.evidence_key)
+    return keys
+
+
+def read_linked_numbered_records(kind: record_store.RecordKind, key: str, value: str,
+                                 members: staff.StaffSnapshot, zone: ZoneInfo, sources: ReviewSourceStamps,
+                                 catalog: ReviewSourceStamps) -> list[ReviewItem]:
+    """Find the saved paths and read the linked records with the native reader."""
+    identity, _, name = value.partition('/')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', identity) or not name or name != Path(name).name:
+        return []
+    owner = staff.StaffId(identity)
+    doc = record_store.local_document(members.by_id(owner))
+    current: tuple[Path, ...] = ()
+    if kind is record_store.RecordKind.QUESTION and doc is not None:
+        with guard_source(doc, sources):
+            folder = update_registration.question_folder(doc, members)
+            if isinstance(folder, update_registration.QuestionFolder):
+                current = (folder.path,)
+    folders: tuple[Path, ...] = ()
+    with guard_source(doc if doc is not None and kind is record_store.RecordKind.QUESTION else state_root(), sources):
+        folders = record_store.known_folders(kind, owner, current, document=doc, strict=True, sources=sources)
+    found: list[ReviewItem] = []
+    for path in review_items.store_paths(folders, catalog):
+        selection = review_items.ExactReviewRecord(path, key, owner)
+        if kind is record_store.RecordKind.QUESTION and path.name == name:
+            found.extend(review_items.question_items(members, (), zone=zone, sources=sources, selection=selection))
+        elif kind is record_store.RecordKind.INVESTIGATION and re.fullmatch(re.escape(name) + r'(?:-[0-9]+)?', path.stem):
+            found.extend(review_items.investigation_items(members, zone=zone, sources=sources, selection=selection))
+    return found
+
+
+def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
+                                zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
+    """Use the main projection for linked proposals and efficiency ledger rows."""
+    if kind == 'proposal':
+        path, review_type = Path(value), ReviewType.PROPOSAL
+    elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
+        path, review_type = Path(value.rpartition('/')[0]), ReviewType.EFFICIENCY
+    else:
+        return []
+    if not path.is_absolute():
+        return []
+    return review_items.project(root, members, (review_type,), review_items.REVIEW_STATES, None, sources,
+                                review_items.ReviewRecordPath(path, key), zone)
+
+
+def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members: staff.StaffSnapshot,
+                         zone: ZoneInfo, sources: ReviewSourceStamps) -> tuple[dict[str, ReviewItem], frozenset[Path]]:
+    """Read the missing keys that open List items use."""
+    inputs = ReviewSourceStamps()
+    rows = the_list.display_list_records(include_closed=False, sources=inputs,
+                                        on_read_error=lambda path, error: inputs.skipped(path, '', error))
+    keys = {key for row in rows for key in review_detail_keys(row.item)} - records.keys()
+    changes = read_linked_changes(root, keys, members, zone=zone, sources=inputs)
+    selected = list(changes.values())
+    catalog = ReviewSourceStamps()
+    catalog.folder_entries.update(sources.folder_entries)
+    for key in sorted(keys - changes.keys()):
+        kind, _, value = key.partition('/')
+        if kind in ('question', 'investigation'):
+            selected.extend(read_linked_numbered_records(record_store.RecordKind(kind), key, value, members,
+                                                       zone, inputs, catalog))
+        else:
+            selected.extend(read_linked_project_records(root, kind, key, value, members, zone, inputs))
+    inputs.notices.update(catalog.notices)
+    for path in catalog.entries.keys() | {path for path, _ in catalog.notices}:
+        _ = inputs.before_read.setdefault(path, catalog.before_read[path])
+        if path in catalog.entries:
+            _ = inputs.entries.setdefault(path, catalog.entries[path])
+    # The full reader orders records before the List lookup keeps the last record for each key.
+    selected = [item for item in selected if item.key in keys]
+    items = review_items.ordered(review_items.with_later(selected, inputs, zone=zone), inputs, zone)
+    items = review_items.apply_list_handoffs(items, zone, sources=inputs, members=members)
+    root_path = state_root()
+    _ = inputs.before_read.pop(root_path, None)
+    _ = inputs.entries.pop(root_path, None)
+    for path, stamp in inputs.before_read.items():
+        _ = sources.before_read.setdefault(path, stamp)
+    for path, entries in inputs.entries.items():
+        _ = sources.entries.setdefault(path, entries)
+    sources.notices.update(inputs.notices)
+    return {item.key: item for item in items}, frozenset(inputs.before_read.keys() - inputs.entries.keys())
+
+
 def build_snapshot(root: Path) -> ReviewSnapshot:
     """Read the stores before publication and retain all request dependencies."""
     started, read_at = time.perf_counter(), time.time()
@@ -596,10 +778,13 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     sources = ReviewSourceStamps(review_save_bug.file_source_failure)
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
-                    conf.path('user_zone'), root / settings_page.SETTINGS_FILE))
+                    conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
+                    reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
-    members = staff.snapshot()
+    sources.extend(for_you.source_paths())
+    actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error))
+    members = actions.members
     names = staff_names.StaffNames(members)
     sources.extend(urgency.state_dir().glob('*.json'))
     records: dict[str, ReviewItem] = {}
@@ -611,10 +796,15 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     items = review_items.read(root, members=members, show='active', sources=sources, zone=zone,
                               include_filed=True, retain_moved_questions=True)
     items.extend(moved_report_evidence(members, sources, zone))
-    items = review_items.apply_list_handoffs(items, zone, sources=sources, members=members)
-    sources.extend(for_you.source_paths())
+    track_list_folders(sources)
+    notices_before_handoffs = len(sources.notices)
+    keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
+    handoff_rows = keys.read(sources)
+    items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
+    handoffs = (SnapshotListHandoffs(keys, handoff_rows)
+                if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
+                else NoSnapshotListHandoffs.UNAVAILABLE)
     action_folder = ActionStore().folder
-    actions = for_you.read(members=members, skipped_action=lambda path, error: sources.skipped(path, '', error))
     for row in actions.rows:
         if row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
@@ -651,19 +841,90 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     later = record_table.park_settings(settings)
     title_limit = conf.read_or_repository('production').whole('question_title_max_chars')
     log_max_height = record_table.log_max_height_rem(settings)
-    index = index_json(entries)
+    list_records, list_sources = publish_list_records(root, records, members, zone, sources)
     notices = tuple(sources.notices.values())
     action_notices = tuple(review_items.utf8_display(f'{failure.source}: {failure.reason}') for failure in actions.unavailable)
-    retained = repr((records, assets, members.rows, browser, words_rows, refresh_seconds, request_timeout,
-                     card_motion, zone.key, notices, action_notices, unavailable_cards, later, title_limit, delivery_window, names.colors,
-                     log_max_height, undo_enabled))
-    version = hashlib.sha256((index+retained).encode()).hexdigest()[:20]
-    snapshot = ReviewSnapshot(version,records,entries,members,
+    snapshot = ReviewSnapshot('',records,entries,members,
         browser,words_rows,refresh_seconds,request_timeout,card_motion,assets,zone,sources.before_read,later,names,log_max_height,read_at=read_at,
         notices=notices, action_notices=action_notices, unavailable_cards=frozenset(unavailable_cards),
         title_limit=title_limit, undo_enabled=undo_enabled, delivery_window_seconds=delivery_window,
-        submission_keys=submission_keys)
-    return pack_snapshot(snapshot, index, started)
+        submission_keys=submission_keys, source_checks=sources.checks(), list_handoffs=handoffs,
+        list_detail_records=list_records, list_detail_sources=list_sources)
+    return pack_complete_snapshot(snapshot, started)
+
+
+def list_handoff_path(path: Path, root: Path, index: Path) -> bool:
+    if path == index:
+        return True
+    if not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    return (len(parts) in (2, 3) and parts[1] == 'list'
+            and (len(parts) == 2 or re.fullmatch(r'L[1-9][0-9]*\.md', parts[2]) is not None))
+
+
+def only_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileStamp]) -> bool:
+    if not moved or snapshot.partial or isinstance(snapshot.list_handoffs, NoSnapshotListHandoffs):
+        return False
+    root, index = state_root(), the_list.handoff_index_path()
+    return all(list_handoff_path(path, root, index) or (path == root and index in moved) for path in moved)
+
+
+def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileStamp], *, review_root: Path) -> ReviewSnapshot:
+    """Read the List links again and project only cards with changed handoff inputs."""
+    started, read_at = time.perf_counter(), time.time()
+    previous = snapshot.list_handoffs
+    assert isinstance(previous, SnapshotListHandoffs)
+    sources = ReviewSourceStamps()
+    sources.extend(moved)
+    root, index = state_root(), the_list.handoff_index_path()
+    if root in moved:
+        # The atomic handoff index write also changes the state folder stamp.
+        before, after = snapshot.source_checks.entries.get(root), sources.entries.get(root)
+        allowed = {index.name, index.with_suffix('.lock').name, index.with_suffix('.stamps').name}
+        if before is None or after is None or any(name not in allowed for name, _ in before ^ after):
+            raise ValueError('A source outside the List changed in the state folder.')
+    rows = previous.keys.read(sources)
+    replaced_list_folder = any(path != root and path.name == 'list' and stamp[:3] != snapshot.source_stamps[path][:3]
+                               for path, stamp in moved.items())
+    updated: dict[str, ReviewItem] = {}
+    for key, item in snapshot.records.items():
+        source = item.source
+        explicit = (source.record.list_destination if isinstance(source, review_items.InvestigationSource)
+                    else investigation.NoListDestination.ABSENT)
+        direct_row_moved = (isinstance(explicit, investigation.ListDestination)
+                            and the_list.folder(explicit.keeper) / f'L{explicit.number}.md' in moved)
+        if (rows.get(key) == previous.rows.get(key) and not direct_row_moved
+                and not (replaced_list_folder and (key in rows or isinstance(explicit, investigation.ListDestination)))):
+            continue
+        fresh = answer_sources.apply_review_handoff(item, previous.keys.exchanges.get(key, ''),
+            rows.get(key, answer_sources.ReviewHandoffRows()), snapshot.zone, snapshot.members, sources, strict=True)
+        if fresh is not item:
+            updated[key] = fresh
+    records = {**snapshot.records, **updated} if updated else snapshot.records
+    list_records, list_sources = publish_list_records(review_root, records, snapshot.members, snapshot.zone, sources)
+    if sources.notices:
+        raise ValueError('A List handoff source could not be read.')
+    # Keep the stamps from before the read. Another write during the read will trigger the next update.
+    stamps = {**sources.before_read, **snapshot.source_stamps, **moved}
+    folders = {**snapshot.source_checks.entries, **sources.entries}
+    for path in moved.keys() - sources.entries.keys():
+        _ = folders.pop(path, None)
+    fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
+                    list_handoffs=SnapshotListHandoffs(previous.keys, rows),
+                    list_detail_records=list_records, list_detail_sources=list_sources)
+    if not updated:
+        return fresh
+    entries = {entry['key']: entry for entry in snapshot.entries}
+    for key, item in updated.items():
+        if review_items.on_list(item):
+            _ = entries.pop(key, None)
+        elif key not in snapshot.unavailable_cards:
+            entries[key] = card_entry(item, snapshot.members, snapshot.names, snapshot.zone)
+        else:
+            raise ValueError('A List handoff changed an unavailable Review card.')
+    return pack_complete_snapshot(replace(fresh, entries=[entries[key] for key in records if key in entries],
+                                          read_at=read_at), started)
 
 
 @dataclass(frozen=True)
@@ -750,6 +1011,9 @@ class ReviewSnapshotCache:
     start_worker: bool = True
     initialize_on_start: bool = False
     staff_scope: Callable[[], AbstractContextManager[None]] = field(default=nullcontext, kw_only=True)
+    # The live console writes one line for each worker build: its count, seconds, CPU seconds and cause (List 1104).
+    report: Callable[[str], None] | None = field(default=None, kw_only=True)
+    _builds: int = field(default=0, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
     _condition: threading.Condition = field(default_factory=threading.Condition,init=False)
     _save_lock: threading.Lock = field(default_factory=threading.Lock,init=False)
@@ -931,6 +1195,8 @@ class ReviewSnapshotCache:
                         filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT))
                     elif item.kind == "enhancement":
                         filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.ENHANCEMENT))
+                    elif item.kind == "task":
+                        filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.TASK))
                     elif item.kind == new_item_dialog.SubmissionKind.INVESTIGATION:
                         filing.enter_context(investigation.file_for_list(
                             investigation.InvestigationPurpose.LIST_INVESTIGATION))
@@ -1012,7 +1278,7 @@ class ReviewSnapshotCache:
                      replaced_key: str = '') -> ReviewSnapshot:
         """Insert, replace or remove one retained record."""
         started = time.perf_counter()
-        records = current.records.copy()
+        records = dict(current.records)
         assets = current.assets.copy()
         asset_keys = (key, 'image:'+key, 'submission:'+key, 'question-delivery:'+key)
         previous_key = replaced_key or key
@@ -1063,10 +1329,12 @@ class ReviewSnapshotCache:
                 entries = [entry for entry in current.entries if entry['key'] not in (key, previous_key)]
             record_version = repr((item, tuple(assets.get(asset) for asset in asset_keys)))
         version = hashlib.sha256((current.version+record_version).encode()).hexdigest()[:20]
+        list_records = {k: value for k, value in current.list_detail_records.items() if k not in (key, previous_key)}
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
+                                      source_checks=current.source_checks.merged(sources.checks()),
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
-                                      submission_keys=submission_keys, partial=True),
+                                      submission_keys=submission_keys, partial=True, list_detail_records=list_records),
                               index_json(entries), started)
         with self._condition:
             self._snapshot = fresh
@@ -1083,8 +1351,28 @@ class ReviewSnapshotCache:
         if self._thread.ident is not None:
             self._thread.join(5)
 
+    def _timed_build(self, cause: str, build: Callable[[], ReviewSnapshot]) -> ReviewSnapshot:
+        started, cpu = time.monotonic(), time.thread_time()
+        fresh = build()
+        self._builds += 1
+        if self.report is not None:
+            seconds, cpu_seconds = time.monotonic() - started, time.thread_time() - cpu
+            self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
+        return fresh
+
+    def _rebuild(self, snapshot: ReviewSnapshot | SnapshotUnavailable, moved: Mapping[Path, FileStamp], *,
+                 requested: bool) -> ReviewSnapshot:
+        cause = f"{len(moved)} moved, first {next(iter(moved))}" if moved else "asked"
+        if not requested and isinstance(snapshot, ReviewSnapshot) and only_list_handoffs(snapshot, moved):
+            try:
+                return self._timed_build(f"list handoffs: {cause}",
+                                         lambda: refresh_list_handoffs(snapshot, moved, review_root=self.root))
+            except Exception as error:
+                failure = ' '.join(str(error).splitlines())
+                logging.getLogger(__name__).warning('Review List handoff update (%s): %s', cause, failure)
+        return self._timed_build(cause, lambda: build_snapshot(self.root))
+
     def _update(self) -> None:
-        checked = time.monotonic()
         last_failure: str | None = None
         while not self._stop.is_set():
             _ = self._wake.wait(self.interval)
@@ -1094,26 +1382,36 @@ class ReviewSnapshotCache:
                 with self._condition:
                     snapshot = self._snapshot
                     generation = self._generation
-                unchanged = (isinstance(snapshot, ReviewSnapshot) and time.monotonic()-checked<30
-                             and all(source_stamp(path)==stamp for path, stamp in snapshot.source_stamps.items()))
+                moved: dict[Path, FileStamp] = {}
+                if isinstance(snapshot, ReviewSnapshot):
+                    moved = {path: now for path, stamp in snapshot.source_stamps.items()
+                             if (now := source_stamp(path)) != stamp}
+                    # A moved stamp that leaves every read the same takes the new stamp and keeps the snapshot.
+                    if moved and moved.keys().isdisjoint(snapshot.list_detail_sources) and snapshot.source_checks.same_read(moved):
+                        with self._condition:
+                            if (self._snapshot is snapshot and self._generation == generation
+                                    and not self._wake.is_set()):
+                                self._snapshot = replace(snapshot, source_stamps={**snapshot.source_stamps, **moved})
+                                self._condition.notify_all()
+                                continue
                 with self._condition:
+                    requested = self._wake.is_set()
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
-                    if unchanged and not self._wake.is_set():
+                    if isinstance(snapshot, ReviewSnapshot) and not moved and not requested:
                         continue
                     self._wake.clear()
                     self._busy = True
                 if not (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
                     _ = change_page.console_folder(self.root)
                 with self.staff_scope():
-                    fresh = build_snapshot(self.root)
+                    fresh = self._rebuild(snapshot, moved, requested=requested)
                 with self._save_lock, self._condition:
                     if self._snapshot is not snapshot or self._generation != generation:
                         self._wake.set()
                         continue
                     self._snapshot = fresh
                     self._condition.notify_all()
-                checked = time.monotonic()
                 last_failure = None
             except Exception as error:
                 failure = ' '.join(str(error).splitlines())
@@ -1214,7 +1512,7 @@ def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type
     field = html.escape(identity, quote=True)
     limit = f' maxlength="{maxlength}"' if maxlength else ''
     return (f'<label class="review-words-label" for="{field}">Your words</label>'
-            + f'<textarea id="{field}" name="{name}" rows="{rows}"{limit} '
+            + f'<textarea id="{field}" name="{name}" rows="{rows}"{limit} {pasted_image.ATTRIBUTE} '
             + f'placeholder="{html.escape(placeholder, quote=True)}"></textarea>')
 
 
@@ -1498,13 +1796,14 @@ class LinkedChangeRecords(review_items.ExactReviewRecord):
         return self.path == path and (not key or key in self.keys)
 
 
-def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo) -> dict[str, ReviewItem]:
+def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
+                        sources: ReviewSourceStamps | None = None) -> dict[str, ReviewItem]:
     selected: dict[Path, set[str]] = {}
     for key in keys:
         if match := re.fullmatch(r'([^/\\]+)/C[1-9][0-9]*', key):
             selected.setdefault(change_review.list_file(match[1]), set()).add(key)
     found: dict[str, ReviewItem] = {}
-    sources = ReviewSourceStamps()
+    sources = ReviewSourceStamps() if sources is None else sources
     for path, wanted in selected.items():
         selection = LinkedChangeRecords(path, '', staff.StaffId(''), keys=frozenset(wanted))
         for item in review_items.change_items(root, members, zone=zone, sources=sources, selection=selection):
@@ -3539,6 +3838,11 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   availableForFilters(entry,filters) && ownerHasType(entry,filters)) ? filters.owner : '',
  shows:showValues,
  staffChipFilters:['owner'],
+ emptyFilters:(root,{keys})=>[
+  ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
+  ...(keys.size ? ['Linked reviews'] : []),
+ ],
+ firstFilter:root=>root.querySelector('#list-search'),
  visible:isListed,
  sortValues:data=>data.sortValues===undefined ? entrySortValues(data) : undefined,
  applied:(items,filters,{rows,matches,count})=>{

@@ -21,6 +21,7 @@ import time
 import threading
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -33,7 +34,7 @@ from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply, write_codex_account
 from scripts.lib.socket_test_support import OUTAGE_DAEMON_SOCKET_LEAF, short_socket_directory, socket_address
 from scripts.lib.shell_test_support import shell_functions
-from scripts.lib.test_hang_guard import LauncherHangGuard
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from typing import cast, override
@@ -101,6 +102,66 @@ class ClientTests(unittest.TestCase):
                     output.placement_notices(wire.PlacementWait("episode", 0.0, 1, (), WAIT,
                                                                 mac_disk_exclusions=exclusions), placement_events=True)
                 self.assertEqual(events, expected)
+
+    def test_place_step_loads_the_new_tree_after_a_checkout_move(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        state = root / "state"
+        lock_path = state / "live-settings" / "checkout-move.lock"
+        lock_path.parent.mkdir(parents=True)
+        _ = (root / "early").write_text("old")
+        _ = (root / "late").write_text("old")
+        _ = (root / "sitecustomize.py").write_text("""
+import sys
+from pathlib import Path
+
+class ObserveImports:
+    def find_spec(self, name, path=None, target=None):
+        modules = {"scripts.mac_test.claim_state": "early", "scripts.buildlog.store": "late"}
+        if name in modules:
+            revision = Path(__file__).with_name(modules[name]).read_text()
+            print(f"{modules[name]} {revision}", flush=True)
+
+sys.meta_path.insert(0, ObserveImports())
+print("placement image", flush=True)
+""")
+        write_memory_config(root / "build_admission.conf")
+        _ = (root / "build_targets.conf").write_text(
+            "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\n"
+            + "settings.mac-linux=mac_linux.conf\nkind.natedev=local\nplatform.natedev=linux\n"
+            + UNREACHABLE_WAIT_FIXTURE)
+        staff_file = root / "staff.json"
+        _ = staff_file.write_text('{"rows": []}')
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith(("BUILDLOG_", "CLAUDE_", "CODEX_", "GIT_", "PYTHON"))}
+        environment.update(HOME=str(root), XDG_STATE_HOME=str(state), BUILDLOG_DIR=str(root / "log"),
+                           CONF_DIR=str(root), ADMISSION_SOCKET=str(root / "unused.sock"),
+                           CLAUDE_SESSION_NAME="fixture placement", USER_ZONE="UTC", STAFF_FILE=str(staff_file),
+                           PYTHONPATH=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        request_file = root / "request.json"
+        command = [sys.executable, "-B", str(Path(client.__file__).resolve()), "place-step", "--once",
+                   "--pid", str(os.getpid()), "--since", "1", "--repo-root", str(root),
+                   "--assignment-file", str(root / "assignment.json"), "--request-file", str(request_file),
+                   "--", "cargo", "check"]
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = (root / "early").write_text("new")
+            with subprocess.Popen(command, cwd=root, env=environment, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, bufsize=0) as process:
+                try:
+                    assert process.stdout is not None
+                    self.assertTrue(select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+                    self.assertEqual(process.stdout.readline(), b"placement image\n")
+                    self.assertFalse(select.select([process.stdout], [], [], 1)[0])
+                    _ = (root / "late").write_text("new")
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                finally:
+                    process.kill()
+        self.assertEqual(process.returncode, 0, errors.decode())
+        lines = output.splitlines()
+        self.assertEqual(lines[:1], [b"placement image"])
+        self.assertCountEqual(lines[1:], [b"early new", b"late new"])
+        self.assertIsInstance(wire.parse_request(request_file.read_bytes()), wire.PlacementRequest)
 
     def test_stale_outer_markers_do_not_refuse_admission(self) -> None:
         for case in ("other-queue", "dead-holder", "released", "reused-pid"):
@@ -4870,3 +4931,50 @@ class ClientTests(unittest.TestCase):
             request, = transport.requests
             assert isinstance(request, wire.AdmitRequest)
             self.assertIsInstance(request.run, wire.NoRun)
+
+
+class ReloadCommandTests(unittest.TestCase):
+    """`reload` names the actor, the reload time, the revision and the run counts (List 1066)."""
+
+    PRODUCER: staff.StaffRow = staff.StaffRow(staff.StaffId("bob-id"), "producer", "bob", staff.StaffRoot(),
+                              current_session=staff.StaffId("bob-session"))
+
+    @staticmethod
+    def reading(waiting: int, running: int) -> records.QueueRead:
+        view = mock.Mock(waiting=tuple(range(waiting)), running=tuple(range(running)))
+        return cast(records.QueueRead, mock.Mock(view=view))
+
+    def run_reload(self, answer: wire.Ok | wire.Refused, words: str) -> tuple[int, str, str]:
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot",
+                                                return_value=staff.StaffSnapshot((self.PRODUCER,))))
+        _ = self.enterContext(mock.patch.object(client, "view", side_effect=[self.reading(19, 26), self.reading(19, 26)]))
+        reload = self.enterContext(mock.patch.object(client, "reload_service", return_value=answer))
+        output, errors = io.StringIO(), io.StringIO()
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "bob-session"}),
+              redirect_stdout(output), redirect_stderr(errors)):
+            status = client.main(["reload", "--words", words])
+        if words.strip():
+            reload.assert_called_once_with("bob-session", words)
+        else:
+            reload.assert_not_called()
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_reload_prints_the_actor_the_time_the_revision_and_the_counts(self) -> None:
+        status, output, _ = self.run_reload(wire.Ok(), "AWS reads stuck since 10:56")
+        self.assertEqual(status, 0)
+        first, second, third = output.splitlines()
+        self.assertRegex(first, r'^Reload requested by bob at \d\d:\d\d:\d\d \S+: "AWS reads stuck since 10:56"\.$')
+        self.assertRegex(second, r"^The service reloaded in \d+\.\d s \(revision \S+\)\.$")
+        self.assertEqual(third, "Waiting runs: 19 before, 19 after. Running runs: 26 before, 26 after.")
+
+    def test_reload_prints_the_refusal_and_exits_2(self) -> None:
+        refusal = wire.Refused(service.RELOAD_REFUSAL)
+        status, output, errors = self.run_reload(refusal, "AWS reads stuck")
+        self.assertEqual((status, output), (2, ""))
+        self.assertEqual(errors, f"Refused: {service.RELOAD_REFUSAL}.\n")
+        self.assertTrue(errors.endswith("Send the reason to your showrunner.\n"))
+
+    def test_reload_without_words_is_refused_before_a_request(self) -> None:
+        status, _, errors = self.run_reload(wire.Ok(), " ")
+        self.assertEqual(status, 2)
+        self.assertIn("a reload needs the reason in words", errors)

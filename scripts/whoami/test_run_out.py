@@ -262,6 +262,16 @@ class RunOutTests(unittest.TestCase):
         self.assertLess(idle[1].at, idle[-1].at - REACH)
         self.assertEqual(rate(idle), run_out.NoUsageRate())
 
+    def test_page_rate_ignores_duplicate_times_when_it_uses_the_last_rise(self) -> None:
+        flat = climb([70, 70, 71, 71, 71, 71, 71, 71, 71, 71, 71])
+        readings = [*flat[:2], Reading(flat[2].at, 70), *flat[2:4], flat[3], *flat[4:]]
+        current = flat[-1]
+        rate = run_out.page_usage_rate("claude4", current, current.at, last_rise_reach=REACH,
+                                      lookback=timedelta(hours=1), histories={"claude4": readings},
+                                      current_reset=NoResetKnown(), arrivals=())
+        self.assertEqual(rate, run_out.LastStepRate(
+            run_out.ObservedUsage(1, timedelta(minutes=90), flat[1].at, current.at)))
+
     def test_page_rate_sums_only_roles_with_a_same_tool_rate(self) -> None:
         lookback = timedelta(minutes=40)
         now = START + timedelta(minutes=4)
@@ -352,6 +362,34 @@ class RunOutTests(unittest.TestCase):
         self.assertIsInstance(rate.prior, run_out.NoUsageRate)
         self.assertEqual((rate.since, rate.usage.duration), (move.at, timedelta(minutes=12)))
         self.assertEqual(rate.points_per_hour, 30)
+
+
+class EstimatedWeeklyLeftTests(unittest.TestCase):
+    def test_the_estimate_counts_from_the_last_change_at_the_page_rate(self) -> None:
+        readings = climb([40, 41, 41, 41])
+        current = readings[-1]
+        now = current.at + timedelta(minutes=5)
+        # The value changed at the second reading, 25 minutes before now; 1.2 points an hour gives 0.5.
+        self.assertAlmostEqual(run_out.estimated_weekly_left(readings, current, 1.2, now), 58.5)
+
+    def test_the_estimate_stays_above_the_next_whole_reading(self) -> None:
+        readings = climb([40, 41])
+        current = readings[-1]
+        left = run_out.estimated_weekly_left(readings, current, 6, current.at + timedelta(hours=2))
+        self.assertAlmostEqual(left, 59 - run_out.ESTIMATE_STEP_LIMIT)
+        self.assertGreater(left, 58)
+
+    def test_a_newer_current_value_starts_the_estimate_at_its_own_time(self) -> None:
+        readings = climb([40, 40])
+        current = Reading(readings[-1].at + timedelta(minutes=2), 41)
+        self.assertEqual(run_out.estimated_weekly_left(readings, current, 3, current.at), 59)
+
+    def test_a_used_up_or_idle_account_shows_its_whole_reading(self) -> None:
+        readings = climb([99, 100])
+        later = readings[-1].at + timedelta(hours=1)
+        self.assertEqual(run_out.estimated_weekly_left(readings, readings[-1], 5, later), 0)
+        idle = climb([30, 30])
+        self.assertEqual(run_out.estimated_weekly_left(idle, idle[-1], 0, later), 70)
 
 
 if __name__ == "__main__":

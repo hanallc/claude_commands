@@ -72,6 +72,10 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #price-table th[aria-sort="ascending"]::before, #price-table th[aria-sort="descending"]::before {
   content: "▲"; margin-inline-end: 3px; font-size: 0.7rem; }
 #price-table th[aria-sort="descending"]::before { content: "▼"; }
+#price-table .scroll:has([data-empty-result]) { container-type: inline-size; }
+#price-table .empty-result-content {
+  position: sticky; inset-inline-start: 16px; max-width: calc(100cqw - 32px);
+}
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0 0; font-size: 0.82rem; color: var(--ink-2); }
 .swatch { display: inline-block; width: 30px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .swatch.scale { background: linear-gradient(to right, var(--scale-low), var(--scale-mid), var(--scale-high));
@@ -116,6 +120,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #spend .note { margin-top: 12px; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
+#late-bill summary { cursor: pointer; margin-top: 6px; }
 #quota-help li + li { margin-top: 4px; }
 #accounts td { vertical-align: top; white-space: normal; }
 #accounts td:first-child { white-space: nowrap; }
@@ -139,9 +144,9 @@ __PAGE_TITLE__
   <h2>Spend <span class="unit">(USD)</span></h2>
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
-  <div id="settled-notes"></div>
+  <div id="limit-notes"></div>
 </section>
-<nav class="regions" aria-label="AWS table filters">
+<nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
   <div class="chips" role="group" aria-labelledby="geographies-label" id="geographies"></div>
   <span class="regions-label" id="regions-label">Regions</span>
@@ -213,6 +218,14 @@ __PAGE_TITLE__
     </tbody>
   </table>
 </section>
+<section class="card" id="late-bill" hidden>
+  <h2>Late bill changes <span class="unit">(USD)</span></h2>
+  <details id="late-bill-days">
+    <summary id="late-bill-summary"></summary>
+    <p class="note">AWS changed these days after they settled. Month to date already uses the newest amounts.</p>
+    <div id="late-bill-table"></div>
+  </details>
+</section>
 </main>
 <script id="aws-prices-data" type="application/json">__AWS_PRICES_DATA__</script>
 <script id="aws-gate-time-data" type="application/json">__AWS_GATE_TIME_DATA__</script>
@@ -234,7 +247,6 @@ const SVG = "http://www.w3.org/2000/svg";
 const SHOW = [["spot", "Spot price", "Spot", "USD/h"], ["cost", costViewLabel(), "Gate", "USD"],
               ["quota", "Quota", "Fit", "boxes"]];
 const TYPES = [["standard", "Standard"], ["gpu", "GPU"]];
-const RUN_SCOPE_ALIASES = new Map([["merge-gate", "gate"], ["targeted-test", "test-affected"]]);
 const query = new URLSearchParams(location.search);
 let shown = new Set(data.regions);
 const measures = new Set(query.has("show") ? query.get("show").split(",") : SHOW.map(([key]) => key));
@@ -245,8 +257,7 @@ const QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts";
 let amountDrafts = null;
 // By default the price table hides a region with no Spot offer for any type.
 let offeredOnly = query.get("offers") !== "all";
-const savedScope = query.get("runs");
-let scope = RUN_SCOPE_ALIASES.get(savedScope) ?? savedScope;
+let scope = query.get("runs");
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -451,8 +462,25 @@ function drawSpend() {
   });
   document.getElementById("spend-tiles").replaceChildren(...tiles);
   document.getElementById("spend-note").textContent = data.spend.unavailable || data.spend.forecast;
-  const settled = (data.settled_notes ?? []).map(note => element("p", note, "note"));
-  document.getElementById("settled-notes").replaceChildren(...settled);
+  const limits = (data.limit_notes ?? []).map(note => element("p", note, "note"));
+  document.getElementById("limit-notes").replaceChildren(...limits);
+  drawLateBill();
+}
+
+function drawLateBill() {
+  const late = data.late_bill ?? {summary: "", rows: []};
+  document.getElementById("late-bill").hidden = !late.summary;
+  document.getElementById("late-bill-summary").textContent = late.summary;
+  const grid = element("table");
+  const head = grid.createTHead().insertRow();
+  ["Day (UTC)", "First amount", "Newest amount", "Change"].forEach((title, index) =>
+    head.append(element("th", title, index ? "n" : "")));
+  const body = grid.createTBody();
+  for (const row of late.rows) {
+    const line = body.insertRow();
+    row.forEach((cell, index) => line.append(element("td", cell, index ? "n" : "")));
+  }
+  document.getElementById("late-bill-table").replaceChildren(grid);
 }
 drawSpend();
 
@@ -769,8 +797,36 @@ function drawPrices() {
   }
   note.textContent = [...causes].join(" ");
   note.hidden = !note.textContent;
-  const content = rows.length ? pricesAndQuotas(quota, tables.spot, sources, rows, requests)
-    : element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
+  let content = pricesAndQuotas(quota, tables.spot, sources, rows, requests);
+  if (!rows.length) {
+    const labels = [];
+    if (shown.size !== data.regions.length) {
+      const geography = [...document.querySelectorAll("#geographies button:not(.all)[aria-pressed='true']")]
+        .map(chip => chip.textContent);
+      const regions = data.regions.filter(region => shown.has(region) && !geography.includes(geographyOf(region)));
+      if (geography.length) labels.push("Geography: " + geography.join(", "));
+      if (regions.length || !shown.size) labels.push("Regions: " + (regions.join(", ") || "none"));
+    }
+    const selectedMeasures = SHOW.filter(([key]) => measures.has(key));
+    if (selectedMeasures.length !== SHOW.length) {
+      labels.push("Show: " + (selectedMeasures.map(([, label]) => label).join(", ") || "none"));
+    }
+    if (types === "gpu") labels.push("Types: GPU");
+    const hasRunCosts = quota.headers.length > 2 && sources.some(source => source.table === tables.cost);
+    if (hasRunCosts && scopeCosts() !== data.runs[0]) labels.push("Runs: " + scopeCosts().label);
+    const filtered = updateEmptyResult(content.firstElementChild, {
+      empty: quota.rows.length > 0 || data.quotas[0].rows.length > 0, labels,
+      resetFilters: () => {
+        for (const [key] of SHOW) measures.add(key);
+        types = "standard";
+        scope = null;
+        showRegions(new Set(data.regions));
+        keepInUrl();
+        document.querySelector("#geographies button").focus({preventScroll: true});
+      },
+    });
+    if (!filtered) content = element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
+  }
   holder.replaceChildren(content);
   content.scrollLeft = scrollLeft;
   document.getElementById("gpu-gate-note").hidden = group === 0 || sources.length > 0 || !measures.has("cost");
@@ -950,7 +1006,10 @@ function showRegions(next) {
   shown = next;
   markRegions();
   draw();
-  remember(REGIONS_KEY, JSON.stringify([...shown]));
+  try {
+    if (shown.size === data.regions.length) localStorage.removeItem(REGIONS_KEY);
+    else localStorage.setItem(REGIONS_KEY, JSON.stringify([...shown]));
+  } catch (error) { /* Keep the choice for this view only. */ }
 }
 function configureRegionFilter() {
   const geographies = [...new Set(data.regions.map(geographyOf))];

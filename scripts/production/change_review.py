@@ -16,6 +16,7 @@ Run backfill-production [--list PATH] [--write] to resolve empty cells from reco
 Run backfill-items [--list PATH] [--repo PATH] [--dry-run] to report proposed List links.
 Run backfill-items --write [--owner LIST=NAME] [--matches TSV] to link each row to its List item, mark a closed row with no item "before the List", and give an open row a new item.
 Run backfill-items --trial DIR --slices N to map each row to a List item or a new item without a write.
+Run producer-move --from ID --to SHOWRUNNER to preview Producer changes. Add --write to save them.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -57,6 +58,7 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 
 from scripts.production import investigation, issues, record_store  # noqa: E402
 from scripts.production.proposals_folder import owner_docs, scope_docs  # noqa: E402
+
 from scripts.production import change_routing, delivery_state, session_staff, showrunner_tree, showrunners, staff, unit_config, unit_lookup
 from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
@@ -1306,6 +1308,19 @@ def _refuse_image_problem(change: PublicationChange, reason: str) -> None:
     raise ChangeReviewError(f"{change.checkpoint[:SHORT]}: {reason}")
 
 
+def _retired_unit_parent(producer: staff.StaffId, record: staff.StaffSnapshot) -> str | None:
+    """Return None without retirement evidence. Return an empty string if the evidence has no parent."""
+    member = record.rows_by_id.get(producer)
+    if member is not None and member.kind == "unit" and isinstance(member.worktree, staff.RemovedWorktree):
+        return str(member.parent.id) if isinstance(member.parent, staff.ReportsTo) else ""
+    receipt = record.retirement_cleanup.get(producer)
+    if isinstance(receipt, staff.RetiredUnitCopyCleanup):
+        return str(receipt.parent)
+    if isinstance(receipt, staff.RetirementCheckoutClaim):
+        return ""
+    return None
+
+
 def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day: date, merged: str, production: Path,
                 rank: str = "", owners: Sequence[Path] = (),
                 producers: Sequence[staff.StaffId | UnknownProducer] = (), *,
@@ -1330,10 +1345,18 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     row_producers = [change.producer if isinstance(change, PublicationChange)
                      else producers[index] if producers else UnknownProducer() for index, change in enumerate(changes)]
 
-    identities = [str(unit_lookup.doc_owner(owner, record).id)
-                  if isinstance(change, PublicationChange)
-                  else str(producer) if isinstance(producer, str) else row_production(owner, record)
-                  for change, owner, producer in zip(changes, row_owners, row_producers)]
+    identities: list[str] = []
+    producer_cells: list[str] = []
+    for change, owner, producer in zip(changes, row_owners, row_producers):
+        retired_parent = _retired_unit_parent(producer, record) if isinstance(producer, str) else None
+        if isinstance(change, PublicationChange):
+            identity = str(unit_lookup.doc_owner(owner, record).id)
+        elif isinstance(producer, str) and retired_parent is None:
+            identity = str(producer)
+        else:
+            identity = retired_parent or row_production(owner, record)
+        identities.append(identity)
+        producer_cells.append(identity if retired_parent is not None else str(producer) if isinstance(producer, str) else "")
     unregistered: set[str] = set()
     pending_rows: list[str] = []
 
@@ -1399,7 +1422,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         rows = [_row(path, columns, {**dict.fromkeys(columns, ""),
                                      "#": f"C{number + offset}", "Change": _cell(items[index].change), "Merged": when,
                                      "On the Mac build": NOT_YET, CHECK: _cell(items[index].how()), URGENCY: _cell(rank),
-                                     KIND: "", PRODUCER: str(row_producers[index]) if isinstance(row_producers[index], str) else "",
+                                     KIND: "", PRODUCER: producer_cells[index],
                                      PRODUCTION: _cell(identities[index]),
                                      IMAGE: row_images[index], ADD_REQUEST: request_id})
                 for offset, index in enumerate(selected)]
@@ -2245,7 +2268,10 @@ class _ListItemsAPI(Protocol):
 
     def reported_change_keys(self, keys: Collection[str]) -> frozenset[str]: ...
 
-    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
+    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                        kind: str = ...) -> str: ...
+
+    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> str: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
@@ -2556,6 +2582,7 @@ class _NewChangeItem:
     title: str
     key: str
     owner: staff.StaffId
+    kind: str
 
 
 def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Mapping[str, staff.StaffId],
@@ -2564,7 +2591,7 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
 
     1. A row that a match names gets that item in its Item cell.
     2. A row with no item and a closed verdict stays out of the List: its Item cell says "before the List".
-    3. A row with no item and no closed verdict gets a new open item.
+    3. A row with no item and no closed verdict gets a new open item, with the most likely type of its change.
     A rerun changes nothing, because each row then names its item or "before the List".
     Every row is planned, and every owner found, before the first write.
     """
@@ -2594,8 +2621,11 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
                 plan.append((row["#"], BEFORE_LIST))
             else:
                 counts["new open item"] += 1
-                plan.append((row["#"], _NewChangeItem(_change_item_title(row), key,
-                                                      _backfill_owner(path, row, router, owners))))
+                title = _change_item_title(row)
+                subjects = [commit.subject for commit in links.matching_commits(row, repos)]
+                kind = _list_items_api().likely_type(title, subjects)
+                counts[f"new open {kind}"] += 1
+                plan.append((row["#"], _NewChangeItem(title, key, _backfill_owner(path, row, router, owners), kind)))
         plans.append((path, plan))
     report: list[str] = []
     for path, plan in plans:
@@ -2603,8 +2633,9 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
         for number, target in plan:
             if isinstance(target, _NewChangeItem):
                 cells[number] = _list_items_api().add_change_item(target.title, owner=target.owner,
-                                                                  review_key=target.key, source=BACKFILL_SOURCE)
-                report.append(f"{target.key} | new open item | {cells[number]}")
+                                                                  review_key=target.key, source=BACKFILL_SOURCE,
+                                                                  kind=target.kind)
+                report.append(f"{target.key} | new open item | {cells[number]} | {target.kind}")
             else:
                 cells[number] = target
         if cells:
@@ -3191,6 +3222,50 @@ def review_rows(path: Path) -> list[dict[str, str]]:
     """Read pending and saved page answers from the authoritative list."""
     snapshot = review_snapshot(path)
     return [*snapshot.pending, *snapshot.reviewed]
+
+
+def move_producer(previous: staff.StaffId, owner: staff.StaffId, *, write: bool) -> list[str]:
+    """Move matching Producer cells in every change-review list."""
+    folder = lists_directory().resolve()
+    if not folder.exists():
+        return []
+    report: list[str] = []
+    updates: dict[Path, list[str]] = {}
+    with _list_directory_lock(folder) if write else nullcontext():
+        paths = {review_list_source(path) for path in folder.iterdir() if path.match(PREFIX + "*.md")}
+        for path in sorted(paths):
+            if path.parent != folder:
+                raise ChangeReviewError(f"{path}: the review list is outside {folder}")
+            lines = path.read_bytes().decode("utf-8").splitlines(keepends=True)
+            for section in (SECTION, REVIEWED):
+                if not any(line.strip() == section for line in lines):
+                    continue
+                columns, first, end = _table(path, lines, section)
+                if PRODUCER not in columns:
+                    continue
+                producer = columns.index(PRODUCER) + 1
+                title = columns.index("Change") + 1
+                for index in range(first, end):
+                    cells = _BOUNDARY.split(lines[index])
+                    if len(cells) != len(columns) + 2:
+                        raise ChangeReviewError(f"{path}: {cells[1].strip()} has the wrong number of cells")
+                    if cells[producer].strip() != previous:
+                        continue
+                    words = " ".join(_plain(cells[title]).split())[:80]
+                    report.append(f"{path.name}  {cells[1].strip()}  {words}  {previous} -> {owner}")
+                    cells[producer] = cells[producer].replace(previous, owner, 1)
+                    lines[index] = "|".join(cells)
+                    updates[path] = lines
+        if write:
+            published: list[Path] = []
+            try:
+                for path, lines in updates.items():
+                    write_bytes_atomic(path, "".join(lines).encode("utf-8"))
+                    published.append(path)
+            finally:
+                if published:
+                    _commit(published, f"move Producer {previous} to {owner}")
+    return report
 
 
 def _review_table(path: Path, lines: list[str], section: str, *,
@@ -4441,6 +4516,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
             "request_id"),
     "batch": ("file",),
     "join-lists": ("from_name", "to_name", "dry_run"),
+    "producer-move": ("from_name", "to_name", "write"),
     "edit": ("list", "production", "row", "change", "check", "see", "image", "output"),
     "show": ("list", "production", "row"),
     "mark-important": ("list", "production", "row"),
@@ -4497,6 +4573,21 @@ def _run(options: CommandLine) -> int:
                 print(line)
         case "join-lists":
             for line in join_lists(options.from_name, options.to_name, dry_run=options.dry_run):
+                print(line)
+        case "producer-move":
+            try:
+                previous = staff.native_id(_words("from", options.from_name))
+            except staff.StaffRefused as error:
+                raise ChangeReviewError(str(error)) from error
+            target = _words("to", options.to_name)
+            record = staff.authority_snapshot()
+            if previous in record.rows_by_id:
+                raise ChangeReviewError(f"{previous}: --from needs a removed staff id.")
+            owners = [row for row in staff.active(record, "showrunner") if target in (row.id, row.name)
+                      and not isinstance(row.exited, staff.Exited) and row.id not in record.pending_retire]
+            if len(owners) != 1:
+                raise ChangeReviewError(f"{target}: --to needs a live showrunner.")
+            for line in move_producer(previous, owners[0].id, write=options.write):
                 print(line)
         case "edit":
             target = _row_option(options)
@@ -4615,7 +4706,8 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
-                                                   "backfill-production", "backfill-items", "image", "batch", "join-lists"))
+                                                   "backfill-production", "backfill-items", "image", "batch", "join-lists",
+                                                   "producer-move"))
     _ = parser.add_argument("--repo", default=".")
     for name in ("checkpoint", "previous", "merge-branch", "list", "merged", "step", "change", "check", "see",
                  "row", "verdict", "reason", "at", "who", "validation", "production", "urgency", "due", "after", "kind", "image", "output", "file"):

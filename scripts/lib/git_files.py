@@ -14,7 +14,7 @@ import stat
 import subprocess
 import time
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -195,6 +195,33 @@ def objects_in_git_directory(git_dir: Path, *, on_link: Callable[[Path], None] |
     return _common_directory(_folder(git_dir, git_dir, on_link=on_link), on_link).path / "objects"
 
 
+def _git_file_location(path: Path, entry: str) -> str:
+    prefix, separator, location = entry.strip().partition(":")
+    if not separator or prefix != "gitdir" or not location.strip():
+        raise UnreadableGitFiles(path, "expected a gitdir: line")
+    return location.strip()
+
+
+def worktree_back_pointer(registration: Path, *, parent: int) -> Path:
+    """Read the checkout that a worktree registration names."""
+    pointer = registration / "gitdir"
+    directory = os.open(registration.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        descriptor = os.open("gitdir", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise UnreadableGitFiles(pointer, "expected a regular gitdir file")
+            with os.fdopen(descriptor, encoding="utf-8", errors="surrogateescape", closefd=False) as stream:
+                target = stream.read().removesuffix("\n")
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+    if not target:
+        raise UnreadableGitFiles(pointer, "empty gitdir path")
+    return (registration / target).resolve()
+
+
 def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Checkout:
     """Read the checkout whose `.git` entry is in this folder, with no search of parent folders."""
     dot_git = toplevel / ".git"
@@ -207,10 +234,7 @@ def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Chec
     if isinstance(entry, _ResolvedGitDirectory):
         git_dir = entry
     else:
-        entry = entry.strip()
-        location = entry.removeprefix("gitdir:").strip()
-        if not entry.startswith("gitdir:") or not location:
-            raise UnreadableGitFiles(dot_git, "expected a gitdir: line")
+        location = _git_file_location(dot_git, entry)
         git_dir = _folder(toplevel / location, dot_git, missing=MissingReferencedGitDirectory, on_link=on_link)
     common_dir = _common_directory(git_dir, on_link)
     return Checkout(toplevel.resolve(), git_dir.path, common_dir.path, git_dir.status, common_dir.status)
@@ -459,9 +483,48 @@ class AlternateEvidence:
     unreadable: str
 
 
+def alternate_is_missing(path: Path) -> bool:
+    """Check that the alternate has no entry and has a reachable parent directory."""
+    if not isinstance(_entry_status(path), _AbsentGitEntry):
+        return False
+    for parent in path.parents:
+        status = _entry_status(parent)
+        if isinstance(status, _AbsentGitEntry):
+            continue
+        if stat.S_ISLNK(status.st_mode):
+            status = parent.stat()
+        return stat.S_ISDIR(status.st_mode)
+    return False
+
+
+def missing_alternate_removal_problem(paths: Iterable[Path], source: Path, *other_sources: Path) -> str:
+    """Check absolute alternate paths against the original locations of the removal trees."""
+    roots = (source, *other_sources)
+    for path in sorted(paths):
+        prefix = Path(os.sep)
+        try:
+            status = _entry_status(prefix)
+            for part in path.parts[1:]:
+                if isinstance(status, os.stat_result) and not stat.S_ISDIR(status.st_mode):
+                    return f"{path}: Git alternate ancestor {prefix} must be a real folder"
+                prefix = prefix.parent if part == ".." else prefix / part
+                status = _entry_status(prefix)
+        except UnreadableGitFiles as error:
+            return f"{path}: cannot verify that the Git alternate is still missing: {error}"
+        if isinstance(status, os.stat_result):
+            return f"{path}: a missing Git alternate appeared after the scan"
+        if any(prefix.is_relative_to(root) for root in roots):
+            return f"{path}: the Git alternate points inside the source at {prefix}"
+    return ""
+
+
 def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline: float, *,
-                  hold: Callable[[Path], None] | None = None) -> tuple[set[Path], set[Path], str]:
-    """Find object stores and the files that they need. Hold paths before opening the alternates file."""
+                  hold: Callable[[Path], None] | None = None,
+                  on_missing_alternate: Callable[[Path], None] = lambda _path: None) -> tuple[set[Path], set[Path], str]:
+    """Find object stores and the files that they need.
+
+    Hold paths before reading alternates. Report the lookup path and resolved path of each missing alternate.
+    """
     pending = [objects]
     visited: set[Path] = set()
     stores: set[Path] = set()
@@ -471,7 +534,8 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
         if time.monotonic() >= deadline:
             return stores, files, unreadable or "the borrowed object scan timed out"
         store = pending.pop()
-        stores.add(Path(os.path.abspath(store)))
+        absolute = Path(os.path.abspath(store))
+        stores.add(absolute)
         links: set[Path] = set()
         try:
             folder = _path_links(store, links.add)
@@ -484,6 +548,19 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
         if hold is not None:
             for path in (store, folder, *sorted(links)):
                 hold(path)
+        if store != objects:
+            try:
+                missing = alternate_is_missing(store) and (
+                    store == folder or isinstance(_entry_status(folder), _AbsentGitEntry))
+            except (OSError, UnreadableGitFiles) as error:
+                unreadable = unreadable or str(error)
+                continue
+            if missing:
+                lookup = store.absolute()
+                on_missing_alternate(lookup)
+                if folder != lookup:
+                    on_missing_alternate(folder)
+                continue
         if folder in visited:
             continue
         visited.add(folder)

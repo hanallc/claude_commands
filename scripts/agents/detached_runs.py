@@ -42,6 +42,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
+from functools import partial
 from importlib import import_module
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, SourceFileLoader
@@ -50,7 +51,7 @@ from itertools import islice
 from pathlib import Path
 from threading import Thread
 from types import CodeType, ModuleType
-from typing import IO, TYPE_CHECKING, Literal, Protocol, TypedDict, TypeGuard, cast, override
+from typing import IO, TYPE_CHECKING, BinaryIO, Literal, Protocol, TypedDict, TypeGuard, cast, override
 
 from scripts.agents import detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
@@ -60,7 +61,8 @@ from scripts.agents.detached_run_record import (
 )
 from scripts.buildlog import treekey
 from scripts.direct import recorder_state
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs, verify_script_pin
+from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, session_call, unit_runs,
+                         verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_command_program
 from scripts.lib.process_stop import run_file_lock
@@ -111,7 +113,7 @@ sys.exit(launch_in_slice(Path(os.environ["UNIT_DETACHED_RECORD"]), ScopeUnit(sli
 # Its watcher reads the supervisor pipe. An end of input without "done" means that the supervisor ended
 # before the command: a kill of any kind or a crash. The watcher then runs `supervisor-gone`.
 COMMAND_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
-                + '(read -r end; [ "$end" = done ] || exec "$watcher_python" "$watcher_script" supervisor-gone '
+                + '(cd / || exit 125; read -r end; [ "$end" = done ] || exec "$watcher_python" "$watcher_script" supervisor-gone '
                 + '"$UNIT_DETACHED_RECORD") <&0 & exec 0</dev/null; exec "$@"')
 SUPERVISOR_GONE_REASON = "the supervisor ended before the command, so its watcher stopped the command"
 
@@ -137,6 +139,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     push_alert_delivery: str
     push_alert_missing_director_reported: Literal[True]
     push_alert_reported_causes: list[str]
+    copies_source_released: Literal[True]
 
 
 def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
@@ -228,6 +231,14 @@ class RunOwnerUnavailable:
     reason: str
 
 
+def director_run_folder(staff_id: staff.StaffId) -> Path:
+    """The director's open run from its staff row; without one, its own folder by staff ID."""
+    member = staff.local_snapshot().by_id(staff_id)
+    if member is not None and isinstance(member.run, staff.OpenRun) and not _start_refusal(member.run.path):
+        return member.run.path
+    return unit_runs.staff_run_folder(staff_id)
+
+
 def _run_owner(record: RunRecord, membership: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnavailable:
     """The worker, unit director, or showrunner that owns the run."""
     member = membership.by_id(staff.StaffId(record.get("staff_id", "")))
@@ -246,6 +257,41 @@ def record_lock(path: Path) -> Generator[None]:
     """Serialize supervisor updates and drain stop reasons for one record."""
     with run_file_lock(path, path.with_suffix(".record.lock")):
         yield
+
+
+def release_copies_source() -> None:
+    """Save source release for the current copies command generation."""
+    if not (record_name := os.environ.get("UNIT_DETACHED_RECORD")):
+        return
+    path = Path(record_name)
+    with record_lock(path):
+        record = _read_record(path)
+        leader = record.get("command_pid", 0)
+        if (record["status"] != "running" or os.getpgrp() != record.get("command_group")
+                or not isinstance(_saved_process(leader, record.get("command_started")), process_start.Started)):
+            return
+        command = record["command"]
+        with cancellation.deferred_stops():
+            while command:
+                cancellation.check()
+                launcher = Path(command[0]).name
+                if launcher == "env":
+                    command = command[1:]
+                    while command and command[0] in ("-C", "--chdir", "-u", "--unset"):
+                        cancellation.check()
+                        command = command[2:]
+                    while command and ("=" in command[0] or command[0] == "--"):
+                        cancellation.check()
+                        command = command[1:]
+                elif launcher == "systemd-run" and "--scope" in command and "--" in command:
+                    command = command[command.index("--") + 1:]
+                else:
+                    break
+        program = parse_command_program(command)
+        if isinstance(program, OtherCommand) or program[0] != "copies.py" or program[1][:1] != ["run"]:
+            return
+        record["copies_source_released"] = True
+        write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
 PENDING_STOP_SUFFIX = ".stop-pending"
@@ -563,17 +609,19 @@ def _signal_frozen_builds_slice(
             _frozen_slice_events(events, time.monotonic() + grace)
             pids = _slice_member_pids(directory)
             members: dict[int, int] = {}
-            for pid in pids:
-                started = process_start.proc_table_start(pid, process_stop.PROC)
-                if isinstance(started, (process_start.Gone, process_start.Zombie)):
-                    continue
-                if not isinstance(started, process_start.Started):
-                    raise BuildsSliceStopRefused(f"Cannot verify run slice PID {pid}.")
-                process = process_stop.ProcessLifetime(pid, started.start)
-                members[pid] = descriptors.enter_context(process_stop.pin_process(process))
-                arguments = live_process_arguments(process_stop.PROC / str(pid), process.start)
-                if not isinstance(arguments, list) or not arguments or command_requires_own_stop(arguments):
-                    raise BuildsSliceStopRefused(f"Run slice PID {pid} requires its own stop path.")
+            with cancellation.deferred_stops():
+                for pid in pids:
+                    cancellation.check()
+                    started = process_start.proc_table_start(pid, process_stop.PROC)
+                    if isinstance(started, (process_start.Gone, process_start.Zombie)):
+                        continue
+                    if not isinstance(started, process_start.Started):
+                        raise BuildsSliceStopRefused(f"Cannot verify run slice PID {pid}.")
+                    process = process_stop.ProcessLifetime(pid, started.start)
+                    members[pid] = descriptors.enter_context(process_stop.pin_process(process))
+                    arguments = live_process_arguments(process_stop.PROC / str(pid), process.start)
+                    if not isinstance(arguments, list) or not arguments or command_requires_own_stop(arguments):
+                        raise BuildsSliceStopRefused(f"Run slice PID {pid} requires its own stop path.")
             if members.keys() - _slice_member_pids(directory):
                 raise BuildsSliceStopRefused("A checked process left the run slice.")
             if b"frozen 1" not in os.pread(events, 4096, 0).splitlines():
@@ -598,6 +646,8 @@ def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, ki
 
 
 def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+    from scripts.lib import limit_stops
+
     if process_stop.slice_processes_end_by(run_slice, time.monotonic()):
         return
     path = process_stop.CGROUP_ROOT / Path(run_slice["path"]).relative_to("/")
@@ -609,6 +659,8 @@ def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace
         _ = _signal_frozen_builds_slice(directory, signal.SIGTERM, grace)
         if process_stop.slice_processes_end_by(run_slice, time.monotonic() + grace):
             return
+        limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                           f"run slice {run_slice['unit']} still ran after SIGTERM")
         checked = _signal_frozen_builds_slice(directory, signal.SIGKILL, kill_grace)
         if process_stop.slice_processes_end_by(run_slice, time.monotonic() + kill_grace):
             return
@@ -637,6 +689,7 @@ def _refuse_builds_slice_stop(path: Path) -> None:
             # The record reader requires the flag while a hold request is pending.
             if not record.get("pending_hold_stop_requests"):
                 _ = record.pop("stop_pass_requested", None)
+                _ = record.pop("self_stop", None)
             _ = record.pop("stop_reason", None)
             # Supervisor cleanup must keep the member check after notice acknowledgment.
             record["scope_error"] = BUILDS_SLICE_STOP_REFUSAL
@@ -683,6 +736,7 @@ def _confirm_slice_end(path: Path, run_slice: process_stop.RunSliceIdentity) -> 
         if builds_refused:
             del record["scope_error"]
             _ = record.pop("stop_pass_requested", None)
+            _ = record.pop("self_stop", None)
         if pending_requests:
             record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
         if cleanup_pending or pending_requests or builds_refused:
@@ -721,7 +775,7 @@ def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: 
 
 def _stop_slice_command(
     path: Path, run_slice: process_stop.RunSliceIdentity, reason: str, *,
-    check: Callable[[], bool], retry_slice_read: bool, stop_notice_id: str, hold_request_id: str,
+    check: Callable[[], bool], self_stop: bool, retry_slice_read: bool, stop_notice_id: str, hold_request_id: str,
 ) -> bool:
     grace, kill_grace = _scope_stop_graces()
     with _scope_stop_lock(path, blocking=True):
@@ -750,6 +804,10 @@ def _stop_slice_command(
                 if refused:
                     del record["scope_error"]
                 record.update(stop_reason=reason, stop_pass_requested=True)
+                if self_stop:
+                    record["self_stop"] = True
+                else:
+                    _ = record.pop("self_stop", None)
                 if stop_notice_id:
                     record["stop_notice_id"] = stop_notice_id
             if new_hold_request:
@@ -816,8 +874,11 @@ def stop_command(
         run_slice = record["command_slice"]
         if not process_stop.is_slice_identity(run_slice):
             raise process_stop.SliceStopFailed("the saved run slice is invalid")
-        return _stop_slice_command(path, run_slice, reason, check=check, retry_slice_read=retry_slice_read,
-                                   stop_notice_id=stop_notice_id, hold_request_id=hold_request_id)
+        self_stop = (stop_pass and not stop_notice_id and not hold_request_id
+                     and _stop_caller_is_owner(record.get("staff_id"), os.environ))
+        return _stop_slice_command(path, run_slice, reason, check=check, self_stop=self_stop,
+                                   retry_slice_read=retry_slice_read, stop_notice_id=stop_notice_id,
+                                   hold_request_id=hold_request_id)
     if stop_notice_id:
         return False
     starting_command = _recorded_group(record)
@@ -914,6 +975,19 @@ def _number(value: object, default: float) -> float:
     return float(value) if isinstance(value, (int, float)) else default
 
 
+def _finished_within(path: Path, record: Mapping[str, object]) -> bool:
+    """Keep a director's finished run for the configured age: no receipt proves that the director read it.
+
+    Read the end time, or the record's last write when the end time is absent.
+    """
+    stamp = record.get("finished_at")
+    try:
+        finished = datetime.fromisoformat(stamp).timestamp() if isinstance(stamp, str) else path.stat().st_mtime
+    except ValueError:
+        finished = path.stat().st_mtime
+    return time.time() - finished < conf.read("detached_runs").whole("finished_director_run_keep_seconds")
+
+
 def _group_is_live(
     group: int, *, budget: process_start.ProcessReadBudget = process_start.STANDARD_PROCESS_READ_BUDGET,
 ) -> bool:
@@ -922,8 +996,8 @@ def _group_is_live(
     if timeout <= 0:
         return True
     try:
-        result = subprocess.run(["ps", "-A", "-o", "pgid=", "-o", "stat="],
-                                capture_output=True, text=True, check=True, timeout=timeout)
+        result = cancellation.interruptible(partial(subprocess.run, ["ps", "-A", "-o", "pgid=", "-o", "stat="],
+                                                   capture_output=True, text=True, check=True, timeout=timeout))
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return True
     if result.stderr or not result.stdout.strip():
@@ -949,7 +1023,7 @@ def _saved_process(
     """Read the saved process identity and identify a reused PID."""
     if not isinstance(started, str) or not started or _integer(pid) <= 0:
         return process_start.Gone()
-    observed = process_start.process_start(_integer(pid), budget=budget)
+    observed = cancellation.interruptible(partial(process_start.process_start, _integer(pid), budget=budget))
     if isinstance(observed, (process_start.Started, process_start.Zombie)) and observed.start != started:
         return SavedProcessIdReused()
     return observed
@@ -1266,7 +1340,7 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 current.get("completion_pending") is True
                 and current.get("delivery", "").startswith(UNCONFIRMED_WORKER_RESULT)):
             return CompletionReplay.RETRY
-    except conf.Unusable:
+    except (conf.Unusable, SupervisorCancelled):
         raise
     except (Exception, SystemExit) as error:
         detail = " ".join(str(error).splitlines())
@@ -1299,7 +1373,7 @@ def _complete_stopped_run(path: Path, record: RunRecord, *,
     def guard_ended() -> Generator[worker_panes.CloseAllowed | worker_panes.Kept]:
         # The caller holds the worker lock before it takes admission and the recorder lock.
         with (runs / ".start.lock").open("a") as admission:
-            fcntl.flock(admission, fcntl.LOCK_EX)
+            cancellation.interruptible(partial(fcntl.flock, admission, fcntl.LOCK_EX))
             current = _read_record(path)
             if release_undelivered and not _stop_canceled_before_receipt(current):
                 yield worker_panes.Kept("the result delivery still needs a worker reply")
@@ -1308,19 +1382,24 @@ def _complete_stopped_run(path: Path, record: RunRecord, *,
                 yield worker_panes.Kept("the command group has no confirmed end")
                 return
             now = time.time()
-            for other in _run_record_paths(runs):
-                if other == path:
-                    continue
-                raw = worker_lifecycle.read_json_object(other)
-                if raw.get("staff_id") != record["staff_id"]:
-                    continue
-                if raw.get("status") == "running" and not _orphaned(other, raw, now) or (
-                        raw.get("status") == "finished"
-                        and (_has_saved_cgroup(raw) or raw.get("stop_pass_requested") is True)
-                        and not _command_has_ended(raw, _integer(raw.get("pid")))):
-                    yield worker_panes.Kept(f"another detached run can still be live: {other.stem}")
-                    return
-            yield worker_panes.CloseAllowed()
+            paths = _run_record_paths(runs)
+            with cancellation.deferred_stops():
+                for other in paths:
+                    cancellation.check()
+                    if other == path:
+                        continue
+                    raw = worker_lifecycle.read_json_object(other)
+                    if raw.get("staff_id") != record["staff_id"]:
+                        continue
+                    if raw.get("status") == "running" and not _orphaned(other, raw, now) or (
+                            raw.get("status") == "finished"
+                            and (_has_saved_cgroup(raw) or raw.get("stop_pass_requested") is True)
+                            and not _command_has_ended(raw, _integer(raw.get("pid")))):
+                        outcome = worker_panes.Kept(f"another detached run can still be live: {other.stem}")
+                        break
+                else:
+                    outcome = worker_panes.CloseAllowed()
+            yield outcome
 
     stop_pass = cast(Callable[[Path, RunRecord, Callable[
         [], contextlib.AbstractContextManager[worker_panes.CloseAllowed | worker_panes.Kept]]],
@@ -1526,21 +1605,24 @@ def _register_pane_receipt(record: Mapping[str, object], receipt: WorkerResultRe
         return
 
 
-def _prune_transcript_records(source: Path) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
-    """Read complete records with the same positions as the delivery cursor."""
-    from scripts.lib.transcripts import open_transcript
+def _decode_prune_transcript_line(line: bytes) -> object:
+    try:
+        return cast(object, json.loads(line))
+    except (ValueError, RecursionError):
+        return worker_admission.TornTranscriptRecord()
 
-    with open_transcript(source) as transcript:
-        for line in transcript:
-            if not line.endswith(b"\n"):
-                break
-            try:
-                fields = cast(object, json.loads(line))
-            except (ValueError, RecursionError):
-                yield worker_admission.TornTranscriptRecord()
-                continue
-            if isinstance(fields, dict):
-                yield cast(dict[str, object], fields)
+
+def _prune_transcript_records(transcript: BinaryIO) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
+    """Read complete records with the same positions as the delivery cursor."""
+    read_line = partial(cancellation.interruptible, transcript.readline)
+    for line in iter(read_line, b""):
+        if not line.endswith(b"\n"):
+            break
+        fields = _decode_prune_transcript_line(line)
+        if isinstance(fields, worker_admission.TornTranscriptRecord):
+            yield fields
+        elif isinstance(fields, dict):
+            yield cast(dict[str, object], fields)
 
 
 def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRecord) -> bool:
@@ -1551,6 +1633,7 @@ def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRe
 def _read_pane_results(source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
     """Check the saved prefixes and later replies in one transcript read."""
     from scripts.herdr import worker_panes
+    from scripts.lib.transcripts import open_transcript
 
     at_position: dict[int, list[WorkerResultReceipt]] = {}
     for receipt in receipts:
@@ -1558,14 +1641,18 @@ def _read_pane_results(source: Path, receipts: list[WorkerResultReceipt]) -> set
     verified: dict[str, int] = {}
     last_reply = 0
     try:
-        with contextlib.closing(_prune_transcript_records(source)) as records:
+        with open_transcript(source) as transcript:
+            records = _prune_transcript_records(transcript)
             prefix_records = islice(records, max(at_position))
-            for entry, cursor in worker_panes.transcript_record_cursors(prefix_records, receipts[0].cursor.stream):
-                if verified and _is_final_reply(entry):
-                    last_reply = cursor.position
-                for receipt in at_position.get(cursor.position, ()):
-                    if cursor.prefix == receipt.cursor.prefix:
-                        verified[receipt.run_id] = cursor.position
+            with cancellation.deferred_stops():
+                for entry, cursor in worker_panes.transcript_record_cursors(prefix_records, receipts[0].cursor.stream):
+                    cancellation.check()
+                    if verified and _is_final_reply(entry):
+                        last_reply = cursor.position
+                    for receipt in at_position.get(cursor.position, ()):
+                        cancellation.check()
+                        if cursor.prefix == receipt.cursor.prefix:
+                            verified[receipt.run_id] = cursor.position
             if verified and any(_is_final_reply(entry) for entry in records):
                 return set(verified)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -1628,7 +1715,8 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                                 worker_panes.CloseAllowed)
                 if not settled[member.id]:
                     continue
-        elif (member is not None or not staff_id) and started >= newest[str(raw.get("worker", ""))]:
+        elif (member is not None or not staff_id) and (started >= newest[str(raw.get("worker", ""))]
+                                                       or _finished_within(path, raw)):
             continue
         if not owner_gone and "worker_result_receipt" in raw:
             receipt = read_worker_result_receipt(raw)
@@ -1716,12 +1804,14 @@ def _run_candidates(runs: Path, *, scan_records: bool, slices: Path | None = Non
     paths: set[Path] = set()
     try:
         with os.scandir(runs) as entries:
-            for entry in entries:
-                if entry.name.endswith(_RUN_INDEX_SUFFIXES):
-                    paths.add(Path(entry.path).with_suffix(".json"))
-                elif entry.name.endswith(".json") and (scan_records or (slices is not None and os.path.lexists(
-                        slices / _command_slice_unit(entry.name.removesuffix(".json"))))):
-                    paths.add(Path(entry.path))
+            with cancellation.deferred_stops():
+                for entry in entries:
+                    cancellation.check()
+                    if entry.name.endswith(_RUN_INDEX_SUFFIXES):
+                        paths.add(Path(entry.path).with_suffix(".json"))
+                    elif entry.name.endswith(".json") and (scan_records or (slices is not None and os.path.lexists(
+                            slices / _command_slice_unit(entry.name.removesuffix(".json"))))):
+                        paths.add(Path(entry.path))
     except FileNotFoundError:
         pass
     return paths
@@ -1801,6 +1891,7 @@ class WorkerResultDeferred(Enum):
 class WorkerResultDeliverySuppressed(Enum):
     SUCCESS_ONLY = "the worker requested pane delivery only on success"
     STOP_CANCELED = "a stop canceled the run before the worker received its result"
+    ALERTED_NOT_TAKEN = "the director has the alert, and the idle worker never took the result"
 
 
 class RunFinishTimeUnknown(Enum):
@@ -1901,6 +1992,36 @@ def _stop_canceled_before_receipt(record: RunRecord, worker: staff.StaffRow | No
             return False
     return (worker is not None and worker.current_session == session
             and worker_panes.transcript_shows_turn_end_without_result(Path(source), identity, record["run_id"], submitted_at))
+
+
+def _alerted_result_not_taken(record: RunRecord, worker: staff.StaffRow) -> bool:
+    """An unconfirmed result stops holding the pass once its alert is sent and the idle worker took no input."""
+    if (record["status"] != "finished" or record.get("push_alert_attempted") is not True
+            or not _awaits_pane_receipt(record) or "worker_result_receipt" in record):
+        return False
+    attempt: object = record.get("worker_result_attempt")
+    match attempt:
+        case {"session": str(session), "submitted_at": int() | float() as submitted_at, "transcript_path": str(source),
+              "transcript_identity": str(identity)}:
+            if isinstance(submitted_at, bool) or not 0 < submitted_at < math.inf:
+                return False
+        case _:
+            return False
+    if session != worker.current_session:
+        return False
+    from scripts.herdr import herdr_types, worker_panes
+
+    try:
+        membership = staff.local_snapshot()
+        holder = membership.parent_of(worker)
+        if holder is None:
+            return False
+        state = worker_panes.observe_worker(holder.id, worker, membership)
+    except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable, herdr_types.HerdrFailure):
+        return False
+    # The send never resends, so a late arrival still reaches the worker once.
+    return (isinstance(state, worker_panes.OpenWorker) and state.status.idle
+            and worker_panes.transcript_quiet_since(Path(source), identity, submitted_at))
 
 
 def recover_stop_canceled_worker_pass(run: Path, worker: staff.StaffRow, instance: str) -> None:
@@ -2203,6 +2324,9 @@ def restore_result_evidence(
         if record["status"] != "finished":
             continue
         delivery = record.get("delivery", "")
+        # The transcript proved this delivery; with no receipt, no pane input remains to confirm.
+        if receipt is MissingWorkerResultReceipt.ABSENT and delivery.startswith("already delivered: "):
+            continue
         saved_pass = receipt.assignment if isinstance(receipt, WorkerResultReceipt) else ResultWithoutPass.OUTSIDE
         if isinstance(link, str) and link != instance:
             linked_to_saved_pass = link == (saved_pass.instance if isinstance(saved_pass, ResultSubmissionPass) else "")
@@ -2266,6 +2390,8 @@ def worker_results(runs: Path, worker: staff.StaffRow, *, since: float, pane_dis
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultCovered.BY_DONE)
         elif _stop_canceled_before_receipt(record, worker):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.STOP_CANCELED)
+        elif _alerted_result_not_taken(record, worker):
+            results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.ALERTED_NOT_TAKEN)
         elif not delivery or _worker_result_pending(delivery):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeferred.PENDING)
         elif record["done_message_file"] and delivery == _success_only_delivery(command_result(record)):
@@ -2365,6 +2491,17 @@ def live_runs(runs: Path, worker: str, *, identity: str = "") -> list[RunRecord]
 
     evidence = _live_runs(runs, owns, frozenset({staff.StaffId(identity)}) if identity else frozenset())
     return evidence.require_readable()
+
+
+def live_runs_for_owners(runs: Path, worker_names: frozenset[str],
+                         staff_ids: frozenset[staff.StaffId]) -> list[RunRecord]:
+    """Read runs whose owner matches by name or by staff ID."""
+    def owns(raw: dict[str, object]) -> bool:
+        return ((isinstance(name := raw.get("worker"), str) and name in worker_names)
+                or (isinstance(identity := raw.get("staff_id"), str) and identity in staff_ids))
+
+    # A name match can have a different staff ID in its file name.
+    return _live_runs(runs, owns, frozenset()).require_readable()
 
 
 @contextlib.contextmanager
@@ -2684,6 +2821,9 @@ def command_start(args: argparse.Namespace) -> int:
     session_dir = str(getattr(args, "session_dir", "") or "")
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
+    call = int(getattr(args, "session_call", 0) or 0)
+    if call and not environment.get("CODEX_THREAD_ID") and not session_call.typed_by_session(call):
+        return NOT_A_DETACHED_WORKER
     caller = caller_from_environment(environment)
     if isinstance(caller, ReadOnlyReviewerCaller):
         print(f"detached_runs: {caller.name} is a read-only worker. Send run work to a worker with write access.",
@@ -2695,7 +2835,8 @@ def command_start(args: argparse.Namespace) -> int:
             print(f"detached_runs: --to {requested_name} ignored; run belongs to worker {caller.name}", file=sys.stderr)
         session_dir = caller.session_dir
         target = PaneRunSeat(caller.name, caller.staff_id)
-    elif isinstance(caller, DirectorCaller) and session_dir and not requested_name:
+    elif isinstance(caller, DirectorCaller) and not requested_name:
+        session_dir = session_dir or str(director_run_folder(caller.staff_id))
         target = caller
     else:
         if bool(session_dir) != bool(requested_name):
@@ -3043,18 +3184,20 @@ def guard_worker_park(run: Path, run_ids: tuple[str, ...]) -> Generator[bool]:
     """Keep results from reaching the pane while it closes."""
     runs = run / DETACHED_RUNS_DIR
     with contextlib.ExitStack() as locks:
-        for run_id in run_ids:
-            if not run_id or Path(run_id).name != run_id:
-                yield False
-                return
-            path = runs / f"{run_id}.json"
-            if not locks.enter_context(run_file_lock(path, _delivery_lock_path(runs, run_id), blocking=False)):
-                yield False
-                return
-            if not locks.enter_context(_result_transport_claim(path)):
-                yield False
-                return
-        yield True
+        guarded = False
+        with cancellation.deferred_stops():
+            for run_id in run_ids:
+                cancellation.check()
+                if not run_id or Path(run_id).name != run_id:
+                    break
+                path = runs / f"{run_id}.json"
+                if not locks.enter_context(run_file_lock(path, _delivery_lock_path(runs, run_id), blocking=False)):
+                    break
+                if not locks.enter_context(_result_transport_claim(path)):
+                    break
+            else:
+                guarded = True
+        yield guarded
 
 
 def result_message(record: CommandRunRecord, result: CommandResult) -> str:
@@ -4085,6 +4228,7 @@ def _run(command: list[str], environment: dict[str, str], log: Path) -> int:
             else:
                 with record_lock(path):
                     record = _read_record(path)
+                    _ = record.pop("copies_source_released", None)
                     record.update(command_pid=child.pid, command_group=os.getpgid(child.pid),
                                   command_started=started.start)
                     supervisor = process_start.process_start(os.getpid())
@@ -4212,9 +4356,9 @@ class SupervisorCancelled(SystemExit):
 
 
 def _cancel_supervisor(number: int, _frame: object) -> None:
-    for cancellation in CANCELLATION_SIGNALS:
-        _ = signal.signal(cancellation, signal.SIG_IGN)
-    raise SupervisorCancelled(128 + number)
+    for signum in CANCELLATION_SIGNALS:
+        _ = signal.signal(signum, signal.SIG_IGN)
+    cancellation.stop(SupervisorCancelled(128 + number))
 
 
 def _remove_supervisor_pin(pin: verify_script_pin.VerifyScriptPin) -> None:
@@ -4299,13 +4443,18 @@ def _supervise(record_path: Path, record: RunRecord, command: list[str]) -> int:
         elif record.get("stop_pass_requested") and not _stopped_group_has_ended(record):
             grace, kill_grace = _scope_stop_graces()
             deadline = time.monotonic() + grace + kill_grace
-            while not _stopped_group_has_ended(record):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    record["scope_error"] = "the command group did not end within the stop grace"
-                    record = _write_record(record_path, record)
-                    break
-                time.sleep(min(0.25, remaining))
+            stop_grace_elapsed = False
+            with cancellation.deferred_stops():
+                while not _stopped_group_has_ended(record):
+                    cancellation.check()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        stop_grace_elapsed = True
+                        break
+                    cancellation.interruptible(partial(time.sleep, min(0.25, remaining)))
+            if stop_grace_elapsed:
+                record["scope_error"] = "the command group did not end within the stop grace"
+                record = _write_record(record_path, record)
         record = _save_finish_time(record_path)
         try:
             delivery_exit = deliver_in_fresh_process(record_path)
@@ -4340,7 +4489,7 @@ def _supervise(record_path: Path, record: RunRecord, command: list[str]) -> int:
                     _ = _save_delivery(record_path, _result_send_not_started(record, detail), if_current="")
                 completion = _finish_record(record_path, record)
                 break
-            except conf.Unusable:
+            except (conf.Unusable, SupervisorCancelled):
                 raise
             except (OSError, ValueError, SystemExit) as error:
                 print(f"detached_runs: {record_path.stem}: result completion read failed: {error}", file=sys.stderr)
@@ -4459,8 +4608,52 @@ def command_record_exit(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class RunIdRecords:
+    """The records of one bare run id in the open run folders of the local staff file."""
+
+    searched: tuple[Path, ...]
+    found: tuple[Path, ...]
+
+
+def _run_id_records(run_id: str) -> RunIdRecords:
+    """Look for `<run id>.json` in the detached runs folder of each open run in the staff file."""
+    folders = sorted({row.run.path for row in staff.local_snapshot().rows if isinstance(row.run, staff.OpenRun)})
+    searched = tuple(Path(folder) / DETACHED_RUNS_DIR for folder in folders)
+    return RunIdRecords(searched, tuple(runs / f"{run_id}.json" for runs in searched
+                                        if (runs / f"{run_id}.json").is_file()))
+
+
+def _stop_record(argument: str) -> Path | None:
+    """Resolve a record path or a bare run id; print the refusal when neither names one record."""
+    path = Path(argument).resolve()
+    run_id = Path(argument).name.removesuffix(".json")
+    if path.is_file():
+        return path
+    if "/" in argument or not run_id:
+        print(f"detached_runs: no run record at {path}", file=sys.stderr)
+        return None
+    try:
+        records = _run_id_records(run_id)
+    except (OSError, staff.StaffUnreadable) as error:
+        print(f"detached_runs: cannot read the open runs to find run {run_id}: {error}", file=sys.stderr)
+        return None
+    if len(records.found) == 1:
+        return records.found[0].resolve()
+    if records.found:
+        places = "\n".join(f"  {found}" for found in records.found)
+        print(f"detached_runs: more than one record for run {run_id}; pass one record path:\n{places}", file=sys.stderr)
+        return None
+    places = "\n".join(f"  {runs}" for runs in records.searched) or "  (the staff file has no open run)"
+    print(f"detached_runs: no record for run {run_id} in the open runs of the staff file; searched:\n{places}",
+          file=sys.stderr)
+    return None
+
+
 def command_stop(args: argparse.Namespace) -> int:
-    path = Path(str(getattr(args, "record", ""))).resolve()
+    path = _stop_record(str(getattr(args, "record", "")))
+    if path is None:
+        return 1
     try:
         if stop_command(path, str(getattr(args, "reason", ""))):
             print(f"stopped {path.stem}: its result comes from the supervisor")
@@ -4496,6 +4689,8 @@ def main(argv: list[str] | None = None) -> int:
     _ = start.add_argument("--label", default="")
     _ = start.add_argument("--kind", type=DetachedRunKind, choices=list(DetachedRunKind), default=DetachedRunKind.DETECT)
     _ = start.add_argument("--done-message-file", default="")
+    _ = start.add_argument("--session-call", type=int, default=0,
+                           help="a Claude call detaches only when its session typed it; else exit 3 (run attached)")
     _ = start.add_argument("command", nargs=argparse.REMAINDER)
     start.set_defaults(handler=command_start)
     supervise = verbs.add_parser("supervise", help="run one recorded command and deliver its result")
@@ -4518,7 +4713,7 @@ def main(argv: list[str] | None = None) -> int:
     deferred.set_defaults(handler=command_deliver_deferred)
     stop = verbs.add_parser("stop", help="stop a running command; its supervisor delivers the stopped result")
     _ = stop.add_argument("--reason", required=True, help="the Stop reason line of the result")
-    _ = stop.add_argument("record")
+    _ = stop.add_argument("record", help="the run record path, or a bare run id of an open run in the staff file")
     stop.set_defaults(handler=command_stop)
     reap = verbs.add_parser("reap", help="end the running records whose supervisor is gone")
     _ = reap.add_argument("--session-dir", required=True)

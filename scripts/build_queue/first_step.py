@@ -10,7 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import TYPE_CHECKING
+from importlib import import_module
+from typing import Protocol, cast
 from uuid import uuid4
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire
@@ -34,9 +35,26 @@ from scripts.lib.build_steps import (
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state
 
-if TYPE_CHECKING:
-    # The Hana guest runs this module without gate_pin.py, so the pin code imports it only on natedev.
-    from scripts.aws_target.gate_pin import GatePin
+
+class RunPin(Protocol):
+    """The gate.py box type and region pin of one run (List 931)."""
+
+    @property
+    def pinned(self) -> bool: ...
+
+    def words(self) -> str: ...
+
+
+class _GatePinModule(Protocol):
+    def command_pin(self, command: Sequence[str]) -> RunPin: ...
+
+    def read_pin_refusal(self, pin: RunPin) -> str | None: ...
+
+
+def _gate_pin_module() -> _GatePinModule:
+    # gate_pin reaches this module through run_cost and copies, so a static import makes a cycle.
+    # The Hana guest runs this module without gate_pin.py, so only a pin command loads it.
+    return cast(_GatePinModule, cast(object, import_module('scripts.aws_target.gate_pin')))
 
 
 class FirstStepRefused(RuntimeError):
@@ -45,10 +63,6 @@ class FirstStepRefused(RuntimeError):
     def __init__(self, reason: str, exit_code: int = 2) -> None:
         super().__init__(reason)
         self.exit_code: int = exit_code
-
-
-class PlacementExhausted(FirstStepRefused):
-    """The queue has no remaining candidate for this request."""
 
 
 @dataclass(frozen=True)
@@ -182,20 +196,19 @@ def _verify_request(command: VerifyCommand, source: Path, folder: Path, owner: w
 
 
 def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGranted | wire.Assignment:
-    answer = queue_place.wait_for_placement(request, 'the caller left before first-step admission')
+    hint = client.TeamRunsHint(request.run) if isinstance(request.run, wire.RunIdentity) else client.NO_TEAM_RUNS_HINT
+    answer = queue_place.wait_for_placement(request, 'the caller left before first-step admission', team_hint=hint)
     if isinstance(answer, client.LeftQueue):
         raise FirstStepRefused('the caller left before first-step admission', 75)
     if isinstance(answer, wire.DispatchStatus):
-        reason = answer.reason or 'the first placement ended before admission'
-        if isinstance(answer.assignment, placement.UnknownAssignment) and isinstance(answer.retry, placement.DoNotRetry):
-            raise PlacementExhausted(reason)
-        raise FirstStepRefused(reason)
+        raise FirstStepRefused(answer.reason or 'the first placement ended before admission')
     return answer
 
 
 def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
                      position: CopyQueuePosition, run: wire.RunIdentity,
-                     targets: placement.GateTargets | None = None) -> queue_place.RefreshedRequest:
+                     targets: placement.GateTargets | None = None,
+                     replaces: tuple[wire.RunIdentity, ...] = ()) -> queue_place.RefreshedRequest:
     program = parse_command_program(command)
     script_arguments = () if isinstance(program, OtherCommand) else program[1]
     name = 'test-affected' if '--affected' in script_arguments else 'gate'
@@ -222,21 +235,22 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
             break
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
-        return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets))
+        return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets, replaces=replaces))
     return queue_place.RefreshedRequest(refresh)
 
 
 def _program_grant(command: Sequence[str], source: Path, owner: wire.Owner,
                    position: CopyQueuePosition, run: wire.RunIdentity,
-                   targets: placement.GateTargets | None = None) -> wire.Admitted:
-    program = _program_request(command, source, owner, position, run, targets)
+                   targets: placement.GateTargets | None = None,
+                   replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.Admitted:
+    program = _program_request(command, source, owner, position, run, targets, replaces)
     unit = ''
     def refresh() -> wire.AdmitRequest:
         nonlocal unit
         request = program.refresh()
         unit = request.identity.unit
         return request
-    output = client.WaitOutput()
+    output = client.WaitOutput(team_hint=client.TeamRunsHint(run))
     answer = queue_place.request_place(queue_place.RefreshedRequest(refresh), output)
     if isinstance(answer, wire.Refused):
         raise FirstStepRefused(client.replaced_line(answer.reason, unit) or answer.reason)
@@ -274,9 +288,11 @@ def run_gate_with_placement(
                 waiting_for_settlement = isinstance(settled.state, placement.CurrentAssignment) and (
                     destination.provider == 'scaler' or
                     (mac_linux and isinstance(settled.permission, placement.PermissionConsumed)))
+                # A final AWS decline closes only the AWS target; the next placement takes another machine or ends the run.
+                aws_closed = destination.provider == 'scaler' and isinstance(settled.retry, placement.DoNotRetry)
                 if (settled.assignment != refusal.assignment
                         or not isinstance(settled.permission, (placement.PermissionAvailable, placement.PermissionConsumed))
-                        or not isinstance(settled.retry, placement.RetryAt)
+                        or not isinstance(settled.retry, placement.RetryAt) and not aws_closed
                         or unconfirmed_start and (not mac_linux or settled.reason
                             or not isinstance(settled.permission, placement.PermissionConsumed))
                         or (settled.state != placement.ClosedAssignment(refusal.reason) and not waiting_for_settlement)):
@@ -309,10 +325,8 @@ def run_gate_with_placement(
                 return subprocess.CompletedProcess(request.constraints.command, result.returncode, result.stdout, stderr)
             if not isinstance(error, (OSError, ValueError, wire.AdmissionUnavailable, FirstStepRefused)):
                 raise
-            message = ('Gate placement blocked' if isinstance(error, PlacementExhausted)
-                       else f'Gate placement blocked. {error}')
             return subprocess.CompletedProcess(request.constraints.command, GATE_PRELAUNCH_REFUSED_STATUS, '',
-                                               message + '\n')
+                                               f'Gate placement blocked. {error}\n')
 
 
 def assignment_matches_request(assignment: placement.PlacementAssignment, request: wire.PlacementRequest) -> bool:
@@ -378,18 +392,15 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
         if isinstance(eligible, NoEnabledTarget):
             raise FirstStepRefused(eligible.reason)
         selected = eligible
-    from scripts.aws_target.gate_pin import command_pin
-
-    pin = command_pin(arguments)
+    pin = _gate_pin_module().command_pin(arguments)
     return selected if not pin.pinned else pinned_gate_targets(selected, pin)
 
 
-def pinned_gate_targets(selected: placement.GateTargets, pin: GatePin) -> placement.GateTargets:
+def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placement.GateTargets:
     """Keep only the AWS targets for a pinned run, or refuse a pin that no AWS target can take (List 931)."""
-    from scripts.aws_target.gate_pin import read_pin_refusal
     from scripts.lib.build_steps import gate_target_kind
 
-    if (refusal := read_pin_refusal(pin)) is not None:
+    if (refusal := _gate_pin_module().read_pin_refusal(pin)) is not None:
         raise FirstStepRefused(refusal)
     reason = f'gate.py {pin.words()} runs only on AWS'
     previous = dict(selected.exclusions)
@@ -428,7 +439,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
-                  sidecar: Path) -> wire.PlacementRequest:
+                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
     from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
 
     arguments = tuple(command)
@@ -438,7 +449,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         if "natedev" not in targets.names:
             raise FirstStepRefused(reason)
         targets = targets.restrict(("natedev",), reason)
-    local = replace(_program_request(command, source, owner, position, run).refresh(), sidecar=str(sidecar),
+    local = replace(_program_request(command, source, owner, position, run, replaces=replaces).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     tree_key = treekey.tree_key(str(source))
     source_key = (execution_identity.SourceKeyKnown(tree_key) if tree_key
@@ -520,8 +531,12 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
 @contextmanager
 def admitted_run(command: Sequence[str], source: Path, *,
                  targets: placement.GateTargets | tuple[str, ...] | None = None,
-                 place_unnamed_gate: bool = True) -> Generator[FirstStepAdmission]:
-    """Admit the first step before any caller takes or prepares a copy."""
+                 place_unnamed_gate: bool = True,
+                 replaces: tuple[wire.RunIdentity, ...] = ()) -> Generator[FirstStepAdmission]:
+    """Admit the first step before any caller takes or prepares a copy.
+
+    replaces names waiting runs of the caller's unit; this run takes the earliest of their places (List 590).
+    """
     gate = command_program(command) in GATE_SCRIPTS
     from scripts.build_targets.gate_targets import caller_gate_targets, is_claude_gate_source, natedev_only_flag
 
@@ -573,13 +588,14 @@ def admitted_run(command: Sequence[str], source: Path, *,
             grant: wire.Admitted | wire.LocalPlacementGranted | wire.Assignment | GatePlacement
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
+                request = replace(request, identity=replace(request.identity, replaces=replaces))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
                 gate_request = _gate_request(command, source, selection, owner, position, run,
-                                             folder / 'placement.cgroup')
+                                             folder / 'placement.cgroup', replaces)
                 grant = OwnedGatePlacement(_placement_grant(gate_request), gate_request)
             else:
-                grant = _program_grant(command, source, owner, position, run, selection if gate else None)
+                grant = _program_grant(command, source, owner, position, run, selection if gate else None, replaces)
             admitted = FirstStepAdmission(position, grant, assignment_file)
             try:
                 if isinstance(grant, OwnedGatePlacement):
