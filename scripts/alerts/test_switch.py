@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import ast
+from contextlib import redirect_stderr
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from scripts.alerts import registry, switch
 from scripts.review_links import alerts_page
@@ -51,6 +53,15 @@ class SwitchTests(unittest.TestCase):
         self.write("4 four")
         self.assertIsNone(switch.switched_off())
         self.assertTrue(switch.allowed(4))
+
+    def test_a_missing_file_or_key_writes_no_warning(self) -> None:
+        error = io.StringIO()
+        with redirect_stderr(error), patch("subprocess.run") as run:
+            self.assertTrue(switch.allowed(4))
+            _ = (Path(os.environ["CONF_DIR"]) / f"{switch.FILE}.conf").write_text("other=1\n")
+            self.assertEqual(switch.switched_off(), frozenset())
+        self.assertEqual(error.getvalue(), "")
+        self.assertFalse(cast(MagicMock, run).called)
 
     def test_changed_adds_and_removes_one_number(self) -> None:
         self.assertEqual(switch.changed(frozenset({12}), 4, False), "4 12")

@@ -14,7 +14,10 @@ NONE = "none"
 def switched_off() -> frozenset[int] | None:
     """The numbers switched off, or None when the setting cannot be read."""
     try:
-        value = conf.read(FILE).text(KEY)
+        # A missing file or key switches nothing off. A sender then writes no warning and starts no Git recovery.
+        if not conf.path(FILE).is_file():
+            return None
+        value = conf.read(FILE).value(KEY, str, default=NONE)
         return frozenset() if value == NONE else frozenset(int(word) for word in value.split())
     except (conf.Unusable, KeyError, OSError, ValueError):
         return None
