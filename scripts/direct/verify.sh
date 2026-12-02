@@ -2465,15 +2465,6 @@ restart_verify_helper() {
     verify_helper --start
 }
 
-# The helper writes each group signal it gets to this marker. Bash 5.3 can drop a trapped
-# signal (6 of 55 group TERMs in a placement wait), so a wait pass sends the signal again.
-send_recorded_group_signal() {
-    local number
-    [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] || return 0
-    read -r number < "$VERIFY_HELPER_LOCK.signal" || return 0
-    kill -n "$number" "${BASHPID:-$$}"
-}
-
 interrupt_hold_wait() {
     local waiter_pid=$HOLD_WAITER_PID last_job_pid=${!:-}
     if [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]]; then
@@ -3771,8 +3762,13 @@ route_test() {
     # A placement wait holds no cargo token, also after an earlier step; a local grant takes it again.
     release_token || return $?
     while :; do
-        local placement_status=0 admission=0 placement_wait_folder=""
-        send_recorded_group_signal
+        local placement_status=0 admission=0 placement_wait_folder="" group_signal=""
+        # The helper writes each group signal it gets to this marker. Bash 5.3 can drop a trapped
+        # signal (6 of 55 group TERMs in a placement wait), so each pass sends the signal again.
+        if [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] \
+                && read -r group_signal < "$VERIFY_HELPER_LOCK.signal"; then
+            kill -n "$group_signal" "${BASHPID:-$$}"
+        fi
         check_routing_hold || admission=$?
         (( admission == 0 || admission == 10 )) || return "$admission"
         placement_once "$refresh_source" placement_wait_folder || placement_status=$?
