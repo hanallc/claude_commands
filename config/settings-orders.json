@@ -30,7 +30,7 @@
   "cloud_gate": {
     "enabled": 53,
     "hana_gpu_route_enabled": 3,
-    "instance_types": 62,
+    "instance_types.default": 62,
     "max_gate_minutes": 37
   },
   "console": {

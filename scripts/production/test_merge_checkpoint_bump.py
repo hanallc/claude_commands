@@ -303,14 +303,17 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         with mock.patch.object(merge_checkpoint, "push_git", side_effect=InterruptedBeforePush):
             with self.assertRaises(InterruptedBeforePush), LauncherHangGuard("bump stops before push").protect():
                 _ = self.run_checkpoint(checkpoint, "--bump")
-        merge = self.git("rev-parse", "HEAD")
-        self.assertNotEqual(merge, before)
+        merge = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+        parents = self.git("show", "-s", "--format=%P", merge)
+        self.assertEqual(parents.split(), [before, checkpoint])
+        self.assertEqual(self.git("rev-parse", "HEAD"), before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
         self.assertEqual(self.events("checkpoint-test"), [])
         with LauncherHangGuard("resume bumped merge without pre-push tests").protect():
             resumed = self.run_checkpoint(checkpoint, "--bump")
         self.assertEqual(resumed.process.returncode, 0, resumed.process.stdout + resumed.process.stderr)
-        self.assertEqual(self.assert_pushed(checkpoint), merge)
+        pushed = self.assert_pushed(checkpoint)
+        self.assertEqual(self.git("show", "-s", "--format=%P", pushed), parents)
         self.finish_gate(self.wait_bump_gate_runs(1)[0])
         self.assertEqual(len(self.bump_gate_runs()), 1)
 
