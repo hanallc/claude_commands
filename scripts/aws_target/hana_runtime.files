@@ -58,6 +58,7 @@ scripts/lib/build_steps.py
 scripts/lib/cancellation.py
 scripts/lib/cargo_output.py
 scripts/lib/cargo_target_config.py
+scripts/lib/code_version.py
 scripts/lib/command_locks.py
 scripts/lib/conf.py
 scripts/lib/conf_fixture.py
@@ -65,6 +66,7 @@ scripts/lib/conf_reads.py
 scripts/lib/copy_record.py
 scripts/lib/descendants.py
 scripts/lib/dev_shell.py
+scripts/lib/display_text.py
 scripts/lib/file_lock.py
 scripts/lib/gate_state_paths.py
 scripts/lib/git_files.py
