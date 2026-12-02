@@ -1790,6 +1790,7 @@ class NewItemRoutingOptions(TypedDict):
     assignees: list[AssigneeOption]
     page_owner: staff.StaffId
     page_owner_reason: str
+    row_recipient_reason: str
     page_assignee: staff.StaffId
 
 
@@ -1858,7 +1859,9 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
                  and _page_owner_is_active(row, members)}
     # Old List requests have no preferred producer. The Studio uses its page owner.
     key = f"page.{page}.owner"
-    designated = staff.StaffId(settings.values(key).get(key, "")) if page != "list" else staff.StaffId("")
+    label_key = f"page.{page}.label"
+    values = settings.values(key, label_key) if page and page != "list" else {}
+    designated = staff.StaffId(values.get(key, ""))
     producer = producers.get(designated)
     owner = assignees.get(designated) or producer
     if producer is not None:
@@ -1868,15 +1871,21 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
         if isinstance(mapped, staff.StaffRow):
             producer = producers.get(mapped.id)
     reason = ""
+    row_reason = ""
     if owner is not None and producer is not None:
         reason = (f"{producer.name} owns this page." if producer.id == owner.id
                   else f"{producer.name} is the producer of {owner.name}, the owner of this page.")
+        label = values.get(label_key) or page.replace("_", " ").title()
+        row_cause = (f"{producer.name} owns the {label} page" if producer.id == owner.id
+                     else f"{producer.name} is the producer of {owner.name}, and {owner.name} owns the {label} page")
+        row_reason = f"(why {producer.name}? because {row_cause})"
     parent = staff.ReportsTo(owner.id) if owner is not None else None
     ordered = sorted(assignees.values(), key=lambda row: (row != owner, row.parent != parent, row.name.casefold()))
     return NewItemRoutingOptions(
         recipients=[_recipient_option(row, members) for row in producers.values()],
         assignees=[AssigneeOption(id=row.id, name=row.name) for row in ordered],
         page_owner=producer.id if producer is not None else staff.StaffId(""), page_owner_reason=reason,
+        row_recipient_reason=row_reason,
         page_assignee=owner.id if owner is not None and page != "studio" else staff.StaffId(""))
 
 
