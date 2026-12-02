@@ -337,6 +337,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
+| `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check and name each producer_map row that /tune saves |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
@@ -361,6 +362,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/proposals_folder.py` | read | initial_snapshot |
 | `scripts/production/proposals_table.py` | read | none (StaffSnapshot type) |
 | `scripts/production/prune_phase_notes.py` | read | snapshot |
+| `scripts/production/queue_order.py` | read | none (StaffId type for the owner queue file) |
 | `scripts/production/record_store.py` | read | none (StaffId type for the record owner folder) |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |

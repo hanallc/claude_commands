@@ -353,6 +353,8 @@ The account daily limit remains USD 35.
 The Hana daily budget includes Hana compute and storage within that account limit.
 Open compute exposure remains reserved after permit expiry until a lifecycle observation confirms `stopped` or `terminated`.
 Storage remains reserved after stop and termination until volume deletion is confirmed.
+A down run confirms the deletion. The hourly job also confirms it when AWS reports the data disk in `setup.json` absent (`hana_disk_check()` in `aws_target.py`, List 1041).
+The hourly check reads the disk only while a storage row is open and no compute row is open.
 Storage estimates use a 30-day month.
 The ledger reserves the remaining storage cost for every day that a permit reaches.
 With Hana off, a record at rest gets no AWS call, a record that is not at rest (starting, stopping, interrupted, a claim, a stop duty or open compute) is still observed and stopped unless `key_refused.json` holds the calls, and a start from outside the controller is not seen.
@@ -1196,8 +1198,11 @@ AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
 The watch derives the first settled amount from the first sequence of equal counted reads.
-The AWS page shows how many recorded days still match their first settled amount.
-It shows the date of the newest read in UTC and lists each day with a different current amount.
+The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
+Its day table lists each day with a different current amount and stays closed until it is opened.
+The section is hidden when no settled day changed.
+Spend shows a late change only when it puts a day over the daily limit, and names that day.
+nate, 2026-12-01 (List 1085): the other late changes need no action, so they go lower on the page and closed.
 The history keeps earlier differences when the newest read returns to the first settled amount.
 The watch sends one message for each read that finds changes that it has yet to report.
 The message goes to the session in `cost_explorer_change_recipient=bob`.
