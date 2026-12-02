@@ -133,7 +133,6 @@ OPEN_FILES = frozenset((
     "scripts/production/hand_made.py",
     "scripts/production/hand_made_guest.py",
     "scripts/production/hand_made_mac.py",
-    "scripts/production/land_runs.py",
     "scripts/production/log_backup.py",
     "scripts/production/staff.py",
     "scripts/production/the_list.py",
