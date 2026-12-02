@@ -3497,12 +3497,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         held = self.add("Report item")
         _ = the_list.file_change_verdict_report(held.id, "runner/C11", "Check the margin.", title=held.title)
         error = the_list.ListError("damaged row")
-        reported: list[tuple[Path, Exception]] = []
+        reported: list[tuple[Path, Exception, the_list.SavedHandoffMatch]] = []
         with (patch.object(the_list, "load", side_effect=error), redirect_stderr(io.StringIO()) as printed):
-            rows = the_list.handoff_list_records({"runner/C11"},
-                                                 on_read_error=lambda path, failure: reported.append((path, failure)))
+            rows = the_list.handoff_list_records(
+                {"runner/C11"}, on_read_error=lambda path, failure, match: reported.append((path, failure, match)))
         self.assertEqual(rows, [])
-        self.assertEqual(reported, [(the_list.folder(MORTY.id) / f"{held.id}.md", error)])
+        self.assertEqual(reported, [(the_list.folder(MORTY.id) / f"{held.id}.md", error,
+                                     the_list.SavedHandoffMatch.KNOWN)])
         self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
 
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:

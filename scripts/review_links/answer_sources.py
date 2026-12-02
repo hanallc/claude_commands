@@ -2286,8 +2286,14 @@ class ReviewHandoffKeys:
         exchanges: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
         reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
         failures = sources if isinstance(sources, review_items.ReviewSourceStamps) else None
-        rows = the_list.handoff_list_records(wanted, sources=sources, on_read_error=(
-            (lambda path, error: failures.skipped(path, '', error)) if failures is not None else None))
+
+        def report_read_error(path: Path, error: Exception, match: the_list.SavedHandoffMatch) -> None:
+            if failures is not None:
+                report = (review_items.SourceFailureReport.FILE_BUG if match is the_list.SavedHandoffMatch.KNOWN
+                          else review_items.SourceFailureReport.NOTICE_ONLY)
+                failures.skipped(path, '', error, report=report)
+
+        rows = the_list.handoff_list_records(wanted, sources=sources, on_read_error=report_read_error)
         for row in sorted(rows, key=lambda entry: the_list.order(entry.item)):
             for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
                 exchanges[key].append(row)

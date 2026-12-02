@@ -3206,6 +3206,15 @@ class HandoffIndex(TypedDict):
     rows: dict[str, HandoffIndexRow]
 
 
+class SavedHandoffMatch(Enum):
+    """Say whether the saved index names the failed row or its unreadable folder."""
+    KNOWN = "the saved index names this handoff"
+    UNKNOWN = "the saved index does not identify a handoff"
+
+
+type HandoffReadErrorHandler = Callable[[Path, Exception, SavedHandoffMatch], None]
+
+
 HANDOFF_INDEX_VERSION = 1
 
 
@@ -3358,24 +3367,48 @@ def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]]) -> HandoffInd
     return index
 
 
-def _current_handoff_index(on_read_error: Callable[[Path, Exception], None]) -> HandoffIndex:
+def _current_handoff_index(on_read_error: HandoffReadErrorHandler) -> HandoffIndex:
     index = _read_handoff_index()
     if index is None:
         # The first List save writes the index. A render that made the file would change the watched state
         # folder and expire its own cache.
-        return _scanned_handoff_index(on_read_error=on_read_error)
+        return _scanned_handoff_index(
+            on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN))
     if _read_handoff_stamps() == _list_folder_stamps():
         return index
     failures: list[tuple[Path, Exception]] = []
     with exclusive(_handoff_index_lock()):
-        index = _read_handoff_index()
-        if index is not None and _read_handoff_stamps() == _list_folder_stamps():
-            return index
+        saved = _read_handoff_index()
+        if saved is not None and _read_handoff_stamps() == _list_folder_stamps():
+            return saved
         index = _rebuilt_handoff_index(failures)
     # A callback can file a List bug that needs the same lock.
-    for path, error in failures:
-        on_read_error(path, error)
+    if failures:
+        _report_handoff_failures(failures, saved, on_read_error)
     return index
+
+
+def _report_handoff_failures(failures: list[tuple[Path, Exception]], saved: HandoffIndex | None,
+                             on_read_error: HandoffReadErrorHandler) -> None:
+    known: set[Path] = set()
+    if saved is not None:
+        with record_store.shared_record_folders():
+            for row in saved["rows"].values():
+                with suppress(ListError):
+                    directory = folder(staff.StaffId(row["keeper"]))
+                    name = f"{row['id']}.md"
+                    known.update((directory, directory / name))
+                    with suppress(OSError, RuntimeError):
+                        physical = record_store.folder_identity(directory)
+                        known.update((physical, physical / name))
+    for path, error in failures:
+        physical = path
+        if known and path not in known:
+            with suppress(OSError, RuntimeError):
+                physical = (record_store.folder_identity(path.parent) / path.name if path.suffix == ".md"
+                            else record_store.folder_identity(path))
+        match = SavedHandoffMatch.KNOWN if path in known or physical in known else SavedHandoffMatch.UNKNOWN
+        on_read_error(path, error, match)
 
 
 def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None:
@@ -3403,32 +3436,39 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
 
 
 def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
-                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
+                         on_read_error: HandoffReadErrorHandler | None = None) -> list[ScannedListRow]:
     """Read only the List rows whose filed exchange or report key is in keys.
 
     The status line reads and watches the one index file, not every List row (List 391).
-    on_read_error gets the path of each folder or row that cannot be read.
+    on_read_error gets each failed path, its error, and its match in the saved index.
     """
     if sources is not None:
         sources.append(handoff_index_path())
     if not record_store.saved_path_exists(record_store.state_root()):
         return []
 
-    def report_read_error(path: Path, error: Exception) -> None:
+    def report_read_error(path: Path, error: Exception, match: SavedHandoffMatch) -> None:
         if on_read_error is not None:
-            on_read_error(path, error)
+            on_read_error(path, error, match)
 
     wanted = set(keys)
     found: list[ScannedListRow] = []
-    for row in _current_handoff_index(report_read_error)["rows"].values():
+    failures: list[tuple[Path, Exception]] = []
+    index = _current_handoff_index(report_read_error)
+    for row in index["rows"].values():
         if wanted.isdisjoint(row["exchange_keys"]) and wanted.isdisjoint(row["report_keys"]):
             continue
         keeper = staff.StaffId(row["keeper"])
         try:
             found.append(ScannedListRow(keeper, load(keeper, row["id"], sources=sources)))
         except (OSError, ListError) as error:
-            report_read_error(_store(keeper).folder() / f"{row['id']}.md", error)
+            failures.append((folder(keeper) / f"{row['id']}.md", error))
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
+    if failures and on_read_error is not None:
+        saved = None
+        with suppress(OSError):
+            saved = _read_handoff_index()
+        _report_handoff_failures(failures, saved, on_read_error)
     return found
 
 

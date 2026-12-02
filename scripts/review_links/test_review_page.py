@@ -3120,6 +3120,8 @@ function installCardTransport(view){
     def assert_list_scan_failure_rebuilds_snapshot(self, *, unreadable_folder: bool) -> None:
         keeper = self.prepare_list_handoff('C1')
         path = self.file_list_handoff(keeper)
+        unknown_folder = the_list.folder(staff.StaffId('unindexed-list-keeper'))
+        unknown_folder.mkdir(parents=True)
         reported = threading.Event()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
                                                 report=lambda _line: reported.set())
@@ -3129,10 +3131,12 @@ function installCardTransport(view){
         self.assertNotIn('page-owner/C1', {entry['key'] for entry in previous.entries})
         index = the_list.handoff_index_path()
         good_index = index.read_bytes()
+        stamps = index.with_suffix('.stamps')
+        good_stamps = stamps.read_bytes()
         iterdir = Path.iterdir
 
         def read_folder(folder: Path) -> Iterator[Path]:
-            if unreadable_folder and folder == path.parent:
+            if folder == unknown_folder or (unreadable_folder and folder == path.parent):
                 raise PermissionError('The fixture List folder is unreadable.')
             return iterdir(folder)
 
@@ -3152,9 +3156,12 @@ function installCardTransport(view){
             full.assert_called_once_with(self.root)
         current = cache.get()
         self.assertIn(f'Could not load {failed}.', current.notices)
+        self.assertIn(f'Could not load {unknown_folder}.', current.notices)
         self.assertIn('page-owner/C2', current.records)
         file_bug.assert_called_once()
+        self.assertEqual(file_bug.call_args.args[0], str(failed))
         self.assertEqual(index.read_bytes(), good_index)
+        self.assertEqual(stamps.read_bytes(), good_stamps)
         line, = log.output
         self.assertIn('Review List handoff update (', line)
         self.assertIn('A List handoff source could not be read.', line)
@@ -3164,6 +3171,24 @@ function installCardTransport(view){
 
     def test_snapshot_worker_reports_an_unreadable_list_row_after_index_rebuild(self) -> None:
         self.assert_list_scan_failure_rebuilds_snapshot(unreadable_folder=False)
+
+    def test_snapshot_reports_an_unreadable_list_row_without_a_saved_index(self) -> None:
+        keeper = fixture_member("producer", name="morty").id
+        native = investigation.file(self.fixture.unit.id, "Check the menu", "The last entry clips.",
+                                    waiting_why="The owner checks the menu.", kind=investigation.InvestigationKind.BUG)
+        path = the_list.folder(keeper) / "L9.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("Invalid row.")
+        self.assertFalse(the_list.handoff_index_path().exists())
+
+        with self.assertLogs(review_items.__name__, level="WARNING") as log:
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(f"Could not load {path}.", snapshot.notices)
+        self.assertIs(snapshot.list_handoffs, review_page.NoSnapshotListHandoffs.UNAVAILABLE)
+        self.assertIn(review_items.investigation_record_key(native), snapshot.records)
+        self.assertEqual(investigation.records(keeper), [])
+        line, = log.output
+        self.assertIn(f"Could not load {path}:", line)
 
     def test_snapshot_worker_keeps_the_snapshot_when_moved_sources_read_the_same(self) -> None:
         doc = self.fixture.production
@@ -7744,6 +7769,18 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             self.assertEqual(investigation.load(owner.id, old.id), done)
 
     def test_legacy_bug_move_keeps_review_visible_until_the_native_save(self) -> None:
+        for index_state in ("missing", "stale"):
+            with self.subTest(index=index_state), patch.dict(os.environ, {
+                "SHOWRUNNER_STATE_DIR": str(self.fixture.temporary / f"list-move-{index_state}"),
+            }):
+                if index_state == "stale":
+                    index = the_list.handoff_index_path()
+                    index.parent.mkdir()
+                    _ = index.write_text(json.dumps({"version": the_list.HANDOFF_INDEX_VERSION, "rows": {}}))
+                    _ = index.with_suffix(".stamps").write_text("{}")
+                self.assert_interrupted_legacy_bug_move()
+
+    def assert_interrupted_legacy_bug_move(self) -> None:
         keeper = fixture_member("producer", name="morty")
         native = investigation.file(self.fixture.unit.id, "Check the menu", "The last entry clips.",
                                     waiting_why="The owner checks the menu.", kind=investigation.InvestigationKind.BUG)
@@ -7764,7 +7801,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             _ = the_list.move_review_bugs(members)
         pending = investigation.PendingListMove(investigation.ListFilingMode.MOVE_BUG)
         self.assertEqual(investigation.load(native.owner, native.id), replace(native, list_move=pending))
-        self.assertIn(key, {item["key"] for item in review_page.build_snapshot(self.root).entries})
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(key, {item["key"] for item in snapshot.entries})
+        self.assertIn(f"Could not load {invalid}.", snapshot.notices)
         invalid.unlink()
 
         with patch.object(the_list, "_save", side_effect=OSError("The List write stopped.")):
@@ -7773,6 +7812,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         destination = investigation.ListDestination(keeper.id, 1)
         self.assertEqual(investigation.load(native.owner, native.id),
                          replace(native, list_move=replace(pending, destination=destination)))
+        self.assertEqual(investigation.records(keeper.id), [])
         self.assertEqual(the_list.records(keeper.id), [])
         extra = the_list.add(keeper.id, "Keep another row", owner=native.owner, source="nate", changes={})
         self.assertEqual(extra.number, 2)
