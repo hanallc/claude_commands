@@ -175,7 +175,16 @@ __PAGE_FRAME_STYLE__
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-#tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
+/* nate, 12-01 (List 1086), bob 22:20: a step tooltip is as wide as its longest line.
+   The columns are the labels, the values and the title status. The title spans the label and value columns,
+   so a long title adds no width to the label column. The title and each label stay on one line. */
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) { min-width: min-content;
+  grid-template-columns: max-content minmax(min-content, 1fr) max-content; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dt { grid-column: 1; max-width: none; white-space: nowrap; overflow-wrap: normal; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dd { grid-column: 2 / -1; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dt.title { grid-column: 1 / 3; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dd.title { grid-column: 3; white-space: nowrap; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
 .tip dd.folder { white-space: normal; overflow-wrap: normal; }
 .tip dd.folder span { display: inline-block; white-space: pre; }
 @media (min-width: 900px) {
