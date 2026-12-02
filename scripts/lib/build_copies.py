@@ -600,6 +600,26 @@ def remove_numbered_copy(path: Path) -> str:
     return "numbered copy"
 
 
+def remove_leftover(pair: build_folders.LeftoverPair) -> str:
+    """Remove a lock and lease pair whose folder is gone, or a test run folder whose owner has ended.
+
+    Return what was removed. Raise BuildFolderInUse when a process holds the lock or the proof fails.
+    """
+    path = pair.path
+    if not os.path.lexists(path):
+        result = build_folders.release_removed_folder(path)
+        if result is not build_folders.FolderPairRelease.RELEASED:
+            raise BuildFolderInUse(f"{path}: {result.value}")
+        return "lock and lease pair of a removed folder"
+    if not pair.test_run:
+        raise BuildFolderInUse(f"{path}: the folder exists; remove the worktree or output with its own tool")
+    if not build_folders.test_run_owner_ended(path):
+        raise BuildFolderInUse(f"{path}: the lease does not prove that the test run process has ended")
+    if not build_folders.remove_build_folder(path, wait=False):
+        raise BuildFolderInUse(f"{path}: the guarded removal kept the test run folder")
+    return "test run folder of an ended process"
+
+
 def _inventory_entry(path: Path, root: Path, borrowers: BorrowerIndex) -> UnusedBuildFolder | None:
     try:
         review_only = False

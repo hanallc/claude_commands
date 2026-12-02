@@ -129,6 +129,26 @@ class DetachRunTests(unittest.TestCase):
         run_copy.assert_not_called()
 
 
+class CopyRemoverTests(unittest.TestCase):
+    def test_the_current_showrunner_of_the_unit_may_remove_its_copy(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment: dict[str, str] = {}
+        _ = self.enterContext(isolated_staff_file(folder / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        showrunner = fixture_member("showrunner", name="current")
+        other = fixture_member("showrunner", name="other")
+        _ = fixture_member("unit", name="moved", parent=showrunner.id)
+        _ = fixture_member("unit", name="elsewhere", parent=other.id)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CLAUDE_CODE_SESSION_ID": showrunner.current_session, "CODEX_THREAD_ID": ""})))
+        for fields, allowed in (({"unit": "moved", "showrunner": "old"}, True),
+                                ({"unit": "elsewhere", "showrunner": "current"}, True),
+                                ({"unit": "elsewhere", "showrunner": "old"}, False),
+                                ({"unit": "gone", "showrunner": "old"}, False)):
+            with self.subTest(fields=fields):
+                self.assertEqual(copies.caller_copy_owner().may_remove(fields), allowed)
+
+
 class RunCopyTests(unittest.TestCase):
     def test_remote_copy_commands_keep_the_plain_path_in_argv(self) -> None:
         for path, path_word in (
