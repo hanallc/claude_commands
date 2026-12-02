@@ -776,7 +776,8 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                  below: bool = False, sources: list[Path] | None = None,
                  states: tuple[ReviewState, ...] = REVIEW_STATES,
                  owner_options: dict[staff.StaffId, str] | None = None,
-                 selection: ReviewSelection = ALL_RECORDS) -> list[ReviewItem]:
+                 selection: ReviewSelection = ALL_RECORDS,
+                 unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED) -> list[ReviewItem]:
     paths: list[Path]
     folder = change_review.lists_directory() if document is None else change_review.lists_directory(sources=sources)
     scope_queue: tuple[str, Path] | None = None
@@ -806,7 +807,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                                                collect_owners=owner_options is not None, selected_row=selected_row)
     documents = {member.name: doc for member in members.find(kind="showrunner")
                  if (doc := record_store.local_document(member)) is not None}
-    routing = change_routing.StaffRouting(members, documents, sources=sources, lists=(
+    routing = change_routing.StaffRouting(members, documents, sources=sources, unrouted_alerts=unrouted_alerts, lists=(
         (path.stem.removeprefix(change_review.PREFIX), snapshot.text) for path, snapshot in snapshots.items()))
     queues: dict[tuple[str, Path], tuple[str, Path]] = {}
     found: list[ReviewItem] = []
@@ -1728,7 +1729,7 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     elif re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/C[1-9][0-9]*', key):
         path = change_review.list_file(kind)
         if path.is_file():
-            selected = change_items(root, members, zone=zone, sources=[],
+            selected = change_items(root, members, zone=zone, sources=[], unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY,
                                     selection=ExactReviewRecord(path, key, staff.StaffId('')))
     for item in selected:
         if key in (item.key, item.id) or shown_id is not None and item.key == f'investigation/{value}':
@@ -1758,7 +1759,8 @@ def read_current(root: Path, item: ReviewItem, members: staff.StaffSnapshot, *,
         return record if include_filed else apply_list_handoffs([record], zone, sources=sources, members=members)[0]
     kinds = QUESTION_TYPES if item.type in QUESTION_TYPES else (item.type,)
     try:
-        records = project(root, members, kinds, REVIEW_STATES, None, [] if sources is None else sources, selection, zone)
+        records = project(root, members, kinds, REVIEW_STATES, None, [] if sources is None else sources, selection, zone,
+                          unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
     except FileNotFoundError:
         records = []
     for record in records:
@@ -1848,7 +1850,8 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
          sources: list[Path] | None = None, zone: ZoneInfo | None = None,
          include_filed: bool = False, retain_moved_questions: bool = False,
          reply_target: str = '',
-         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
+         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
+         unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED) -> list[ReviewItem]:
     """Read each record from its existing store without another stored copy."""
     members = staff.snapshot() if members is None else members
     if reply_target:
@@ -1858,7 +1861,8 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
             return []
     zone = zone or user_zone()
     items = project(root, members, kinds, selected_states(show), owner_options, sources, ALL_RECORDS, zone,
-                    retain_moved_questions=retain_moved_questions, history_scope=history_scope)
+                    retain_moved_questions=retain_moved_questions, history_scope=history_scope,
+                    unrouted_alerts=unrouted_alerts)
     if not include_filed:
         items = apply_list_handoffs(items, zone, sources=sources, members=members)
     if open_view(show):
@@ -1870,7 +1874,8 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
 def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, ...], states: tuple[ReviewState, ...],
             owner_options: dict[staff.StaffId, str] | None, sources: list[Path] | None,
             selection: ReviewSelection, zone: ZoneInfo, *, retain_moved_questions: bool = False,
-            history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
+            history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
+            unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED) -> list[ReviewItem]:
     """Select the requested records and apply the shared projection."""
     documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
                                     if (doc := record_store.local_document(member)) is not None))
@@ -1881,7 +1886,8 @@ def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, .
                                    sources=sources,selection=selection,retain_moved_questions=retain_moved_questions,
                                    history_scope=history_scope))
     if ReviewType.CHANGE in kinds:
-        items.extend(change_items(root,members,zone=zone,states=states,owner_options=owner_options,sources=sources,selection=selection))
+        items.extend(change_items(root, members, zone=zone, states=states, owner_options=owner_options,
+                                  sources=sources, selection=selection, unrouted_alerts=unrouted_alerts))
     reports = tuple(kind for kind in kinds if kind in INVESTIGATION_TYPES)
     if reports:
         items.extend(investigation_items(members,zone=zone,states=states,kinds=reports,owner_options=owner_options,sources=sources,selection=selection))
@@ -1895,7 +1901,7 @@ def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, .
 
 def read_open(root: Path) -> list[ReviewItem]:
     """Share only open records during one console news request."""
-    return read(root, show='open')
+    return read(root, show='open', unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
 
 
 def with_later(items: list[ReviewItem], sources: list[Path] | None = None, *,

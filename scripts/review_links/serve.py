@@ -3538,7 +3538,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not wanted:
             # Words are the only sign of this save in the log. An action with no words stays pending.
             return False
-        item = next((item for item in review_items.read(server.root, include_filed=True) if item.key == key), None)
+        items = review_items.read(server.root, include_filed=True, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
+        item = next((item for item in items if item.key == key), None)
         return item is not None and any(event.who == 'nate' and event.time >= since and wanted in ' '.join(event.words.split())
                                         for event in item.log)
 

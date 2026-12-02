@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
+from scripts.production import change_review, change_routing, delivery_state, footer_counts, repeat_rule, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
@@ -2284,7 +2284,8 @@ def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: li
                         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL
                         ) -> list[review_items.ReviewItem]:
     """Read the Review records without assigning IDs to legacy questions."""
-    return review_items.read(root, members=members, sources=sources, history_scope=history_scope)
+    return review_items.read(root, members=members, sources=sources, history_scope=history_scope,
+                             unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
 
 
 def review_sources_current(stamps: Mapping[Path, record_store.FileStamp]) -> bool:

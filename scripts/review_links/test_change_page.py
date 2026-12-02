@@ -1574,7 +1574,8 @@ class ChangePageTests(unittest.TestCase):
         forms.feed(reply.body)
         self.assertEqual(reply.status, 200)
         self.assertEqual(forms.tabs["page-owner/C4"], "unrouted")
-        self.assertIn("review-links unrouted alert:", errors.getvalue())
+        self.assertIn("staff: no staff record for missing-producer (change page-owner/C4)", errors.getvalue())
+        self.assertNotIn("review-links unrouted alert:", errors.getvalue())
 
         key = self.file_user_question("Route an unknown owner")
         browser = change_page.ReviewBrowser("private-owner", kind="questions")

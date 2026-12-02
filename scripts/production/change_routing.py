@@ -222,12 +222,22 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             else ReviewDocumentRoute.REMOTE_LEGACY)
 
 
+class UnroutedAlerts(Enum):
+    """Choose when routing can send an alert for an unrouted row."""
+
+    NOTIFY = "send alerts"
+    LOG_ONLY = "log without sending alerts"
+    UNTRACKED = "send alerts only when not tracking sources"
+
+
 class StaffRouting:
     """Read fixed producer identities and staff parent edges."""
 
     def __init__(self, record: staff.StaffSnapshot, documents: dict[str, Path], *,
-                 sources: list[Path] | None = None, lists: Iterable[tuple[str, str]] = ()) -> None:
+                 sources: list[Path] | None = None, lists: Iterable[tuple[str, str]] = (),
+                 unrouted_alerts: UnroutedAlerts = UnroutedAlerts.UNTRACKED) -> None:
         self.sources: list[Path] | None = sources
+        self.unrouted_alerts: UnroutedAlerts = unrouted_alerts
         self.record: staff.StaffSnapshot = record
         self.runners: dict[staff.StaffId, staff.StaffRow] = {
             row.id: row for row in record.rows if row.kind == "showrunner"}
@@ -383,7 +393,9 @@ class StaffRouting:
     def unrouted(self, review_list: Path, row: dict[str, str], note: str, producer: str) -> UnroutedChange:
         list_owner = self.list_owner(review_list)
         print(f"staff: {note[0].lower() + note[1:]} (change {list_owner}/{row['#']})", file=sys.stderr)
-        if self.sources is None and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder) and self.record.production:
+        notify = (self.unrouted_alerts is UnroutedAlerts.NOTIFY or
+                  self.unrouted_alerts is UnroutedAlerts.UNTRACKED and self.sources is None)
+        if notify and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder) and self.record.production:
             root = self._review_root
             if not waits_for_user(review_list, row, root):
                 return UnroutedChange(note + "; no message goes out")
