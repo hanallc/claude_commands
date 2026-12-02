@@ -43,6 +43,8 @@ UNSHIPPED_IMPORTS = {
     'direct/local_release_wait.py': {'build_targets/build_targets.py', 'build_targets/targets.py', 'build_hold/build_hold.py'},
     'lib/build_folders.py': {'lib/descendants.py'},
     'lib/conf.py': {'lib/models_registry.py'},
+    # Only the host's Claude config lock imports waits.
+    'lib/file_lock.py': {'lib/waits.py'},
     'lib/limit_stops.py': {'lib/main_publish.py'},
     'lib/python_startup/sitecustomize.py': {'lib/testing_folders.py'},
     'lib/scratch.py': {'direct/phase_table.py', 'production/proposals_table.py', 'production/unit_lookup.py',

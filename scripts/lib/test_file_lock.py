@@ -1,6 +1,7 @@
 """Keep exclusive locks across concurrent operations and exceptions."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import tempfile
@@ -8,6 +9,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -201,15 +203,28 @@ class FileLockTests(unittest.TestCase):
             self.assertEqual(lock.stat().st_ino, inode)
 
     def test_claude_config_lock_refuses_a_nonempty_file(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / ".claude.json"
-            lock = path.with_name(path.name + ".lock")
-            original = b"other lock data"
-            _ = lock.write_bytes(original)
-            inode = lock.stat().st_ino
-            with (self.assertRaises(file_lock.ClaudeConfigLockRefused) as refusal,
-                  file_lock.claude_config_lock(path)):
-                self.fail("Acquired a nonempty lock file.")
-            self.assertIn(str(lock), str(refusal.exception))
-            self.assertEqual(len(str(refusal.exception).splitlines()), 1)
-            self.assertEqual((lock.read_bytes(), lock.stat().st_ino), (original, inode))
+        for scenario, message in (
+            ("nonempty file", "expected a lock directory or an empty legacy lock file"),
+            ("mkdir denied", "cannot take the Claude settings lock: PermissionError: [Errno 13]"),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory, ExitStack() as fixture:
+                path = Path(directory) / ".claude.json"
+                lock = path.with_name(path.name + ".lock")
+                existing_lock = None
+                if scenario == "nonempty file":
+                    original = b"other lock data"
+                    _ = lock.write_bytes(original)
+                    existing_lock = (original, lock.stat().st_ino)
+                else:
+                    denied = PermissionError(errno.EACCES, os.strerror(errno.EACCES), lock)
+                    _ = fixture.enter_context(patch.object(Path, "mkdir", side_effect=denied))
+                with (self.assertRaises(file_lock.ClaudeConfigLockRefused) as refusal,
+                      file_lock.claude_config_lock(path)):
+                    self.fail("Acquired a lock that must be refused.")
+                self.assertIn(str(lock), str(refusal.exception))
+                self.assertEqual(len(str(refusal.exception).splitlines()), 1)
+                self.assertIn(message, str(refusal.exception))
+                if existing_lock is None:
+                    self.assertFalse(lock.exists())
+                else:
+                    self.assertEqual((lock.read_bytes(), lock.stat().st_ino), existing_lock)

@@ -188,7 +188,9 @@ def claude_config_lock(path: Path) -> Generator[None]:
     except ClaudeConfigLockRefused:
         raise
     except OSError as error:
-        raise ClaudeConfigLockRefused(f"{path}: cannot take the Claude settings lock: {error}") from error
+        raise ClaudeConfigLockRefused(
+            f"{path}: cannot take the Claude settings lock: {type(error).__name__}: {error}"
+        ) from error
     try:
         yield
     finally:
