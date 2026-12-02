@@ -21,7 +21,7 @@ import sys
 import tempfile
 from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.lib import build_folders, conf, conf_reads, git_index, registry_rows
+from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcripts import config_dirs
 
@@ -225,6 +225,10 @@ class LockedJournal:
     def restore(self, checkout: Path, head: str) -> None:
         """Recover the move and apply pending values to the live files."""
         recover_move(checkout, head)
+        self.restore_rows(checkout, head)
+
+    def restore_rows(self, checkout: Path, head: str) -> None:
+        """Apply pending values after the move has recovered."""
         if (checkout / "config").resolve() != conf.directory().resolve():
             return
         orders = published_orders(checkout, head)
@@ -717,8 +721,15 @@ def staged_overlap(path: str) -> OSError:
 
 
 def recover_move(checkout: Path, head: str) -> None:
-    """Recover only changes that the move recorded."""
+    """Recover an interrupted move with the journal lock held."""
     marker = move_marker(checkout)
+    if os.path.lexists(marker):
+        with checkout_move_lock.exclusive():
+            _recover_move(checkout, head, marker)
+
+
+def _recover_move(checkout: Path, head: str, marker: Path) -> None:
+    """Recover only changes that the move recorded."""
     if (record := live_text(marker)) is None:
         return
     plan = cast(MovePlan, json.loads(record))
@@ -801,7 +812,7 @@ def write_index_tree(checkout: Path, tree: str, entries: Mapping[str, str],
 
 
 def rollback_move(checkout: Path, plan: MovePlan, writes: MoveWrites) -> None:
-    """Reverse the recorded index changes and any files that Git wrote."""
+    """Reverse the recorded writes while the move lock is held."""
     with tempfile.TemporaryDirectory(prefix="waiting-rows-rollback-") as directory:
         index = Path(directory) / "index"
         trial = {**os.environ, "GIT_INDEX_FILE": str(index)}
@@ -894,28 +905,30 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
     source, target = plan["source"], plan["target"]
     marker = move_marker(checkout)
     paths = changed_paths(checkout, source, target) | plan["before"].keys()
-    before = {path: file_version(checkout / path) for path in paths}
-    writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
-    write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
-    if changed := staged_paths(checkout, rows.index_before):
-        raise staged_overlap(min(changed))
-    plan["writes"] = writes
-    try:
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        give(checkout, rows)
-        writes["index_after_give"] = rows.index_after_give
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
-        writes["index_after_git"] = rows.index_after_git
-        written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
-        writes["files_written_by_git"] = {
-            path: version for path in (written_paths & before.keys()) - plan["before"].keys()
-            if (version := file_version(checkout / path)) != before[path]
-        }
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
-    finally:
-        pending.restore(checkout, "HEAD")
+    with checkout_move_lock.exclusive():
+        before = {path: file_version(checkout / path) for path in paths}
+        writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
+        write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
+        if changed := staged_paths(checkout, rows.index_before):
+            raise staged_overlap(min(changed))
+        plan["writes"] = writes
+        try:
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            give(checkout, rows)
+            writes["index_after_give"] = rows.index_after_give
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
+            writes["index_after_git"] = rows.index_after_git
+            written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
+            writes["files_written_by_git"] = {
+                path: version for path in (written_paths & before.keys()) - plan["before"].keys()
+                if (version := file_version(checkout / path)) != before[path]
+            }
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
+        finally:
+            _recover_move(checkout, "HEAD", marker)
+            pending.restore_rows(checkout, "HEAD")
 
 
 def move_to(checkout: Path, target: str, *, fast_forward: bool = False, expected_head: str = "") -> None:
