@@ -8949,15 +8949,19 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         binaries = self.root / "bin"
         binaries.mkdir()
         (self.root / "sessions").mkdir()
+        (self.root / "peer-sessions").mkdir()
         self.ssh_log = self.root / "ssh.jsonl"
         ssh = binaries / "ssh"
         _ = ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import base64, gzip, json, os, sys\n"
+            + "import base64, gzip, json, os, shlex, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps({'args': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
             + "if 'roster.py' in sys.argv[-1]:\n"
             + "    print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "    raise SystemExit(int(os.environ.get('SSH_ROSTER_STATUS', '0')))\n"
+            + "if 'sessions.py' in sys.argv[-1]:\n"
+            + "    os.environ['NOTIFIER_SESSIONS_DIR'] = os.path.join(os.environ['HOME'], 'peer-sessions')\n"
+            + f"    os.execv(sys.executable, [sys.executable, {sessions.__file__!r}, *shlex.split(sys.argv[-1])[2:]])\n"
             + "print(os.environ.get('SSH_SEND_RESULT', 'SENT: fixture recipient'))\n"
             + "raise SystemExit(int(os.environ.get('SSH_SEND_STATUS', '0')))\n",
             encoding="utf-8",
@@ -9206,24 +9210,39 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "mac")
 
     def test_remote_only_addresses_are_looked_up_before_local_transport_fallback(self) -> None:
-        for address in ("session:peer", "worker:peer-run/impl", "codex:peer-thread"):
-            with self.subTest(address=address):
-                self.peer([self.row("peer", address)])
-                listed = roster.peer_roster(os.environ)
-                listing = io.StringIO()
-                with mock.patch.object(roster, "roster", return_value=listed), redirect_stdout(listing):
-                    self.assertEqual(roster.main(["--json"]), 0)
-                document = cast(dict[str, object], json.loads(listing.getvalue()))
-                printed = cast(list[roster.SerializedRosterEntry], document["entries"])[0]
-                self.assertEqual(printed["machine"], "mac")
-                status, output, errors = self.run_main(printed["address"])
+        directory = self.enterContext(short_socket_directory())
+        listener = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        path = str(Path(directory) / "peer.sock")
+        listener.bind(path)
+        write_text_atomic(self.root / "peer-sessions" / f"{os.getpid()}.json", json.dumps({
+            "pid": os.getpid(), "sessionId": "peer", "name": "peer", "updatedAt": 1, "messagingSocketPath": path,
+        }))
+        for address, problems in (
+            ("session:peer", ()), ("worker:peer-run/impl", ()), ("codex:peer-thread", ()),
+            ("session:peer", ("peer session source unreadable",)),
+        ):
+            with self.subTest(address=address, problems=problems):
+                if problems:
+                    self.peer([], problems=problems)
+                    target, host = address, "mac"
+                else:
+                    self.peer([self.row("peer", address)])
+                    listed = roster.peer_roster(os.environ)
+                    listing = io.StringIO()
+                    with mock.patch.object(roster, "roster", return_value=listed), redirect_stdout(listing):
+                        self.assertEqual(roster.main(["--json"]), 0)
+                    document = cast(dict[str, object], json.loads(listing.getvalue()))
+                    printed = cast(list[roster.SerializedRosterEntry], document["entries"])[0]
+                    self.assertEqual(printed["machine"], "mac")
+                    target, host = printed["address"], printed["machine"]
+                status, output, errors = self.run_main(target)
                 self.assertEqual((status, errors), (0, ""), output)
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertTrue(all(cast(list[str], call["args"])[2] == printed["machine"]
+                self.assertTrue(all(cast(list[str], call["args"])[2] == host
                                     for call in self.ssh_calls()))
-        self.assertEqual(len(self.forwarded()), 3)
+        self.assertEqual(len(self.forwarded()), 4)
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.daemon_calls, [])
 
@@ -9378,7 +9397,9 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         director = self.row("queue", "codex:director-thread", machine="natedev")
         self.local = self.recipient_roster([director], [])
         os.environ["SSH_SNAPSHOT"], os.environ["SSH_ROSTER_STATUS"] = "ssh: connection refused", "255"
-        for target, expected_status in (("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("missing-name", 2)):
+        for target, expected_status in (
+            ("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("session:missing-peer", 3), ("missing-name", 2),
+        ):
             if expected_status == 2:
                 self.local = roster.Roster([], [])
                 self.staff_rows.clear()

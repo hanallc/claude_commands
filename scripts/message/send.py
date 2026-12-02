@@ -151,7 +151,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import agent_program, conf, file_lock, operation_deadline, process_start, session_folder
+from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -3979,6 +3979,17 @@ def _local_worker(member: staff.StaffRow, membership: staff.StaffSnapshot) -> bo
                                    or holder.worktree.machine == machine_routes.local_machine())
 
 
+def _peer_has_live_session(host: str, address: str) -> bool:
+    """Check one session in the peer registry without sending or queueing a message."""
+    command = ["ssh", "-o", "BatchMode=yes", host,
+               '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/sessions.py" id ' + shlex.quote(address)]
+    try:
+        reply = subprocess.run(command, input="", capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return reply.returncode == 0 and reply.stdout.strip() == address.removeprefix(SESSION_PREFIX)
+
+
 def resolve_recipient(
     target: str | FixedStaffLookup, scope: RecipientResolutionScope, observed: roster.Roster, *,
     membership: staff.StaffSnapshot | None = None, records: list[sessions.SessionRecord] | None = None,
@@ -4067,6 +4078,12 @@ def resolve_recipient(
                     and isinstance(member, staff.StaffRow)):
                 return RemoteDelivery(route.host, staff_queue_key(member.id))
             return route
+        if native and isinstance(resolution_scope, LocalThenPeer) and (
+                observed.problems or isinstance(result, RecipientSearchFailed)):
+            here = machines.this_machine()
+            for workstation in machines.workstations():
+                if workstation.alias != here and _peer_has_live_session(workstation.alias, to):
+                    return RemoteDelivery(workstation.alias, to, selected_conversation=True)
         if isinstance(result, LocalRosterIncomplete):
             usage_error(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
