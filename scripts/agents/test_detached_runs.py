@@ -67,6 +67,8 @@ from scripts.production import staff, session_staff, test_worker, unit_lookup, w
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session
 
 WORKER = "unit-impl"
+# A finished fixture run ended before the keep age of a director run.
+OLD_END = "2026-11-10T21:00:00+00:00"
 THREAD_ONE = fixture_runtime_id("detached-run-thread-one")
 THREAD_TWO = fixture_runtime_id("detached-run-thread-two")
 LASTING_THREAD = fixture_runtime_id("detached-run-lasting-thread")
@@ -964,10 +966,10 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertFalse(paths[0].exists())
 
     def finished_run(self, run_id: str, worker: str = WORKER, **fields: object) -> Path:
-        """A finished record with its log and lock files."""
+        """A finished record with its log and lock files. It ended before the keep age unless a field says otherwise."""
         path = self.record(["fixture", run_id]).replace(self.session / detached_runs.DETACHED_RUNS_DIR / f"{run_id}.json")
         self.update_record(path, **{"run_id": run_id, "worker": worker, "status": "finished", "exit_code": 0,
-                                    "log": str(path.with_suffix(".log")), **fields})
+                                    "log": str(path.with_suffix(".log")), "finished_at": OLD_END, **fields})
         for name in (f"{run_id}.log", f"{run_id}.record.lock", f".{run_id}.delivery.lock"):
             _ = (path.parent / name).write_text("output", encoding="utf-8")
         return path
@@ -1464,8 +1466,7 @@ class DetachedRunsTests(unittest.TestCase):
         _ = self.finished_run("in-pass", started_at=opened + 1)
         _ = self.finished_run("pending", started_at=opened - 10, completion_pending=True)
         _ = self.finished_run("running", started_at=opened - 10, status="running")
-        _ = self.finished_run("director-old", worker="director", staff_id="", started_at=opened,
-                              finished_at="2026-11-10T21:00:00+00:00")
+        _ = self.finished_run("director-old", worker="director", staff_id="", started_at=opened)
         _ = self.finished_run("director-new", worker="director", staff_id="", started_at=opened + 5)
         _ = self.finished_run("owner-gone", worker="gone", staff_id="00000000-0000-4000-8000-000000000000")
         self.assertEqual(sorted(detached_runs.prune_finished(runs)), ["before-pass", "director-old", "owner-gone"])
@@ -1524,7 +1525,8 @@ class DetachedRunsTests(unittest.TestCase):
         keep = conf.read("detached_runs").whole("finished_director_run_keep_seconds")
         recent = self.finished_run("director-recent", worker="director", staff_id="", started_at=1.0,
                                    finished_at=(ended - timedelta(seconds=60)).isoformat())
-        unstamped = self.finished_run("director-unstamped", worker="director", staff_id="", started_at=2.0)
+        unstamped = self.finished_run("director-unstamped", worker="director", staff_id="", started_at=2.0,
+                                      finished_at=None)
         old = self.finished_run("director-old", worker="director", staff_id="", started_at=3.0,
                                 finished_at=(ended - timedelta(seconds=keep + 60)).isoformat())
         _ = self.finished_run("director-new", worker="director", staff_id="", started_at=4.0, status="running")
@@ -1541,8 +1543,7 @@ class DetachedRunsTests(unittest.TestCase):
     def test_prune_without_staff_keeps_records_with_staff_owners(self) -> None:
         runs = self.session / detached_runs.DETACHED_RUNS_DIR
         worker = self.finished_run("worker")
-        older = self.finished_run("director-old", worker="director", staff_id="", started_at=1.0,
-                                  finished_at="2026-11-10T21:00:00+00:00")
+        older = self.finished_run("director-old", worker="director", staff_id="", started_at=1.0)
         newest = self.finished_run("director-new", worker="director", staff_id="", started_at=2.0)
 
         with patch.dict(os.environ, {"STAFF_FILE": str(self.root / "absent-staff.json")}):
@@ -4522,6 +4523,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
         runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
         remaining = {path.stem for path in paths if path.exists()}
         self.assertTrue(remaining)
+        for path in paths:
+            if path.exists():
+                write_text_atomic(path, json.dumps({**worker_lifecycle.read_json_object(path), "finished_at": OLD_END}))
         self.assertEqual(set(detached_runs.prune_finished(runs)), remaining)
         self.assertTrue(all(not path.exists() and not path.with_suffix(".log").exists() for path in paths))
 
