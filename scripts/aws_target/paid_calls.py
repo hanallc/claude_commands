@@ -59,9 +59,11 @@ def s3_requests(day: date, folder: Path | None = None) -> int:
 
 
 def main() -> int:
+    from scripts.lib import machines
+
     today = utc_day(datetime.now(UTC).timestamp())
     for day in (today - timedelta(days=1), today):
-        print(f'{day.isoformat()} (UTC): {s3_requests(day)} S3 requests from natedev')
+        print(f'{day.isoformat()} (UTC): {s3_requests(day)} S3 requests from {machines.this_machine()}')
     return 0
 
 
