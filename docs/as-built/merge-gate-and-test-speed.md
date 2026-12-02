@@ -562,8 +562,14 @@ Run this command from the `claude_commands` worktree root.
 `SuiteMode.GATE` runs all modules and takes the `gate` step.
 Both modes accept `--full` because existing repository callers use it.
 AWS and Mac Linux requests send the mode value, `gate` or `test-affected`.
+The live AWS worker checks the mode before any AWS call, including for named modules.
+The worker refuses any value that `SuiteMode` does not accept and tells the caller to merge main first.
 Before a launch, `cloud_gate.accepts_suite_mode` reads the candidate's `SuiteMode` source.
-A candidate without the value fails at once with `cloud_gate.old_candidate_reason`, which ends "Merge main first."
+A candidate without the value gets a final refusal from `cloud_gate.old_candidate_reason`, which ends "Merge main first."
+The queue treats both AWS refusals as final and gives the caller no replacement assignment.
+The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
+The worker prints the refusal to the caller's log before the controller stops.
+If the queue cannot read a worker result or parse it as JSON, it ends the run with the error.
 
 The queue model reads `config/build_steps.conf` once through `read_step_names()`.
 Its `StepNames` value supplies names without file reads during rendering.
