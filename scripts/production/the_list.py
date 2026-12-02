@@ -45,6 +45,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, wr
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
+from scripts.notify import push_texts
 from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
@@ -6090,8 +6091,8 @@ def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Ite
         _send_start_messages(keeper, item, befores, recipients)
     if NotificationKind.PHONE in item.notifications:
         try:
-            _run_send(session_send.send_argv("--to", "user", "--from", "the List", "--text-id", TASK_STARTED_PUSH,
-                                             "--value", f"item={item.number}", "--value", f"title={item.title}"))
+            _run_send(push_texts.user_send_argv(push_texts.render(TASK_STARTED_PUSH, sender="the List",
+                                                                  item=str(item.number), title=item.title)))
         except _NOTICE_FAILURES as error:
             details = " ".join(str(error).splitlines())
             print(f"the_list: {item.id} started. The push to your phone failed. {details}", file=sys.stderr)

@@ -1896,8 +1896,8 @@ def notifications_html(entry: ListRecord, secret: str, members: staff.StaffSnaps
     request, token = signed_item_request(entry, secret)
     rows = f'<ul class="notify-rows">{"".join(row(kind) for kind in chosen)}</ul>' if chosen else ''
     shown = html.escape(json.dumps([kind.value for kind in chosen]), quote=True)
-    return (f'<section class="item-notify" data-notifications="{shown}" data-notify-request="{html.escape(request, quote=True)}"'
-            + f' data-notify-token="{token}"><h3>Notifications <span>· When this task starts</span></h3>' + rows + add
+    return (f'<section class="item-notify" data-notifications="{shown}" data-request="{html.escape(request, quote=True)}"'
+            + f' data-token="{token}"><h3>Notifications <span>· When this task starts</span></h3>' + rows + add
             + '<p data-notify-error="" role="status" hidden="hidden"></p></section>')
 
 
@@ -9169,7 +9169,7 @@ async function saveNotifications(section,change,undo){
  const controls=[...section.querySelectorAll('select,button')];
  error.hidden=true;
  for(const control of controls) control.disabled=true;
- const signed={request:section.dataset.notifyRequest,token:section.dataset.notifyToken};
+ const signed={request:section.dataset.request,token:section.dataset.token};
  await saveItemPart(key,signed,'notifications',JSON.stringify([shown,wanted]),freshListRequest(signed.request),message=>{
   undo?.();error.textContent=message;error.hidden=false;
  },NOTIFY_PART);

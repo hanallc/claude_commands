@@ -352,8 +352,9 @@ class TheListTests(unittest.TestCase):
                 self.assertEqual([recipient for recipient, _text in self.notices], told)
                 self.assertEqual(isinstance(started.unread_since, datetime), kind.NEEDS_ME in kinds)
                 self.assertEqual([command[command.index("--to"):] for command in pushes], [[
-                    "--to", "user", "--from", "the List", "--text-id", the_list.TASK_STARTED_PUSH,
-                    "--value", f"item={follower.number}", "--value", "title=Task: send the totals"]] if pushed else [])
+                    "--to", "user", "--from", "the List", "--need", "note", "--text-id", the_list.TASK_STARTED_PUSH,
+                    "--value", f"item={follower.number}", "--value", "sender=the List",
+                    "--value", "title=Task: send the totals"]] if pushed else [])
 
     def test_a_failed_phone_push_keeps_the_started_task(self) -> None:
         first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
@@ -4937,6 +4938,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("needs_me_sentence", "first\nsecond", "first\nsecond"),
             ("item_type", "Unknown", "Unknown"),
             ("work_group", "first\nsecond", "first\nsecond"),
+            ("notifications", ("email",), ["email"]),
         )
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:
@@ -4950,6 +4952,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     assert isinstance(native, str)
                     with self.assertRaises(the_list.ListError):
                         _ = the_list.close(MORTY.id, item.id, native, source="nate")
+                elif field == "notifications":
+                    words = json.dumps([list(the_list.DEFAULT_NOTIFICATIONS), stored])
+                    with self.assertRaisesRegex(the_list.ListError, "each kind one time"):
+                        _ = the_list.save_notifications(MORTY.id, item.id, the_list.PageRequest(uuid4().hex, field, words))
                 elif isinstance(native, the_list.ScheduledRun):
                     with self.assertRaisesRegex(the_list.ListError, "start does not exist"):
                         _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.SCHEDULED, "schedule": native},
