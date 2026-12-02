@@ -68,12 +68,13 @@ HANA_EXPIRY_MARGIN_SECONDS = (
     + EVENTBRIDGE_DELIVERY_MARGIN_SECONDS
 )
 SPOT_QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
+CAPACITY_REFUSALS = frozenset({'InsufficientInstanceCapacity'})
+HANA_GPU_OFFER_REFUSALS = SPOT_QUOTA_REFUSALS | CAPACITY_REFUSALS
 # Use EC2 errors that reject the request.
 RUN_INSTANCES_REFUSALS = frozenset({
     'UnauthorizedOperation', 'AuthFailure', 'InvalidParameter', 'InvalidParameterValue',
     'InvalidParameterCombination', 'MissingParameter', 'Unsupported', 'InstanceLimitExceeded',
-    'InsufficientInstanceCapacity',
-}) | SPOT_QUOTA_REFUSALS
+}) | HANA_GPU_OFFER_REFUSALS
 PREPARED_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'source.tar', 'cargo-home',
     'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'manifest.json', 'inventory.json',
     'gpu_trial_wrapper.py', 'machines', 'prepare.log'))
@@ -1575,6 +1576,10 @@ def gpu_object_exists(api: AwsCli, bucket: str, key: str) -> bool:
     return any(row.get('Key') == key for row in ledger.rows({'Contents': reply.get('Contents', [])}, 'Contents'))
 
 
+def gpu_closure_key(sha256: str) -> str:
+    return GPU_TRIAL_REQUEST_PREFIX + 'closure/' + sha256 + '.export'
+
+
 def gpu_signing_key(api: AwsCli) -> s3_presign.SigningKey:
     reply = api.call('export-credentials', '--format', 'process', service='configure')
     return s3_presign.SigningKey(ledger.text(reply, 'AccessKeyId'), ledger.text(reply, 'SecretAccessKey'),
@@ -1593,6 +1598,19 @@ class SelectedHanaGpuOffer:
     instance_type: str
     zone: str
     estimated_total_usd: Decimal
+
+
+@dataclass(frozen=True)
+class RefusedHanaGpuOffer:
+    region: str
+    zone: str
+    instance_type: str
+    code: str
+
+    @classmethod
+    def from_fields(cls, fields: dict[str, object]) -> RefusedHanaGpuOffer:
+        return cls(ledger.text(fields, 'region'), ledger.text(fields, 'zone'),
+                   ledger.text(fields, 'instance_type'), ledger.text(fields, 'code'))
 
 
 @dataclass(frozen=True)
@@ -1621,8 +1639,10 @@ def gpu_box_extra_refusal(cost: Decimal, allowance: Decimal) -> str:
     return f'GPU trial LIST, root disk, and IPv4 cost ${cost:.5f} exceeds the ${allowance} allowance'
 
 
-def gpu_attempt_id(trial_id: str, size: str, region: str = '') -> str:
+def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -> str:
     parts = (trial_id, size, region) if region else (trial_id, size)
+    if zone:
+        parts += (zone,)
     return hashlib.sha256(':'.join(parts).encode()).hexdigest()
 
 
@@ -1633,6 +1653,10 @@ def gpu_box(folder: Path, trial_id: str, size: str, attempt: str) -> Path:
     if not re.fullmatch(r'[a-f0-9]{64}', attempt):
         raise ValueError('The GPU attempt ID is invalid')
     return box / attempt
+
+
+def save_online_trial(path: Path, online: dict[str, object]) -> None:
+    cloud_gate.save(path, {key: value for key, value in online.items() if key != 'bucket'})
 
 
 @final
@@ -1689,10 +1713,12 @@ class GpuTrialWorker:
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
                              lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
-                             excluded_regions: Sequence[str] = ()) -> SelectedHanaGpuOffer | NoEligibleHanaGpuOffer:
+                             excluded_regions: Sequence[str] = (), refused_offers: Sequence[RefusedHanaGpuOffer] = ()
+                             ) -> SelectedHanaGpuOffer | NoEligibleHanaGpuOffer:
         if not prices:
             return NoEligibleHanaGpuOffer()
         regions = {str(row['region']): row for row in ledger.rows(deployment, 'regions')}
+        refused_locations = {(offer.region, offer.zone, offer.instance_type) for offer in refused_offers}
         offers: list[SelectedHanaGpuOffer] = []
         refused_costs: list[Decimal] = []
         gate_settings = cloud_gate.settings()
@@ -1715,7 +1741,8 @@ class GpuTrialWorker:
             for size, cap in prices.items():
                 if largest_gate_vcpus((size,)) > quota:
                     continue
-                subnets = self.offered_zones(regional, size)
+                subnets = [subnet for subnet in self.offered_zones(regional, size)
+                           if (region, ledger.text(subnet, 'zone'), size) not in refused_locations]
                 if subnets:
                     offer = self.price_zone(regional, size, cap, subnets)
                     if isinstance(offer, PricedSubnet):
@@ -1776,7 +1803,8 @@ class GpuTrialWorker:
         payload_names = ['source.tar', 'cargo-home', 'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json',
                          'manifest.json', 'guest.py']
         upload_names = ['payload.tar', 'closure.export', 'manifest.json']
-        if isinstance(nextest_request(read_json(folder / 'manifest.json')), GpuSizeComparison):
+        manifest = read_json(folder / 'manifest.json')
+        if isinstance(nextest_request(manifest), GpuSizeComparison):
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
             upload_names.insert(2, 'hana-tests.tar.zst')
         descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -1788,12 +1816,21 @@ class GpuTrialWorker:
                         archive.add(folder / name, arcname=name)
                 stream.flush()
                 prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
+                bucket = ledger.text(online, 'bucket')
+                closure_hash = ledger.text(mapping(manifest['sha256']), 'closure.export')
                 for name in upload_names:
-                    self.upload(str(online['bucket']), prefix + '/' + name, folder / name,
-                                ledger.instant(online, 'lifetime_minutes') * 60)
+                    key = prefix + '/' + name
+                    if name == 'closure.export':
+                        key = gpu_closure_key(closure_hash)
+                        if gpu_object_exists(self.gates.api, bucket, key):
+                            print(f'GPU trial closure {closure_hash[:12]} is in S3 already (upload skipped)',
+                                  file=sys.stderr, flush=True)
+                            continue
+                    self.upload(bucket, key, folder / name, ledger.instant(online, 'lifetime_minutes') * 60)
                 online['uploaded'] = True
+                online['closure_by_sha256'] = True
                 online['payload_sha256'] = digest(payload)
-                cloud_gate.save(folder / 'online.json', {key: value for key, value in online.items() if key != 'bucket'})
+                save_online_trial(folder / 'online.json', online)
             finally:
                 _ = host_trial_folder(folder)
                 try:
@@ -1818,9 +1855,12 @@ class GpuTrialWorker:
         result_prefix = GPU_TRIAL_ARTIFACT_PREFIX + str(request['attempt'])
         manifest = read_json(folder / 'manifest.json')
         hashes = mapping(manifest['sha256'])
-        links = {'payload': url('GET', prefix + '/payload.tar'), 'closure': url('GET', prefix + '/closure.export'),
+        closure_hash = ledger.text(hashes, 'closure.export')
+        # Older trials uploaded the closure under the trial prefix.
+        closure_key = gpu_closure_key(closure_hash) if online.get('closure_by_sha256') else prefix + '/closure.export'
+        links = {'payload': url('GET', prefix + '/payload.tar'), 'closure': url('GET', closure_key),
                  'finished': url('PUT', result_prefix + '/finished.json'),
-                 'payload_sha256': str(online['payload_sha256']), 'closure_sha256': str(hashes['closure.export']),
+                 'payload_sha256': str(online['payload_sha256']), 'closure_sha256': closure_hash,
                  'instance_type': str(request['instance_type']), 'started': str(request['started'])}
         if isinstance(nextest_request(manifest), HanaGpuRequest):
             links['attempt'] = str(request['attempt'])
@@ -1970,18 +2010,38 @@ class GpuTrialWorker:
                 self.run_boxes(folder, deployment, manifest, mode, online, allowed_types)
                 return
             except cloud_gate.AwsServiceFailure as error:
-                if not isinstance(mode, HanaGpuRequest) or not error.first_attempt or error.code not in SPOT_QUOTA_REFUSALS:
+                if (not isinstance(mode, HanaGpuRequest) or not error.first_attempt
+                        or error.code not in HANA_GPU_OFFER_REFUSALS):
                     raise
-                refused = [*string_list(online.get('quota_refused_regions', [])), ledger.text(online, 'region')]
+                refused_rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
+                refused_offers = [RefusedHanaGpuOffer.from_fields(row) for row in refused_rows]
+                size, = string_list(online['types'])
+                refusal = RefusedHanaGpuOffer(ledger.text(online, 'region'), ledger.text(online, 'selected_zone'),
+                                             size, error.code)
+                if refusal not in refused_offers:
+                    refused_offers.append(refusal)
+                    online['refused_offers'] = [asdict(offer) for offer in refused_offers]
+                    save_online_trial(path, online)
+                if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
+                    raise ValueError('The GPU trial reached its stop time before launch') from error
+                refused_regions = list(string_list(online.get('quota_refused_regions', [])))
+                if error.code in SPOT_QUOTA_REFUSALS:
+                    refused_regions.append(refusal.region)
                 prices = {size: conf.decimal(str(cap)) for size, cap in mapping(online['prices']).items() if size in allowed_types}
-                candidate = self.select_nextest_offer(deployment, prices, excluded_regions=refused,
+                candidate = self.select_nextest_offer(deployment, prices, excluded_regions=refused_regions,
+                    refused_offers=refused_offers,
                     lifetime_minutes=int(str(online['lifetime_minutes'])), root_gib=int(str(online['root_gib'])),
                     extra_allowance=conf.decimal(str(online['box_extra_usd'])), request=mode)
                 if isinstance(candidate, NoEligibleHanaGpuOffer):
+                    if any(offer.code in CAPACITY_REFUSALS for offer in refused_offers):
+                        tried = ', '.join(f'{offer.instance_type} {offer.zone} ({offer.code})' for offer in refused_offers)
+                        raise ValueError(f'No Hana GPU Spot offer has capacity. The worker tried {tried}') from error
                     raise
+                attempt = gpu_attempt_id(ledger.text(online, 'trial'), candidate.instance_type,
+                                         candidate.region, candidate.zone)
                 online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone,
-                              quota_refused_regions=refused)
-                cloud_gate.save(path, {key: value for key, value in online.items() if key != 'bucket'})
+                              quota_refused_regions=refused_regions, selected_attempt=attempt)
+                save_online_trial(path, online)
 
     def run_boxes(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object],
                   mode: HanaGpuRequest | GpuSizeComparison, online: dict[str, object],
@@ -2003,7 +2063,11 @@ class GpuTrialWorker:
         region = ledger.text(regional, 'region')
         for size in cast(list[str], online['types']):
             price = mapping(online['prices'])[size]
-            attempt = gpu_attempt_id(trial_id, size, region if online.get('quota_refused_regions') else '')
+            if 'selected_attempt' in online:
+                attempt = ledger.text(online, 'selected_attempt')
+            else:
+                # Older quota retries use the region alone in the attempt ID.
+                attempt = gpu_attempt_id(trial_id, size, region if online.get('quota_refused_regions') else '')
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
             if (box / 'outcome.json').exists():
@@ -2013,10 +2077,13 @@ class GpuTrialWorker:
             if previous is not None:
                 if isinstance(previous.state, (ledger.GateLaunchPending, ledger.GateAbsent)) and result_path.is_file():
                     result = read_json(result_path)
-                    code = result.get('quota_refusal')
-                    if isinstance(mode, HanaGpuRequest) and isinstance(code, str) and code in SPOT_QUOTA_REFUSALS:
+                    code = result.get('quota_refusal', result.get('capacity_refusal'))
+                    if isinstance(mode, HanaGpuRequest) and isinstance(code, str) and code in HANA_GPU_OFFER_REFUSALS:
                         if isinstance(previous.state, ledger.GateLaunchPending):
                             self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
+                        request_path = box / 'request.json'
+                        if 'stop_at' not in online and request_path.is_file():
+                            online['stop_at'] = ledger.instant(read_json(request_path), 'stop_at')
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
                     if isinstance(mode, GpuSizeComparison) and result.get('status') == 'refused':
                         if isinstance(previous.state, ledger.GateLaunchPending):
@@ -2052,14 +2119,21 @@ class GpuTrialWorker:
             reservation_expires = expires
             gate_settings = cloud_gate.settings()
             if isinstance(mode, HanaGpuRequest):
+                if 'stop_at' in online:
+                    expires = ledger.instant(online, 'stop_at')
+                    if expires <= now:
+                        raise ValueError('The GPU trial reached its stop time before launch')
                 stop_at = tag_expires = expires
-                reservation_expires += HANA_EXPIRY_MARGIN_SECONDS
+                reservation_expires = expires + HANA_EXPIRY_MARGIN_SECONDS
             else:
                 expiry_backstop_s = gate_settings.whole('expiry_schedule_minutes') * 60 + gate_settings.whole('expiry_timeout_s')
                 tag_expires = expires - expiry_backstop_s
                 stop_at = min(expires - 300, tag_expires - 1)
             if stop_at <= now:
                 raise ValueError('The GPU trial lifetime is too short for the expiry schedule')
+            if isinstance(mode, HanaGpuRequest) and 'stop_at' not in online:
+                online['stop_at'] = stop_at
+                save_online_trial(path, online)
             account = conf.read(self.gates.settings_path)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
@@ -2118,8 +2192,9 @@ class GpuTrialWorker:
                     if (not isinstance(error, cloud_gate.AwsServiceFailure)
                             or not error.first_attempt or error.code not in RUN_INSTANCES_REFUSALS):
                         raise
-                    if isinstance(mode, HanaGpuRequest) and error.code in SPOT_QUOTA_REFUSALS:
-                        cloud_gate.save(result_path, {'quota_refusal': error.code})
+                    if isinstance(mode, HanaGpuRequest) and error.code in HANA_GPU_OFFER_REFUSALS:
+                        refusal_key = 'quota_refusal' if error.code in SPOT_QUOTA_REFUSALS else 'capacity_refusal'
+                        cloud_gate.save(result_path, {refusal_key: error.code})
                     if isinstance(mode, GpuSizeComparison):
                         cloud_gate.save(result_path, {'status': 'refused', 'reason': str(error)})
                     self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
