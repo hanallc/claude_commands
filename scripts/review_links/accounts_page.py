@@ -775,6 +775,25 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
     return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
 
 
+def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
+    measured = round(measured_left)
+    observation = row.fable_observation_time
+    if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
+        return measured
+    reset = observation.reset
+    current = run_out.Reading(observation.at, 100 - measured_left)
+    if not run_out.is_current_weekly_reading(current, inputs.now, reset):
+        return measured
+    history = [entry.reading for entry in inputs.history.fable.get(row.label, [])
+               if entry.reset == reset and entry.reading.at >= reset - run_out.WEEK]
+    rate = run_out.observed_quota_rate(history, current, inputs.now, lookback=inputs.lookback,
+                                      last_rise_reach=inputs.last_rise_reach)
+    if isinstance(rate, run_out.NoUsageRate):
+        return measured
+    estimated = run_out.estimated_weekly_left(history, current, rate.points_per_hour, inputs.now)
+    return round(estimated, 1)
+
+
 def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
@@ -812,12 +831,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
         left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
+        shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
+        fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{round(fable)}%</span>'
+                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
         reset_count = row.limit_reset_count if row.tool == "codex" and isinstance(row.limit_reset_count, int) else None
         reset_count_text = (
             '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
@@ -876,7 +897,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         account_values: SortValues = {
             "account": label.casefold(),
             "left": weekly_left,
-            "Fable left": fable, "used / hour": rate,
+            "Fable left": shown_fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
             "credits": float("inf") if credit_sort == "unlimited" else
@@ -888,7 +909,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             targets.append((label, "".join(span["text"] for span in left_spans),
                             color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
-                            f"{round(fable)}%" if fable is not None else "—",
+                            fable_left,
                             accounts.weekly_left_tone(fable) if fable is not None else "default",
                             weekly_reset.isoformat() if weekly_reset else "",
                             _reset_text(weekly_reset, reading.zone) if weekly_reset else ""))
