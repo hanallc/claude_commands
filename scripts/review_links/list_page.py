@@ -4769,19 +4769,21 @@ stroke-linecap:round;stroke-linejoin:round}
 /* List 1115: the notifications of a task, one row for each kind. */
 .item-notify{margin-block:16px}
 .item-notify h3>span{font-weight:400;color:var(--ink-3)}
-.notify-rows{display:grid;gap:6px;margin:2px 0 0;padding:0;list-style:none}
+.item-notify>.notify-rows{display:grid;gap:6px;margin:2px 0 0;padding:0;list-style:none}
 .notify-rows>li{display:grid;grid-template-columns:272px 28px auto;justify-content:start;align-items:center;column-gap:6px}
+[data-notify-remove]{width:28px;height:28px;min-height:0;border-radius:7px}
 .notify-rows select{width:100%;height:32px;margin:0;padding:0 8px 0 11px;border:1px solid var(--line);border-radius:8px;
 background:var(--card);color:var(--ink);font:inherit;font-size:14px;cursor:pointer}
 .notify-rows :is(select,button):disabled,[data-notify-add-toggle]:disabled{cursor:default;opacity:.6}
 .notify-default{margin-left:4px;font-size:12px;color:var(--ink-3)}
 .notify-add{position:relative;display:inline-flex;margin-top:8px}
-[data-notify-add-toggle]{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px 0 8px;border:1px solid var(--line);
-border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+[data-notify-add-toggle]{display:inline-flex;align-items:center;gap:6px;height:30px;min-height:0;margin:0;padding:0 11px 0 8px;
+border:1px solid #55534d;border-radius:8px;background:var(--hover);color:var(--ink);font:inherit;font-size:13px;font-weight:500;
+line-height:1;cursor:pointer}
 [data-notify-add-toggle] svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round}
 .notify-add>[role=menu]{position:absolute;left:0;top:calc(100% + 3px);z-index:4;min-width:100%;padding:4px;
 border:1px solid var(--line);border-radius:9px;background:var(--card);box-shadow:0 10px 24px rgb(0 0 0 / .5)}
-.notify-add [role=menuitem]{display:flex;align-items:center;width:100%;height:30px;padding:0 12px;border:0;border-radius:6px;
+.notify-add [role=menuitem]{display:flex;align-items:center;width:100%;height:30px;min-height:0;margin:0;padding:0 12px;border:0;border-radius:6px;
 background:none;color:var(--ink);font:inherit;font-size:14px;white-space:nowrap;text-align:left;cursor:pointer}
 .notify-add [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--accent) 18%,transparent)}
 @media(max-width:640px){.notify-rows>li{grid-template-columns:minmax(0,1fr) 28px auto}}
@@ -4860,7 +4862,8 @@ background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:point
 .change-verdicts button:disabled{cursor:default;opacity:.5}
 .change-verdicts [aria-pressed=true][data-change-verdict=works]{color:light-dark(#067847,#34bd91)}
 .change-verdicts [aria-pressed=true][data-change-verdict="not works"]{color:light-dark(#b5222b,#ff747b)}
-@media(pointer:coarse){[data-unlink-item],[data-notify-remove],.link-order,.change-verdicts button{min-height:44px}}
+@media(pointer:coarse){[data-unlink-item],[data-notify-remove],[data-notify-add-toggle],.notify-add [role=menuitem],.link-order,
+.change-verdicts button{min-height:44px}}
 @media(max-width:640px){.item-links .link-table,.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto auto}
  .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
