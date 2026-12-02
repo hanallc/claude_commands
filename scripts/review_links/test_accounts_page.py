@@ -3951,6 +3951,17 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))
 
+    def test_table_and_dialog_round_a_weekly_reset_to_the_same_minute(self) -> None:
+        reset = AT + timedelta(days=1, microseconds=-400_000)
+        rows = (replace(status_row("claude1"), selected_roles=("units",)),
+                replace(status_row("claude2"), resets_at=reset))
+        markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
+        # The table and the move dialog show one time for the reset, a day after the reading.
+        self.assertIn('<span class="default">Mon 15:00</span>', markup)
+        self.assertIn("Mon 11-16 15:00 UTC", markup)
+        self.assertNotIn("Mon 14:59", markup)
+        self.assertNotIn("11-16 14:59", markup)
+
     def test_selected_claude_producers_have_an_editable_next_cell(self) -> None:
         rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",)),
                 status_row("claude2"),

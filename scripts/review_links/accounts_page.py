@@ -404,7 +404,7 @@ MoveTarget = tuple[str, str, str, accounts.BoardTone, str, accounts.BoardTone, s
 
 def _reset_text(at: datetime, zone: tzinfo) -> str:
     """Show a weekly reset time in the user zone, as the move dialog and the Next cell show it."""
-    return at.astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
+    return next_moves.reset_minute(at).astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
 
 
 def _next_cell(row: accounts.BoardRow, move: NextMove,

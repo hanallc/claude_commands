@@ -930,6 +930,7 @@ Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
 Both **empty at** and **weekly reset** show the time today, the weekday and time within six days, or the day and month.
+A weekly reset time rounds to the nearest minute, so the table, the move dialog and the Next text show the same time for one reset.
 The **empty at** value uses the **left** percentage color from the same row.
 The **empty at** and **weekly reset** headers and values are right-aligned.
 For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
