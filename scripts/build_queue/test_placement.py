@@ -1979,6 +1979,7 @@ class PlacementTests(unittest.TestCase):
                 with (mock.patch.object(mac_linux, "new_run_settings", return_value=mac_linux.GuestSettings(
                           ("fixture-mac", "fixture-guest"), "fixture", 1, 60, 5, connect_attempt_limit=3)),
                       mock.patch.object(mac_linux, "candidate_source", return_value=source),
+                      mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
                       mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                       mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(claim)),
                       mock.patch.object(mac_linux, "consume_launch_permission", return_value=granted.claim),
@@ -3669,6 +3670,7 @@ class PlacementTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(gate_state)}),
                   mock.patch.object(mac_linux, "new_run_settings", return_value=settings),
                   mock.patch.object(mac_linux, "candidate_source", return_value=source),
+                  mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
                   mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                   mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(guest_claim)),
                   mock.patch.object(mac_linux, "transfer_source",

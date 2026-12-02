@@ -141,6 +141,7 @@ class ProducerRoleColorTests(unittest.TestCase):
         use_fixture_history(self, configuration)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS)
         _ = write_config_fixture(configuration / "statusline.conf", "role.producer=pink\n")
+        _ = write_config_fixture(configuration / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         reading = accounts.StatusReading((replace(status_row("plain-account"), roles=("producers",)),), (), (),
                                          timezone.utc, AT)
@@ -523,7 +524,7 @@ MOVE_DIALOG_PROBE = '''<script>
    dialog.querySelector('[data-move-current]').textContent==='The units run on claude1 now.','the form names the role and account');
   check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
    'the form reads the units settings');
-  check(target('claude2').parentElement.textContent==='claude260%—' &&
+  check(target('claude2').parentElement.textContent==='claude260.0%—' &&
    target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows both quotas and account color');
   check(resetName.textContent==='claude2' && resetTime.textContent==='Mon 11-16 15:00 UTC' && !when('reset').disabled
    && reason.hidden,'the reset choice names the target and its reset time');
@@ -1134,6 +1135,21 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
         self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
 
+    def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.FABLE_DIM_LEFT_KEY}=3\n")
+        reading = replace(sort_reading(), rows=(
+            replace(status_row("claude1"), weekly_left_percent=3, fable_left_percent=40),
+            replace(status_row("claude2"), weekly_left_percent=4, fable_left_percent=40),
+            replace(status_row("claude3"), weekly_left_percent=0),
+        ))
+        page = accounts_page.board(reading)
+        cells = {label: re.findall(r"<td[^>]*>(.*?)</td>", page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0])[4]
+                 for label in ("claude1", "claude2", "claude3")}
+        title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
+        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}">40%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
+        self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
+
     def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
         reading = replace(sort_reading(), rows=(
             replace(status_row("claude1"), fable_left_percent=1),
@@ -1352,7 +1368,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                     _ = write_config_fixture(conf.path("review_links"),
                         f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
                     content = accounts_page.page().decode()
-                    self.assertIn(">4%</span>", content)
+                    self.assertIn(">4.0%</span>", content)
                     self.assertEqual(content.count(f"<li>{html.escape(error)}</li>"), 1)
                     self.assertNotIn('data-quota-account="claude1"', content)
 
@@ -1430,7 +1446,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   for(let wait=0;wait<5;wait++) await paint();
   check(panel.hidden && !button.isConnected,'Clear closes the panel and removes the button');
   check(!document.querySelector('[data-quota-account=claude1]'),'a refresh from before the clear does not bring the alert back');
-  check(percent.isConnected && percent.textContent==='4%' && getComputedStyle(percent).color===color,
+  check(percent.isConnected && percent.textContent==='4.0%' && getComputedStyle(percent).color===color,
    'the percentage keeps its color');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1441,6 +1457,7 @@ window.fetch=(url,options)=>options?.method==='POST'
     def test_board_draws_the_table_and_only_hand_steps_without_the_upcoming_list(self) -> None:
         config = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='accounts-board-config-')))
         _ = write_config_fixture(config / "accounts.conf", ACCOUNT_SETTINGS)
+        _ = write_config_fixture(config / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = (config / 'statusline.conf').write_text('account.claude1=brown\nrole.unit-director=yellow\nrole.worker=#c0c0c0\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
         reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>", "* <login>"), (), timezone.utc, AT,
@@ -1454,7 +1471,7 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="success">60%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success">60.0%</span></td>', account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
@@ -2616,7 +2633,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn(f'<span class="{tone}">{left}%</span>', line)
+                self.assertIn(f'<span class="{tone}">{left:.1f}%</span>', line)
                 self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
@@ -2687,6 +2704,22 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn("600.0 credits</td>", codex2)
         self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}" class="error">17:00</time>', codex2)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["empty at"], [1, 0])
+
+    def test_weekly_left_shows_one_decimal_estimated_from_the_last_change(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude1"), weekly_left_percent=60)
+        records = ({"account": "claude1", "at": (AT - timedelta(minutes=age)).isoformat(), "remaining": remaining}
+                   for age, remaining in ((60, 62), (50, 62), (40, 61), (30, 61), (20, 60), (10, 60)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        # Two points in the last hour; the value last changed 20 minutes ago, so 0.7 points are gone.
+        self.assertIn("2.0%</td>", claude1)
+        self.assertIn('<span class="success">59.3%</span>', claude1)
+        self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -3646,6 +3679,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "statusline.conf"
             _ = write_config_fixture(config.parent / "accounts.conf", ACCOUNT_SETTINGS)
+            _ = write_config_fixture(config.parent / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
             for value, expected in (("brown", "#af875f"), ("magenta", "#800080"),
                                     ("#A0522D", "#A0522D"), ("#af875f", "#af875f"), ("", ""),
                                     ('red;position:fixed', ""), ('\"><script>alert(1)</script>', "")):
@@ -3911,14 +3945,25 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
         # A reset at the reading time has passed, so claude2 offers no reset.
-        targets = json.dumps([["claude1", "60%", "#af875f", "success", "—", "default",
+        targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
-                              ["claude2", "12%", "#b294bb", "warning", "8%", "error", "", ""]])
+                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""]])
         self.assertIn('data-move-percent="1"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))
+
+    def test_table_and_dialog_round_a_weekly_reset_to_the_same_minute(self) -> None:
+        reset = AT + timedelta(days=1, microseconds=-400_000)
+        rows = (replace(status_row("claude1"), selected_roles=("units",)),
+                replace(status_row("claude2"), resets_at=reset))
+        markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
+        # The table and the move dialog show one time for the reset, a day after the reading.
+        self.assertIn('<span class="default">Mon 15:00</span>', markup)
+        self.assertIn("Mon 11-16 15:00 UTC", markup)
+        self.assertNotIn("Mon 14:59", markup)
+        self.assertNotIn("11-16 14:59", markup)
 
     def test_selected_claude_producers_have_an_editable_next_cell(self) -> None:
         rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",)),
