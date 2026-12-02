@@ -2886,27 +2886,45 @@ def remove_copy_pair(path: Path) -> bool:
     return not os.path.lexists(path) and not os.path.lexists(lease_path(path))
 
 
-def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
-    """List numbered copy records, including interrupted removals and unreadable entries."""
-    for unit in copy_unit_folders(build_root()):
+@dataclass(frozen=True)
+class NumberedCopyCandidate:
+    path: Path
+    directory_present: bool
+
+
+def numbered_copy_candidates(units: Iterable[Path | UnknownFolderLease]
+                             ) -> Iterator[NumberedCopyCandidate | UnknownFolderLease]:
+    """List numbered copies and lease pairs that can still use Git."""
+    for unit in units:
         if isinstance(unit, UnknownFolderLease):
-            yield UnreadableNumberedCopySource(unit.path, unit.reason)
+            yield unit
             continue
         try:
             numbers = copy_numbers(unit)
         except OSError as error:
-            yield UnreadableNumberedCopySource(unit, str(error))
+            yield UnknownFolderLease(unit, str(error))
             continue
         for number in sorted(numbers):
             path = unit / str(number)
             if not numbers[number] and removed_copy_pair(path):
                 continue
-            record = numbered_copy_record(path)
-            if not isinstance(record, NoNumberedCopySource):
-                yield record
-            elif numbers[number] and any(os.path.lexists(entry) for entry in (
-                    lease_path(path), path.with_suffix(".lock"), path / ".git")):
-                yield UnreadableNumberedCopySource(path, "numbered copy has no source record")
+            yield NumberedCopyCandidate(path, numbers[number])
+
+
+def numbered_copy_records(*, unit: Path | None = None) -> Iterator[NumberedSourceEvidence]:
+    """List numbered copy records, including interrupted removals and unreadable entries."""
+    units = copy_unit_folders(build_root()) if unit is None else (unit,)
+    for candidate in numbered_copy_candidates(units):
+        if isinstance(candidate, UnknownFolderLease):
+            yield UnreadableNumberedCopySource(candidate.path, candidate.reason)
+            continue
+        path = candidate.path
+        record = numbered_copy_record(path)
+        if not isinstance(record, NoNumberedCopySource):
+            yield record
+        elif candidate.directory_present and any(os.path.lexists(entry) for entry in (
+                lease_path(path), path.with_suffix(".lock"), path / ".git")):
+            yield UnreadableNumberedCopySource(path, "numbered copy has no source record")
 
 
 def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released: bool = False,
@@ -4329,7 +4347,7 @@ def remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | Non
 
 def remove_build_folder_result(path: Path, *, wait: bool) -> FolderRemovalResult:
     """Remove a build folder and report why it stays if removal fails."""
-    return _remove_build_folder(path, wait=wait)
+    return _remove_build_folder(path, wait=wait, detailed_refusal=True)
 
 
 def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | None = None,
@@ -4338,7 +4356,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
                          child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
                          transient_lock: bool = False,
                          before_stage: RemovalTreeAction | None = None,
-                         owner_finished: bool = False) -> FolderRemovalResult:
+                         owner_finished: bool = False, detailed_refusal: bool = False) -> FolderRemovalResult:
     if not may_remove_build_path(path):
         return FolderRemovalResult.PROTECTED
     for _attempt in range(2):
@@ -4356,7 +4374,10 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
             except BuildFolderParentChanged:
                 continue
             if not isinstance(lease, HeldFolderRemovalLease):
-                return _removal_lease_refusal(lease)
+                refusal = _removal_lease_refusal(lease)
+                if refusal is FolderRemovalResult.KEPT and not detailed_refusal:
+                    return FolderRemovalResult.PROTECTED
+                return refusal
             if lease.created:
                 _ = parents.callback(_unlink_transient_lock, lease)
             try:
@@ -4387,7 +4408,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
                                         child_locks=child_locks, delete=delete, before_stage=before_stage,
                                         review_temporary=review_temporary)
                 if result is not FolderRemovalResult.REMOVED:
-                    return result
+                    return result if detailed_refusal else FolderRemovalResult.CLEANUP_KEPT
             except TemporaryFolderReview:
                 return FolderRemovalResult.REVIEW_ONLY
             if _folder_exists(path, directory):

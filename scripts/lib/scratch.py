@@ -1208,10 +1208,11 @@ class _Borrower:
     git_directory: Path | None = None
 
 
-def _numbered_borrowers(cache: dict[Path, git_files.AlternateEvidence], deadline: float) -> Iterator[_Borrower]:
+def _numbered_borrowers(cache: dict[Path, git_files.AlternateEvidence], deadline: float, *,
+                        unit: Path | None = None) -> Iterator[_Borrower]:
     """Read the Git paths and object stores that numbered copies use."""
     graphs: dict[Path, tuple[set[Path], set[Path], str]] = {}
-    for record in build_folders.numbered_copy_records():
+    for record in build_folders.numbered_copy_records(unit=unit):
         if isinstance(record, build_folders.UnreadableNumberedCopySource):
             # Another removal can delete the folder during this scan; its lease still names its Git folders.
             absent = build_folders.absent_copy_stores(record.path)
@@ -1240,6 +1241,15 @@ def _numbered_borrowers(cache: dict[Path, git_files.AlternateEvidence], deadline
         reason = f"{path}: cannot check numbered copy source: {unreadable}" if unreadable else ""
         yield _Borrower(path, frozenset(stores | alternates), frozenset(files), reason,
                         git_links=frozenset(links), numbered=True)
+    if unit is not None:
+        # A numbered copy in another unit can use this unit's Git objects.
+        other_units = (folder for folder in build_folders.copy_unit_folders(build_folders.build_root())
+                       if folder != unit)
+        for candidate in build_folders.numbered_copy_candidates(other_units):
+            yield _Borrower(candidate.path, frozenset(), frozenset(),
+                            f"{candidate.path}: cannot rule out a numbered borrower outside the selected unit",
+                            numbered=True)
+            break
 
 
 @dataclass(frozen=True)
@@ -1306,7 +1316,8 @@ def _removed_default_store(path: Path, objects: Path) -> bool:
 
 def borrower_index(*, scratch_settings: conf.ConfigRead,
                    intent: RemovalIntentAccess = RemovalIntentAccess.READ_ONLY,
-                   exclude: tuple[Path, ...] = (), include_numbered: bool = False) -> BorrowerIndex:
+                   exclude: tuple[Path, ...] = (), include_numbered: bool = False,
+                   numbered_unit: Path | None = None) -> BorrowerIndex:
     """Read borrower records and their object stores."""
     registry = copy_record.copies_root()
     borrowers: list[_Borrower] = []
@@ -1369,13 +1380,13 @@ def borrower_index(*, scratch_settings: conf.ConfigRead,
     except (OSError, ValueError, RuntimeError) as error:
         unreadable = f"repair copies registry {registry}: {error}"
     if include_numbered:
-        borrowers.extend(_numbered_borrowers(cache, deadline))
+        borrowers.extend(_numbered_borrowers(cache, deadline, unit=numbered_unit))
     return BorrowerIndex(tuple(borrowers), unreadable)
 
 
-def build_folder_borrowers() -> BorrowerIndex:
+def build_folder_borrowers(*, numbered_unit: Path | None = None) -> BorrowerIndex:
     """Read the scratch and numbered copies that can borrow from build folders."""
-    return borrower_index(scratch_settings=conf.read("scratch"), include_numbered=True)
+    return borrower_index(scratch_settings=conf.read("scratch"), include_numbered=True, numbered_unit=numbered_unit)
 
 
 def build_folder_has_borrowers(path: Path) -> bool:

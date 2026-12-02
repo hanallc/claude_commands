@@ -17,6 +17,8 @@ import sys
 import time
 from typing import Literal, TypeGuard, cast, overload, override
 
+from scripts.agents.remote import local_machine
+from scripts.buildlog.repository import checkout_git_environment, remote_identity
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_target_config import NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder
@@ -25,6 +27,7 @@ from scripts.lib.display_text import display_field
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
+from scripts.production import staff
 from scripts.worktree import worktree_records
 
 
@@ -73,12 +76,24 @@ class RetiringUnitOwner:
     unit: str
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, init=False)
 class RetiringUnitSweep(RepositorySweep):
     """One unit of the repository identified by its configured checkout."""
 
-    showrunner: str
-    unit: str
+    showrunner: str = field(init=False)
+    unit: str = field(init=False)
+
+    def __init__(self, checkout: Path, *, unit_home: Path, staff_record: staff.StaffSnapshot) -> None:
+        super().__init__(checkout)
+        member = staff_record.unit_by_worktree(local_machine(), unit_home)
+        parent = staff_record.parent_of(member) if member is not None else None
+        if (member is None or parent is None or parent.kind != "showrunner"
+                or unit_home.resolve().parent != copy_record.worktree_root().resolve() / self.word / member.name
+                or not removal_guard.NAME.fullmatch(member.name) or member.name in ("main", "ci")
+                or ".." in member.name):
+            raise ValueError(f"{unit_home}: expected the staff checkout of a unit in {self.checkout}")
+        object.__setattr__(self, "showrunner", parent.name)
+        object.__setattr__(self, "unit", member.name)
 
     def owns_copy(self, path: Path, root: Path) -> bool:
         if path.parent != root / self.word / self.unit:
@@ -88,6 +103,19 @@ class RetiringUnitSweep(RepositorySweep):
         except (OSError, ValueError):
             return False
         return lease.get("showrunner") == self.showrunner and lease.get("unit") == self.unit
+
+
+def retirement_member(repository: RepositorySweep, unit: str, record: staff.StaffSnapshot) -> staff.StaffRow:
+    """Find the staff row of the unit in the selected repository."""
+    unit_folder = copy_record.worktree_root().resolve() / repository.word / unit
+    machine = local_machine()
+    members = [row for row in record.rows if row.kind == "unit" and row.name == unit
+               and isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree))
+               and row.worktree.machine == machine
+               and row.worktree.path.resolve().parent == unit_folder]
+    if len(members) != 1:
+        raise ValueError(f"{unit_folder}: expected one unit staff record")
+    return members[0]
 
 
 @dataclass(frozen=True)
@@ -100,17 +128,36 @@ ALL_SWEEP_FOLDERS = AllSweepFolders()
 SweepScope = AllSweepFolders | RepositorySweep
 
 
+def push_origin_identities(checkout: Path, *, push: bool) -> frozenset[str]:
+    """Read the effective origin URLs that Git uses for this checkout."""
+    arguments = ("--push", "--all") if push else ()
+    reply = subprocess.run(["git", "remote", "get-url", *arguments, "origin"],
+                           cwd=checkout, capture_output=True, text=True, check=True,
+                           env=None if push else checkout_git_environment(),
+                           timeout=build_folders.repository_git_timeout())
+    return frozenset(remote_identity(url, str(checkout)) for url in reply.stdout.splitlines() if url)
+
+
 def submit_unused_folder_sweep(source: Path, *, owner: RetiringUnitOwner | AnyCopyOwner = ANY_COPY_OWNER) -> None:
     """Start the sweep on this host and report a failed submission."""
     try:
-        checkout = git_files.locate(source)
-        repository = checkout.common_dir.parent
-        if worktree_records.main_checkout_path(build_folders.repo_word(repository)).resolve() != repository:
+        checkout = git_files.locate(source).toplevel
+        configured = worktree_records.main_checkout_path(build_folders.repo_word(checkout))
+        if not (configured / ".git").is_dir() or configured.is_symlink():
             return
+        scope = RepositorySweep(configured.resolve())
+        repository = scope.checkout
         script = Path(__file__).resolve().parents[1] / "lint/sweep.py"
         command = [sys.executable, "-u", str(script), "--unused-folders", "--repo", str(repository)]
         if isinstance(owner, RetiringUnitOwner):
-            command.extend(("--unit", owner.unit, "--showrunner", owner.showrunner))
+            record = staff.snapshot()
+            member = retirement_member(scope, owner.unit, record)
+            parent = record.parent_of(member)
+            if parent is None or parent.kind != "showrunner" or parent.name != owner.showrunner:
+                raise ValueError(f"{member.name}: the retirement showrunner differs from the staff record")
+            command.extend(("--unit", member.name, "--retirement-record", staff.StaffSnapshot((parent, member)).encode()))
+        elif not push_origin_identities(checkout, push=True) & push_origin_identities(repository, push=False):
+            return
         if sys.platform == "linux":
             _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
                                check=True, timeout=build_folders.repository_git_timeout())
@@ -120,7 +167,7 @@ def submit_unused_folder_sweep(source: Path, *, owner: RetiringUnitOwner | AnyCo
             with (folder / "unused-folders.log").open("a", encoding="utf-8") as log:
                 _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
                                      stderr=subprocess.STDOUT, start_new_session=True, cwd=repository)
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffRefused) as error:
         print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
 
 
@@ -533,6 +580,24 @@ def lock_trees(trees: list[str]) -> TargetLocksAcquired | TargetLockBusy:
             held.append(fd)
         _ = acquired.pop_all()
     return TargetLocksAcquired(held)
+
+
+def hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
+    """Hold the Cargo locks in the target folder or report a busy lock."""
+    # Skip output folders and stop at each Cargo build folder.
+    skipped = {*HASHED_DIRS, INCREMENTAL_DIR, DOC_DIR}
+    trees: list[str] = []
+    for folder, children, files in os.walk(target):
+        if any(name in files for name in LOCK_NAMES):
+            trees.append(folder)
+            children.clear()
+        else:
+            children[:] = [child for child in children if child not in skipped]
+    locks = lock_trees(sorted(trees))
+    if isinstance(locks, TargetLockBusy):
+        return f"kept: {locks.path} held"
+    _ = held.callback(release, locks.held)
+    return frozenset(locks.held)
 
 
 def release(held: list[int]) -> None:
@@ -1109,7 +1174,8 @@ def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callabl
     if isinstance(row.owner, RetiringUnitSweep) and not row.owner.owns_copy(row.path, build_folders.build_root()):
         return
     try:
-        with build_copies.claim_unused_build_folder(row.path):
+        borrower_unit = row.path.parent if isinstance(row.owner, RetiringUnitSweep) else None
+        with build_copies.claim_unused_build_folder(row.path, borrower_unit=borrower_unit):
             pass
     except build_copies.BuildFolderGuardRefusal as error:
         on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, removal_guard.single_line(error)))
@@ -1134,7 +1200,8 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
                     return 0
             size = _folder_file_bytes(path)
             try:
-                _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
+                borrower_unit = row.path.parent if isinstance(row.owner, RetiringUnitSweep) else None
+                _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, borrower_unit=borrower_unit)
             except build_copies.CopyGitFailure as error:
                 print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
                 on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, removal_guard.single_line(error)))

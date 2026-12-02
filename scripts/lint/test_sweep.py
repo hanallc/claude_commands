@@ -37,6 +37,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 
+from scripts.agents.remote import local_machine
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
@@ -502,6 +503,14 @@ class DepInfoTests(SweepCase):
 
 
 class SweepTests(SweepCase):
+    def retirement_staff(self, home: Path, showrunner: str) -> staff.StaffSnapshot:
+        parent_id = staff.StaffId("retirement-showrunner")
+        unit_id = staff.StaffId("retirement-unit")
+        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id)
+        unit = staff.StaffRow(unit_id, "unit", home.parent.name, staff.ReportsTo(parent_id), current_session=unit_id,
+                              worktree=staff.PresentWorktree(local_machine(), home))
+        return staff.StaffSnapshot((parent, unit))
+
     def test_unused_folder_report_keeps_the_paths_and_sends_keyed_notices(self) -> None:
         workspace = self.output_root / "worktrees"
         source = self.output_root / "source"
@@ -519,7 +528,7 @@ class SweepTests(SweepCase):
               mock.patch.object(copy_record, "worktree_root", return_value=workspace),
               mock.patch.object(build_folders, "repo_word", return_value="fixture"),
               mock.patch.object(worktree_records, "main_checkout_path", return_value=source),
-              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              mock.patch.object(staff, "snapshot", return_value=self.retirement_staff(unit / "home", "fixture")),
               mock.patch.object(finished_worktrees, "assess_unit_worktrees",
                                 return_value=(finished_worktrees.FinishedWorktree(finished), *rows)) as assess,
               mock.patch.object(finished_output, "finished_build_folders",
@@ -530,7 +539,7 @@ class SweepTests(SweepCase):
               mock.patch.object(finished_output, "remove_finished_numbered_copy") as remove_copy,
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send,
               redirect_stdout(io.StringIO()) as printed):
-            args = ["--unused-folders", "--repo", str(source), "--unit", "unit", "--showrunner", "fixture"]
+            args = ["--unused-folders", "--repo", str(source), "--unit", "unit"]
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
         self.assertEqual(assess.call_count, 2)
@@ -579,6 +588,8 @@ class SweepTests(SweepCase):
         wrong_owner_pending = unit / "4"
         source = self.output_root / "source"
         (source / ".git").mkdir(parents=True)
+        workspace = self.output_root / "worktrees"
+        home = workspace / "fixture/unit/home"
 
         def source_record(path: Path) -> build_folders.NumberedCopyRecord:
             if path in (pending, wrong_owner_pending):
@@ -590,6 +601,7 @@ class SweepTests(SweepCase):
         leases = {path: {"showrunner": "retiring" if path in (selected, pending) else "other", "unit": "unit"}
                   for path in (selected, other, pending, wrong_owner_pending)}
         with (mock.patch.object(build_folders, "build_root", return_value=root),
+              mock.patch.object(copy_record, "worktree_root", return_value=workspace),
               mock.patch.object(build_folders, "repo_word", return_value="fixture"),
               mock.patch.object(worktree_records, "main_checkout_path", return_value=source),
               mock.patch.object(build_folders, "numbered_copy_record", side_effect=source_record),
@@ -598,7 +610,8 @@ class SweepTests(SweepCase):
               mock.patch.object(build_folders, "expired_folder", return_value=True),
               mock.patch.object(build_copies, "remove_numbered_copy") as remove,
               redirect_stdout(io.StringIO()) as printed):
-            scope = finished_output.RetiringUnitSweep(source, showrunner="retiring", unit="unit")
+            scope = finished_output.RetiringUnitSweep(
+                source, unit_home=home, staff_record=self.retirement_staff(home, "retiring"))
             rows = finished_output.finished_build_folders(root, removal_guard.ListMode.PRINT_ONLY, 1, scope=scope)
             self.assertEqual(tuple(row.path for row in rows.numbered_copies), (selected, pending))
             self.assertEqual(rows.numbered_copies,
@@ -619,7 +632,10 @@ class SweepTests(SweepCase):
         selected = write(root / "fixture/unit/1/file").parent
         _ = write(root / "fixture/other/1/file")
         _ = write(root / "elsewhere/unit/1/file")
+        workspace = self.output_root / "worktrees"
+        home = workspace / "fixture/unit/home"
         with (mock.patch.object(build_folders, "build_root", return_value=root),
+              mock.patch.object(copy_record, "worktree_root", return_value=workspace),
               mock.patch.object(build_folders, "repo_word", return_value="fixture"),
               mock.patch.object(worktree_records, "main_checkout_path", return_value=source),
               mock.patch.object(build_folders, "copy_numbers", wraps=build_folders.copy_numbers) as numbers,
@@ -627,7 +643,8 @@ class SweepTests(SweepCase):
                                 return_value=build_folders.NoNumberedCopySource()) as records,
               mock.patch.object(build_folders, "parse_form", wraps=build_folders.parse_form) as forms,
               mock.patch.object(build_folders, "unit_folder_forms", wraps=build_folders.unit_folder_forms) as units):
-            scope = finished_output.RetiringUnitSweep(source, showrunner="fixture", unit="unit")
+            scope = finished_output.RetiringUnitSweep(
+                source, unit_home=home, staff_record=self.retirement_staff(home, "fixture"))
             _ = finished_output.finished_build_folders(root, removal_guard.ListMode.PRINT_ONLY, 1, scope=scope)
         numbers.assert_called_once_with(selected.parent)
         records.assert_called_once_with(selected)
@@ -645,6 +662,19 @@ class SweepTests(SweepCase):
             repository = finished_output.RepositorySweep(source)
             with self.assertRaises(TypeError):
                 _ = constructor(repository, finished_output.RetiringUnitOwner("elsewhere", "unit"))
+
+    def test_retirement_rejects_a_unit_record_from_another_repository(self) -> None:
+        workspace = self.output_root / "worktrees"
+        source = self.output_root / "source"
+        (source / ".git").mkdir(parents=True)
+        record = self.retirement_staff(workspace / "elsewhere/unit/home", "elsewhere")
+        with (mock.patch.object(copy_record, "worktree_root", return_value=workspace),
+              mock.patch.object(build_folders, "repo_word", return_value="fixture"),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=source),
+              mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.object(sweep, "sweep_unused_folders") as run):
+            self.assertEqual(sweep.main(["--unused-folders", "--repo", str(source), "--unit", "unit"]), 1)
+        run.assert_not_called()
 
     def test_repository_worktree_scope_uses_the_resolved_repository(self) -> None:
         workspace = self.output_root / "worktrees"

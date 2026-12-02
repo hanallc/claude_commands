@@ -5965,7 +5965,7 @@ class UnusedFolderArguments(argparse.Namespace):
     dry_run: bool = False
     repo: Path | None = None
     unit: str | None = None
-    showrunner: str | None = None
+    retirement_record: str | None = None
 
 
 def unused_folders_main(argv: list[str]) -> int:
@@ -5973,22 +5973,27 @@ def unused_folders_main(argv: list[str]) -> int:
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--repo", type=Path)
     _ = parser.add_argument("--unit")
-    _ = parser.add_argument("--showrunner")
+    _ = parser.add_argument("--retirement-record", help=argparse.SUPPRESS)
     args = parser.parse_args(argv, namespace=UnusedFolderArguments())
-    if args.unit is not None and (args.repo is None or not args.showrunner or not removal_guard.NAME.fullmatch(args.unit)
+    if args.unit is not None and (args.repo is None or not removal_guard.NAME.fullmatch(args.unit)
                                   or ".." in args.unit or args.unit in ("main", "ci")):
-        parser.error("--unit requires --repo, --showrunner and a valid unit name")
-    if args.showrunner is not None and args.unit is None:
-        parser.error("--showrunner requires --unit")
+        parser.error("--unit requires --repo and a valid unit name")
+    if args.retirement_record is not None and args.unit is None:
+        parser.error("--retirement-record requires --unit")
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:
             checkout = args.repo.expanduser().resolve()
-            scope = (finished_output.RetiringUnitSweep(checkout, showrunner=args.showrunner, unit=args.unit)
-                     if args.unit is not None and args.showrunner is not None
-                     else finished_output.RepositorySweep(checkout))
+            repository = finished_output.RepositorySweep(checkout)
+            scope = repository
+            if args.unit is not None:
+                record = staff.snapshot() if args.retirement_record is None else staff.StaffSnapshot.decode(args.retirement_record)
+                member = finished_output.retirement_member(repository, args.unit, record)
+                if isinstance(member.worktree, staff.WorktreeUnfilled):
+                    raise ValueError(f"{member.name}: the unit has no staff checkout")
+                scope = finished_output.RetiringUnitSweep(checkout, unit_home=member.worktree.path, staff_record=record)
         return sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope)
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffRefused) as error:
         print(f"lint sweep: {removal_guard.single_line(error)}", file=sys.stderr)
         return 1
 

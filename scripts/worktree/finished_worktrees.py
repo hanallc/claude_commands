@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import stat
 import subprocess
 import sys
 
@@ -158,12 +159,16 @@ def matches_repository(path: Path, common_dir: Path, *, require_registration: bo
         registrations = common_dir / "worktrees"
         if checkout.git_dir.parent != registrations:
             return False
-        parent = os.open(registrations, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        pointer = os.open(checkout.git_dir / "gitdir", os.O_RDONLY | os.O_NONBLOCK)
         try:
-            return git_files.worktree_back_pointer(checkout.git_dir, parent=parent) == checkout.toplevel / ".git"
+            if not stat.S_ISREG(os.fstat(pointer).st_mode):
+                return False
+            with os.fdopen(pointer, encoding="utf-8", errors="surrogateescape", closefd=False) as stream:
+                target = stream.read().removesuffix("\n")
         finally:
-            os.close(parent)
-    except (OSError, git_files.GitFilesError):
+            os.close(pointer)
+        return bool(target) and (checkout.git_dir / target).resolve() == (checkout.toplevel / ".git").resolve()
+    except (OSError, ValueError, RuntimeError):
         return False
 
 
@@ -236,6 +241,7 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
                           keep_unstarted: bool = False, unit_folder_only: bool = False,
                           ) -> tuple[FinishedWorktree | KeptWorktree, ...]:
     """Run the finished-worktree checks and retain each reason a worktree stays."""
+    unit_folder = unit_folder.resolve()
     if unit_folder_only:
         with os.scandir(unit_folder) as entries:
             paths = tuple(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
@@ -246,11 +252,11 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
     common_dir = git_files.at(source).common_dir
     machine = local_machine()
     homes = {row.worktree.path.resolve() for row in snapshot.rows if row.kind == "unit"
-             and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine
-             and (not unit_folder_only or row.worktree.path.parent == unit_folder)}
+             and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
     rows: list[FinishedWorktree | KeptWorktree] = []
     clean_landed: list[Path] = []
     for path in paths:
+        path = path.resolve()
         if not matches_repository(path, common_dir, require_registration=unit_folder_only):
             continue
         if not belongs_to_unit(path, unit_folder, unit, snapshot):

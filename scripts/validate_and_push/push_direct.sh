@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # to push HEAD to; otherwise the current branch is pushed under its own name.
 BRANCH="${PUSH_TARGET_BRANCH:-$(git branch --show-current)}"
 PRODUCTION_INTEGRATION_PUSH="${PRODUCTION_INTEGRATION_PUSH:-}"
-if [ -n "$PRODUCTION_INTEGRATION_PUSH" ]; then
+if [ -n "$PRODUCTION_INTEGRATION_PUSH" ] || [ "$BRANCH" = refs/heads/main ]; then
   BRANCH="${BRANCH#refs/heads/}"
 fi
 DEFAULT_BRANCH="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
@@ -109,7 +109,8 @@ publish_branch() {
   elif [ "$PUSHED" = true ]; then
     PUSH_COMMIT=HEAD
     if [ -n "${CI_VALIDATED_BASE:-}" ]; then PUSH_COMMIT="$SHA"; fi
-    git push origin "${PUSH_COMMIT}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
+    "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/land_main.py" \
+      --checkout "$PWD" --push-ref "${PUSH_COMMIT}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
   fi
   if [ "$PUSH_STATUS" -ne 0 ]; then
     if [ -n "${CI_VALIDATED_BASE:-}" ]; then

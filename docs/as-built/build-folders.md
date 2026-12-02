@@ -343,11 +343,14 @@ The guest keeps the shell cache under `~/build/hana/main/shells` and holds the m
 
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
-Production start, wrap, checkpoint and promotion use the shared helper for pushes to `origin/main`.
-After each successful push, the helper submits the sweep with `--repo <main checkout>`.
+Production start, wrap, checkpoint, promotion and direct publication use the shared push helper.
+After a successful push to `main` on the configured checkout's origin, the helper submits one sweep with `--repo <main checkout>`.
+This also applies to pushes from standalone clones and when the origin's default branch has another name.
 After retirement removes the primary checkout, it submits the sweep on the worktree host.
-The retirement sweep takes `--repo <main checkout> --unit <name> --showrunner <name>`.
-It opens Git metadata and records only for worktrees under the selected unit folder.
+The retirement sweep takes `--repo <main checkout> --unit <name>`.
+It gets the unit and showrunner from the staff record for the selected unit checkout.
+It opens Git metadata and records only for worktrees and numbered copies in the selected unit.
+It keeps a numbered copy if an entry outside the unit can still borrow from it.
 It selects numbered copies in that repository and unit. The copy lease must name the unit and showrunner.
 It checks the copy owner again before removal.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.

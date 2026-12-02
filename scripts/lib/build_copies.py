@@ -399,10 +399,10 @@ class UnusedBuildFolder:
     review_only: bool = False
 
 
-def _borrower_index() -> BorrowerIndex:
+def _borrower_index(unit: Path | None = None) -> BorrowerIndex:
     from scripts.lib import scratch
 
-    return scratch.build_folder_borrowers()
+    return scratch.build_folder_borrowers(numbered_unit=unit)
 
 
 def _disk_bytes(path: Path) -> int:
@@ -492,7 +492,8 @@ def _require_ended(state: scratch.Live | scratch.Ended | scratch.Unknown) -> Non
         raise BuildFolderInUse(state.reason)
 
 
-def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: BorrowerIndex | None) -> None:
+def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: BorrowerIndex | None,
+                         borrower_unit: Path | None) -> None:
     if not numbered and path.parent != root and build_folders.is_temporary_build_folder(path.parent):
         raise BuildFolderInUse(f"{path.parent}: the parent has a temporary folder lease")
     with ExitStack() as probes:
@@ -518,12 +519,13 @@ def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: Bo
             raise BuildFolderInUse(f"{child.lock}: a lease lock or owner is active")
         if child is not None:
             raise BuildFolderInUse(f"{path}: a child lease cannot be verified")
-        borrowers = _borrower_index() if snapshot is None else snapshot
+        borrowers = _borrower_index(borrower_unit) if snapshot is None else snapshot
         _require_ended(borrowers.lifetime(path, object_roots=roots))
 
 
 @contextmanager
-def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | None = None) -> Generator[str]:
+def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | None = None,
+                         borrower_unit: Path | None = None) -> Generator[str]:
     with ExitStack() as claim:
         try:
             numbered = _numbered_candidate(path, root)
@@ -531,9 +533,11 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
                 path, root, exclusive=True, create=snapshot is None))
             if numbered and os.path.lexists(build_folders.copy_keep_file(path)):
                 raise BuildFolderInUse(f"{path}: the numbered copy has a keep file")
-            _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot)
+            _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot, borrower_unit=borrower_unit)
         except BuildFolderInUse:
             raise
+        except build_folders.FixedBuildFolderRemovalRefused as error:
+            raise BuildFolderGuardRefusal(f"{path}: {error}") from error
         except build_folders.TemporaryFolderReview as error:
             raise BuildFolderReviewOnly(path, str(error)) from error
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -542,9 +546,9 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
 
 
 @contextmanager
-def claim_unused_build_folder(path: Path) -> Generator[None]:
+def claim_unused_build_folder(path: Path, *, borrower_unit: Path | None = None) -> Generator[None]:
     """Hold the claim while the caller removes a verified unused build folder."""
-    with _claim_unused_folder(path, build_folders.build_root()):
+    with _claim_unused_folder(path, build_folders.build_root(), borrower_unit=borrower_unit):
         yield
 
 
@@ -671,7 +675,8 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
     return CopyRemoval(description)
 
 
-def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age") -> CopyRemoval:
+def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age",
+                         borrower_unit: Path | None = None) -> CopyRemoval:
     """Remove a free numbered copy or finish the cleanup of an absent copy.
 
     Return what was removed. Raise BuildFolderInUse when the copy is busy, kept, borrowed or cannot be verified.
@@ -689,7 +694,7 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
         if build_folders.remove_copy_pair(path):
             return _removed_with_pruning("lock and lease pair of a removed copy", parent)
         raise BuildFolderInUse(f"{path}: the copy folder is gone, but its lock is held or its removal is pending")
-    with claim_unused_build_folder(path):
+    with claim_unused_build_folder(path, borrower_unit=borrower_unit):
         if (unused_before != "any age"
                 and not isinstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
                 and not build_folders.expired_folder(path, cutoff=unused_before)):

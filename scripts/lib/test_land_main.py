@@ -5,16 +5,20 @@ from collections.abc import Callable
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import cast, override
 from unittest import mock
+import unittest
 
-from scripts.lib import finished_output, land_main, main_push_lock, unit_runs
+from scripts.agents.remote import local_machine
+from scripts.lib import copy_record, finished_output, land_main, main_push_lock, unit_runs
 from scripts.lib.rerun_test_support import SCRIPTS, ScriptRepositoryTestCase
-from scripts.production import behavior_check
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production import behavior_check, staff
 from scripts.worktree import worktree_records
 
 
@@ -103,6 +107,14 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
         _ = self.git("worktree", "add", "--detach", str(linked), commit)
         run_git = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         submissions: list[list[str]] = []
+        workspace = self.root / "worktrees"
+        parent_id = staff.StaffId("33333333-3333-4333-8333-333333333333")
+        unit_id = staff.StaffId("22222222-2222-4222-8222-222222222222")
+        parent = staff.StaffRow(parent_id, "showrunner", "showrunner", staff.STAFF_ROOT, current_session=parent_id)
+        unit = staff.StaffRow(unit_id, "unit", "fixture", staff.ReportsTo(parent_id), current_session=unit_id,
+                              worktree=staff.RemovedWorktree(local_machine(), workspace / "remote/fixture/home"),
+                              unit_type=staff.UnitDetails("direct"))
+        record = staff.StaffSnapshot((parent, unit))
 
         def submit_or_run(argv: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
             if argv[0] == "systemd-run":
@@ -111,6 +123,8 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
             return run_git(argv, **keywords)
 
         with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              mock.patch.object(copy_record, "worktree_root", return_value=workspace),
+              staff.supplied_snapshot(record),
               mock.patch.object(sys, "platform", "linux"),
               mock.patch.object(subprocess, "run", side_effect=submit_or_run),
               redirect_stderr(io.StringIO()) as errors):
@@ -122,8 +136,48 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                    sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command, [*command, "--unit", "fixture", "--showrunner", "showrunner"]])
+        self.assertEqual(submissions, [command, [*command, "--unit", "fixture", "--retirement-record", record.encode()]])
         self.assertIn("lint sweep: submission failed:", errors.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires systemd submission")
+    def test_a_direct_main_push_from_a_clone_submits_to_the_configured_checkout(self) -> None:
+        clone = self.root / "clone"
+        _ = self.git("push", "origin", "HEAD:refs/heads/trunk")
+        _ = self.git("clone", "--branch", "trunk", str(self.remote), str(clone))
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.remote={self.repo}\n")
+        log = self.root / "submissions"
+        _ = self.stub("systemd-run", f"""
+import json, sys
+from pathlib import Path
+with Path({str(log)!r}).open("a") as out:
+    out.write(json.dumps(sys.argv[1:]) + "\\n")
+""")
+        env = {**self.environment, **config, "PUSH_TARGET_BRANCH": "main"}
+        _ = subprocess.run(["git", "-C", str(clone), "symbolic-ref", "refs/remotes/origin/HEAD",
+                            "refs/remotes/origin/trunk"], env=env, check=True, timeout=30)
+        _ = subprocess.run(["git", "-C", str(clone), "commit", "--allow-empty", "-m", "Publish main"],
+                           env=env, check=True, capture_output=True, timeout=30)
+        commit = subprocess.check_output(["git", "-C", str(clone), "rev-parse", "HEAD"], env=env, text=True,
+                                         timeout=30).strip()
+        command = ["bash", str(SCRIPTS / "validate_and_push/push_direct.sh"), "--publish-only", commit]
+        result = subprocess.run(command, cwd=clone, env=env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        self.assertTrue(log.exists(), result.stderr)
+        submissions = log.read_text().splitlines()
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(cast(list[str], json.loads(submissions[0]))[-3:], ["--unused-folders", "--repo", str(self.repo)])
+
+        fork = self.root / "fork" / self.remote.name
+        fork.parent.mkdir()
+        _ = self.git("clone", "--bare", str(self.remote), str(fork))
+        _ = subprocess.run(["git", "-C", str(clone), "remote", "set-url", "--push", "origin", str(fork)],
+                           env=env, check=True, timeout=30)
+        result = subprocess.run(command, cwd=clone, env=env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(log.read_text().splitlines(), submissions)
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()
