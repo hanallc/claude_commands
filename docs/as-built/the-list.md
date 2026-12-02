@@ -2,6 +2,9 @@
 
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
+The owner is a showrunner, a unit or a producer (List 1114).
+A Blocked item that waits only on After links goes to Working when those items are done.
+The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.

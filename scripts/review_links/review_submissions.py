@@ -2544,10 +2544,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
     check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
-    kind = SubmissionKind.INVESTIGATION if request.kind == "enhancement" else read_kind(request.kind)
+    listed = new_item_dialog.list_kind(request.kind)
+    kind = SubmissionKind.INVESTIGATION if listed is not None else read_kind(request.kind)
     notice = request.notice
-    if isinstance(notice, new_item_dialog.DefaultSubmissionNotice) and request.kind == "enhancement":
-        notice = new_item_dialog.SubmissionNotice("enhancement")
+    if isinstance(notice, new_item_dialog.DefaultSubmissionNotice) and listed is not None:
+        notice = new_item_dialog.SubmissionNotice(listed)
     if request.page and request.page not in page_frame.OWNER_PAGES:
         raise SubmissionError("Open the New item dialog from a page owner.")
     if not request.page and request.page_recipient != new_item_dialog.PageRecipient.PAGE_OWNER:

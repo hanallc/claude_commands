@@ -951,7 +951,7 @@ class HanaGpuQueueTests(unittest.TestCase):
                     assert isinstance(answer, wire.FirstAuthorization)
                     return answer
 
-                def decline(_repo: Path, _commit: str, _request: gpu_size_trial.HanaGpuNextestRequest, *,
+                def decline(_repo: Path, _commit: str, _request: gpu_size_trial.HanaGpuRequest, *,
                             launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
                     launch.before_service()
                     gpu_size_trial.confirm_assigned_gpu_service(launch.trial)
