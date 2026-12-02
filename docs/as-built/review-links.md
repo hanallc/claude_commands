@@ -1873,6 +1873,14 @@ Codex workers keep their own moves; the menu shows no Codex account.
 - The problems follow the table.
 - The page reads the stored usage only, as `accounts.py status --stored` does.
 
+On the Mac, the page shows the data of the Mac:
+
+- **left** and the dot come from the Mac usage store. Each machine reads usage with its own login token.
+  When the Mac token of an account has expired, the Mac keeps its last good reading and the dot shows it as stale.
+- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
+- Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
+- The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
+
 The page reads its color tokens and base type from `console_theme.py`, and its main column and title from `page_frame.STYLE`.
 It refreshes every 15 seconds through `page_refresh_seconds` while the page is visible.
 It also refreshes when the console shows it again and when the tab becomes visible.
