@@ -768,6 +768,8 @@ window.fetch=(url,options)=>{
 </script>"""
         probe = br"""<script>
 (async()=>{
+ // The console shell loads nested frames of this page, so only the probe page itself reports.
+ if(window.parent!==window.top) return;
  const failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
