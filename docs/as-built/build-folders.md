@@ -341,7 +341,7 @@ The guest keeps the shell cache under `~/build/hana/main/shells` and holds the m
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
-A finished folder goes through the same guarded check as `sweep.py --target-dir`: `sweep.assess_whole_folder`.
+The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
 The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
 
 1. The folder or a child holds a build folder lease.
@@ -354,6 +354,9 @@ Without `--dry-run`, the sweep writes each free finished folder to a removal lis
 With `remove`, the sweep applies the published list through `removal_guard.remove_list`. The published list is the record, and it exists before the first removal.
 Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.
 `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap with private `/build` and home folders.
+
+In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
+It checks expiry again under the copy claim and records each removal with the cause `copy release`.
 
 The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
 `finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.

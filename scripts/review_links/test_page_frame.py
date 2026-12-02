@@ -181,6 +181,13 @@ class PageStatusTests(unittest.TestCase):
   const parts=[frozen,...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
   const boxes=()=>parts.map(element=>element.getBoundingClientRect());
   const content=document.querySelector('#jump-link');
+  const rootStyle=getComputedStyle(document.documentElement);
+  const padding=parseFloat(rootStyle.scrollPaddingTop);
+  check(padding===stuckPageActionsBottom() &&
+   Math.abs(padding-frozen.getBoundingClientRect().height)<1,
+   'Scroll padding and the action reader use the measured header height.');
+  check(getComputedStyle(content).getPropertyValue('--page-top-height')==='',
+   'Page content does not inherit the measured header height.');
   const before=boxes(), contentTop=content.getBoundingClientRect().top;
   scrollTo({top:600,behavior:'instant'});
   await painted();
@@ -758,6 +765,10 @@ class PageStatusTests(unittest.TestCase):
     await painted();
     const bar=regions.getBoundingClientRect();
     const above=(width<=640 ? frozen.querySelector('.page-heading') : frozen).getBoundingClientRect().bottom;
+    const top=parseFloat(getComputedStyle(regions).top);
+    if(Math.abs(top-above)>=1){
+     failures.push(width+' px, '+state+': the sticky offset must match the frozen top height.');
+    }
     const hit=document.elementFromPoint((bar.left+bar.right)/2,bar.top+1);
     if(scrollY<1000 || Math.abs(bar.top-above)>=1 || bar.bottom>innerHeight || !regions.contains(hit)){
      failures.push(width+' px, '+state+': the region filter must stay in view below the frozen top and take a click at its top.');

@@ -111,11 +111,15 @@ class StudioPageCacheTests(unittest.TestCase):
     def test_a_list_write_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
         with periods(60):
-            _ = case.cache.read("")
+            first = case.cache.read("")
             write(case.record, "second")
             page = case.cache.read("")
             case.cache.close()
         self.assertEqual(page.body, b":second:2")
+        self.assertIs(first.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
+        self.assertIs(first.delta, first.previous)
+        self.assertEqual(page.previous, studio_cache.PreviousStudioRender(first.etag, first.body))
+        self.assertIs(page.delta, studio_cache.NoStudioDelta.ROWS_UNAVAILABLE)
 
     def test_a_new_file_in_a_read_folder_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()

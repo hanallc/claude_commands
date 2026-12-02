@@ -1719,6 +1719,8 @@ class QueueInputs:
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)
+    # Waiting rows whose queue client stopped asking (List 1188). They keep their place but hold no row behind them.
+    stopped_clients: frozenset[str] = field(default=frozenset(), kw_only=True)
     local_waits: dict[str, placement.EvidenceNeeded] = field(default_factory=dict, kw_only=True)
     build_space: BuildSpaceHold | NoBuildSpaceHold = field(default=NoBuildSpaceHold(), kw_only=True)
     local_machine: str = field(default="natedev", kw_only=True)
@@ -1977,6 +1979,7 @@ class MemoryConfig:
     query_timeout_seconds: float
     replay_retention_seconds: float
     ended_placement_seconds: float
+    remote_decline_wait_seconds: float
     reconnect_seconds: float
     silence_seconds: float
     outage_notice_seconds: float
@@ -2097,6 +2100,7 @@ def read_memory_config(*, report: bool = True) -> MemoryConfig:
                 wait_reply_seconds=number("wait_reply_seconds"), query_timeout_seconds=number("query_timeout_seconds"),
                 replay_retention_seconds=number("replay_retention_seconds"),
                 ended_placement_seconds=number("ended_placement_seconds"),
+                remote_decline_wait_seconds=number("remote_decline_wait_seconds"),
                 reconnect_seconds=number("reconnect_seconds"), silence_seconds=number("silence_seconds"),
                 outage_notice_seconds=number("outage_notice_seconds"),
                 reading_alert_seconds=number("reading_alert_seconds"),

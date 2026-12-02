@@ -736,6 +736,7 @@ class ExecutionReport(CallerCode):
     evidence: execution_identity.ExecutionEvidence
     outcome: placement.AttemptOutcome = field(default_factory=lambda: placement.AttemptOutcomeUnavailable("not supplied"))
     path: placement.DispatchPathState = field(default_factory=lambda: placement.DispatchPathPending("not confirmed"))
+    # True when the request or the tested tree is at fault, so the run ends. The name is kept for old trees.
     aws_run_word_refused: bool = False
 
 

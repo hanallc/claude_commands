@@ -1,12 +1,14 @@
-"""Keep the rendered Studio page, so a read does no render while its inputs stay the same."""
+"""Keep the current and preceding Studio renders for refresh requests."""
 
 from __future__ import annotations
 
 import gzip
 import html
+import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -14,14 +16,17 @@ from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum, auto
+from functools import cached_property
 from pathlib import Path
+from typing import NotRequired, TypedDict
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.production import record_store
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import settings_page
+from scripts.review_links import settings_page, studio_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -91,6 +96,87 @@ class StudioInputs:
 
 
 @dataclass(frozen=True)
+class PreviousStudioRender:
+    etag: str
+    body: bytes
+
+
+class NoPreviousStudioRender(Enum):
+    FIRST_RENDER = auto()
+
+
+class NoStudioDelta(Enum):
+    ROWS_UNAVAILABLE = auto()
+
+
+@dataclass(frozen=True)
+class StudioDelta:
+    body: bytes
+    gzip_body: bytes
+
+
+class StudioDeltaPayload(TypedDict):
+    base: str
+    shell: str
+    rows: str
+    removed: tuple[str, ...]
+    order: NotRequired[tuple[tuple[str, int], ...]]
+
+
+_ROW_START = re.compile(rb'<tbody data-list-item data-key="([^"]+)"[^>]*>')
+_ROW_END = b'</tbody>'
+_ROW_ORDER = re.compile(rb' data-order="(\d+)"')
+_ROW_REQUEST_AND_ORDER = re.compile(rb' data-(?:title-request|title-token|order)="[^"]*"')
+
+
+@dataclass(frozen=True)
+class StudioRow:
+    markup: bytes
+    order: int
+
+    def content(self) -> bytes:
+        # Title requests are fresh on each render. Order travels separately.
+        start, end, content = self.markup.partition(b'>')
+        return _ROW_REQUEST_AND_ORDER.sub(b'', start) + end + content
+
+
+@dataclass(frozen=True)
+class StudioListMarkup:
+    shell: str
+    rows: dict[str, StudioRow]
+
+
+def _list_markup(body: bytes) -> StudioListMarkup | NoStudioDelta:
+    start = body.find(b'<div data-list ')
+    end = body.find(studio_page.LIST_END.encode(), start)
+    table = body.find(studio_page.LIST_TABLE_START.encode(), start, end)
+    if min(start, end, table) < 0:
+        return NoStudioDelta.ROWS_UNAVAILABLE
+    header = body.find(b'</thead>', table, end)
+    if header < 0:
+        return NoStudioDelta.ROWS_UNAVAILABLE
+    first = header + len(b'</thead>')
+    last = body.find(b'</table>', first, end)
+    if last < 0:
+        return NoStudioDelta.ROWS_UNAVAILABLE
+    rows: dict[str, StudioRow] = {}
+    cursor = first
+    while cursor < last:
+        row = _ROW_START.match(body, cursor, last)
+        if row is None:
+            return NoStudioDelta.ROWS_UNAVAILABLE
+        key = html.unescape(row[1].decode())
+        order = _ROW_ORDER.search(body, cursor, row.end())
+        closing = body.find(_ROW_END, row.end(), last)
+        if key in rows or order is None or closing < 0:
+            return NoStudioDelta.ROWS_UNAVAILABLE
+        after = closing + len(_ROW_END)
+        rows[key] = StudioRow(body[cursor:after], int(order[1]))
+        cursor = after
+    return StudioListMarkup((body[start:first] + body[last:end]).decode(), rows)
+
+
+@dataclass(frozen=True)
 class StudioPage:
     body: bytes
     gzip_body: bytes
@@ -99,6 +185,27 @@ class StudioPage:
     stamps: Mapping[Path, record_store.FileStamp]
     rendered_at: float
     render_seconds: float
+    previous: PreviousStudioRender | NoPreviousStudioRender
+
+    @cached_property
+    def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
+        """Keep the prepared change from the preceding render."""
+        if isinstance(self.previous, NoPreviousStudioRender):
+            return self.previous
+        previous, current = _list_markup(self.previous.body), _list_markup(self.body)
+        if isinstance(previous, NoStudioDelta) or isinstance(current, NoStudioDelta):
+            return NoStudioDelta.ROWS_UNAVAILABLE
+        changed = (row.markup for key, row in current.rows.items()
+                   if key not in previous.rows or row.content() != previous.rows[key].content())
+        payload: StudioDeltaPayload = {
+            "base": self.previous.etag, "shell": current.shell, "rows": b''.join(changed).decode(),
+            "removed": tuple(key for key in previous.rows if key not in current.rows),
+        }
+        order = tuple((key, row.order) for key, row in current.rows.items())
+        if order != tuple((key, row.order) for key, row in previous.rows.items()):
+            payload["order"] = order
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        return StudioDelta(body, gzip.compress(body, compresslevel=1, mtime=0))
 
 
 @dataclass
@@ -210,8 +317,11 @@ class StudioPageCache:
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'
             body = body.replace(b'data-page-facts data-read-at=', f'{marker} data-read-at='.encode(), 1)
+            kept = slot.page
+            previous = (PreviousStudioRender(kept.etag, kept.body) if kept is not None
+                        else NoPreviousStudioRender.FIRST_RENDER)
             page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag, inputs, stamps,
-                              started, time.monotonic() - started)
+                              started, time.monotonic() - started, previous)
             if self.report is not None:
                 cpu_seconds = time.thread_time() - cpu
                 with self._lock:

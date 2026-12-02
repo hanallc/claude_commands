@@ -28,7 +28,6 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, TypedDict, cast
 
-
 UNKNOWN_IDENTITY = "unknown"
 CI_DIR = "ci"
 # Every AWS gate box records into one place, so the history counts AWS as one machine.
@@ -282,6 +281,12 @@ def locked_append(path: Path) -> Generator[BinaryIO]:
         if end != os.fstat(fd).st_size:
             os.ftruncate(fd, end)
         _ = handle.seek(end)
+        # Sync the parent while the log is empty so a failure leaves no row.
+        if end == 0:
+            # The row-id path must not load tempfile or secrets.
+            from scripts.lib.atomic_file import sync_folder
+
+            sync_folder(path.parent)
         yield handle
         os.fsync(handle.fileno())
 
