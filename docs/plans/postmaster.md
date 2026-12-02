@@ -435,3 +435,16 @@ Workers: 1 writer (`impl`: scripts/lib/limit_stops.py and scripts/lib/test_limit
 1. `_this_machine` calls `machines.this_machine()`. It keeps the read with no warning and the fallback to `sys.platform`.
 2. The `--since` print reads the other workstations from `machines.workstations()`.
 3. No behavior change. The existing limit_stops tests pass unchanged.
+
+### Phase 1228 — The Mac reads the natedev roster again (List 1228)  · status: tip f006b09adf sent to linus 15:47 EST
+linus 13:55 EST Dec 2 (producer brain, nate's item). Mockup 09e5dff44630 approved by nate 15:11 EST.
+
+Workers: 1 writer (`roster`: scripts/message/roster.py, scripts/message/test_roster.py).
+
+1. The roster snapshot encoder and decoder agree for old astra worker rows (WorkerAssignment with an astra slot_role, role AssignmentUnrecorded, slot '').
+2. A round-trip test with such a row.
+3. One unreadable snapshot entry becomes one roster problem; the other rows of that machine stay.
+
+List 1230 joins this phase (mockup ac8174f4e9ab approved 15:11 EST): `sendfix` slot (worker relayfix) owns scripts/message/send.py and test_send.py. A session: address reaches its session without --machine when a roster read has a problem; test for a send while the peer roster read fails.
+
+Workers: 2 writers. Tip time 17:30 EST Dec 2.
