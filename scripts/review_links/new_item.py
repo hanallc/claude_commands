@@ -14,7 +14,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
 from enum import IntEnum, StrEnum
@@ -24,11 +24,14 @@ from typing import Literal, Protocol, cast
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from scripts.lib import atomic_file, conf, main_publish
+from scripts.agents import catch_up
+from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
-from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
+from scripts.production import (
+    investigation, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list, worker_admission,
+)
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
 
 SOURCE = "nate via /new_item"
@@ -458,11 +461,14 @@ def recipient_for(producer: staff.StaffRow, options: Options) -> Recipient | Ref
 
 
 def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId, words: str,
-                 assignee: staff.StaffId, request_id: str, routing: new_item_dialog.PageRecipient) -> bytes:
+                 assignee: staff.StaffId, request_id: str, routing: new_item_dialog.PageRecipient,
+                 filing: new_item_dialog.CommandFiling) -> bytes:
     """Send the List window fields for a new List draft."""
+    notice = new_item_dialog.SubmissionNotice("efficiency" if item_type is ItemType.EFFICIENCY
+                                              else FILED_KINDS[item_type], True, filing)
     return json.dumps({
         "token": options.token, "request_id": request_id, "kind": FILED_KINDS[item_type],
-        "notice": {"kind": item_type, "from_command": True},
+        "notice": notice.fields(),
         "recipient_id": recipient, "words": words, "evidence": {"kind": "none"}, "images": [],
         "page": "list", "page_recipient": routing,
         ("assignee_id" if routing == new_item_dialog.PageRecipient.PRODUCER else "list_assignee"): assignee,
@@ -578,11 +584,12 @@ def _legacy_draft(address: for_you.ConsoleAddress, session: str, item_type: Item
 
 
 def post_item(address: for_you.ConsoleAddress, options: Options, item_type: ItemType,
-              draft: PendingListDraft, words: str) -> ServerReply:
+              draft: PendingListDraft, words: str, filing: new_item_dialog.CommandFiling) -> ServerReply:
     """Retry an unconfirmed POST with the same draft ID and recipient."""
     def send(current: Options) -> ServerReply:
         return exchange(address, "POST", review_page.NEW_ITEM_PATH,
-                        request_body(current, item_type, draft.recipient, words, draft.assignee, draft.request_id, draft.routing))
+                        request_body(current, item_type, draft.recipient, words, draft.assignee, draft.request_id,
+                                     draft.routing, filing))
 
     try:
         reply = send(options)
@@ -653,14 +660,15 @@ class ScheduledFiling:
         run = self.schedule.first if isinstance(self.schedule, the_list.ScheduledSeries) else self.schedule
         return " ".join(run.words.split())
 
-    def save(self, *, new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
+    def save(self, *, source: str = SOURCE,
+             new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
              before_save: Callable[[int], None] | None = None) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
             "state": the_list.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
             "unit": self.member.name if self.member.kind == "unit" else "", "item_type": the_list.ItemType.TASK,
         }
-        return the_list.add(self.keeper, self.title, owner=self.member.id, source=SOURCE, changes=changes,
+        return the_list.add(self.keeper, self.title, owner=self.member.id, source=source, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
 
 
@@ -829,6 +837,7 @@ class Arguments(argparse.Namespace):
     description: str = ""
     extra: str = ""
     session: str = ""
+    forwarded_words: new_item_dialog.FilingWords | None = None
     preview: bool = False
 
 
@@ -849,6 +858,42 @@ def resend_reply(arguments: list[str]) -> int:
         return Outcome.REFUSED
     print(f"Accepted the reply command for delivery to the owner of {identity}.")
     return Outcome.FILED
+
+
+def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords:
+    if not session or os.environ.get("CODEX_THREAD_ID"):
+        return new_item_dialog.FilingWords.FILER
+    try:
+        source = catch_up.find_transcript("session:" + session).resolve()
+        if not transcripts.in_account_projects(source) or not source.is_file():
+            return new_item_dialog.FilingWords.FILER
+        prompt_record.wait_for_import(prompt_ledger.directory())
+        ledger = prompt_ledger.Index.current()
+        refreshed = False
+        description = " ".join(description.split())
+        matched = False
+        with closing(worker_admission.transcript_records(source)) as rows:
+            for turn in nate_turns.transcript_prompts(rows, all_ages=False):
+                if description not in " ".join(turn.text.split()):
+                    continue
+                recorded = ledger.has(session, turn.full_text, turn.time)
+                if isinstance(turn, nate_turns.QueuedNateWords) and not recorded and not refreshed:
+                    prompt_record.record_queued(source)
+                    ledger, refreshed = prompt_ledger.Index.current(), True
+                    recorded = ledger.has(session, turn.full_text, turn.time)
+                matched |= recorded
+        return new_item_dialog.FilingWords.NATE if matched else new_item_dialog.FilingWords.FILER
+    except (OSError, ValueError, RuntimeError, catch_up.NoSavedTranscript, subprocess.CalledProcessError):
+        return new_item_dialog.FilingWords.FILER
+
+
+def _command_filing(session: str, words: new_item_dialog.FilingWords,
+                    members: staff.StaffSnapshot) -> new_item_dialog.CommandFiling:
+    filer = members.by_current_session(session) if session else None
+    identity = session if new_item_dialog.valid_filing_session(session) else new_item_dialog.UNKNOWN_FILING_SESSION
+    origin = (new_item_dialog.StaffFiler(filer.id) if filer is not None
+              else new_item_dialog.SessionFiler(identity))
+    return new_item_dialog.CommandFiling(origin, words)
 
 
 def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
@@ -872,12 +917,11 @@ def main(arguments: list[str] | None = None) -> int:
         print(usage())
         return Outcome.USAGE
     session = staff.caller_identity()
-    if platform.system() == "Darwin":
-        ssh_program = os.environ.get("ZONE_SSH") or "ssh"
-        if argv[0] == "resend-reply":
-            return main_publish.forward("review_links/new_item.py", argv, label="new_item", ssh_program=ssh_program)
-        return forward_filing(argv, session, ssh_program)
+    on_mac = platform.system() == "Darwin"
+    ssh_program = os.environ.get("ZONE_SSH") or "ssh"
     if argv[0] == "resend-reply":
+        if on_mac:
+            return main_publish.forward("review_links/new_item.py", argv, label="new_item", ssh_program=ssh_program)
         return resend_reply(argv[1:])
     parser = argparse.ArgumentParser(prog="new_item.py", description=__doc__, epilog=(
         "The item owner receives the reply command through Review delivery. "
@@ -887,6 +931,7 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("description")
     _ = parser.add_argument("extra", nargs="?", default="")
     _ = parser.add_argument("--session", default=session, help=argparse.SUPPRESS)
+    _ = parser.add_argument("--forwarded-words", type=new_item_dialog.FilingWords, help=argparse.SUPPRESS)
     _ = parser.add_argument("--preview", action="store_true", help="read a Scheduled start and repeat without saving")
     args = parser.parse_args(argv, namespace=Arguments())
     if not args.description.strip():
@@ -894,22 +939,29 @@ def main(arguments: list[str] | None = None) -> int:
     if args.preview and args.item_type != new_item_dialog.SCHEDULED_KIND:
         parser.error("--preview requires the scheduled type")
     try:
+        if args.forwarded_words is not None and (
+            on_mac or not os.environ.get("SSH_CONNECTION") or os.environ.get("CODEX_THREAD_ID")
+        ):
+            raise ValueError("Filing attribution must come from the forwarding session.")
+        if on_mac:
+            forwarded = argv if args.preview else [*argv, "--forwarded-words", _filing_words(session, args.description).value]
+            return forward_filing(forwarded, session, ssh_program)
+        if args.preview:
+            _say_schedule(schedule_lines(_checked_schedule(f"{args.description} {args.extra}")))
+            return Outcome.FILED
+        members = staff.snapshot()
+        words_author = args.forwarded_words or _filing_words(session, args.description)
+        filing = _command_filing(session, words_author, members)
         if args.item_type == new_item_dialog.SCHEDULED_KIND:
-            words = f"{args.description} {args.extra}"
-            if args.preview:
-                _say_schedule(schedule_lines(_checked_schedule(words)))
-            else:
-                members = staff.snapshot()
-                filing = prepare_scheduled(args.assignee, words, members)
-                _say_schedule(filing.readback)
-                saved = filing.save()
-                print(filing_receipt(filing.assignment, saved.id))
-                warning = scheduled_notice(saved, filing.keeper, members)
-                if warning:
-                    print(warning)
+            scheduled = prepare_scheduled(args.assignee, f"{args.description} {args.extra}", members)
+            _say_schedule(scheduled.readback)
+            saved = scheduled.save(source=filing.source)
+            print(filing_receipt(scheduled.assignment, saved.id))
+            warning = scheduled_notice(saved, scheduled.keeper, members)
+            if warning:
+                print(warning)
             return Outcome.FILED
         item_type = ItemType(args.item_type)
-        members = staff.snapshot()
         member = producer_map.find_member(args.assignee, members, producer_map.ASSIGNEE_KINDS)
         words = words_text(item_type, args.description, args.extra)
         try:
@@ -954,7 +1006,7 @@ def main(arguments: list[str] | None = None) -> int:
                 producer_note = producer_line(member, mapped)
             else:
                 options = read_options(address)
-            reply = post_item(address, options, item_type, draft, words)
+            reply = post_item(address, options, item_type, draft, words, filing)
             refused = reply.status == 400 or reply.status == 409 and reply.fields.get("code") != "already_filed"
             if reply.status == 200 or refused:
                 path.unlink()

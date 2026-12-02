@@ -419,9 +419,9 @@ def report_url(destination: investigation.ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
 
 
-def list_report_details(report: the_list.ListReport, *, words: bool = True) -> str:
+def list_report_details(report: the_list.ListReport, *, heading: str, words: bool = True) -> str:
     """Use the Review card renderers for the report words and picture. The List leaves out words it shows above."""
-    content = section(report.kind.value, report.words) if words else ''
+    content = section(heading, report.words) if words else ''
     if not report.evidence_key.startswith('investigation/'):
         return content
     try:
@@ -1626,7 +1626,8 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             +'<span role="status" data-send-status hidden></span></form>')
 
 
-def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
+def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
+             filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling) -> str:
     rows: list[str] = []
     response = item.response
     handoff = item.exchange_handoff
@@ -1643,7 +1644,9 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
         actor_label = owner if response is not None and entry.who == item.owner else entry.who
         if inputs.linked_change is not None:
             actor_label = review_items.name(staff.StaffId(entry.who), inputs.members)
-        actor = inputs.names.html(entry.who, actor_label)
+        actor = (change_page.command_filing_source_html(filing, inputs.names)
+                 if index == 0 and isinstance(filing, new_item_dialog.CommandFiling)
+                 else inputs.names.html(entry.who, actor_label))
         rows.append(f'<li data-log-index="{index}"><time datetime="{time}">'
                     +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
                     +html.escape(words)+' <small>— '+actor+'</small></span></li>')
@@ -2017,8 +2020,11 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                                      if isinstance(filed, review_items.FiledReviewExchange)
                                      and not (studio_card and filed.hides_card) else frozenset())
     response = item.response
+    origin = review_items.submission_origin(item)
+    filing = (new_item_dialog.command_filing(origin.notice) if isinstance(origin, new_item_dialog.ReviewSubmission)
+              else new_item_dialog.NoCommandFiling.RECORDED)
     if response is not None:
-        body = section('You asked', response.question)
+        body = section(change_page.filing_words_heading('You asked', filing, names), response.question)
         hides_answer = (isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource))
                         and len(source.record.item.get('followups', ())) - 1 in filed_followups)
         if not hides_answer:
@@ -2040,7 +2046,8 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                                           if index not in filed_followups]
         content, choices = change_browser.question_parts(body_question)
         lead = change_page.review_text_html(ask, inline=True)
-        body = '<section><h3>Question</h3>'+lead+content+choices+'</section>'
+        heading = change_page.filing_words_heading('Question', filing, names)
+        body = f'<section><h3>{heading}</h3>'+lead+content+choices+'</section>'
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
     elif isinstance(source, review_items.ChangeSource):
@@ -2080,14 +2087,15 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                     +html.escape(path,quote=True)+'" target="_blank" rel="noopener"><img src="'
                     +html.escape(path,quote=True)+'" alt="'+alt+'"></a>')
     elif isinstance(source, review_items.InvestigationSource):
-        body = section('You asked', source.record.question)
+        body = section(change_page.filing_words_heading('You asked', filing, names), source.record.question)
         if isinstance(destination, investigation.ListDestination):
             body = f'<p><a href="{report_url(destination)}">Open List item {destination.number}</a></p>' + body
         if source.record.answer and not (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                                          and item.exchange_handoff.filed_investigation_answer):
             body += answer_section(source.record.answer)
     elif isinstance(source, review_items.ProposalSource):
-        body = ('<section><h3>Proposal</h3><div data-proposal-body>'
+        heading = change_page.filing_words_heading('Proposal', filing, names)
+        body = (f'<section><h3>{heading}</h3><div data-proposal-body>'
                 +inputs.assets[item.key]+'</div></section>')
     elif isinstance(source, review_items.EfficiencySource):
         body = section('Proposal', item.title)
@@ -2126,14 +2134,14 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
                 + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time></div>')
-        log = record_table.log_panel(log_id, log_html(item, inputs, owner))
+        log = record_table.log_panel(log_id, log_html(item, inputs, owner, filing))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
                 + log + footer + exchange + actions + '</div>')
     if isinstance(filed, review_items.FiledReviewExchange):
         label = 'Open question' if studio_question else 'Open answer'
         body += f'<p><a href="{report_url(filed.destination)}">{label} on List item {filed.destination.number}</a></p>'
     return ('<div class="list-panel review-panel '+item.type+'"><div>'+fallback+handoff+'<div data-review-body>'+body+'</div></div>'
-            +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner))+exchange+'</div>'
+            +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner, filing))+exchange+'</div>'
             +actions+footer+'</div>')
 
 
