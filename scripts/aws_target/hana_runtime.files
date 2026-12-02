@@ -73,7 +73,9 @@ scripts/lib/git_files.py
 scripts/lib/git_index.py
 scripts/lib/git_rescue.py
 scripts/lib/inotify.py
+scripts/lib/limit_stops.py
 scripts/lib/lock_holder.py
+scripts/lib/machines.py
 scripts/lib/package_root.py
 scripts/lib/path_within.py
 scripts/lib/proc_text.py
