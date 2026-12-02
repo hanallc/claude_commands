@@ -1011,6 +1011,7 @@ A board line of a selected Claude group carries its account and group.
 The Accounts table shows each next move beside its role.
 Sorting keeps each next move with its role.
 A selected Claude group shows its first target, or `none`, and an arrow button opens its move dialog.
+A reset entry adds a muted `at reset`; the hover text gives the reset time.
 A selected Codex workers line shows its first target, or `auto`, without a button.
 While it shows `auto`, each spare Codex line also shows `auto`; together these lines are the codex pair.
 `background.codex-pair` in `config/statusline.conf` tints the pair rows on the Accounts page.
@@ -1018,8 +1019,9 @@ Other assignments show a minus icon.
 `StatusReading.first_next_moves` contains each group's first entry or the reason the read failed.
 One queue read supplies those entries and the upcoming list for the text and JSON status output.
 The first entries are unavailable off the role-map host.
-The dialog reads the target, threshold, and quota measure from the group's first queued entry.
+The dialog reads the target, threshold, and quota measure, or the reset time, from the group's first queued entry.
 Save keeps the hold mode, fallback accounts, and queue position.
+A reset save sets a fixed hold of 0 and removes the fallback accounts.
 A change to the target, percent, or measure gives the rule a new ID.
 A change to the group, target, percent, or measure makes an old timer ineligible.
 The timer records these settings, the source account, and the selection ID.
@@ -1031,9 +1033,17 @@ The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
 Use `accounts.py next add <group> <percent> <account> --measure fable` for a Fable threshold.
 The text list shows the measure only for a Fable entry.
+A reset entry stores `at_reset`, an ISO 8601 time with a zone, and moves when the target's weekly quota resets.
+It has percent 0, the all-models measure, a fixed hold of 0 and no fallback accounts. Workers entries cannot use it.
+The text list and the watcher lines show its trigger as `<target> reset <time>` in the user's zone.
+The watcher does not start the move before that time.
+After it, the target must have more than 0% left of all models; a group with Fable models also needs Fable room.
+The watcher reads the target again after a passed reset, as for a percent entry.
+A blocked reset entry stays queued, and each pass tries it again with no limit.
+The move gives `<target> reset` as its reason.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
 If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
-**Move now** starts the hand group move. The click leaves the next-move log unchanged.
+The **now** choice starts the hand group move and leaves the next-move log unchanged.
 The page checks active moves before launch.
 The role-map authority takes the same group claim for console, terminal, and watcher selections.
 A move on the authority keeps the claim while it requests its members.

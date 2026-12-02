@@ -4019,6 +4019,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         quota_fields = {"quota_account", "quota_level", "quota_reset"}
         retry_fields = {"retry_move", "member"}
         save_fields = {"group", "to", "percent", "measure"}
+        reset_fields = {"group", "to", "reset"}
         clear_fields = {"group", "clear"}
         move_fields = {"group", "move_now"}
         credit_fields = {"credit_account", "credit_use"}
@@ -4035,8 +4036,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.accounts_post_failure(400, str(error), {"reason": str(error)})
             return
         action = set(fields)
-        if (action not in (color_fields, quota_fields, retry_fields, save_fields, clear_fields, move_fields, credit_fields,
-                          login_fields, clear_moves_fields)
+        if (action not in (color_fields, quota_fields, retry_fields, save_fields, reset_fields, clear_fields, move_fields,
+                           credit_fields, login_fields, clear_moves_fields)
                 or any(len(values) != 1 for values in fields.values())
                 or (action == clear_fields and fields["clear"] != ["first"])
                 or (action == login_fields and fields["read_logins"] != ["now"])):
@@ -4070,6 +4071,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = accounts_page.move_group_now(fields["group"][0], fields["move_now"][0])
         elif action == clear_fields:
             result = accounts_page.clear_next_move(fields["group"][0])
+        elif action == reset_fields:
+            result = accounts_page.save_reset_move(fields["group"][0], fields["to"][0], fields["reset"][0])
         else:
             result = accounts_page.save_next_move_settings(fields["group"][0], fields["to"][0],
                                                            fields["percent"][0], fields["measure"][0])
@@ -4085,7 +4088,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             status = 400 if isinstance(result, accounts_page.Refused) else 503
             if action == move_fields:
                 self.accounts_post_failure(status, result.reason, {})
-            elif action in (save_fields, clear_fields, clear_moves_fields):
+            elif action in (save_fields, reset_fields, clear_fields, clear_moves_fields):
                 self.accounts_post_failure(status, result.reason, {"reason": result.reason})
             else:
                 self.json_response(status, {"reason": result.reason})

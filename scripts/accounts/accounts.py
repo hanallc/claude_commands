@@ -5694,11 +5694,16 @@ def _count_cells(count: RoleSessionCounts | NoRoleCount | UnknownRoleCounts | No
             "exited": str(count.exited), "total": str(count.total)}
 
 
+def weekly_left_tone(left: float) -> BoardTone:
+    """Color a known weekly percent left."""
+    return "error" if left < 10 else "warning" if left < 25 else "success"
+
+
 def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead,
                         colors: dict[str, str]) -> list[BoardRow]:
     weekly = row.weekly_left_percent
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
-    tone: BoardTone = "default" if not known else "error" if weekly < 10 else "warning" if weekly < 25 else "success"
+    tone: BoardTone = weekly_left_tone(weekly) if known else "default"
     left = f"{round(weekly)}%" if known else "—"
     reset = (compact_account_time(row.resets_at, reading.zone, reading.checked_at)
              if isinstance(row.resets_at, datetime) else "")
@@ -5750,6 +5755,7 @@ class BoardNextMoveTarget:
     """The first target for the group on this row."""
 
     label: str
+    at_reset: next_moves.TargetReset | next_moves.NoTargetReset = next_moves.NO_TARGET_RESET
 
 
 def account_board_next_move(
@@ -5764,7 +5770,8 @@ def account_board_next_move(
         return first
     group = editable["group"] if editable else "workers"
     if entry := first.entries.get(group):
-        return BoardNextMoveTarget(next_moves.target_label(entry))
+        return BoardNextMoveTarget(next_moves.target_label(entry),
+                                   entry.at_reset if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.NO_TARGET_RESET)
     return "none" if editable else "auto"
 
 
@@ -8344,7 +8351,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                     if not isinstance(entry, next_moves.ClaudeGroupMove):
                         raise AccountsError("accounts: --replace-first requires a Claude group")
                     _ = claude_account_dir(entry.to)
-                    entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to, measure=entry.measure)
+                    entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to, measure=entry.measure,
+                                                           at_reset=entry.at_reset)
                 else:
                     validate_next_move_target(entry)
                     next_moves.insert_next_move(entry, options.insertion)
