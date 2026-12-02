@@ -4915,6 +4915,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("needs_me_sentence", "first\nsecond", "first\nsecond"),
             ("item_type", "Unknown", "Unknown"),
             ("work_group", "first\nsecond", "first\nsecond"),
+            ("start_delay_hours", -1, -1),
         )
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:
