@@ -62,6 +62,7 @@ STATE_CHIPS = {
     the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.PAUSED: list_page.ListChip.PAUSED,
+    the_list.ItemState.QUEUED: list_page.ListChip.NEW,
 }
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
