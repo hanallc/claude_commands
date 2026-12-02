@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 from typing import TextIO, cast, override
 
+from scripts.alerts import switch as alert_switch
 from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.aws_target import cloud_gate, gate_dispatch, hana_placement as hana, ledger as aws_ledger
@@ -2667,6 +2668,44 @@ class PlacementTests(unittest.TestCase):
                 "token-reconfirmed", request.episode, request.owner, placement.TokenHeld())).replies()
             self.assertIsInstance(fixture.connect(request).replies()[-1], wire.LocalPlacementGranted)
             self.assertEqual(set(fixture.server.reservations), {request.episode})
+
+    def test_a_placement_whose_client_stopped_keeps_its_place_and_lets_the_row_behind_start(self) -> None:
+        # A live client asks again within one waiting pass, so two refresh times of silence mean it stopped (List 1188).
+        for client_asks_again in (False, True):
+            with self.subTest(client_asks_again=client_asks_again), PlacementFixture() as fixture, \
+                    mock.patch.object(alert_switch, "allowed", return_value=True):
+                refresh = records.read_memory_config().policy.timing.estimate_refresh_seconds
+                fixture.free(60 * GIB)
+                write_pressure_reading(fixture.root / "pressure")
+                head = placement_request(fixture, since=fixture.clock.now() - 60)
+                assert isinstance(head.profile, records.StepProfile)
+                head = replace(head, profile=replace(head.profile, estimated_at=fixture.clock.now() - 10 * refresh),
+                               constraints=replace(head.constraints, candidates=(local_candidate(fixture),)))
+                behind = fixture.request(since=fixture.clock.now() - 10, need=GIB)
+                with mock.patch.object(fixture.server.no_client_alert_send, "send", return_value=True) as sent:
+                    self.assertIsInstance(fixture.server.handle_request(head)[-1], wire.PlacementWait)
+                    self.assertIsInstance(fixture.server.handle_request(behind)[-1], wire.Wait)
+                    fixture.clock.advance(2 * refresh - 1)
+                    if client_asks_again:
+                        _ = fixture.server.handle_request(head)
+                    fixture.clock.advance(1)
+                    _ = fixture.server.handle_request(replace(behind, profile=replace(behind.profile,
+                                                                                     estimated_at=fixture.clock.now())))
+                    _ = fixture.run_pass()
+                    _ = fixture.run_pass()
+                    for thread in threading.enumerate():
+                        if thread.name == "admission-no-client-alert":
+                            thread.join(TEST_HANG_GUARD_SECS)
+                    self.assertIn(head.episode, fixture.server.waiters)
+                    if client_asks_again:
+                        self.assertNotIn(behind.episode, fixture.server.reservations)
+                        sent.assert_not_called()
+                    else:
+                        self.assertIn(behind.episode, fixture.server.reservations)
+                        sent.assert_called_once()
+                        recipient, message = cast(tuple[str, str], sent.call_args.args)
+                        self.assertEqual(recipient, f"session:{head.identity.session_id}")
+                        self.assertIn("has not asked the queue since", message)
 
     def test_a_head_keeps_its_local_place_while_a_mac_start_is_pending(self) -> None:
         hold_seconds = 600
