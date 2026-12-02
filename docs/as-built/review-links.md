@@ -2009,7 +2009,8 @@ A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.
 The ETA cell shows a time only for a Working item or a scheduled run; other rows show —, and — sorts last.
-A Needs me row shows **You:** and the item's Needs me sentence below its state, in the Needs me color.
+A row shows the state pill and a pill for each mark.
+A row with Needs me shows **You:** and the item's sentence below its state.
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
 A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
@@ -2083,24 +2084,26 @@ Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
-Each item shows under one Show chip, which follows its state (item 941).
-New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
+Each item shows under one Show chip.
+New, Working, Delivered and Closed follow the state. Needs me, Blocked and Paused follow the marks.
+Answered includes items with New answer and Answered Question items.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
 A question item has the type Question or is a native question (item 1037).
 It shows under one of three question chips until it closes, and not under the state chips:
-1. Question holds a question item that waits for Nate's answer: the Needs me state or an open Go request.
-2. Answering holds a question item that waits for the producer's answer: New, Working, Scheduled, Blocked, or Paused.
+1. Question holds items with the Needs me mark or an open Go request.
+2. Answering holds items that wait for the producer's answer.
 3. Answered holds a question item in the Answered or Delivered state, or with an unread answer, open or closed.
 A question item with an open follow-up shows under Answering, because the producer has the next move.
 A parked question item shows under Parked, unless it has an unread answer.
-The row pill of an open question item names its question chip, in the Needs me color, the Working color, or purple.
-On any other item, an unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
-Mark read clears the unread mark and applies the chip for the saved state.
+An open question without a mark shows a pill for its question chip.
+A work item with New answer appears under Answered. An open Go request or an unread change answer can put it under Needs me.
+Mark read clears New answer and applies the chip for the saved state and remaining marks.
 Parked holds items with an active park, no unread answer, and no open Go request.
-An unread answer on a parked item shows under Needs me, or Answered for a question item, until Mark read returns it to Parked.
+A parked item with New answer shows under Answered until Mark read returns it to Parked.
+Parking a work item clears New answer when the park acknowledges the reply.
 A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
-It shows under the chip for its state, then under Needs me, and Mark read returns it to Parked.
+It shows under the chip for its state, then under Answered. Mark read returns it to Parked.
 The log order decides which came first.
 A question that Nate asks does not change the chip.
 Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
@@ -2399,14 +2402,14 @@ Mark read appears only when the item has an unread update.
 Mark read clears the unread state and adds a log entry.
 If the item has an unread answer, Mark read acknowledges all shown updates.
 The item keeps its state, and Mark read saves no automatic next-step notice.
-Without an unread answer, Mark read sets an unparked Needs me item to Working if it has no open question or ask.
+Without an unread answer, Mark read clears Needs me on an unparked item with no open question or ask.
 An open ask whose target has no staff row does not count here, because the page shows no box for it.
-A Go that leaves no ask with a box moves the item to Working by the same rule; see [Asks for nate's Go](#asks-for-nates-go).
-The same write logs the state change and saves a notice for the item's producer.
+A Go uses the same rule to clear Needs me.
+The same write logs the mark change and saves a notice for the producer.
 The notice asks the producer to write the next step with `the_list.py update --source <producer> --next-step`.
 For an item in a legacy keeper folder, the command also has `--keeper <keeper>`. For morty's folder, it has no `--keeper`.
 The existing sender delivers it with its retry and alert rules.
-The page applies the Working state from the response, so the row leaves Needs me in place.
+The page applies the saved marks so the row leaves Needs me.
 Mark read on any other item sends no message.
 All actions use the record keeper and item ID from the signed form.
 Ask question and Tell use the same path to mark the update read after the action saves.
@@ -2527,9 +2530,9 @@ The matches come from the page rows, without the item and its links.
 `the_list.save_link_item` saves the link. It refuses the item itself, an item already linked and a missing item.
 The **Order** choice makes a link **Related** or **After** (List 941).
 A Related link is a `related_to` entry. An After link is a `blocked_by` entry with the condition Delivered.
-After makes a New or Working item Blocked until the item before it is Delivered, Repaired, Done or Closed.
-When the last item before it is done, the List moves a Blocked item to Working, if only After links hold it.
-Related, or Unlink of an After link, moves a Blocked item to Working when nothing else holds it.
+After sets the Blocked mark on New, Queued or Working items and keeps the state.
+The List clears Blocked and starts the item when all After links finish and no other dependency holds it.
+Changing an After link to Related or removing it can also clear Blocked and start the item.
 An After link that makes a circle is refused: "Item N already comes after this item. An After link cannot make a circle."
 A Blocked item shows **Waits for item N** under its state, in the row and in Linked items.
 An item with After links has one more line above the Link row: a clock icon, **When item N is complete, start this item**,
@@ -2718,7 +2721,7 @@ A Change verdict send that stays unconfirmed after the last try is a failure tha
 A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
-Tell moves a Needs me or Delivered item to Working in the same write that saves the feedback.
+Tell clears Needs me in the same write that saves the feedback. Tell moves a Delivered item to Working.
 Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
@@ -2875,7 +2878,7 @@ An accepted click does these steps in this order:
    The server holds it from this record to the end of the List save in step 2.
 2. The List closes the ask with the go id and logs “**Go** — nate: <what> → <agent>” (or **Approved**).
    When no ask that shows a box stays open, the item leaves Needs me.
-   When the Go leaves no ask that shows a box on an unparked Needs me item with no open question, the item becomes Working.
+   The Go clears Needs me on an unparked item when no answerable ask or question stays open.
    The same write logs the state change and saves a next-step notice for the item's producer, as Mark read does.
    When the Go makes the item read, it also logs “Marked read” after the state change, as Mark read does.
    A later unread walk stops there, so a later Go on the same item can make it read again.
@@ -2890,7 +2893,7 @@ An accepted click does these steps in this order:
    If no ask holds this go id, the server removes the ledger record, and the page shows “The Go could not be saved. Try again.”
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At each server start, the server reads the item of each kept record. It removes the record when no ask holds its go id, and keeps it when the read fails.
-3. The server answers the page. The page applies the saved state, so a Working row leaves Needs me in place.
+3. The page applies the saved marks. The row can leave Needs me.
    A Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
    An Approved box goes away.
 4. The server sends the target and morty one message through the List Tell sender.
@@ -2990,8 +2993,8 @@ It writes nothing without `--write`, and it lists each item under its type.
 The status words of an old item do not count: they describe the work, such as a repair round, not the item.
 The backfill gives each new change item its likely type; a change row that a unit files later is still a Task.
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
-Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
-Delivered green and Closed dim gray.
+New and Queued use gray, Working uses blue, Delivered uses green and Closed uses dim gray.
+The marks use amber for Needs me, purple for New answer, red for Blocked and violet for Paused.
 A state pill is soft filled and has no outline (List 1088).
 A bug or enhancement report shows `Since <time>` under its state: the time the item entered that state (List 406).
 
@@ -3146,7 +3149,7 @@ The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_js
 It has three parts in this order: Working, Queued and New. An empty part does not show.
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
 - A blue bar runs along the left side of the whole open queue.
-- A Working row shows its ETA. Needs me, Blocked and Paused items show under Working with their state as the mark.
+- A Working row shows its ETA. Marks show with the row in its saved queue part.
 - A Queued row shows a grip and its place. Drag the grip, or press Arrow Up or Arrow Down on it, to move the row.
 - A New row has three buttons: **Bottom of queue**, **Top of queue** and **Start now**.
 - The item number switches to the List view and opens the item.
@@ -3226,7 +3229,7 @@ The Studio displays a keyless row as an ordinary item and logs that it needs a s
 The loader preserves the saved row and assigns no source.
 Apply reports unresolved keyless rows and continues with other rows.
 Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
-A question to Nate starts in **Needs me** and appears under **Questions**.
+A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until the asker closes it.
 The asker can use `the_list close` while that question is **Working**.
@@ -3275,7 +3278,7 @@ An open follow-up keeps an unparked question item under **Working** until it get
 A question item in **Working** that waits for its first reply also stays under **Working**.
 A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answered**.
-This includes question items in **Closed** or **Needs me**.
+This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
 The **Answered** filter includes parked question items with an unread reply.
@@ -3527,7 +3530,7 @@ For a linked picture, the server saves the verdict and the user's words in the L
 The same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
 It marks the item read and keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.
-An answer changes Needs me to Working.
+An answer clears the Needs me mark and keeps the work state.
 Feedback changes Delivered to Working. Approval leaves Delivered for the producer to close.
 The answer clears a Waiting for nate ETA unless it approves a Delivered item.
 The server sends the answer to the item's saved producer and the picture owner.

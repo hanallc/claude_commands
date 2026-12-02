@@ -70,13 +70,13 @@ class GoalTests(StaffTestCase):
         self.assertEqual(self.run_goal("set", item.id)[0], 0)
         self.assertIn("ETA: none recorded", goal.read_card(self.producer.id))
         eta = datetime(2026, 11, 25, 20, 0, tzinfo=UTC)
-        _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.BLOCKED, "eta": eta}, source="morty")
+        _ = the_list.update(self.keeper.id, item.id, {"marks": frozenset({the_list.ItemMark.BLOCKED}), "eta": eta}, source="morty")
         with patch.object(the_list, "now", return_value=datetime(2026, 11, 24, 19, 0, tzinfo=UTC)):
             self.assertEqual(self.run_goal("note", "--blocked", "The Mac is locked.",
                                            "--faster", "Unlock the Mac.")[0], 0)
         expected = (
             f"Main goal: {item.id} Deliver the page\n"
-            "State: Blocked\n"
+            "State: New · Blocked\n"
             "ETA: 2026-11-25T20:00:00+00:00\n"
             "Blocked by: The Mac is locked.\n"
             "Faster if: Unlock the Mac.\n"
@@ -115,7 +115,7 @@ class GoalTests(StaffTestCase):
             self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
 
         before = goal.read_card(self.producer.id)
-        _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.BLOCKED}, source="morty")
+        _ = the_list.update(self.keeper.id, item.id, {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         self.assertEqual(goal.read_card(self.producer.id), before)
         _ = the_list.update(self.producer.id, item.id, {"state": the_list.ItemState.WORKING}, source=self.producer.name)
         card = goal.read_card(self.producer.id)

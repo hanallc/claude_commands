@@ -885,7 +885,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         origin = item.native_question
         assert isinstance(origin, the_list.NativeQuestionItem)
         self.assertEqual(origin.source_key, review_items.question_record_key(question))
-        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
+        self.assertIs(item.state, the_list.ItemState.NEW)
+        self.assertIn(the_list.ItemMark.NEEDS_ME, item.marks)
         self.assertEqual(question.item.get("parts"), parts)
         self.assertIn(finding["quote"], (self.folder / "completed-reply.txt").read_text())
         self.assertNotIn("scripts/direct/assign.py", question.item.get("question", ""))
