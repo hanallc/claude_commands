@@ -1671,6 +1671,50 @@ Tree watcher scope coverage remains in `scripts/direct/test_tree_watch.py`, with
 2026-11-11: Dailies input, rendering, and their dedicated test fixtures were retired.
 Use [/showrunner:units](../../commands/showrunner/units.md) to read current unit status.
 
+## List 527 run word migration
+
+The migration changes `merge-gate` to `gate` and `targeted-test` to `test-affected` in the live AWS launch journal.
+The readers accept both forms during deployment.
+The AWS writer takes `cloud-gate-launches.lock` before it opens the journal.
+Buildlog appenders compare the locked inode with the current path.
+They reopen the file if a replacement changed the inode.
+The migration preserves the byte offsets of complete rows and the bytes of any incomplete tail.
+
+1. Deploy Tip 1 with the writer changes and the reader aliases.
+2. Wait until every cloud gate worker and journal appender from before the deployment exits.
+3. From the deployed checkout on natedev, run the preview and record the `AWS launch log` count.
+
+   ```sh
+   ./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state --dry-run
+   ```
+
+4. Check the queue view for AWS ranking before you run the migration.
+5. When no AWS ranking is active, run the migration on natedev.
+
+   ```sh
+   ./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state
+   ```
+
+6. Run the preview again and check that it reports zero old AWS launch rows.
+
+Keep the services running.
+A concurrent ranking read can detect the journal replacement and end its AWS attempt before launch.
+The queue can place the run on another machine if its request permits that machine.
+If the launch journal lock is busy, wait for it to clear and try again.
+If a run stops during replacement, the next run removes its staging file under the launch journal lock.
+
+A live preview also counts old words in the ledger, admission records, and buildlog.
+It reports retained fixture folders and unidentified profile hashes.
+If a writer holds `anon_peaks.jsonl`, the preview reports the skipped file.
+A live run writes only to the AWS launch journal and its migration files.
+A private state copy also supports changes to the cost ledger, admission records, buildlog, and retained fixtures.
+Use `--gate-parent PATH` to add a fixture parent in the copy.
+Use `--profile-keys PATH` to supply original affected-test profile keys as a JSON list.
+Each key has the host, repository identity, old step, shape, test scope, package, sorted filters, and requested width.
+Use the repository name if the reservation has no repository identity.
+Use `"unknown"` if the reservation has no requested width.
+The migration keeps records whose profile hashes it cannot identify.
+
 ## Cloud gate resource names
 
 The feature uses `scripts/aws_target/cloud_gate.py` and `config/cloud_gate.conf`.

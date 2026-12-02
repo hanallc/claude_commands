@@ -41,6 +41,7 @@ SpendingPurpose = Literal["deployment", "start", "admission"]
 ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation"]
 
 LEDGER_VERSION = 2
+LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 
 
 @dataclass(frozen=True)
