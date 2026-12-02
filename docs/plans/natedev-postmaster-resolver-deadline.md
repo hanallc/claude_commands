@@ -317,7 +317,7 @@ As built (tip c7b9c05e1c, branch `postmaster-pauseflake`, on main as 22086a99db 
 - Tests: `scripts/hooks/test_conversation_pause_processes.py` (the stop worker loads no `scripts.message`, `scripts.production` or `scripts.lib.conf` module). Doc: `docs/as-built/conversation-pause.md`.
 - Gate: `--affected` green on c7b9c05e1c, 703 modules (11-28); behavior check exit 0, key 056714ba.
 
-### Phase 25 — worktree_records finds the nixos main checkout on each machine  · status: in merge run (tip 2173f56d41)
+### Phase 25 — worktree_records finds the nixos main checkout on each machine  · status: done (on main 2173f56d41)
 
 natedev 14:12 EST 11-29 (bob answer 1) and 14:39 EST: the nixos fix, on the normal phase path. List 673 waits on it. Work Order: `/session/postmaster/run/1965ff92-8600-4c23-8a41-ad0d87146d77/phases/25/implementation_prompt.md`.
 
@@ -337,7 +337,7 @@ As built (8169f43f7a, 6e38efab9e in `tmp_sweep`): a thread whose /proc entry the
 
 As built (18a2cbf14f, bc0fb38025): on macOS the fake `ps` forwards only the two process start forms to `/bin/ps`, so `sessions.process_start` works. `PROCESS_TABLE_PS` is passed through `shlex.quote`, so a root path with a space stays one word.
 
-### Phase 30 — A question, bug or item nate files from the Review page or a Builds row passes the review hold  · status: in merge run (tip bf50bd9123)
+### Phase 30 — A question, bug or item nate files from the Review page or a Builds row passes the review hold  · status: done (on main bf50bd9123)
 
 List 706 (bug, producer bob; linus 16:45 EST 11-29, urgent): nate's question Q736 sat 36 min in bob's review hold, and Q735 sat 95 min. The hold passes only text that starts with `URGENT:`. Before phase 27.
 
@@ -374,7 +374,7 @@ Constraints from efficiency (23:56 EST):
 - A group or timer delivery to a paused producer goes into the pause hold, under `pause_lock`, through the same gate.
 - An urgent message to a paused producer waits in the pause hold.
 
-### Phase 33 — Cheaper starts for send, worktrees, scratch_guard and worker_panes (costprobe, List 779)  · status: main merged 88d4ba0f10 (worktrees and rename_owner parts now on main or dropped); gate after the 921c run
+### Phase 33 — Cheaper starts for send, worktrees, scratch_guard and worker_panes (costprobe, List 779)  · status: done (on main 88d4ba0f10; test_send flake fix 4ca88ba36f on main)
 
 linus 05:33 EST Nov 30 (List 779): judge the 10 postmaster-costprobe commits and send one tip joined with origin/linus. The work started Nov 29 01:49 EST as test-time work with no plan phase; this heading records it.
 
@@ -401,7 +401,7 @@ linus 17:20 EST Nov 30: own the move fix, first priority. linus 17:22: name the 
 1. Tip A e46ed6dc58 (branch postmaster-movedoc): the folder move checks workers against the current staff record; the merge batch reads the parent production doc again when its path moved.
 2. Tip B a4d652c5f4 (same branch): the move names each background task it ends and tells the restarted session; the move and each Claude restart put the session's conversation file in the project folder of its launch folder.
 
-### Phase 921c — An account move resume puts the conversation file in the launch folder's project (List 921 fault)  · status: fix a30993327e + test fix e2a920c61f (branch postmaster-movefix), --affected green, tip sent to linus
+### Phase 921c — An account move resume puts the conversation file in the launch folder's project (List 921 fault)  · status: done (on main e2a920c61f)
 
 linus 14:02 EST Dec 1: in real use, hana and spacetime resumed after the 11:02 EST showrunner account move in their new worktree folders, but their conversation files stayed in the old project folders.
 
@@ -409,7 +409,7 @@ Cause: `stop_resume._resume_once` starts a row with a saved pane entry by its ow
 
 Fix: one placement function in `worktree_links`, called by both launch paths before a Claude resume. Test: the saved-entry resume in a moved folder moves the conversation file.
 
-### Phase 1124 — A limit that stops work writes one record line (List 1124)  · status: tip 806a7b9194 sent to linus (worktree postmaster/limitstop)
+### Phase 1124 — A limit that stops work writes one record line (List 1124)  · status: done (on main 4a590d7189)
 linus 19:26 EST Dec 1 (producer brain; nate 19:23 EST: "Okay yes. Try it"). Tip time Dec 3 10:00 EST.
 
 1. One shared function writes one record line when a limit stops or refuses work: time with zone, machine, limit (config file and key, or code place), its value and the work it stopped. No email, token or file content.
@@ -419,3 +419,10 @@ linus 19:26 EST Dec 1 (producer brain; nate 19:23 EST: "Okay yes. Try it"). Tip 
 5. No limit changes value or behavior. No page.
 
 As built: `scripts/lib/limit_stops.py` (`record`, `--since` print over ssh). Tip 806a7b9194 on origin/postmaster-limitstop, gate --affected 744/0 clean, sent to linus 20:50 EST Dec 1. The first tip 89270857c8 was red in `lib/test_user_zone.py`; the fix adds limit_stops to its machine-zone allow list. Coverage limits sent: start_seconds only at the `_start_session` "never started" point; stop_grace_seconds not in detached_runs, kill_action or waiting_stop (builds).
+
+Follow-on tips, all on main:
+1. 11680930e1: `record_spent` records shutdown start_seconds on the restart.py launch and the Codex and producer start paths, when that limit set the time and the wait used it.
+2. e030e0ade1, bc0542e86a: the machine name is the machines.conf alias of this platform, not a literal name; the test reads a machines.conf fixture.
+3. 4a590d7189: in a test run, `record_path()` raises `LiveRecordInTest` for this account's live record. `build_folders.active_test_run_folder()` gives the test run marker to both live checks.
+
+Follow-up: use `machines.this_machine` when l846m reaches main.
