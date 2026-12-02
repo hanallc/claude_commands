@@ -908,6 +908,21 @@ def is_stage_one_review(delivery: pass_recorder.DispatchDelivery, instance: str)
     return bool(delivery.early_ready) and delivery.completion_id == instance
 
 
+def save_stage_one_reply(delivery: pass_recorder.DispatchDelivery, instance: str, reply: str) -> None:
+    path = Path(delivery.reply_file)
+    save_reply(path.with_name(f"{path.stem}_stage1_{instance}{path.suffix}"), reply)
+
+
+def record_stage_two(run: Path, instance: str, delivery: pass_recorder.DispatchDelivery) -> pass_recorder.DispatchDelivery:
+    completion_id = worker_panes.stage_two_completion_id(instance)
+    diff = delivery.early_ready.removesuffix(".ready") + ".diff"
+    line = (f"Stage 2: the final diff is at {json.dumps(diff)}. "
+            + delivery.line.replace(f"DONE {instance}", f"DONE {completion_id}"))
+    delivery = replace(delivery, line=line, completion_id=completion_id)
+    progress_history.save_dispatch_delivery(run, instance, delivery)
+    return delivery
+
+
 def waiting_recovery(receipt: DispatchWaitingForRuns | DispatchAwaitingReply) -> CompletionRecovery:
     """Name what an unfinished receipt waits for: reap, a live run, or a new matching DONE."""
     if isinstance(receipt, DispatchAwaitingReply):
@@ -2087,6 +2102,18 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
     return DispatchSubmission.SUBMITTED
 
 
+def dispatch_stage_two(parent: StaffId, state: worker_panes.OpenWorker, client: herdr.Herdr, run: Path,
+                       instance: str, delivery: pass_recorder.DispatchDelivery, hold: worker_panes.WorkerLockHold, *,
+                       on_submission: Callable[[], object] = lambda: None) -> DispatchSubmission | ExitCode:
+    availability = CheckAssignmentAvailability.for_worker(staff.snapshot(), state.row, run)
+
+    def before_input(target: staff.StaffRow) -> worker_panes.CloseAllowed | worker_panes.DispatchHoldsWorker:
+        return availability.check(target, hold, retry=RetryingAssignment(run.resolve(), instance, delivery))
+
+    return dispatch_turn(parent, state, client, delivery.line, delivery.completion_id, run=run,
+                         instance_id=instance, before_input=before_input, on_submission=on_submission)
+
+
 def _blocked_question(client: herdr.Herdr, worker: worker_panes.OpenWorker, *, delivered_to: str = "") -> ExitCode:
     print(f"question: {worker.row.name} pane {worker.pane}", file=sys.stderr)
     try:
@@ -3062,8 +3089,18 @@ def end(parent: StaffId, name: WorkerName, *,
         return ExitCode.OK
 
 
-def resume_receipt(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, *, run: Path
-                   ) -> DispatchNotSubmitted | DispatchSubmitted | DispatchComplete | DispatchEvidenceUnknown | DispatchAwaitingReply:
+@dataclass(frozen=True)
+class ReviewBetweenStages:
+    run: Path
+    instance: str
+    delivery: pass_recorder.DispatchDelivery
+
+
+ResumeReceipt = (DispatchNotSubmitted | DispatchSubmitted | DispatchComplete | DispatchEvidenceUnknown
+                 | DispatchAwaitingReply | ReviewBetweenStages)
+
+
+def resume_receipt(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, *, run: Path) -> ResumeReceipt:
     """Read acceptance and closure once before choosing the worker's resume step."""
     backend = staff.backend(row)
     if isinstance(backend, staff.BackendUnavailable):
@@ -3076,21 +3113,31 @@ def resume_receipt(row: staff.StaffRow, dispatch: progress_history.ActiveDispatc
                 run / worker_lifecycle.DETACHED_RUNS_DIR, row,
                 pane_dispatch_id=dispatch.instance_id, result_ids=receipt.runs,
             ):
-                return receipt.matching_done
+                receipt = receipt.matching_done
         except worker_lifecycle.OperationDeadlineExpired:
             raise
         except OSError as error:
             unit_runs.report_anomaly(f"anomaly: {row.name}: {error}")
+    if isinstance(receipt, DispatchComplete) and worker_admission.reply_ends_dispatch(receipt.reply, dispatch.instance_id):
+        passed = worker_panes.worker_pass(row, run)
+        delivery = pass_recorder.dispatch_delivery(passed)
+        if (passed.get("instance_id") == dispatch.instance_id and delivery.early_ready
+                and delivery.completion_id in (dispatch.instance_id, worker_panes.stage_two_completion_id(dispatch.instance_id))):
+            return ReviewBetweenStages(run, dispatch.instance_id, delivery)
     return receipt
 
 
 def resume_step(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, *, run: Path
                 ) -> BusyPass | UnsubmittedAssignment | NoOwnPass | DispatchEvidenceUnknown:
     """Use the transcript receipt to select one step for every resume path."""
-    receipt = resume_receipt(row, dispatch, run=run)
+    return _resume_step(dispatch, resume_receipt(row, dispatch, run=run))
+
+
+def _resume_step(dispatch: progress_history.ActiveDispatch, receipt: ResumeReceipt
+                 ) -> BusyPass | UnsubmittedAssignment | NoOwnPass | DispatchEvidenceUnknown:
     if isinstance(receipt, DispatchNotSubmitted):
         return UnsubmittedAssignment(dispatch.instance_id, dispatch.launcher_command)
-    if isinstance(receipt, (DispatchSubmitted, DispatchAwaitingReply)):
+    if isinstance(receipt, (DispatchSubmitted, DispatchAwaitingReply, ReviewBetweenStages)):
         return BusyPass(dispatch.instance_id)
     return receipt if isinstance(receipt, DispatchEvidenceUnknown) else NO_OWN_PASS
 
@@ -3152,9 +3199,37 @@ def _detached_resume_context(row: staff.StaffRow, directories: Iterable[Path]) -
     return "\n".join(lines)
 
 
+def _resume_review(parent: StaffId, state: worker_panes.OpenWorker, plan: ReviewBetweenStages,
+                   hold: worker_panes.WorkerLockHold, on_submission: Callable[[], object]
+                   ) -> Literal[ExitCode.OK] | DispatchEvidenceUnknown:
+    run, instance, delivery = plan.run, plan.instance, plan.delivery
+    if is_stage_one_review(delivery, instance):
+        receipt = dispatch_receipt(state.row, delivery.line, instance, run=run, require_transcript=True)
+        if isinstance(receipt, DispatchEvidenceUnknown):
+            return receipt
+        if not isinstance(receipt, DispatchComplete):
+            return ExitCode.OK
+        progress_history.confirm_assignment_submission(run, instance, instance,
+                                                        worker_thread=str(state.row.current_session))
+        save_stage_one_reply(delivery, instance, receipt.reply)
+        if not Path(delivery.early_ready).exists():
+            return ExitCode.OK
+        delivery = record_stage_two(run, instance, delivery)
+    pending_path = pending_done_path(run, state.row.id)
+    pending = worker_lifecycle.read_json_object(pending_path)
+    if pending.get("instance") == instance and pending.get("stage") == instance:
+        pending_path.unlink(missing_ok=True)
+    result = dispatch_stage_two(parent, state, _client(), run, instance, delivery, hold, on_submission=on_submission)
+    if result is DispatchSubmission.SUBMITTED:
+        progress_history.confirm_assignment_submission(run, instance, delivery.completion_id,
+                                                        worker_thread=str(state.row.current_session))
+        return ExitCode.OK
+    return DispatchEvidenceUnknown(f"Stage 2 submission returned {result}")
+
+
 def _resume_needed(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
                    directories: Iterable[Path], record: staff.StaffSnapshot,
-                   ) -> WorkerResume | DispatchEvidenceUnknown | None:
+                   ) -> WorkerResume | ReviewBetweenStages | DispatchEvidenceUnknown | None:
     """Decide from the recorded dispatches, transcript, pane and live runs."""
     directories = tuple(dict.fromkeys(directories))
     detached = _detached_resume_context(state.row, directories)
@@ -3170,7 +3245,10 @@ def _resume_needed(state: worker_panes.OpenWorker | worker_panes.StoppedWorker |
         return DispatchEvidenceUnknown("The worker has multiple active dispatches")
     if active:
         run, dispatch = next(iter(active.values()))
-        step = resume_step(state.row, dispatch, run=run)
+        receipt = resume_receipt(state.row, dispatch, run=run)
+        if isinstance(receipt, ReviewBetweenStages):
+            return receipt
+        step = _resume_step(dispatch, receipt)
     else:
         step = NO_OWN_PASS
     if isinstance(step, DispatchEvidenceUnknown):
@@ -3676,7 +3754,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     if (workers_held and not isinstance(state, worker_panes.OpenWorker)
                             and isinstance(staff.backend(state.row), staff.CodexBackend)):
-                        if plan.detached:
+                        if isinstance(plan, WorkerResume) and plan.detached:
                             failed(state.row, "No-worker mode keeps this worker stopped",
                                    notice=f"{name}: not resumed: no-worker mode")
                         elif isinstance(report, RestoreReport):
@@ -3685,6 +3763,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             print(f"{name}: not resumed: no-worker mode")
                         continue
                     resume = _resume_launcher
+                    on_review_submission: Callable[[], object] = lambda: None
                     if not isinstance(state, worker_panes.OpenWorker):
                         role = worker_panes.dispatch_role(state.row)
                         if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, state.row),
@@ -3706,19 +3785,22 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             started_panes[state.row.id] = result.pane
                         if isinstance(result.created_pane, worker_panes.CreatedWorkerPane):
                             resume = partial(resume, on_submission=cleanup.pop_all)
+                            on_review_submission = cleanup.pop_all
                         changed = True
                         state = result
                     row = state.row
                     resumed_record = staff.authority_snapshot() if row != current else current_record
                     with staff.supplied_snapshot(resumed_record):
-                        resumed = resume(state, plan)
+                        resumed = (_resume_review(parent, state, plan, hold, on_review_submission)
+                                   if isinstance(plan, ReviewBetweenStages) else resume(state, plan))
                     if isinstance(resumed, DispatchEvidenceUnknown):
                         failed(row, resumed.reason, notice=f"anomaly: {name}: {resumed.reason}")
                         continue
                     resume_sent = True
                     _ = cleanup.pop_all()
                     # Only the report counts restored workers; it counts one after the worker accepts the assignment.
-                    if isinstance(plan.step, UnsubmittedAssignment) and isinstance(report, RestoreReport):
+                    if (isinstance(plan, WorkerResume) and isinstance(plan.step, UnsubmittedAssignment)
+                            and isinstance(report, RestoreReport)):
                         dispatch_id = plan.step.dispatch_id
                         assignments = (worker_panes.worker_pass(row, directory, record=resumed_record)
                                        for directory in dict.fromkeys((run, *held_runs)))

@@ -458,16 +458,9 @@ def retry_completed_notice(worker_name: str, parent: staff.StaffRow, run: Path,
 def _submit_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_panes.WorkerPane,
                   client: herdr.Herdr, run: Path, passed: dict[str, object], instance: str,
                   delivery: pass_recorder.DispatchDelivery, hold: worker_panes.WorkerLockHold) -> TurnOutcome | TurnDecision:
-    record = staff.snapshot()
-    availability = worker.CheckAssignmentAvailability.for_worker(record, row, run)
-
-    def before_input(target: staff.StaffRow) -> worker_panes.CloseAllowed | worker_panes.DispatchHoldsWorker:
-        return availability.check(target, hold, retry=worker.RetryingAssignment(run.resolve(), instance, delivery))
-
     with redirect_stderr(io.StringIO()) as diagnostics:
         try:
-            result = (worker.dispatch_turn(parent.id, state, client, delivery.line, delivery.completion_id, run=run,
-                                           instance_id=instance, before_input=before_input)
+            result = (worker.dispatch_stage_two(parent.id, state, client, run, instance, delivery, hold)
                       if isinstance(state, worker_panes.OpenWorker) else worker.ExitCode.UNCERTAIN)
         except (OSError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             print(str(error), file=sys.stderr)
@@ -1846,16 +1839,10 @@ def _handle_locked(event: WorkerEvent,
             progress_history.confirm_assignment_submission(run, instance, delivery.completion_id,
                                                             worker_thread=str(row.current_session))
             reply = receipt.reply
-            if delivery.early_ready and delivery.completion_id == instance:
-                path = Path(delivery.reply_file)
-                worker.save_reply(path.with_name(f"{path.stem}_stage1_{instance}{path.suffix}"), reply)
+            if worker.is_stage_one_review(delivery, instance):
+                worker.save_stage_one_reply(delivery, instance, reply)
             if delivery.early_ready and Path(delivery.early_ready).exists():
-                completion_id = worker_panes.stage_two_completion_id(instance)
-                diff = delivery.early_ready.removesuffix(".ready") + ".diff"
-                line = (f"Stage 2: the final diff is at {json.dumps(diff)}. "
-                        + delivery.line.replace(f"DONE {instance}", f"DONE {completion_id}"))
-                delivery = replace(delivery, line=line, completion_id=completion_id)
-                progress_history.save_dispatch_delivery(run, instance, delivery)
+                delivery = worker.record_stage_two(run, instance, delivery)
                 if needs_verification:
                     pending_path.unlink(missing_ok=True)
                 notice_handled_here = True

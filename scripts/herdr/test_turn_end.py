@@ -4079,6 +4079,48 @@ class TurnEndTests(unittest.TestCase):
         self.assertIn(f"DONE {worker_panes.stage_two_completion_id(delivery.completion_id)}",
                       self.case.agent.submitted[-1][1])
 
+    def test_restore_resumes_a_stopped_review_between_stages(self) -> None:
+        parent = self.case.fixture.parent.id
+        world = self.case.fixture.world
+        run = self.case.run_dir
+        for timing in ("before ready", "after ready", "after stage save"):
+            with self.subTest(timing=timing):
+                name = "review-" + timing.replace(" ", "-")
+                ready = run / f"{name}.ready"
+                reply = run / f"{name}.md"
+                self.assertIs(worker.dispatch(parent, staff.WorkerName.parse(name), "review", self.case.prompt,
+                    session_dir=run, slot=name, phase="8", kind="review", launcher_command=[name],
+                    early_ready=ready, reply=reply), worker.DispatchSubmission.SUBMITTED)
+                pane = self.case.agent.submitted[-1][0]
+                row = self.case.agent.row(pane)
+                stage_one = self.case.agent.replies[-1]
+                instance = str(worker_panes.worker_pass(row, run)["instance_id"])
+                second = worker_panes.stage_two_completion_id(instance)
+                self.assertTrue(world.stop(row, world))
+                if timing != "before ready":
+                    atomic_file.write_text_atomic(ready, "ready\n")
+                if timing == "after stage save":
+                    _ = self.case.finish(name, turn_end.EventKind.STAGE_READY)
+                    self.assertEqual(pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, run)).completion_id,
+                                     second)
+
+                before = len(self.case.agent.submitted)
+                report = worker.RestoreReport()
+                self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=report), worker.ExitCode.OK,
+                              report.failures)
+                self.assertEqual(report.restored, {row.id})
+                self.assertIsInstance(worker_panes.observe_worker(parent, row, staff.snapshot()), worker_panes.OpenWorker)
+                if timing == "before ready":
+                    self.assertEqual(len(self.case.agent.submitted), before)
+                    atomic_file.write_text_atomic(ready, "ready\n")
+                    self.assertIs(self.case.finish(name, turn_end.EventKind.STAGE_READY), turn_end.TurnOutcome.SUBMITTED)
+                self.assertEqual(len(self.case.agent.submitted), before + 1)
+                self.assertIn(f"DONE {second}", self.case.agent.submitted[-1][1])
+                stage_one_file = reply.with_name(f"{reply.stem}_stage1_{instance}{reply.suffix}")
+                self.assertEqual(stage_one_file.read_text(), stage_one + "\n")
+                self.assertIs(self.case.finish(name), turn_end.TurnOutcome.DONE)
+                self.assertTrue(reply.read_text().rstrip().endswith(f"DONE {second}"))
+
     def start_stage_two(self, name: str) -> str:
         """Submit a review with an early-ready stage, mark the stage ready, and return the pane."""
         ready = self.case.run_dir / f"{name}.ready"
