@@ -665,14 +665,12 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
             found = False
             all_lookups_after_expiry = True
             for region in launch.regions:
-                api = worker.regional_api(region)
-                timeout = settings().number('api_timeout_s')
                 lookup_started = worker.clock()
-                remaining = deadline - lookup_started
-                if remaining <= 0:
-                    raise AwsUnavailable('The gate cleanup deadline passed')
-                reply = api.call('describe-instances', '--filters', launch.filter,
-                                 timeout_s=min(timeout, remaining))
+                api = worker.cleanup_api(region, 'describe-instances', deadline)
+                if api is None:
+                    all_lookups_after_expiry = False
+                    break
+                reply = api.call('describe-instances', '--filters', launch.filter)
                 all_lookups_after_expiry = all_lookups_after_expiry and lookup_started >= reservation.expires
                 instances = [row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances')]
                 if instances:
@@ -883,45 +881,68 @@ class GateWorker:
             cleanup = transaction.mark(attempt, owner, targets, result_seen_at=result_seen_at)
         if isinstance(cleanup, ledger.GateTerminated):
             return
-        api = self.regional_api(self.box_region)
-        deadline = self.clock() + settings().number('termination_timeout_s')
+        values = settings()
+        deadline = self.clock() + values.number('termination_timeout_s')
+        poll_seconds = values.number('result_poll_s')
         requested = False
-        while self.clock() < deadline:
-            try:
-                if not requested:
-                    _ = api.call('terminate-instances', '--instance-ids', instance)
-                    requested = True
-                if api.observe(instance, int(self.clock())).state == 'terminated':
+        confirmed = False
+        state: ledger.InstanceState = 'unknown'
+        try:
+            while self.clock() < deadline:
+                try:
+                    if not requested:
+                        terminate = self.cleanup_api(self.box_region, 'terminate-instances', deadline)
+                        if terminate is None:
+                            break
+                        _ = terminate.call('terminate-instances', '--instance-ids', instance)
+                        requested = True
+                    describe = self.cleanup_api(self.box_region, 'describe-instances', deadline)
+                    if describe is None:
+                        break
+                    state = describe.observe(instance, int(self.clock())).state
+                    if state == 'terminated':
+                        confirmed = True
+                        break
+                except AwsUnavailable as error:
+                    if instance_not_found(error):
+                        confirmed = True
+                        break
+                    if not aws_down(str(error)):
+                        raise
+                    print(f'Cloud gate termination waits on {self.box_region}: {error}', flush=True)
+                if deadline - self.clock() < poll_seconds:
                     break
-            except AwsUnavailable as error:
-                if instance_not_found(error):
-                    break
-                # A regional outage repeats the call until the deadline; any other error ends the try.
-                if not aws_down(str(error)):
-                    raise
-                print(f'Cloud gate termination waits on {self.box_region}: {error}', flush=True)
-            self.pause(settings().number('result_poll_s'))
-        else:
+                self.pause(poll_seconds)
+        finally:
+            if not confirmed:
+                self.report_unconfirmed_termination(self.box_region, {state})
+        if not confirmed:
             raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup')
         self.book.resolve_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), cleanup=targets)
 
-    def termination_call(self, region: str, operation: Literal['terminate-instances', 'describe-instances'],
-                         instances: Sequence[str], deadline: float) -> dict[str, object] | None:
+    def cleanup_api(self, region: str, operation: Literal['terminate-instances', 'describe-instances'],
+                    deadline: float) -> AwsCli | None:
         values = settings()
+        api = self.regional_api(region)
         remaining = deadline - self.clock()
-        if operation == 'describe-instances' and remaining < values.number('result_poll_s'):
+        if remaining <= 0 or (operation == 'describe-instances' and remaining < values.number('result_poll_s')):
             return None
-        if remaining <= 0:
-            raise AwsUnavailable('The trial cleanup deadline passed')
-        return self.regional_api(region).call(operation, '--instance-ids', *instances,
-            timeout_s=min(values.number('api_timeout_s'), remaining))
+        return AwsCli(api.profile, region, min(values.number('api_timeout_s'), remaining), api.execute)
+
+    def report_unconfirmed_termination(self, region: str, states: set[ledger.InstanceState]) -> None:
+        timeout = settings().number('termination_timeout_s')
+        print(f'gate cleanup: termination not confirmed in {timeout:g} s in {region}; '
+              + f'last state: {", ".join(sorted(states))}', file=sys.stderr)
 
     def confirmed_ends(self, region: str, operation: Literal['terminate-instances', 'describe-instances'],
                        instances: Sequence[str], deadline: float, *,
                        last_states: dict[str, ledger.InstanceState] | None = None) -> set[str]:
         try:
-            reply = self.termination_call(region, operation, instances, deadline)
-            if reply is None or operation == 'terminate-instances':
+            api = self.cleanup_api(region, operation, deadline)
+            if api is None:
+                return set()
+            reply = api.call(operation, '--instance-ids', *instances)
+            if operation == 'terminate-instances':
                 return set()
             ended: set[str] = set()
             for group in ledger.rows(reply, 'Reservations'):
@@ -1022,12 +1043,11 @@ class GateWorker:
                 if remaining < poll_seconds:
                     break
                 self.pause(poll_seconds)
-        timeout = values.number('termination_timeout_s')
         for region in dict.fromkeys(box.targets.region for box in pending):
-            last_states = {states[region].get(instance, 'unknown') for box in pending if box.targets.region == region
-                           for instance in box.targets.instances}
-            print(f'gate cleanup: termination not confirmed in {timeout:g} s in {region}; '
-                  + f'last state: {", ".join(sorted(last_states))}', file=sys.stderr)
+            last_states: set[ledger.InstanceState] = {
+                states[region].get(instance, 'unknown') for box in pending if box.targets.region == region
+                for instance in box.targets.instances}
+            self.report_unconfirmed_termination(region, last_states)
         return not pending and not skipped
 
     def cleanup_due(self, reservation: ledger.GateReservation) -> bool:

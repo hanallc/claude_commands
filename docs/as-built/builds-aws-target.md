@@ -1054,6 +1054,13 @@ The regional template contains network, launch, scaler policy, and expiry resour
 The regional scaler policy keeps the home tag, type, Spot, and launch-template restrictions.
 The regional expiry function terminates expired boxes in that region.
 
+Run `scripts/lib/py scripts/aws_target/gate_instances.py` to list gate boxes that AWS still shows as not terminated.
+The command is read-only and sends one `describe-instances` call per configured region, plus calls for additional pages.
+It lists boxes in launch order and prints each box's region, type, state, and launch time in the local time zone.
+The last line counts the boxes and the regions read.
+For a failed region, it prints only the region and error class to stderr.
+It exits 0 for a complete empty list, 1 when it lists boxes, or 2 when any region fails.
+
 The deployment resolves the pinned image by Name and owner or copies it when no matching image exists.
 It records copies before it waits for image readiness.
 The deployment record stores ordered regional launch resources and keeps artifact resources at the top level.
@@ -1864,8 +1871,9 @@ The assigned Hana caller returns the saved result and reports pending terminatio
 The queue retains the claim until cleanup is confirmed.
 The booking stays open until reconciliation confirms termination.
 A size trial saves the current box result and waits for cleanup before it can resume with another box.
-A Hana worker waits for earlier GPU bookings to close before launch.
-It checks every `gpu_size_trial_result_poll_s` seconds until its stop time.
+A Hana worker checks for earlier open GPU bookings before offer selection and again before launch.
+The worker checks every `gpu_size_trial_result_poll_s` seconds while it waits.
+The preparation wait has its own deadline. The launch wait uses the stop time from booking.
 The guest stops five minutes before the lifetime ends.
 The expiry tag triggers two minutes before the lifetime ends.
 `ExecStopPost` cleans known boxes and uncertain launches.
@@ -2206,6 +2214,7 @@ If only the runner dies, the GPU service can continue until the trial expires.
 The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes` from `config/cloud_gate.conf`.
 The gate expiry job uses the same deadline and the reservation allows 67 additional minutes for delivery and retries.
 The queue retains the claim until cleanup confirms termination or the ledger confirms that all bookings for the trial are closed.
+The executor reports that the command ended while machine termination is still pending.
 A settled infrastructure refusal releases the slot.
 A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 The queue gets a settled refusal only after the exact claim is free.

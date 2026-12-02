@@ -2933,6 +2933,63 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertFalse(worker.confirm_terminations((box,), self.now + poll_seconds - 0.25))
         self.assertEqual(self.fake.commands, [])
 
+    def test_lost_launch_lookup_stops_with_less_than_one_poll_left(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
+        reservations = [ledger.GateReservation(attempt, int(self.now) - 100, int(self.now) - 1,
+            Decimal('.8'), Decimal('.02'), region='fixture-region') for attempt in ('first', 'second')]
+        with self.book.transaction() as snapshot:
+            snapshot.gate_reservations = reservations
+        attempts = [cloud_gate.GateCleanupAttempt(row, {}, False) for row in reservations]
+        lookups: list[str] = []
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertIn('describe-instances', arguments)
+            lookups.append(arguments[arguments.index('--filters') + 1])
+            timeout = cast(float, options['timeout'])
+            self.assertEqual(timeout, 10)
+            self.advance(timeout - 1)
+            return subprocess.CompletedProcess(arguments, 0, '{"Reservations":[]}', '')
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        self.assertFalse(cloud_gate.cleanup_attempts(attempts, worker))
+        self.assertEqual(lookups, ['Name=tag:GateAttempt,Values=first'])
+        first, second = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(first.state, ledger.GateAbsent)
+        self.assertIsInstance(second.state, ledger.GateLaunchPending)
+
+    def test_worker_termination_stops_with_less_than_one_poll_left(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
+        region, instance = 'fixture-region', 'i-private'
+        self.assertIsInstance(self.book.reserve_gate(self.settings, ledger.GateReservation(
+            'private', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal('.02'),
+            region=region)), ledger.GateReserved)
+        owner = ledger.GateWorkerOwner(os.getpid(), 'fixture-start', str(self.folder))
+        self.book.gate_owner('private', owner)
+        self.book.resolve_gate('private', ledger.GateRunning(instance))
+        operations: list[str] = []
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            operation = arguments[arguments.index('ec2') + 1]
+            operations.append(operation)
+            self.assertEqual(options['timeout'], 10)
+            if operation == 'terminate-instances':
+                return subprocess.CompletedProcess(arguments, 0, '{}', '')
+            self.advance(7)
+            reply = {'Reservations': [{'Instances': [
+                {'InstanceId': instance, 'LaunchTime': 'fixture', 'State': {'Name': 'shutting-down'}}]}]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        with redirect_stderr(StringIO()) as errors, self.assertRaisesRegex(AwsUnavailable, 'Termination is unconfirmed'):
+            worker.terminate('private', instance, owner)
+        self.assertEqual(operations, ['terminate-instances', 'describe-instances'])
+        self.assertEqual(errors.getvalue(), f'gate cleanup: termination not confirmed in 10 s in {region}; '
+                         + 'last state: shutting-down\n')
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
+
     def test_reconcile_resolves_a_lost_termination_reply(self) -> None:
         def lose_termination_reply(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             result = self.fake(arguments, **options)
