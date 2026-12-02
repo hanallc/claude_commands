@@ -44,6 +44,7 @@ from unittest import mock
 from scripts.build_hold import build_hold
 from scripts.lib.release_waiter import RELEASE_CHANGES, LocalReleaseEvents, local_release_waiter
 from scripts.lib import inotify
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -115,11 +116,6 @@ def stub_build_tool_path(directory: Path) -> str:
     return str(directory)
 
 
-def restore_sigint() -> None:
-    # Background suite processes may inherit SIG_IGN; Bash cannot trap that.
-    _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
-
-
 def processes_carrying(marker: str) -> set[int]:
     """Live processes, other than this one, whose environment holds `marker`; a zombie's reads empty."""
     # Each fixture test scans every process at least once. Plain paths and a substring
@@ -144,10 +140,10 @@ def processes_carrying(marker: str) -> set[int]:
     return found
 
 
-def wait_for_marker_exit(marker: str, timeout: float) -> set[int]:
+def wait_for_marker_exit(marker: str, timeout: float, *, guardian: int = 0) -> set[int]:
     """Wait for marked processes to exit. Return survivors without a signal."""
     deadline = time.monotonic() + timeout
-    while children := processes_carrying(marker):
+    while children := processes_carrying(marker) - {guardian}:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return processes_carrying(marker)
@@ -176,8 +172,8 @@ def wait_for_marker_exit(marker: str, timeout: float) -> set[int]:
     return set()
 
 
-def reap(marker: str) -> dict[int, str]:
-    """Kill every process carrying `marker` and wait until none is left.
+def reap(marker: str, *, guardian: int = 0) -> dict[int, str]:
+    """Kill marked processes except the specified guardian.
 
     verify.sh runs each step in its own process group and its step owner in
     its own session, so a kill of verify's group leaves the step's tree
@@ -185,7 +181,7 @@ def reap(marker: str) -> dict[int, str]:
     each one found until a scan finds no new one catches the whole tree.
     """
     stopped: dict[int, str] = {}
-    while fresh := processes_carrying(marker) - stopped.keys():
+    while fresh := processes_carrying(marker) - stopped.keys() - {guardian}:
         for pid in fresh:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGSTOP)
@@ -1380,7 +1376,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         """Call the real result and retry functions with private tools and records."""
         return self.finish_verify(self.start_mac_functions(body, extra=extra))
 
-    def start_mac_functions(self, body: str, *, extra: dict[str, str] | None = None) -> subprocess.Popen[str]:
+    def start_mac_functions(self, body: str, *, extra: dict[str, str] | None = None) -> ManagedProcess[str]:
         """Start the real result and retry functions with private tools and records."""
         install_fixed_cargo(self.bin_directory / "cargo")
         direct = self.root / "direct-functions"
@@ -1460,19 +1456,18 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 '''
         invoke = 'source "$TEST_REAL_DIRECT/../lint/invoke.sh"\n'
         _ = script.write_text(invoke + functions + setup + '\neval "$1"\n', encoding="utf-8")
-        return subprocess.Popen(["bash", str(script), body], cwd=self.root,
+        return self.enterContext(launch_process(["bash", str(script), body], cwd=self.root,
                                    env={**self.environment, "TEST_REAL_DIRECT": str(VERIFY.parent),
                                         "TEST_TOKEN_RECORD": str(self.board / "locks/cargo.d/holder_pid"),
                                         **(extra or {})},
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True, preexec_fn=restore_sigint)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
 
     def verify(
         self, *arguments: str, extra: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
         return self.finish_verify(self.start_verify(*arguments, extra=extra))
 
-    def finish_verify(self, process: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
+    def finish_verify(self, process: subprocess.Popen[str] | ManagedProcess[str]) -> subprocess.CompletedProcess[str]:
         """Stop owned processes before an exceptional exit reaches the next case."""
         try:
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -1495,20 +1490,24 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def start_verify(
         self, *arguments: str, extra: dict[str, str] | None = None
-    ) -> subprocess.Popen[str]:
-        self.placement_policy = {**self.environment, **(extra or {})}
-
-        install_fixed_cargo(self.bin_directory / "cargo")
-        return subprocess.Popen(
-            ["bash", str(self.verify_script), *arguments],
+    ) -> ManagedProcess[str]:
+        command = self.prepare_verify(*arguments, extra=extra)
+        environment = {**self.environment, **(extra or {})}
+        # Mark the verify workload and its descendants.
+        runner_state = environment.pop("TEST_RUNNER_STATE")
+        return self.enterContext(launch_process(
+            ["env", f"TEST_RUNNER_STATE={runner_state}", *command],
             cwd=self.root,
-            env={**self.environment, **(extra or {})},
+            env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
-            preexec_fn=restore_sigint,
-        )
+        ))
+
+    def prepare_verify(self, *arguments: str, extra: dict[str, str] | None = None) -> list[str]:
+        self.placement_policy = {**self.environment, **(extra or {})}
+        install_fixed_cargo(self.bin_directory / "cargo")
+        return ["bash", str(self.verify_script), *arguments]
 
     def cargo_events(self) -> list[CargoEvent]:
         if not self.cargo_events_path.exists():
@@ -1558,7 +1557,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         for name in ("runner-events.jsonl", "runner-started", "runner-signal", "runner-signals-ready", "placement-refusal.json"):
             (self.runner_state / name).unlink(missing_ok=True)
 
-    def wait_for_path(self, path: Path, processes: Sequence[subprocess.Popen[str]] = ()) -> None:
+    def wait_for_path(self, path: Path,
+                      processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]] = ()) -> None:
         self.wait_until(path.exists, str(path), processes)
 
     def route_waits_through_sleep(self, script: str = SLEEP_STUB) -> None:
@@ -1635,30 +1635,29 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         return cast(RoutingRecord, json.loads(records[-1]))
 
     def child_marker(self) -> str:
-        """The environment entry every process this test starts inherits."""
+        """Return the environment entry that marks the verify workload."""
         return f"TEST_RUNNER_STATE={self.runner_state}"
 
-    def stop_verify(self, process: subprocess.Popen[str]) -> None:
+    def stop_verify(self, process: subprocess.Popen[str] | ManagedProcess[str]) -> None:
         """Kill the call and every process under it, its steps' own groups and sessions too."""
+        if isinstance(process, ManagedProcess):
+            process.close()
+            return
         _ = reap(self.child_marker())
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def assert_nothing_outlives(self) -> None:
-        # Runs after every other cleanup: a process a call left behind
-        # holds no token and no turn, but `build_hold.py quiet` counts it
-        # as a cargo run for as long as it lives.
-        # Lint recorders intentionally detach from their caller. Wait for their
-        # exit events; a two-second grace period races their work under load.
-        remaining = wait_for_marker_exit(self.child_marker(), TEST_HANG_GUARD_SECS)
+    def assert_nothing_outlives(self, *, guardian: int = 0) -> None:
+        # Wait for detached lint recorders to exit.
+        remaining = wait_for_marker_exit(self.child_marker(), TEST_HANG_GUARD_SECS, guardian=guardian)
         if remaining:
-            survivors = reap(self.child_marker())
+            survivors = reap(self.child_marker(), guardian=guardian)
             for pid in remaining:
                 _ = survivors.setdefault(pid, "exited before reap")
             commands = "\n".join(f"{pid}: {command}" for pid, command in sorted(survivors.items()))
             self.fail(f"processes outlived the test:\n{commands}")
 
     def start_routing(self, reason: str = "busy", *, pause_retry: bool = False,
-                      step_sleep: bool = False, once: Path | None = None) -> subprocess.Popen[str]:
+                      step_sleep: bool = False, once: Path | None = None) -> ManagedProcess[str]:
         real_sleep = shutil.which("sleep")
         assert real_sleep is not None
         process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", extra={
@@ -1687,7 +1686,8 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         self.wait_for_path(self.runner_state / f"routing-sleep-{step + 1}")
 
     def wait_until(self, condition: Callable[[], bool], what: str,
-                   processes: Sequence[subprocess.Popen[str]] = (), *, directory: Path | None = None) -> None:
+                   processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]] = (),
+                   *, directory: Path | None = None) -> None:
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         descriptors: list[int] = []
         try:
@@ -1724,7 +1724,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             for descriptor in descriptors:
                 os.close(descriptor)
 
-    def wait_for_memory_wait(self, process: subprocess.Popen[str]) -> None:
+    def wait_for_memory_wait(self, process: ManagedProcess[str]) -> None:
         """Wait for a held reply from this fixture's service."""
         from scripts.build_queue import admission_client
 
@@ -1781,7 +1781,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         saved = admission_client.read_assignment(Path(words[words.index("--assignment-file") + 1]))
         return saved.assignment.episode
 
-    def wait_for_retry_probe(self, clock: int, process: subprocess.Popen[str]) -> None:
+    def wait_for_retry_probe(self, clock: int, process: ManagedProcess[str]) -> None:
         """Advance the queue to the requested retry observation."""
         from scripts.build_queue import admission_client
 
@@ -1908,7 +1908,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         for event in self.runner_events()[1:]:
             self.assertNotIn("--last-decline", event["args"])
 
-    def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[subprocess.Popen[str], int]:
+    def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int]:
         """Start a call the busy Mac sends to natedev, where its step compiles
         until cargo-release; return it with the pid of the Mac copy it starts."""
         admission = caller_admission(self, self.root, self.environment)
@@ -1959,7 +1959,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         self.assertEqual(len(self.runner_events()), 0)
         return process, int(started.read_text(encoding="utf-8"))
 
-    def wait_for_reaped(self, pid: int, processes: Sequence[subprocess.Popen[str]]) -> None:
+    def wait_for_reaped(self, pid: int, processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]]) -> None:
         # Only the watcher collects its copy, and it reads the copy's result
         # when it does: a gone pid means the watcher has taken the result.
         # After collecting a yielded copy, the watcher publishes its next

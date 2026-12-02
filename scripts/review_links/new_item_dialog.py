@@ -155,6 +155,16 @@ class SubmissionKind(StrEnum):
     BUG = "bug"
 
 
+# The server files these List types in the investigation store (List 1114 adds Task).
+type ListKind = Literal["enhancement", "task"]
+LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "task")
+
+
+def list_kind(value: object) -> ListKind | None:
+    """Read an Enhancement or Task kind; other values are not List kinds."""
+    return next((kind for kind in LIST_KINDS if kind == value), None)
+
+
 @dataclass(frozen=True)
 class ByItemId:
     value: str
@@ -414,7 +424,7 @@ class DefaultSubmissionNotice(StrEnum):
 
 @dataclass(frozen=True)
 class SubmissionNotice:
-    kind: SubmissionKind | Literal["feedback", "efficiency", "enhancement"]
+    kind: SubmissionKind | Literal["feedback", "efficiency"] | ListKind
     from_command: bool = False
 
 
@@ -442,7 +452,7 @@ def assignment_id(assignment: Assignment) -> staff.StaffId | None:
 @dataclass(frozen=True)
 class NewItemRequest:
     request_id: str
-    kind: SubmissionKind | Literal["enhancement"]
+    kind: SubmissionKind | ListKind
     recipient_id: staff.StaffId
     words: str
     evidence: Evidence
@@ -823,8 +833,12 @@ def _read_notice(value: object) -> Notice:
     from_command = fields.get("from_command", False)
     if not isinstance(from_command, bool):
         raise SubmissionError("Invalid submission notice source.")
-    if isinstance(kind, str) and (kind == "feedback" or kind == "efficiency" or kind == "enhancement"):
-        return SubmissionNotice(kind, from_command)
+    if kind == "feedback":
+        return SubmissionNotice("feedback", from_command)
+    if kind == "efficiency":
+        return SubmissionNotice("efficiency", from_command)
+    if (listed := list_kind(kind)) is not None:
+        return SubmissionNotice(listed, from_command)
     return SubmissionNotice(read_kind(kind), from_command)
 
 
@@ -834,7 +848,7 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     data = _mapping(value, "New item")
     page = _text(data.get("page", ""), "Console page", 32, allow_empty=True)
     kind_value = data.get("kind")
-    kind = "enhancement" if kind_value == "enhancement" else read_kind(kind_value)
+    kind = list_kind(kind_value) or read_kind(kind_value)
     notice = _read_notice(data.get("notice"))
     if isinstance(notice, SubmissionNotice):
         notice_kind = SubmissionKind.INVESTIGATION if notice.kind in ("feedback", "efficiency") else notice.kind
@@ -1003,7 +1017,7 @@ def read_request_id(value: object) -> str:
 
 
 def read_words(value: object, label: str, maximum: int | None = None, *,
-               kind: SubmissionKind | Literal["enhancement"] | None = None) -> str:
+               kind: SubmissionKind | ListKind | None = None) -> str:
     """Check the user's words before adding the Enhancement prefix."""
     if maximum is None:
         maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
@@ -1011,7 +1025,7 @@ def read_words(value: object, label: str, maximum: int | None = None, *,
     return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
 
 
-MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Images page. "
+MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
                 + "Build nothing before nate answers it.")
 NO_MOCKUP = "No mockup."
 
@@ -1094,22 +1108,12 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
                                _read_assignment(fields.get("assignee_id")))
 
 
-_SPARKLES = """<!-- @license lucide-static v0.468.0 - ISC -->
-<svg aria-hidden="true" focusable="false" class="lucide lucide-sparkles"
-    xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
-    fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
-  <path d="M20 3v4" />
-  <path d="M22 5h-4" />
-  <path d="M4 17v2" />
-  <path d="M5 18H3" />
-</svg>"""
-
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
          (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
+         ("task", "Task", "list-checks"),
          (SCHEDULED_KIND, "Scheduled", "clock-alert"))
 
 
@@ -1118,7 +1122,7 @@ def render() -> str:
     settings = read_new_item_limits()
     chips = "".join(
         f'<label class="new-item-chip" data-kind="{kind}"><input type="radio" name="kind" value="{kind}">'
-        + f'<span data-button-face>{_SPARKLES if icon == "sparkles" else page_frame.icon_svg(icon)}'
+        + f'<span data-button-face>{page_frame.icon_svg(icon)}'
         + f'<span data-kind-label>{label}</span></span></label>'
         for kind, label, icon in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
@@ -1164,7 +1168,7 @@ def render() -> str:
      <label class="new-item-chip"><input type="radio" name="mockup" value="first" checked><span data-button-face>Mockup first</span></label>
      <label class="new-item-chip"><input type="radio" name="mockup" value="none"><span data-button-face>No mockup</span></label>
     </div>
-    <p>You get a picture on the Images page before any build.</p>
+    <p>You get a picture on the Mockups page before any build.</p>
    </fieldset>
    <textarea name="words" rows="4" maxlength="{settings.words_chars}" aria-label="Your words"
     placeholder="Type your words. You can paste an image." required></textarea>
@@ -1181,7 +1185,7 @@ def render() -> str:
      <input type="checkbox" name="include_page" checked><span>Include a screenshot</span>
     </label>
     <div class="capture-slot" data-capture-slot hidden>
-     <a data-shot target="_blank" rel="noopener" hidden>
+     <a data-shot data-image-zoom target="_blank" rel="noopener" hidden>
       <img alt="Screenshot of this page">
       <span>Open full size ↗</span>
      </a>
@@ -1269,11 +1273,6 @@ STYLE = '''
  background: #2670c5; color: white; border-color: transparent;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="question"] { --item-icon: #af90ed; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="proposal"] { --item-icon: #ed7da9; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="investigation"] { --item-icon: #1cc1b5; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="bug"] { --item-icon: #ed876b; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="enhancement"] { --item-icon: #efbd63; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }
@@ -1457,7 +1456,8 @@ STYLE = '''
  :is(#review-new-item,[data-new-item-draft]) footer { padding-bottom: 14px; }
  :is(#review-new-item,[data-new-item-draft]) .new-item-body { gap: 14px; }
 }
-'''
+''' + "".join(f':is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="{kind}"] {{ --item-icon: {color}; }}\n'
+          for kind, (_, color) in page_frame.ITEM_TYPE_STYLES.items() if kind != "task")
 
 
 SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
@@ -1791,9 +1791,12 @@ function bindDraft(dialog, fresh = false) {
   const producer = recipients.find(choice => choice.id === selectedRecipient);
   const assignee = assignees.find(choice => choice.id === selectedAssignee);
   const subject = producer?.name || 'The producer';
+  // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
+  const task = form.elements.kind.value === 'task';
   routeProducer.textContent = producer?.name || 'a producer';
-  routeAssignee.textContent = assignee?.name || subject + ' assigns it';
-  routeAssigned.hidden = !assignee;
+  routeAssignee.textContent = assignee?.name || (task ? subject : subject + ' assigns it');
+  routeAssigned.textContent = task ? 'does it' : 'assigned';
+  routeAssigned.hidden = !assignee && !task;
   changeAssignee.hidden = !producer || !assignees.length;
   if (changeAssignee.hidden) showAssigneeChoices(false);
  }

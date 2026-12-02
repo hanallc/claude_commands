@@ -1925,6 +1925,15 @@ def is_once_accepted_skip(detail: str) -> bool:
     return detail in (ONCE_ACCEPTED, "the earlier copy has confirmed delivery")
 
 
+def key_window_skip_reason(key: str, address: str, last: str, minutes: float) -> str:
+    """A keyed repeat window skips a send only after a sent or kept copy of that key."""
+    return f"key {key!r} last sent to {address} at {last}, inside its {minutes:g}-minute window"
+
+
+def is_key_window_skip(detail: str, key: str) -> bool:
+    return detail.startswith(f"key {key!r} last sent to ")
+
+
 def record_once_locked(keys: Iterable[str]) -> None:
     keys = tuple(keys)
     if not keys:
@@ -2074,7 +2083,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                                                          push=push))
                     minutes = repeat.total_seconds() / 60
                     return RepeatAccepted(
-                        f"key {message.key!r} last sent to {USER if push else address} at {last}, inside its {minutes:g}-minute window")
+                        key_window_skip_reason(message.key, USER if push else address, last, minutes))
     return ClaimGranted()
 
 
@@ -2640,7 +2649,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             if live:
                 return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
             minutes = repeat.total_seconds() / 60
-            return RepeatAccepted(f"key {message.key!r} last sent to {recipient.value} at {last}, inside its {minutes:g}-minute window")
+            return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes))
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
                    else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
@@ -3921,7 +3930,7 @@ def matching_recipients(
     addressed = to.startswith(("session:", "worker:", "codex:"))
     if observed.problems and not addressed:
         return LocalRosterIncomplete(observed.diagnostics)
-    peer = roster.peer_roster(os.environ)
+    peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
     problems = [*observed.diagnostics, *peer.diagnostics]
     member = NoStaffRecipient() if native else _staff_recipient_match(to, membership, observed=[*observed.entries, *peer.entries])
     if isinstance(member, RecipientLookupFailed):
@@ -4341,7 +4350,7 @@ def _relay_settings(directory: Path, message: Message, payload: str, approved: P
     expected = directory / "expected.json"
     write_atomic(expected, json.dumps({"to": message.to, "message": payload,
                                        "summary": quote_sender_lines(message.summary)}))
-    guard = shlex.join([sys.executable, "-I", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
+    guard = shlex.join([sys.executable, "-I", "-S", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
     return json.dumps({
         "env": {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"},
         "hooks": {"PreToolUse": [{"matcher": "SendMessage",
@@ -4821,7 +4830,7 @@ with TemporaryDirectory(prefix="claude-send-", dir="/tmp") as directory:
     print(directory, flush=True)
     sys.stdin.buffer.read()
 """
-    with subprocess.Popen([sys.executable, "-I", "-c", program], stdin=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", program], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, start_new_session=True) as cleanup:
         assert cleanup.stdout is not None
         directory = cast(TextIO, cleanup.stdout).readline().strip()
@@ -7356,7 +7365,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     elif not remote_producer and not isinstance(route, CodexPaneRecipient):
         # An undelivered emergency releases its claim for a later attempt.
         # Other queued or kept messages retain their claims until delivery.
-        if (key is not None and not refused and not unproved_claude and held is None
+        # A copy the repeat guard holds keeps its claim, so the key window skips the next copies.
+        guard_held = isinstance(result, RepeatGuardHeld) and not emergency
+        if (key is not None and not refused and not unproved_claude and held is None and not guard_held
                 and isinstance(claim_result, ClaimGranted)
                 and not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed))
                 and ((emergency and result.outcome != "sent")
@@ -7367,7 +7378,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 forget_sent(push_identity, started)
         elif (key is not None and not refused and held is None and isinstance(claim_result, ClaimGranted)
               and not isinstance(result, RecordedDeliveryAcceptance)
-              and result.outcome in {"sent", "queued", "kept", "replaced", "skipped"}):
+              and (guard_held or result.outcome in {"sent", "queued", "kept", "replaced", "skipped"})):
             accept_sent(key, attempt_recipient.value, started, delivered=result.outcome == "sent", push=push_identity)
     if message.to == USER and (result.outcome == "failed" or (result.outcome == "held" and isinstance(result.failure, FailedPush))):
         result = user_failure(message, options.action, result, options.need, options.text_id)

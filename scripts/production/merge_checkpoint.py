@@ -34,11 +34,14 @@ from types import FrameType
 from typing import NamedTuple, cast
 from uuid import uuid4
 
+from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
+                                           daily_limit_scope)
 from scripts.buildlog import record as build_record, store as build_store
 from scripts.copies import copies
 from scripts.lib import build_folders, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
+from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
@@ -300,6 +303,24 @@ def parse_merge_tests(lines: list[str], checkout: Path) -> tuple[tuple[str, ...]
     return tuple(commands)
 
 
+def daily_limit_merge_tests(merge_tests: tuple[tuple[str, ...], ...],
+                            daily_limit: DailyLimitScope) -> tuple[tuple[str, ...], ...]:
+    """Give each merge gate nate's words, as `gate.py --outside-daily-limit` takes them (List 1095).
+
+    The queue and the AWS ledger read the words from the gate command. Each Merge tests entry must
+    be gate.py: another command cannot take the words to its gate.
+    """
+    if isinstance(daily_limit, CountedInDailyLimit):
+        return merge_tests
+    if not merge_tests:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs a gate.py Merge tests entry; this production has none")
+    for command in merge_tests:
+        if not checkpoint_gate.is_gate_command(command):
+            raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs gate.py merge tests: Merge tests entry "
+                          + f"`{shlex.join(command)}` is not gate.py, so the words cannot reach its gate")
+    return tuple((*command, OUTSIDE_DAILY_LIMIT_FLAG, daily_limit.words) for command in merge_tests)
+
+
 def user_bump(args: argparse.Namespace) -> bool:
     bump = cast(bool, getattr(args, "bump", False))
     if bump and any((cast(bool, args.shrink), cast(bool, args.as_built),
@@ -318,7 +339,7 @@ def worktree_in_repo(row: staff.StaffRow, main_checkout: Path) -> bool:
         return False
 
 
-def read_merge_policy(production: ProductionDocument) -> MergePolicy:
+def read_merge_policy(production: ProductionDocument, daily_limit: DailyLimitScope) -> MergePolicy:
     lines = production.doc.read_text(encoding="utf-8").splitlines()
     push_field = production_doc.optional_field(lines, "Push")
     push_raw = cell_value(push_field.text) if isinstance(push_field, production_doc.FieldPresent) else "validate_and_push"
@@ -330,7 +351,7 @@ def read_merge_policy(production: ProductionDocument) -> MergePolicy:
         for checkout in promotion.checkouts:
             if not checkout.is_dir():
                 raise Refusal(f"Promote checkout {checkout} does not exist; name an existing checkout, or none")
-    return MergePolicy(push, promotion, parse_merge_tests(lines, production.checkout),
+    return MergePolicy(push, promotion, daily_limit_merge_tests(parse_merge_tests(lines, production.checkout), daily_limit),
                        listed_names(lines, "Known flakes"), listed_names(lines, "Known flaky tests"))
 
 
@@ -368,7 +389,7 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
         raise Refusal(f"unit {name}: {unit.reason}")
     units = (unit, *(unit_from_row(row, resolver) for row in rows
                      if row.id != selected.id and worktree_in_repo(row, main_checkout)))
-    policy = read_merge_policy(production)
+    policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))))
     if cast(bool, args.cancel_prior) and isinstance(policy.push, GitPush):
         raise Refusal("--cancel-prior applies only to Push: validate_and_push")
     if cast(bool, args.shrink) and cast(bool, args.as_built):
@@ -754,6 +775,15 @@ def _unit_paths(request: MergeRequest, paths: tuple[str, ...]) -> tuple[str, ...
     return tuple(path for path in paths if path in own)
 
 
+def _plan_folder(plan: Path) -> Path:
+    """The folder of the unit's plans. The as-built step can point the plan at an as-built doc; the plans
+    then live beside that as-built folder: docs/plans for docs/as-built, docs/<crate> for docs/<crate>/as-built."""
+    folder = plan.parent
+    if folder.name != "as-built":
+        return folder
+    return Path("docs/plans") if folder.parent == Path("docs") else folder.parent
+
+
 def checkpoint_plan(request: MergeRequest) -> Path:
     """Use a closing item's subject slug or retain the configured plan."""
     plan = request.unit.plan
@@ -765,9 +795,10 @@ def checkpoint_plan(request: MergeRequest) -> Path:
     pattern = (r"shrink\(([^()/\\]+)\): phase \S+ — .+" if isinstance(request.kind, ShrinkCommit)
                else r"docs\(([^()/\\]+)\): as-built")
     match = re.fullmatch(pattern, subject)
-    if match and (isinstance(request.kind, AsBuiltCommit) or not isinstance(plan, Path)):
-        return Path("docs/plans") / (match[1] + ".md")
-    return configured_path.with_name(match[1] + ".md") if match else configured_path
+    if not match:
+        return configured_path
+    folder = _plan_folder(plan) if isinstance(plan, Path) else Path("docs/plans")
+    return folder / (match[1] + ".md")
 
 
 def _shrink_leaves_main_unchanged(request: MergeRequest) -> bool:
@@ -1549,9 +1580,14 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
             if conflict := gate.promotion_edit_conflict(checkout, tip, waiting_rows.WAITING_PATHS):
                 raise checkpoint_gate.Stop("promote", "failed", conflict,
                            "clear the listed checkout paths and rerun this checkpoint")
-            if refusal := gate.live_state_refusal(source, tip):
-                raise checkpoint_gate.Stop("promote", "failed", refusal,
-                           "run the conversion that the refusal names, then rerun this checkpoint")
+            try:
+                gate.check_promotion(source, tip)
+            except gate.PromotionExportFailed as error:
+                raise checkpoint_gate.Stop("promote", "failed", str(error),
+                           "check that the tip exists in the source repository, then rerun this checkpoint") from error
+            except GateRefused as error:
+                raise checkpoint_gate.Stop("promote", "failed", str(error),
+                           "run the conversion that the refusal names, then rerun this checkpoint") from error
             if git(source, "merge-base", "--is-ancestor", tip, current).returncode:
                 if git(source, "merge-base", "--is-ancestor", current, tip).returncode:
                     raise checkpoint_gate.Stop("promote", "failed", f"{checkout}: main does not fast-forward to {tip}",
@@ -2086,9 +2122,39 @@ class ResumedBatchPush(NamedTuple):
 STANDALONE_CHECKPOINT_PUSH = StandaloneCheckpointPush()
 
 
+class PublishNow(NamedTuple):
+    """The checkpoint run does the shared publication steps itself."""
+
+
+PUBLISH_NOW = PublishNow()
+
+
+class DeferredCheckpoint(NamedTuple):
+    """A resumed row that is pushed and promoted, and waits for the shared steps."""
+
+    request: MergeRequest
+    merge_head: str
+    tests_green: str
+    published: CheckpointPublication
+
+
+class DeferredPublication:
+    """The resumed rows whose shared publication steps run once after the last row."""
+
+    def __init__(self) -> None:
+        self.style_head: str = ""
+        self.tip: str = ""
+        self.rows: list[DeferredCheckpoint] = []
+
+    def note_tip(self, merge_head: str, tip: str) -> None:
+        self.style_head = self.style_head or merge_head
+        self.tip = tip
+
+
 def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | ResumedBatchPush = STANDALONE_CHECKPOINT_PUSH,
         batch_rows: tuple[MergeRequest, ...] = (),
-        batch_checkout: ResetBatchCheckout | KeepBatchCheckout = KEEP_BATCH_CHECKOUT) -> int:
+        batch_checkout: ResetBatchCheckout | KeepBatchCheckout = KEEP_BATCH_CHECKOUT,
+        shared: PublishNow | DeferredPublication = PUBLISH_NOW) -> int:
     own_paths: tuple[str, ...] = ()
     try:
         require_merge_branch(request.production)
@@ -2198,7 +2264,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                                 push_base = push_scope.before_batch_tip
                             with push_rollback(request.production, push_base, expected_tip=tested_tip):
                                 tip = publish_checkpoint(request, request.scratch, tested_tip)
-                        report_pushed_worktrees(request.production, present=True)
+                        if isinstance(shared, PublishNow) or not shared.tip:
+                            report_pushed_worktrees(request.production, present=True)
                         if request.bump:
                             paths = tuple(good(git(request.production.checkout, "diff", "--name-only",
                                                    before_merge_tip, tip), "test").splitlines())
@@ -2212,12 +2279,19 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                         deliver_gate_result(request, merge_head, tip)
                     into(request.production.checkout, request.production.merge_branch,
                          "the merge branch collects every unit's checkpoints", "the unit’s next checkpoint")
-            finish_promotion(request, published)
+            if isinstance(shared, PublishNow):
+                finish_promotion(request, published)
         finally:
             if tip:
                 record_pushed_merges(request.production, merge_head, request.commit, tip, phase_id=request.phase,
                                      issue=str(checkpoint_plan(request)))
-                notify_published_style(request.production, merge_head, tip)
+                if isinstance(shared, PublishNow):
+                    notify_published_style(request.production, merge_head, tip)
+                else:
+                    shared.note_tip(merge_head, tip)
+        if isinstance(shared, DeferredPublication):
+            shared.rows.append(DeferredCheckpoint(request, merge_head, tests_green, published))
+            return 0
         record_publication_changes(request.production, record=request.staff_record,
                                    review_docs=(request.parent_production.doc,),
                                    known_producer=change_review.KnownMergeProducer(merge_head, request.unit.staff_id))
@@ -2703,19 +2777,40 @@ def checkpoint_completed(request: MergeRequest, upstream: str) -> bool:
         return False
 
 
+def finish_deferred_publication(production: ProductionDocument, deferred: DeferredPublication) -> int:
+    """Run the shared publication steps once for every resumed row, as the batch route does."""
+    rows = deferred.rows
+    if not rows:
+        return 0
+    last = rows[-1].request
+    try:
+        finish_promotion(last, rows[-1].published)
+        review_docs = tuple(dict.fromkeys(row.request.parent_production.doc for row in rows))
+        record_publication_changes(production, record=last.staff_record, review_docs=review_docs)
+        for row in rows:
+            finish_checkpoint(row.request, row.merge_head, row.tests_green)
+        return 0
+    except checkpoint_gate.Stop as error:
+        return max(report_checkpoint_stop(row.request, error) for row in rows)
+    except (OSError, ValueError) as error:
+        checkpoint_gate.report("run", "failed", str(error).replace("\n", "; "))
+        for row in rows:
+            record_land(row.request, landed=False, step="run", state="failed", detail=str(error))
+            print(f"send {row.request.unit.name}: the showrunner will inspect the failed command")
+        return 1
+
+
 def resume_merged_items(record: BatchResumeRecord) -> tuple[tuple[MergeRequest, ...], int]:
     """Resume each merged item through the single route, and return the items still to merge.
 
+    Each row pushes, promotes and records its own merge. The shared publication steps run
+    once after the last row. A stop leaves them to the rerun, which resumes the same rows.
     A red test or main conflict returns every pending row.
     """
-    remaining: list[MergeRequest] = []
-    status = 0
-    failed: dict[str, MergeRequest] = {}
     push_scope: StandaloneCheckpointPush | ResumedBatchPush = STANDALONE_CHECKPOINT_PUSH
     checkpoints = record.checkpoints
     unpublished = record.unpublished_checkpoints
-    production = record.checkpoints[0].production
-    checkout = production.checkout
+    production = checkpoints[0].production
     upstream = f"refs/remotes/origin/{production.merge_branch}"
     if unpublished and isinstance(unpublished[0].push, ValidateAndPush):
         merge_parents = tuple((item, f"{merged_checkpoint(item)}^1") for item in unpublished)
@@ -2725,6 +2820,25 @@ def resume_merged_items(record: BatchResumeRecord) -> tuple[tuple[MergeRequest, 
             # Request inspection if Git cannot recover all ownership.
             own_paths = {}
         push_scope = ResumedBatchPush(merge_parents[0][1], own_paths)
+    completed = frozenset(index for index, row in enumerate(checkpoints) if checkpoint_completed(row, upstream))
+    deferred = DeferredPublication()
+    try:
+        return resume_rows(record, push_scope, completed, deferred)
+    finally:
+        if deferred.tip:
+            notify_published_style(production, deferred.style_head, deferred.tip)
+
+
+def resume_rows(record: BatchResumeRecord, push_scope: StandaloneCheckpointPush | ResumedBatchPush,
+                completed: frozenset[int], deferred: DeferredPublication) -> tuple[tuple[MergeRequest, ...], int]:
+    remaining: list[MergeRequest] = []
+    status = 0
+    failed: dict[str, MergeRequest] = {}
+    checkpoints = record.checkpoints
+    unpublished = record.unpublished_checkpoints
+    production = checkpoints[0].production
+    checkout = production.checkout
+    upstream = f"refs/remotes/origin/{production.merge_branch}"
     for index, request in enumerate(checkpoints):
         cause = failed.get(request.unit.staff_id)
         if cause is not None:
@@ -2738,8 +2852,8 @@ def resume_merged_items(record: BatchResumeRecord) -> tuple[tuple[MergeRequest, 
             continue
         record.resuming = True
         checkpoint_gate.report("batch", "resume", f"{request.unit.name} phase {request.phase} is already merged")
-        pending_rows = tuple(row for row in (*remaining, *checkpoints[index:])
-                             if not checkpoint_completed(row, upstream))
+        pending_rows = (*remaining, *(row for later, row in enumerate(checkpoints[index:], index)
+                                      if later not in completed))
         head = good(git(checkout, "rev-parse", "HEAD"), "merge")
         start_tip = head
         if unpublished and git(checkout, "merge-base", "--is-ancestor", unpublished[0].commit, upstream).returncode == 1:
@@ -2748,7 +2862,7 @@ def resume_merged_items(record: BatchResumeRecord) -> tuple[tuple[MergeRequest, 
         rollback = ResetBatchCheckout(production, start_tip, head, published_tip, record)
         try:
             resumed = run(request, push_scope=push_scope, batch_rows=pending_rows,
-                          batch_checkout=rollback if pending_rows else KEEP_BATCH_CHECKOUT)
+                          batch_checkout=rollback if pending_rows else KEEP_BATCH_CHECKOUT, shared=deferred)
         except ValidationPushFailed as error:
             assert isinstance(push_scope, ResumedBatchPush)
             pending = (*remaining, *(item for item in checkpoints[index:]
@@ -2766,7 +2880,7 @@ def resume_merged_items(record: BatchResumeRecord) -> tuple[tuple[MergeRequest, 
         if resumed:
             status = resumed
             failed[request.unit.staff_id] = request
-    return tuple(remaining), status
+    return tuple(remaining), finish_deferred_publication(production, deferred) or status
 
 
 def unpushed_checkpoint_sources(production: ProductionDocument, published: str) -> set[str]:
@@ -3034,7 +3148,7 @@ def child_request(args: argparse.Namespace) -> ChildHandoffRequest:
     if git(child.checkout, "merge-base", "--is-ancestor", checkpoint, child.merge_branch).returncode:
         raise Refusal(f"checkpoint {checkpoint[:7]} is not on {name}'s merge branch {child.merge_branch}")
     already = git(checkout, "merge-base", "--is-ancestor", checkpoint, production.merge_branch).returncode == 0
-    policy = read_merge_policy(production)
+    policy = read_merge_policy(production, daily_limit_scope(cast(str, args.daily_limit_words)))
     delivery: NotMerged | MergedNotPushed | MergedAndPushed = NotMerged()
     if already:
         merge_head = merge_evidence(production, checkpoint)
@@ -3263,6 +3377,8 @@ def checkpoint_parser(*, batch_item: bool = False) -> argparse.ArgumentParser:
     if not batch_item:
         _ = parser.add_argument("--production", required=True)
         _ = parser.add_argument("--batch", type=Path)
+        _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
+                                help="nate's words that put each merge gate of this run outside daily_limit_usd")
     _ = parser.add_argument("unit", nargs="?")
     _ = parser.add_argument("phase", nargs="?")
     _ = parser.add_argument("hash", nargs="?")
@@ -3293,7 +3409,7 @@ def require_unit_arguments(parser: argparse.ArgumentParser, args: argparse.Names
         parser.error("unit, phase and hash are required for a unit checkpoint")
 
 
-def batch_requests(path: Path, production: str) -> tuple[MergeRequest, ...]:
+def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple[MergeRequest, ...]:
     """Read all item arguments before any batch merge starts."""
     requests: list[MergeRequest] = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -3305,6 +3421,7 @@ def batch_requests(path: Path, production: str) -> tuple[MergeRequest, ...]:
         if cast(bool, args.bump) or cast(str | None, args.from_child) is not None or cast(str | None, args.checkpoint) is not None:
             raise Refusal(f"{path}:{number}: --bump, --from-child and --checkpoint are not batch items")
         args.production = production
+        args.daily_limit_words = daily_limit_words
         require_unit_arguments(parser, args)
         requests.append(request_from(args)._replace(batch_argument_line=shlex.join(words)))
     if not requests:
@@ -3322,7 +3439,7 @@ def main() -> int:
         if any((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash))):
             parser.error("--batch is separate from positional item arguments")
         try:
-            requests = batch_requests(batch, cast(str, args.production))
+            requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
             production = requests[0].production
             owners = [f"{item.unit.name} {item.phase}" for item in requests]
             with (stop_signal_rolls_back(), merge_lock(production.checkout, production.name),

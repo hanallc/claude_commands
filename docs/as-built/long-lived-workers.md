@@ -709,7 +709,7 @@ A failed end retains its transition record for retry.
 `unbind-run` removes the binding without ending the role.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
-`[roles] new_open=false` in `config/design_roles.conf` preserves existing roles and refuses new ones.
+`new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
 
 A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
@@ -735,7 +735,7 @@ Older id formats have no creation bound.
 The reader skips invalid lines and keeps history events absent from the current pass slots.
 Stored account history resolves only the unit group and reads its history once.
 
-The authority host comes from `[ownership]` in `config/design_roles.conf`.
+The authority host comes from the `ownership` group in `config/design_roles.conf`.
 The configured authority host owns placement.
 Both roles remain on the design's recorded host.
 Host transfer is unsupported.
@@ -834,9 +834,12 @@ The record saves the command's process group as `command_group`.
 4. Check that the caller's stop route still applies.
 5. Save the stop reason and pane cancellation if both checks pass.
 6. Send TERM through pidfds to processes that still belong to the run slice.
-7. Give the processes the stop grace to exit.
+7. Give the processes the stop grace to exit. A slice with a registered AWS gate controller adds the longest controller stop limit. The stop prints the full wait.
 8. Write `1` to the slice's `cgroup.kill` if the slice is still populated.
 9. Confirm that `cgroup.events` reports `populated 0` or that the kernel removed the empty slice.
+10. Stop each registered gate controller. Wait for a submission that stops its own unit, up to the controller stop limit. A registry link that its holder removed after the listing counts as ended.
+
+The added wait lets a merge batch roll back and a gate step stop its AWS unit before KILL.
 
 An unreadable slice, a replacement directory, or a slice that stays populated after KILL produces an error.
 The record stays running until the supervisor or recovery can confirm that the slice is empty.

@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sqlite3
 import stat
+import subprocess
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import cast
+from unittest import mock
 
 from scripts.lib import berth_board
-from scripts.style import style_ledger, style_next_adapter, style_plan
+from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_reader
 from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
+from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import Observation, StaleSelection
 from scripts.style.unit_plans import AllCrates, PilotCrates
 
@@ -203,6 +210,75 @@ class EffectTests(LedgerTestCase):
         context = style_next_adapter.EffectContext(self.ledger(), self.repo)
         with self.assertRaisesRegex(style_ledger.LedgerError, "unknown effect 'later'"):
             style_next_adapter.apply_effect(context, {"kind": "later"})
+
+
+INSTALLED_CARGO_STYLE = shutil.which("cargo-style")
+LedgerRows = dict[str, list[tuple[object, ...]]]
+SelectionResult = tuple[str, str, LedgerRows]
+PYTHON_REFILL_MEMO = frozenset({"refill_cells", "refill_objects", "refill_results", "refill_tables"})
+"""The tables where the Python refill keeps its memo; the Rust reader keeps its own and writes none of them."""
+
+
+def _selects_next(binary: str) -> bool:
+    """Whether the installed binary has `next`; the usage line names it, and an older binary names no such command."""
+    result = subprocess.run([binary, "next"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    return "cargo style next --repo" in result.stderr
+
+
+def _installed_protocol(binary: str) -> int:
+    """The protocol of the installed binary; test configuration shifts the configured one."""
+    line = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          check=True).stdout
+    return int(line.split()[-1])
+
+
+def ledger_rows(database: Path) -> LedgerRows:
+    """Every ledger table, without the columns that hold the time of the write."""
+    with closing(sqlite3.connect(database)) as connection:
+        tables = cast(list[tuple[str]], connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall())
+        rows: LedgerRows = {}
+        for (table,) in tables:
+            columns = [name for _, name, *_ in cast(list[tuple[object, str]], connection.execute(
+                f"PRAGMA table_info(\"{table}\")").fetchall()) if not name.endswith("_at") and name != "since"]
+            rows[table] = sorted(cast(list[tuple[object, ...]], connection.execute(
+                f"SELECT {','.join(f'\"{name}\"' for name in columns)} FROM \"{table}\"").fetchall()), key=repr)
+    return rows
+
+
+class InstalledBinaryTests(StylePlanFixture):
+    """The Rust selection through the installed `cargo style next` writes what the Python selection writes."""
+
+    def selection(self, source: style_config.ReaderSource) -> SelectionResult:
+        with mock.patch.object(style_config, "refill_selection", return_value=source):
+            code, output, errors = self.run_next()
+        self.assertEqual(code, 0, errors)
+        return output, self.plan.read_text(), ledger_rows(style_ledger.ledger_location(self.repo).database)
+
+    def test_the_rust_selection_writes_the_python_ledger_rows_and_phase(self) -> None:
+        if INSTALLED_CARGO_STYLE is None or not _selects_next(INSTALLED_CARGO_STYLE):
+            self.skipTest("the installed cargo-style has no next command")
+        _ = self.rule("read")
+        self.proposals_field(self.root / "proposals")
+        self.sync()
+        self.finish_judging()
+        saved = self.root.parent / "before-selection"
+        _ = shutil.copytree(self.root, saved, symlinks=True)
+        self.addCleanup(shutil.rmtree, saved)
+        python = self.selection(style_config.ReaderSource.PYTHON)
+        shutil.rmtree(self.root)
+        _ = shutil.copytree(saved, self.root, symlinks=True)
+        self.addCleanup(style_reader.reset_reader_cache)
+        style_reader.reset_reader_cache()
+        with (mock.patch.dict(os.environ, {"STYLE_READER_BINARY": INSTALLED_CARGO_STYLE}),
+              mock.patch.object(style_config, "reader_protocol", return_value=_installed_protocol(INSTALLED_CARGO_STYLE))):
+            rust = self.selection(style_config.ReaderSource.RUST)
+        self.assertEqual(rust[0], python[0])
+        self.assertEqual(rust[1], python[1])
+        for table, rows in python[2].items():
+            if table not in PYTHON_REFILL_MEMO:
+                self.assertEqual(rust[2][table], rows, table)
+        self.assertTrue(python[2]["tickets"])
 
 
 if __name__ == "__main__":

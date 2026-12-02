@@ -23,7 +23,7 @@ import threading
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar, TextIO, cast, override
@@ -1855,6 +1855,57 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual((original / source["file"]).read_bytes(), expected.read_bytes())
         assert "before" in pair
         self.assertEqual((images / pair["id"] / pair["before"]).read_bytes(), before.read_bytes())
+
+    def test_list_ready_covers_a_line_whose_images_page_picture_is_approved(self) -> None:
+        images = self.root / "links" / image_store.IMAGES_FOLDER
+        saved = datetime(2026, 11, 20, 17, tzinfo=UTC).timestamp()
+        identities: dict[str, str] = {}
+        for name, answer in (("approved", image_store.APPROVED_ANSWER), ("held", image_store.APPROVED_ANSWER),
+                             ("feedback", "your image is not approved. The feedback follows.")):
+            shot = self.root / f"{name}.png"
+            _ = shot.write_bytes(f"{name} image".encode())
+            record = image_store.register_file(shot, images, name)
+            answers = image_store.new_answers(record)
+            answers["attempts"] = {"review:1": {"message": f"{image_store.ANSWER_PREFIX}{answer}\nWords.",
+                                                "answered": [], "recipients": ["unit"], "confirmed": ["unit"]}}
+            image_store.write_answers(images, answers)
+            shutil.rmtree(images / record["id"])
+            os.utime(images / f".review-link-image-answers-{record['id']}.json", (saved, saved))
+            identities[name] = record["id"]
+        _ = self.merge_change(f"Change-Review: Approved | Read | Result | image {identities['approved']}\n"
+            + f"Change-Review: Held | Read | Later | after restart | image {identities['held']}\n"
+            + f"Change-Review: Feedback | Read | Result | image {identities['feedback']}")
+        self.promote()
+        code, output, errors = self.ready()
+        self.assertEqual(code, 0)
+        for name in ("approved", "held"):
+            self.assertIn(f"covered: image {identities[name]} approved 2026-11-20", output)
+        self.assertIn(f"image {identities['feedback']} is unavailable", errors)
+        self.assertEqual(change_review.pending(self.listing), [])
+
+    def test_list_ready_covers_a_checkpoint_that_the_merge_of_an_edited_row_brought(self) -> None:
+        _ = self.listing.write_text("""## To review
+
+| # | Change | Merged | Review log | How to check | Notes |
+| --- | --- | --- | --- | --- | --- |
+""", encoding="utf-8")
+        _ = self.git("checkout", "-b", "unit-a")
+        _ = self.git("commit", "--allow-empty", "-m",
+                     pictured_review_lines("checkpoint(unit-a): change\n\nChange-Review: First words | Read | Result"))
+        self.record_unit_commit(self.git("rev-parse", "HEAD"), "unit-a")
+        _ = self.git("checkout", "-b", "other", "integration")
+        _ = self.git("merge", "--no-ff", "unit-a", "-m", "Merge unit-a into other")
+        brought = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "integration")
+        _ = self.git("merge", "--no-ff", "unit-a", "-m", "Merge unit-a into integration")
+        _ = self.git("merge", "--no-ff", "other", "-m", "Merge other into integration")
+        _ = self.git("push", "origin", "integration")
+        self.promote()
+        with self.listing.open("a", encoding="utf-8") as listing:
+            _ = listing.write(f"| C1 | Edited words | 2026-11-13 · {brought[:8]} | | Read | |\n")
+        code, _, errors = self.ready()
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Edited words"])
 
     def test_a_separate_promotion_makes_the_source_clone_add_each_row_once(self) -> None:
         merged = self.merge_change("Change-Review: First | Read | First result\n"
@@ -4055,11 +4106,11 @@ class ActionTest(unittest.TestCase):
         args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
                 "--production", DOC)
         self.assertEqual(run(*args, "--matches", str(matches)),
-                         (0, "change-review/C76 | new open item | L3\nchange-review/C71 | new open item | L4\n"
-                          + "1 before the List\n2 link\n2 new open item\n", ""))
+                         (0, "change-review/C76 | new open item | L3 | Bug\nchange-review/C71 | new open item | L4 | Bug\n"
+                          + "1 before the List\n2 link\n2 new open Bug\n2 new open item\n", ""))
         opened = the_list.load(KEEPER_ID, "L3")
-        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED),
-                         ("Panels keep shields", ("change-review/C76",), False))
+        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED, opened.item_type),
+                         ("Panels keep shields", ("change-review/C76",), False, the_list.ItemType.BUG))
         rows = {row["#"]: row.get("Item") for row in (*change_review.review_snapshot(self.path).pending,
                                                       *change_review.review_snapshot(self.path).reviewed)}
         self.assertEqual(rows, {"C76": "L3", "C77": matched.id, "C70": change_review.BEFORE_LIST, "C71": "L4",

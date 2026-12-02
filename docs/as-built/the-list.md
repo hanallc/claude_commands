@@ -2,6 +2,9 @@
 
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
+The owner is a showrunner, a unit or a producer (List 1114).
+A Blocked item that waits only on After links goes to Working when those items are done.
+The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
@@ -13,13 +16,14 @@ A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
 Ask a follow-up uses the same route and names its recipient on the button.
-An open follow-up puts the item under Producer answering.
+An open follow-up puts the item under Working.
 
 The producer starts work in Working.
-After testing, the producer sets Repaired and records one line on how to check the result.
-Needs me shows those instructions with **Works** and **Not fixed**.
-**Works** sets Delivered and writes the fixed Done status.
-How is the repair instruction. When is the time the item became Repaired. Proof is the time nate pressed Works.
+After testing, the producer sets Delivered and records one line on how to check the result.
+The Delivered chip shows those instructions with **Works** and **Not fixed**.
+**Works** sets Closed with the closing words `Works` and writes the fixed Done status.
+How is the repair instruction. When is the time the item became Delivered. Proof is the time nate pressed Works.
+A record from before item 941 reads Repaired as Delivered and Done as Closed at its last update.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
 A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
 
@@ -29,6 +33,9 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
+A close of an Efficiency or Proposal report item records `declined` in its source record while the record is open.
+A new owner of an open Efficiency or Proposal report item records it as approved.
+The List saves the item first; a failed record write prints a warning and keeps the item as saved.
 If no item holds the key, Review uses the `Item` cell when it names an open item.
 If the cell has no open item, Review uses an open report for the same change or creates an item.
 When Review adds a report to an item, it keeps the New, Working, and Closed states.
@@ -66,7 +73,7 @@ If an unreadable item names any joined row in its review links, the join stops b
 The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
-When standalone Review files a report on a **Waiting for nate** or **Delivered** item, the item moves to **Working**.
+When standalone Review files a report on a **Needs me** or **Delivered** item, the item moves to **Working**.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
 The item with the report shows its reply regardless of the review link location.
@@ -99,6 +106,11 @@ A parked item with an unread change answer appears under **Needs me**.
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.
 An interrupted command with the same words resumes the filing until it prints the ID.
+
+Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
+It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
+a Needs me item without a sentence, a Working item without an owner or an ETA (a date, or `Waiting for nate`),
+a Blocked item without item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
 The command retains the native record and adds `moved to List item <n>` to its log.

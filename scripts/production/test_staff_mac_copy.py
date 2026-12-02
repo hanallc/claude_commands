@@ -84,6 +84,10 @@ def use_default() -> Path:
     return Path.home() / ".local/state/staff/staff.json"
 
 
+# The staff owner starts through the real launcher, before a test replaces subprocess.Popen.
+START_PROCESS = subprocess.Popen
+
+
 @dataclass
 class CopyRunner:
     launches: list[dict[str, object]] = field(default_factory=list)
@@ -135,6 +139,8 @@ class MacCopyTests(StaffTestCase):
         self.assertEqual(self.runner.sends, [])
 
     def test_mac_write_forwards_and_never_launches_a_copy(self) -> None:
+        with mock.patch.object(subprocess, "Popen", START_PROCESS):
+            _ = self.shared_owner.port
         with self.machine("mac"):
             with mock.patch.object(staff, "_remote_row") as forward:
                 _ = staff.ensure("showrunner", name="forward", runtime_id="unused")

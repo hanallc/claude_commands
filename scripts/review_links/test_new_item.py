@@ -165,7 +165,7 @@ class NewItemTests(ServerFixture):
         self.assertEqual(code, new_item.Outcome.USAGE)
         self.assertEqual(output.splitlines(), [
             "/new_item <type> <assignee> <description> [extra, such as a time]",
-            "Types: bug, question, investigation, proposal, efficiency, enhancement, scheduled",
+            "Types: bug, question, investigation, proposal, efficiency, enhancement, task, scheduled",
             "Assignee: a producer, a showrunner or a unit",
             "/new_item scheduled natedev Set the time zone back to Eastern time. Start Fri Nov 27 13:00.",
             "Resend a reply command: new_item.py resend-reply <item-id>",
@@ -174,7 +174,7 @@ class NewItemTests(ServerFixture):
 
     def test_six_review_types_file_as_server_kinds(self) -> None:
         self.assertEqual([*new_item.ItemType, new_item_dialog.SCHEDULED_KIND],
-                         ["bug", "question", "investigation", "proposal", "efficiency", "enhancement", "scheduled"])
+                         ["bug", "question", "investigation", "proposal", "efficiency", "enhancement", "task", "scheduled"])
         investigation = new_item_dialog.SubmissionKind.INVESTIGATION
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.EFFICIENCY], investigation)
         for kind in new_item_dialog.SubmissionKind:
@@ -199,7 +199,7 @@ class NewItemTests(ServerFixture):
             row.to_json() for row in staff.active(members, "producer")
         ]}))
         _ = write_config_fixture(folder / "console.conf", f"page.list.owner={MORTY.id}\n")
-        _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n")
+        _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = (folder / "review_links.conf").write_text(
             "review_attachments_root=review-attachments\npage_typing_quiet_seconds=2\n")
         self.map_row(NATEDEV, DWIGHT)
@@ -328,7 +328,7 @@ class NewItemTests(ServerFixture):
 
     def test_scheduled_refuses_past_times_and_repeats_outside_the_menu(self) -> None:
         self.map_row(NATEDEV, BOB)
-        _ = (self.config.parent / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n")
+        _ = (self.config.parent / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
         cases = (
             ("Start Fri Nov 20 13:00.", "The start must be in the future."),
@@ -575,6 +575,15 @@ class NewItemTests(ServerFixture):
                 code, _, _ = self.run_main(kind, "models", words)
                 self.assertEqual(code, 0)
                 self.assertIs(self.server.posts[-1]["mockup_first"], mockup_first)
+
+    def test_a_task_files_as_its_own_kind_and_asks_for_no_mockup(self) -> None:
+        self.map_row(MODELS, BOB)
+        code, _, _ = self.run_main("task", "models", "Set the owner of item 1113.")
+        self.assertEqual(code, 0)
+        post = self.server.posts[-1]
+        self.assertEqual((post["kind"], post["notice"], post["assignee_id"]),
+                         ("task", {"kind": "task", "from_command": True}, MODELS.id))
+        self.assertNotIn("mockup_first", post)
 
     def test_pending_command_keeps_its_legacy_recipient_and_assignee(self) -> None:
         request_id = "r6-" + "a" * 32
@@ -896,7 +905,7 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertNotIn(token, output.getvalue())
 
                     kind = new_item.FILED_KINDS[item_type]
-                    filed_kind = new_item_dialog.SubmissionKind.INVESTIGATION if kind == "enhancement" else kind
+                    filed_kind = kind if isinstance(kind, new_item_dialog.SubmissionKind) else new_item_dialog.SubmissionKind.INVESTIGATION
                     request = replace(case.submission_request(filed_kind, owner.id), kind=kind, page="list",
                                       request_id=f"r6-{uuid4().hex}",
                                       page_recipient=new_item_dialog.PageRecipient.PRODUCER,
@@ -939,8 +948,11 @@ class NewItemServerTests(unittest.TestCase):
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
               mock.patch.object(change_page, "send_to_staff") as send):
-            for kind, report_kind in ((new_item_dialog.SubmissionKind.BUG, the_list.ReportKind.BUG),
-                                      ("enhancement", the_list.ReportKind.ENHANCEMENT)):
+            cases: tuple[tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, the_list.ReportKind, str], ...] = (
+                (new_item_dialog.SubmissionKind.BUG, the_list.ReportKind.BUG, "\n\n" + new_item_dialog.MOCKUP_FIRST),
+                ("enhancement", the_list.ReportKind.ENHANCEMENT, "\n\n" + new_item_dialog.MOCKUP_FIRST),
+                ("task", the_list.ReportKind.TASK, ""))
+            for kind, report_kind, mockup in cases:
                 with self.subTest(kind=kind):
                     send.reset_mock()
                     words = f"The {report_kind} report keeps my words."
@@ -957,7 +969,8 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertIsInstance(item.report, the_list.ListReport)
                     assert isinstance(item.report, the_list.ListReport)
                     self.assertEqual((item.report.kind, item.report.evidence_key, item.report.words),
-                                     (report_kind, key, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
+                                     (report_kind, key, words + mockup))
+                    self.assertEqual((the_list.item_type(item), item.owner), (the_list.TYPE_BY_REPORT[report_kind], owner.id))
                     self.assertIs(item.state, the_list.ItemState.NEW)
                     snapshot = cache.get()
                     self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
@@ -1132,7 +1145,7 @@ function storedRecipient(id) {
             for item_type in REPLY_TYPES:
                 with self.subTest(item_type=item_type):
                     kind = new_item.FILED_KINDS[item_type]
-                    filed_kind = new_item_dialog.SubmissionKind.INVESTIGATION if kind == "enhancement" else kind
+                    filed_kind = kind if isinstance(kind, new_item_dialog.SubmissionKind) else new_item_dialog.SubmissionKind.INVESTIGATION
                     request = replace(case.submission_request(filed_kind, owner.id), kind=kind)
                     saved = review_submissions.submit(request)
                     token = saved.details.reply_token

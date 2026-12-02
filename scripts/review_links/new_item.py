@@ -55,7 +55,8 @@ def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
     evidence = review_page.PAGE_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
     return the_list.add_review_item(owner.id, bug.title, owner=owner.id, producer=owner.id,
                                     unit="", words=bug.question, evidence=evidence, review_key=key,
-                                    source="nate via Review", reservation=review_submissions.list_filing_reservation(origin))
+                                    source="nate via Review", reservation=review_submissions.list_filing_reservation(origin),
+                                    item_type=the_list.ItemType.BUG)
 
 
 class ItemType(StrEnum):
@@ -65,9 +66,10 @@ class ItemType(StrEnum):
     PROPOSAL = "proposal"
     EFFICIENCY = "efficiency"
     ENHANCEMENT = "enhancement"
+    TASK = "task"
 
 
-type _NewItemRequestKind = new_item_dialog.SubmissionKind | Literal["enhancement"]
+type _NewItemRequestKind = new_item_dialog.SubmissionKind | new_item_dialog.ListKind
 
 
 # The server files Efficiency as an investigation.
@@ -78,6 +80,7 @@ FILED_KINDS: dict[ItemType, _NewItemRequestKind] = {
     ItemType.PROPOSAL: new_item_dialog.SubmissionKind.PROPOSAL,
     ItemType.EFFICIENCY: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.ENHANCEMENT: "enhancement",
+    ItemType.TASK: "task",
 }
 
 
@@ -655,7 +658,7 @@ class ScheduledFiling:
              before_save: Callable[[int], None] | None = None) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
             "state": the_list.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
-            "unit": self.member.name if self.member.kind == "unit" else "",
+            "unit": self.member.name if self.member.kind == "unit" else "", "item_type": the_list.ItemType.TASK,
         }
         return the_list.add(self.keeper, self.title, owner=self.member.id, source=SOURCE, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)

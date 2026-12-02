@@ -354,6 +354,12 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 })();</script>"""
 
 
+# Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+                    "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
+                    "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
+
+
 def icon_svg(name: str) -> str:
     """Read a vendored Lucide icon without a path outside the icon folder."""
     if not re.fullmatch(r"[a-z][a-z-]*", name):
@@ -1280,7 +1286,11 @@ document.addEventListener('click',async event=>{
 });
 })();'''
 
-# A plain click on a data-image-zoom link shows its image over the page; Escape returns focus to that link.
+# A plain click on a data-image-zoom link opens its image in a panel over the page (item 707).
+# The panel spans the area of the image, such as the item with its log, so more of the image shows.
+# It starts at Fit. The + and - tools and keys, or a click on the image, step it from Fit up to 4x.
+# A click keeps the point under the pointer in place. The panel scrolls a large image.
+# Escape, the close tool or a click outside the panel closes it and returns focus to the link.
 # A click with a modifier key, or any other button, keeps the browser's link action.
 # In a data-image-zoom-group, the left and right arrow keys and the arrow buttons show the previous
 # and next image, and a badge names the shown image (Before or After for a pair).
@@ -1291,56 +1301,111 @@ ZOOM_STYLE = '''
 :root[data-image-zoom-open]{overflow:hidden;scrollbar-gutter:stable}
 [data-image-zoom]{cursor:zoom-in}
 [data-image-zoom-dialog]{position:fixed;inset:0;box-sizing:border-box;width:100vw;height:100dvh;
-max-width:none;max-height:none;margin:0;padding:16px;border:0;background:#000d;outline:none;overflow:hidden}
-[data-image-zoom-dialog][open]{display:grid;place-items:center;align-content:center;gap:8px}
-[data-image-zoom-dialog] [data-image-zoom-badge]{padding:4px 12px;border-radius:8px;background:#000c;color:#fff;
-font:600 14px/20px system-ui,sans-serif}
-[data-image-zoom-dialog]:has([data-image-zoom-badge]:not([hidden])) img{max-height:calc(100dvh - 68px)}
+max-width:none;max-height:none;margin:0;padding:0;border:0;background:#0006;outline:none;overflow:hidden}
+[data-image-zoom-dialog][open]{display:block}
 [data-image-zoom-dialog]::backdrop{background:transparent}
-[data-image-zoom-step]{position:fixed;top:50%;transform:translateY(-50%);width:48px;height:48px;padding:0;
-display:grid;place-items:center;border:1px solid #fff4;border-radius:24px;background:#000c;color:#fff;cursor:pointer}
-[data-image-zoom-step]:not([disabled]):is(:hover,:focus-visible){background:#222;border-color:#fff8}
-[data-image-zoom-step][disabled]{opacity:.3;cursor:default}
+[data-image-zoom-panel]{position:absolute;box-sizing:border-box;display:flex;flex-direction:column;
+border:1px solid var(--line,#34332f);border-radius:8px;background:var(--card,#1a1a19);color:var(--ink,#f0efec);
+box-shadow:0 8px 32px #0008;overflow:hidden}
+[data-image-zoom-tools]{display:flex;flex:none;align-items:center;gap:4px;padding:6px 8px;
+border-bottom:1px solid var(--line,#34332f)}
+[data-image-zoom-dialog] [data-image-zoom-badge]{min-width:0;padding:2px 8px;border-radius:6px;background:var(--hover,#242422);
+font:600 13px/20px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[data-image-zoom-gap]{flex:1}
+[data-image-zoom-tool],[data-image-zoom-step]{position:relative;display:grid;flex:none;place-items:center;box-sizing:border-box;
+width:28px;height:28px;margin:0;padding:0;border:0;border-radius:6px;background:none;color:inherit;cursor:pointer}
+:is([data-image-zoom-tool],[data-image-zoom-step]):not([disabled]):is(:hover,:focus-visible){background:var(--hover,#242422)}
+:is([data-image-zoom-tool],[data-image-zoom-step])[disabled]{opacity:.3;cursor:default}
 [data-image-zoom-step][hidden]{display:none}
-[data-image-zoom-step] svg{width:24px;height:24px}
-[data-image-zoom-step="-1"]{left:24px}
-[data-image-zoom-step="1"]{right:24px}
-[data-image-zoom-tip]{position:absolute;top:calc(100% + 10px);padding:7px 11px;border-radius:6px;background:#e8e8e8;
-color:#111;font:500 13px/18px system-ui,sans-serif;white-space:nowrap;box-shadow:0 3px 12px #0006;pointer-events:none;
-visibility:hidden}
-[data-image-zoom-step="-1"] [data-image-zoom-tip]{left:0}
-[data-image-zoom-step="1"] [data-image-zoom-tip]{right:0}
+:is([data-image-zoom-tool],[data-image-zoom-step]) svg{width:18px;height:18px}
+[data-image-zoom-level]{min-width:40px;text-align:center;font:600 13px/20px system-ui,sans-serif;
+font-variant-numeric:tabular-nums}
+[data-image-zoom-tip]{position:absolute;top:calc(100% + 10px);left:0;z-index:1;padding:7px 11px;border-radius:6px;
+background:#e8e8e8;color:#111;font:500 13px/18px system-ui,sans-serif;white-space:nowrap;box-shadow:0 3px 12px #0006;
+pointer-events:none;visibility:hidden}
 [data-image-zoom-step]:not([disabled]):focus-visible [data-image-zoom-tip]{visibility:visible}
 @media (hover:hover){[data-image-zoom-step]:not([disabled]):hover [data-image-zoom-tip]{visibility:visible}}
 [data-image-zoom-tip] kbd{display:inline-block;min-width:18px;margin:0 2px;padding:0 4px;border:1px solid #999;
 border-bottom-width:2px;border-radius:4px;background:#fff;font:700 16px/18px system-ui,sans-serif;text-align:center}
-[data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;
-max-height:calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
-border:0;border-radius:0;cursor:zoom-out}
+[data-image-zoom-frame]{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;background:var(--bg,#121211)}
+[data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
+border:0;border-radius:0;cursor:zoom-in}
+[data-image-zoom-dialog][data-image-zoom-most] img{cursor:default}
 '''
 
 ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
-const dialog=document.createElement('dialog'), image=document.createElement('img'), badge=document.createElement('div');
-dialog.dataset.imageZoomDialog='';dialog.setAttribute('role','dialog');
-dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
-badge.dataset.imageZoomBadge='';badge.setAttribute('aria-live','polite');badge.hidden=true;
+const make=(tag,name)=>{const part=document.createElement(tag);if(name) part.setAttribute(name,'');return part;};
+const dialog=make('dialog','data-image-zoom-dialog'), panel=make('div','data-image-zoom-panel');
+const tools=make('div','data-image-zoom-tools'), frame=make('div','data-image-zoom-frame'), image=make('img');
+const badge=make('div','data-image-zoom-badge'), level=make('span','data-image-zoom-level'), gap=make('span','data-image-zoom-gap');
+dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
+badge.setAttribute('aria-live','polite');badge.hidden=true;level.setAttribute('aria-live','polite');
 const mac=/Mac/.test(navigator.userAgentData?.platform || navigator.platform);
-const arrow=paths=>'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+const icon=paths=>'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
  +'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
  +paths.map(path=>'<path d="'+path+'"/>').join('')+'</svg>';
 const steps=[[-1,mac ? '◀' : '←','ArrowLeft',['m12 19-7-7 7-7','M19 12H5'],'previous'],
  [1,mac ? '▶' : '→','ArrowRight',['M5 12h14','m12 5 7 7-7 7'],'next']].map(([step,key,shortcut,paths,place])=>{
- const button=document.createElement('button'), tip=document.createElement('span'), kbd=document.createElement('kbd');
+ const button=make('button'), tip=make('span','data-image-zoom-tip'), kbd=make('kbd');
  const name=document.createTextNode('');
  button.type='button';button.dataset.imageZoomStep=String(step);button.hidden=true;
- button.setAttribute('aria-keyshortcuts',shortcut);button.innerHTML=arrow(paths);
- kbd.textContent=key;tip.dataset.imageZoomTip='';tip.setAttribute('aria-hidden','true');
+ button.setAttribute('aria-keyshortcuts',shortcut);button.innerHTML=icon(paths);
+ kbd.textContent=key;tip.setAttribute('aria-hidden','true');
  tip.append('Press ',kbd,' to show ',name);button.append(tip);return {step,place,button,name};
 });
-dialog.append(badge,image,...steps.map(item=>item.button));document.body.append(dialog);
+const tool=(name,text,paths,tag='button')=>{
+ const control=make(tag);control.dataset.imageZoomTool=name;control.innerHTML=icon(paths);
+ control.setAttribute('aria-label',text);control.title=text;
+ if(tag==='button') control.type='button';
+ return control;
+};
+const smaller=tool('smaller','Make smaller',['M5 12h14']), larger=tool('larger','Magnify',['M5 12h14','M12 5v14']);
+const newTab=tool('open','Open in a new tab',['M14 4h6v6','M20 4l-9 9','M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],'a');
+const closer=tool('close','Close',['M6 6l12 12','M18 6 6 18']);
+newTab.target='_blank';newTab.rel='noopener';
+tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,newTab,closer);
+frame.append(image);panel.append(tools,frame);dialog.append(panel);document.body.append(dialog);
 const syncZoomOpen=trackDialogRoot(dialog,'data-image-zoom-open');
-let opener='', shown='', position=[0,0];
+// Fit, then each magnify step as a multiple of Fit.
+const LEVELS=[1,1.5,2,3,4];
+let opener='', shown='', position=[0,0], bounds={left:16,width:480,top:16}, at=0;
 const live=href=>[...document.querySelectorAll('a[data-image-zoom]')].find(link=>link.getAttribute('href')===href);
+// The panel spans the area of the image: the item with its log, a dialog, or the page column.
+function measure(link){
+ const own=link.getBoundingClientRect(), area=link.closest('[data-image-zoom-area], .list-panel, dialog, main') || document.body;
+ const box=area.getBoundingClientRect(), view=document.documentElement.clientWidth;
+ const left=Math.max(16,Math.min(box.left,own.left)), right=Math.min(view-16,Math.max(box.right,own.right));
+ const width=Math.min(view-32,Math.max(right-left,480));
+ bounds={left:Math.max(16,Math.min(left,view-16-width)),width,top:own.top};
+}
+function layout(){
+ const top=Math.max(16,parseFloat(getComputedStyle(dialog).getPropertyValue('--page-window-top')) || 0);
+ const most=innerHeight-top-16;
+ panel.style.left=bounds.left+'px';panel.style.width=bounds.width+'px';panel.style.maxHeight=most+'px';
+ const [wide,high]=[image.naturalWidth,image.naturalHeight];
+ if(wide && high){
+  // Fit shows the whole image in the panel and never makes it larger than its own size.
+  const fit=Math.min(wide,bounds.width-2,wide*(most-tools.offsetHeight-2)/high);
+  image.style.width=fit*LEVELS[at]+'px';image.style.maxWidth='none';
+ }
+ panel.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-panel.offsetHeight))+'px';
+ level.textContent=at ? LEVELS[at]+'×' : 'Fit';
+ smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
+ dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
+}
+// The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
+function zoomTo(next,x,y){
+ next=Math.max(0,Math.min(LEVELS.length-1,next));
+ if(next===at) return;
+ const view=frame.getBoundingClientRect(), box=image.getBoundingClientRect();
+ if(x===undefined){x=view.left+view.width/2;y=view.top+view.height/2;}
+ const across=box.width ? (x-box.left)/box.width : .5, down=box.height ? (y-box.top)/box.height : .5;
+ const [inside,below]=[x-view.left,y-view.top];
+ at=next;layout();
+ const moved=frame.getBoundingClientRect(), grown=image.getBoundingClientRect();
+ frame.scrollLeft+=grown.left+across*grown.width-(moved.left+inside);
+ frame.scrollTop+=grown.top+down*grown.height-(moved.top+below);
+}
 function neighbor(step){
  const current=live(shown), group=current?.closest('[data-image-zoom-group]');
  const links=group ? [...group.querySelectorAll('a[data-image-zoom]')].filter(item=>item.querySelector('img')) : [];
@@ -1355,10 +1420,11 @@ function syncSteps(){
 }
 function show(link){
  const thumbnail=link.querySelector('img');
- shown=link.getAttribute('href');image.alt=thumbnail.alt;image.src=link.href;
+ shown=link.getAttribute('href');at=0;image.style.width=image.style.maxWidth='';
+ image.alt=thumbnail.alt;image.src=link.href;newTab.href=link.href;
  badge.textContent=link.dataset.imageZoomLabel || '';badge.hidden=!badge.textContent;
  dialog.setAttribute('aria-label',thumbnail.alt || 'Image');
- syncSteps();
+ syncSteps();layout();frame.scrollTo(0,0);
 }
 function move(step){
  const {next}=neighbor(step);
@@ -1372,30 +1438,51 @@ function close(){
  live(opener)?.focus({preventScroll:true});
  window.scrollTo(...position);opener=shown='';
 }
+image.addEventListener('load',()=>{if(dialog.open) layout();});
+addEventListener('resize',()=>{
+ const link=live(opener);
+ if(!dialog.open || !link) return;
+ measure(link);layout();
+});
 dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
 dialog.addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();close();return;}
+ if(event.altKey || event.ctrlKey || event.metaKey) return;
+ const change={'+':1,'=':1,'-':-1,'_':-1}[event.key];
+ if(change){event.preventDefault();zoomTo(at+change);return;}
  const step={ArrowLeft:-1,ArrowRight:1}[event.key];
- if(!step || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+ if(!step || event.shiftKey) return;
  if(move(step)) event.preventDefault();
 });
-// A button that turns off at the end of the group hands focus back to the large view, so the keys keep working.
-for(const {step,button} of steps) button.addEventListener('click',()=>{
- move(step);
- if(button.disabled) dialog.focus({preventScroll:true});
-});
+// A control that turns off hands focus back to the panel, so the keys keep working.
+const keepKeys=control=>{if(control.disabled) dialog.focus({preventScroll:true});};
+for(const {step,button} of steps) button.addEventListener('click',()=>{move(step);keepKeys(button);});
+smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
+larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
+closer.addEventListener('click',close);
+image.addEventListener('click',event=>zoomTo(at+1,event.clientX,event.clientY));
 document.addEventListener('click',event=>{
- if(dialog.open && (event.target===dialog || event.target===image)){close();return;}
+ if(dialog.open && event.target===dialog){close();return;}
  if(event.defaultPrevented || event.button!==0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
  const link=event.target instanceof Element ? event.target.closest('a[data-image-zoom]') : null;
  const thumbnail=link?.querySelector('img');
  if(!thumbnail) return;
  event.preventDefault();position=[window.scrollX,window.scrollY];
- opener=link.getAttribute('href');show(link);
- dialog.showModal();syncZoomOpen();
+ opener=link.getAttribute('href');measure(link);
+ dialog.showModal();syncZoomOpen();show(link);
  dialog.focus({preventScroll:true});
 });
 })();'''
+
+
+def with_zoom(content: bytes) -> bytes:
+    """Add the shared image zoom to a served console document that lacks it, so every image link zooms."""
+    head, body = content.find(b"</head>"), content.rfind(b"</body>")
+    if b"data-image-zoom-panel" in content or head < 0 or body < head:
+        return content
+    script = ("<script>" + ZOOM_SCRIPT + "</script>").encode()
+    content = content[:body] + script + content[body:]
+    return content[:head] + ("<style>" + ZOOM_STYLE + "</style>").encode() + content[head:]
 
 
 # The server holds a marked send for undo_seconds (send_hold.py).
@@ -1732,7 +1819,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,...init}={},
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
@@ -1766,7 +1853,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  // undoText names the action in the toast in place of the send words.
+  const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.

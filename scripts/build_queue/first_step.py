@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from importlib import import_module
+from typing import Protocol, cast
 from uuid import uuid4
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire
@@ -32,6 +34,27 @@ from scripts.lib.build_steps import (
 )
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state
+
+
+class RunPin(Protocol):
+    """The gate.py box type and region pin of one run (List 931)."""
+
+    @property
+    def pinned(self) -> bool: ...
+
+    def words(self) -> str: ...
+
+
+class _GatePinModule(Protocol):
+    def command_pin(self, command: Sequence[str]) -> RunPin: ...
+
+    def read_pin_refusal(self, pin: RunPin) -> str | None: ...
+
+
+def _gate_pin_module() -> _GatePinModule:
+    # gate_pin reaches this module through run_cost and copies, so a static import makes a cycle.
+    # The Hana guest runs this module without gate_pin.py, so only a pin command loads it.
+    return cast(_GatePinModule, cast(object, import_module('scripts.aws_target.gate_pin')))
 
 
 class FirstStepRefused(RuntimeError):
@@ -367,12 +390,29 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
         return placement.GateTargets((), ())
     names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
-        return caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
+        selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
+    else:
+        eligible = eligible_gate_targets(source, arguments)
+        if isinstance(eligible, NoEnabledTarget):
+            raise FirstStepRefused(eligible.reason)
+        selected = eligible
+    pin = _gate_pin_module().command_pin(arguments)
+    return selected if not pin.pinned else pinned_gate_targets(selected, pin)
 
-    selected = eligible_gate_targets(source, arguments)
-    if isinstance(selected, NoEnabledTarget):
-        raise FirstStepRefused(selected.reason)
-    return selected
+
+def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placement.GateTargets:
+    """Keep only the AWS targets for a pinned run, or refuse a pin that no AWS target can take (List 931)."""
+    from scripts.lib.build_steps import gate_target_kind
+
+    if (refusal := _gate_pin_module().read_pin_refusal(pin)) is not None:
+        raise FirstStepRefused(refusal)
+    reason = f'gate.py {pin.words()} runs only on AWS'
+    previous = dict(selected.exclusions)
+    names = tuple(name for name in selected.names if gate_target_kind(name) not in ('natedev', 'mac-linux'))
+    if not names:
+        raise FirstStepRefused(f"{reason}: {previous.get('aws', 'AWS is not a target of this run')}")
+    return placement.GateTargets(names, tuple((machine, previous.get(machine, reason))
+        for machine in placement.GATE_MACHINES if machine != 'aws'), selected.caller_supplied)
 
 
 @contextmanager

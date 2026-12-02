@@ -36,10 +36,12 @@ from scripts.lib import ssh_text
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.fork_test_support import forked_main
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.git_test_support import write_fixture_git_config
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog.store import host_name
 from scripts.agents import remote, restart, shutdown_record
+from scripts.build_hold import cargo_folder
 from scripts.build_queue import mac_run
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, conf, git_exclude, git_files, scratch
@@ -680,6 +682,13 @@ class WorktreeLifecycleTests(unittest.TestCase):
         # cleanup_result keeps a real start: it runs worktrees.py through scripts/lib/py.
         if arguments[:2] == [sys.executable, str(WORKTREES)]:
             return forked_worktrees(arguments[1:], folder, self.environment, timeout=20)
+        # test_cargo_repairs_the_target_and_refuses_an_unassigned_checkout keeps a real start through started.
+        # --exec-checked replaces the process with cargo, so it keeps a real start too.
+        if arguments[:2] == [sys.executable, str(CARGO_FOLDER)] and arguments[2:3] != ["--exec-checked"]:
+            return call_main(lambda: cargo_folder.main(sys.argv[1:]), arguments[1:], env=self.environment, cwd=folder)
+        return self.started(folder, arguments)
+
+    def started(self, folder: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(arguments, cwd=folder, env=self.environment,
                               capture_output=True, text=True, check=False, timeout=20)
 
@@ -4989,7 +4998,7 @@ raise SystemExit(2)
                 saved.unlink()
                 target.rmdir()
                 target.symlink_to(output)
-        escaped = self.command(tree, [sys.executable, str(CARGO_FOLDER), "check", "--target-dir", str(self.root)])
+        escaped = self.started(tree, [sys.executable, str(CARGO_FOLDER), "check", "--target-dir", str(self.root)])
         self.assertEqual(escaped.returncode, 1, escaped.stderr)
         refused = self.command(self.repository, [sys.executable, str(CARGO_FOLDER), "check"])
         self.assertEqual(refused.returncode, 1, refused.stderr)
@@ -5224,6 +5233,38 @@ raise SystemExit(2)
 
         self.assertCountEqual([(result.path, result.reason) for result in results if isinstance(result, worktrees.Kept)],
                               [(tree, "the checkout landed and requires manual review") for tree in trees])
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_end_landed_reads_the_origin_heads_once_for_all_absent_records(self) -> None:
+        # A batch resume scans the absent records once for each row. A network read for each record made a row take minutes.
+        trees = [self.trees / name for name in ("first", "second", "third")]
+        tips: dict[Path, str] = {}
+        for tree in trees:
+            self.make(tree, tree.name)
+            tips[tree] = self.commit(tree, f"{tree.name}.txt", "landed\n")
+            self.publish(tree, tree.name)
+            self.land(tree.name)
+            if tree is trees[0]:
+                _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+            _ = self.git(self.repository, "worktree", "remove", str(tree))
+        reads: list[tuple[str, ...]] = []
+        run_git = worktrees.git
+
+        def counted(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if "ls-remote" in arguments and "--get-url" not in arguments:
+                reads.append(arguments)
+            return run_git(repo, *arguments, check=check, input_text=input_text)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
+            results = worktrees.end_landed(self.repository, "integration", present=False)
+
+        self.assertCountEqual(
+            [(type(result).__name__, result.path) for result in results],
+            [("Ended", trees[0]), ("Kept", trees[1]), ("Kept", trees[2])])
+        self.assertCountEqual(
+            [result.reason for result in results if isinstance(result, worktrees.Kept)],
+            [f"{tree.name}: work has not reached main (local, origin): {tips[tree]}" for tree in trees[1:]])
         self.assertEqual(len(reads), 1, reads)
 
     def test_cherry_picked_content_ends_under_a_different_commit_hash(self) -> None:

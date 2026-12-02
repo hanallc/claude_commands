@@ -48,6 +48,7 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
+from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
@@ -343,7 +344,9 @@ def page_document(interval_seconds: float) -> str:
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
-    return page.replace('</head>', staff_names.script({}) + '</head>', 1)
+    # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
+    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
+    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
 
 
 page_html = page_document
@@ -1221,11 +1224,14 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
                   else "same repository and job")
     verify = place.job.removeprefix("verify-") if place.job.startswith("verify-") else ""
-    step = build_row_step(place.failed_step, "", "", "", names)
+    # A run row names its job, such as "test all", and never its gate program (List 834).
+    job_name = "" if verify or not place.job else names.shown(place.job)
+    failed_step = job_name if place.failed_step in GATE_STEPS else place.failed_step
+    step = build_row_step(failed_step, "", "", "", names, what=job_name) if failed_step else ""
     row: HeldPlaceRow = {
         "kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
         "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
-        "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
+        "failed_step": public_queue_text(failed_step), "ended": place.ended, "match_rule": match_rule,
         "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
         "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
         "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
@@ -1291,6 +1297,8 @@ class CloudWorkRow(RowQueueNotes, NamedQueueRow):
     progress: RowProgress | NoProgress
     stale: bool
     late_age: str
+    # nate's words for a run outside the daily limit; absent on a counted run.
+    outside_daily_limit: NotRequired[str]
 
 
 class CloudRunRow(CloudWorkRow, RunFolderField):
@@ -2968,6 +2976,8 @@ class OutsideQueueScan:
         self.boot_now = time.clock_gettime(time.CLOCK_BOOTTIME)
         self.groups: dict[int, Path | None] = {}
         self.for_table = for_table
+        self.running = inputs.running
+        self.gate_runs: dict[tuple[int, str], str] | None = None
         self.commands: dict[int, tuple[str, ...]] = {}
         self.native_sessions: dict[int, str | OutsideThreadHost | OutsideIdentityUnreadable] = {}
         self.herdr_pids: set[int] = set()
@@ -3161,8 +3171,22 @@ class OutsideQueueScan:
                 row["unit"] = staff_unit(owner)
                 row["owner"] = public_queue_text(owner.session)
             if self.for_table and pid > 1:
-                row["kill_ref"] = kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference
+                row["kill_ref"] = (self.gate_run_reference(pid)
+                                   or kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference)
             rows[index] = replace(command, caller=caller)
+
+    def gate_run_reference(self, pid: int) -> str:
+        """A row below a test run with a stop route stops through that run, so both rows share one Kill (List 1010)."""
+        if self.gate_runs is None:
+            try:
+                targets = kill_action.gate_targets(self.running, host_name(), lambda: self.staff_members.members,
+                                                   lambda: gate.process_table(PROC))
+            except (OSError, ValueError):
+                targets = {}
+            self.gate_runs = {(target.candidate.row_pid, target.candidate.row_start): reference
+                              for reference, target in targets.items()}
+        return next((reference for ancestor in self.ancestors(pid)
+                     if (reference := self.gate_runs.get((ancestor, self.processes[ancestor].start)))), "")
 
     def has_queue_work(self, pids: Iterable[int], scopes: set[Path]) -> bool:
         return any(pid in self.queued or pid in self.queue_ancestors or (
@@ -3828,10 +3852,37 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.resolved_target(run, members.members, processes)
+            target = kill_action.queued_target(run, members.members, processes)
         except (OSError, ValueError):
             return ""
-        return target.candidate.reference if isinstance(target, kill_action.KillTarget) else ""
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def between_steps_kill_reference(run: LiveBuildRun, session: str) -> str:
+        """A Verify call between its steps keeps the Kill of its steps (List 1010 row f)."""
+        nonlocal processes
+        if machine != "natedev":
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.between_steps_target(run, session, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def gate_kill_reference(step: admission_records.RunningStep) -> str:
+        """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
+        nonlocal processes
+        run = kill_action.gate_candidate(step, machine, names)
+        if not isinstance(run, kill_action.GateRunCandidate):
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.gate_target(run, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return target.candidate.reference if isinstance(target, kill_action.GateKillTarget) else ""
 
     def local_call_notes(step: admission_records.RunningStep | admission_records.WaitingStep) -> CallNotes:
         nonlocal processes
@@ -3963,6 +4014,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if (isinstance(stop_candidate, kill_action.KillCandidate)
                     and (reference := running_kill_reference(stop_candidate, running[0]))):
                 walk[-1]["kill_ref"] = reference
+        elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
+              and isinstance(held.identity, admission_records.EndedStepFacts)
+              and isinstance(held.identity.staff_id, str)
+              and (reference := between_steps_kill_reference(
+                  held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
+            walk[-1]["kill_ref"] = reference
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:
@@ -4066,6 +4123,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
+            if reference := gate_kill_reference(step):
+                remote_row["kill_ref"] = reference
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
@@ -4203,8 +4262,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
+                        # The walk's own room check decides "fits", so the page agrees with admission (List 1027).
                         "fits": not targets and not isinstance(cause, admission_records.HomeHeld)
-                                and need <= captured.signed_room, "place": waiting_position,
+                                and (check.passes if check is not None else need <= captured.signed_room),
+                        "place": waiting_position,
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
                         "why": "target" if targets and not isinstance(cause, admission_records.HomeHeld)
@@ -4307,12 +4368,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 information.modules if isinstance(cloud.counter, progress.ProgressCounter) else "", chart_status)))
             reported_stage = cloud.progress.stage if isinstance(cloud.progress, cloud_progress.CloudProgress) else ""
             activity = reported_stage or ("testing" if isinstance(cloud.counter, progress.ProgressCounter) else information.state)
+            owner_arguments = live_process_arguments(PROC / str(cloud.owner.pid), cloud.owner.start_time)
             values: CloudWorkRow = {"kind": "cloud", **queue_row_labels(title_step, display_name, unit=unit, caller=caller),
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                 **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,
                              "" if isinstance(cloud.identity.verify, admission_records.VerifyCall)
-                             else recorded_process_call(cloud.owner.pid, cloud.owner.start_time)),
+                             or not isinstance(owner_arguments, list) else build_command_call(owner_arguments)),
                 "detail": identity.unit, "machine": "" if isinstance(cloud.wait, wire.CloudSlotWait) else "aws",
                 "vcpus": information.vcpus,
                 "state": information.state, "status": status, "chart_status": chart_status,
@@ -4327,6 +4389,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     if isinstance(information.update, queue_view.CloudUpdateLate)
                     and not isinstance(cloud.wait, wire.CloudSlotWait) else "",
                 **job_notes(job, names, step=cloud.identity.step, verify=cloud.identity.verify)}
+            daily_limit = command_daily_limit(owner_arguments) if isinstance(owner_arguments, list) else None
+            if isinstance(daily_limit, OutsideDailyLimit):
+                values["outside_daily_limit"] = daily_limit.words
             limit_cloud_names[cloud.owner] = values["name"]
             gate_reasons = (gate_target_reasons(cloud.identity.gate_targets, (), ("aws",))
                 if cloud.identity.gate_targets is not None or old_claude_gate(cloud.identity.step, cloud.identity.folder)

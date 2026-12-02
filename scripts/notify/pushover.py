@@ -65,6 +65,7 @@ from scripts.notify import push_reference
 from scripts.notify import question_pushes
 from scripts.notify import silence
 from scripts.notify import decision_priority
+from scripts.notify.phone_footer import MESSAGE_MAX, phone_footer, sender_name
 from scripts.notify.push_catalog import (NATE_ADHOC_TEXT_ID, NEEDS_GO_ASK, NEEDS_GO_TEXT,
                                          PAID_CREDIT_ACTION_PREFIX, RESTART_FAILED_TEXT_ID,
                                          remaining_credit_accounts)
@@ -88,12 +89,8 @@ PAID_CREDIT_DETAIL_PREFIX = "paid-credit account="
 RETRY_S = 300
 EXPIRE_S = 10800
 TITLE_MAX = 250
-MESSAGE_MAX = 1024
 ACTION_TEXT_MAX = MESSAGE_MAX - len("Action: ") - 1
 TIMEOUT_S = 15
-# send.py's default_sender: the Claude session that ran send.py follows this prefix.
-SESSION_SOURCE = "send.py in "
-FREE_TEXT = "none (free text)"
 USAGE = "usage: pushover.py --text-id ID --value KEY=VALUE ... [--due ISO8601] [--source NAME] [--key KEY] [--through-silence] [--user-asked]"
 CANCEL_USAGE = "usage: pushover.py cancel [--source NAME] KEY"
 REMOTE = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/notify/pushover.py"'
@@ -211,21 +208,6 @@ def parent_source() -> str:
     except OSError:
         found = ""
     return (found or fallback)[:limit]
-
-
-def sender_name(source: str) -> str:
-    """Return the sender on one line. Use the session name for a send.py source."""
-    limit = conf.read("notify").whole("pushover.max_source_chars")
-    return " ".join(source.removeprefix(SESSION_SOURCE).split())[:limit]
-
-
-def _phone_footer(sender: str, text_id: str) -> str:
-    return f"\n\nSent by: {sender} · Template: {text_id or FREE_TEXT}"
-
-
-def phone_message_limit(source: str, text_id: str) -> int:
-    """Return the message space before the phone footer."""
-    return MESSAGE_MAX - len(_phone_footer(sender_name(source), text_id))
 
 
 def log(source: str, priority: str, title: str, message: str, outcome: str, *,
@@ -938,7 +920,7 @@ def _post_message(identity: push_reference.PushIdentity, priority: str, title: s
         print(f"pushover: {REFUSED_BEFORE_SENDING}: no sender. Name the sender with --source NAME.", file=sys.stderr)
         return PostRejected("no sender", 2)
     action, body, session = read_notification(message, header)
-    footer = _phone_footer(sender, text_id)
+    footer = phone_footer(sender, text_id)
     message = phone_message(action, body, session)[:MESSAGE_MAX - len(footer)].rstrip()
     sent_header = notification_header(action, session)[:len(message)]
     message = message + footer if message else footer.lstrip("\n")

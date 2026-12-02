@@ -27,7 +27,7 @@ from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
-from scripts.test_times import gate_record
+from scripts.test_times import gate_record, module_run
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -519,7 +519,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 if failure == 'boot error record':
                     box.mkdir()
                     _ = (box / 'boot-error.json').write_text('{"verdict":"error","error":"previous boot"}')
-                for name in ('scripts', 'scripts/production', 'scripts/aws_target', 'scripts/lib', 'config'):
+                for name in ('scripts', 'scripts/production', 'scripts/aws_target', 'scripts/lib', 'scripts/test_times', 'config'):
                     folder = repo / name
                     folder.mkdir(parents=True, exist_ok=True)
                     if name != 'config':
@@ -533,6 +533,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 _ = (library / 'build_folders.py').write_text(
                     'from pathlib import Path\ndef configured_gate_root(): return Path("/fixture/gate-root")\n')
                 _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
+                _ = (repo / 'scripts/test_times/module_run.py').write_text(
+                    f'RECORD_USED_READS = {module_run.RECORD_USED_READS!r}\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
@@ -545,6 +547,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + '    with open(os.environ["FIXTURE"] + "/received-limit", "w") as output: output.write(str(kwargs["time_limit"]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-mode", "w") as output: output.write(kwargs["mode"].value)\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-location", "w") as output: output.write(kwargs["suite_location"])\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-record", "w") as output: output.write(os.environ.get("RECORD_USED_READS", ""))\n'
                     + '    return SimpleNamespace(passed=True, jobs=(), seconds=1, peak_memory_mib=0)\n')
                 _ = (repo / 'scripts/aws_target/gate_box.py').write_text(
                     'import json\nfrom pathlib import Path\nfrom typing import cast\n'
@@ -580,7 +583,9 @@ def run_guest(root, links, result):
                 _ = (root / 'request.json').write_text(json.dumps({
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
                     'mode': request_mode, 'type_dirs': ['scripts'], 'type_checker': 'basedpyright==1.39.10',
-                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
+                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields,
+                    # Only a merge gate request asks the box to record used reads.
+                    **({'record_used_reads': True} if mode is gate.SuiteMode.GATE else {})}))
                 # Isolated mode, no site import and late imports keep each stub start small.
                 stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
@@ -876,6 +881,9 @@ elif name == 'runuser':
                         self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual((root / 'received-location').read_text(), 'box /fixture/gate-root')
+                    recording = mode is gate.SuiteMode.GATE
+                    self.assertEqual((root / 'received-record').read_text(), '1' if recording else '')
+                    self.assertEqual('used reads: recorded for 0 of 0 modules' in (box / 'gate.log').read_text(), recording)
                     # The box gives the requested type dirs and type checker to its own install step.
                     self.assertEqual((root / 'received-types').read_text(), 'scripts basedpyright==1.39.10')
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
@@ -1057,9 +1065,14 @@ elif name == 'runuser':
             meminfo = Path(folder) / 'meminfo'
             _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
             used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+            pressure = Path(folder) / 'io'
+            _ = pressure.write_text('some avg10=41.27 avg60=12.00 avg300=3.00 total=900\nfull avg10=30.00 avg60=9.00 avg300=2.00 total=700\n')
+            waited = subprocess.run(['awk', gate_box.IO_WAIT_AWK, str(pressure)], capture_output=True, text=True, check=True)
+        self.assertEqual(waited.stdout, '41.27\n')
         self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
         loop = gate_box.log_push_loop({}, 5)
-        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn('io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)"', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 

@@ -26,8 +26,8 @@ from scripts.notify.review import CaptionLayout
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production.delivery_state import QuestionSendState
-from scripts.production import staff, the_list
-from scripts.review_links import staff_names
+from scripts.production import new_item_answer, staff, the_list
+from scripts.review_links import pasted_image, staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
 from scripts.review_links import review_link, send_hold
@@ -38,10 +38,10 @@ LOCK = image_store.LOCK
 SENDER = Path(__file__).stem
 # Each answer button and the first line of the message that it sends to the owner.
 # Feedback always means the image is not approved.
-ANSWERS = {"approved": "your image is approved.", "feedback": "your image is not approved. The feedback follows."}
+ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
 # A page loaded before the answer buttons existed can still post delete.
 ACTIONS = frozenset(("delete", "question", "retry", *ANSWERS))
-ANSWER_PREFIX = "From the user (via the Images page): "
+ANSWER_PREFIX = image_store.ANSWER_PREFIX
 
 
 NO_OPEN_QUESTIONS: Mapping[str, QuestionSendState] = MappingProxyType({})
@@ -89,7 +89,7 @@ def images_root(root: Path) -> Path:
 
 
 def page_url() -> str:
-    """Return the fixed Images page path; the console's browser token signs its deletes."""
+    """Return the fixed Mockups page path; the console's browser token signs its deletes."""
     _ = change_page.console_folder(review_link.review_root().resolve())
     return PAGE_PATH
 
@@ -342,7 +342,8 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="token" value="{token}">'
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
-            + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off"></textarea>'
+            + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
+            + f'{pasted_image.ATTRIBUTE}></textarea>'
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
@@ -656,7 +657,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     refresh_seconds = settings.number("page_refresh_seconds")
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
     request_timeout = settings.whole("page_request_timeout_seconds")
-    content = (STYLE + page_frame.title("Images", "images", SCRIPT_VERSION)
+    content = (STYLE + page_frame.title("Mockups", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
@@ -672,7 +673,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + _answer_form("", "", "", rows, question=False) + '</article></template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
-    return page_frame.rendered(change_page.document(content, "Images"), started, read_at, sequence=sequence)
+    return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
 
 
 def image_form(body: str, token: str) -> tuple[str, str, dict[str, list[str]]]:
@@ -1499,9 +1500,9 @@ SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
 def main(arguments: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Register an image for the console's Images page, or delete one.")
+    parser = argparse.ArgumentParser(description="Register an image for the console's Mockups page, or delete one.")
     actions = parser.add_subparsers(dest="action", required=True)
-    add = actions.add_parser("register", help="copy an image, a before and after pair, or a sequence to the Images page")
+    add = actions.add_parser("register", help="copy an image, a before and after pair, or a sequence to the Mockups page")
     _ = add.add_argument("--image", type=Path, action="append", default=[],
                          help="the image file to copy; repeat it with --name for a sequence")
     _ = add.add_argument("--name", action="append", default=[], help="the name of each sequence image, in --image order")
@@ -1521,6 +1522,7 @@ def main(arguments: list[str]) -> int:
     _ = reply.add_argument('--id', required=True, help='the image id')
     _ = reply.add_argument('--question', required=True, help='the question id, such as Q1')
     _ = reply.add_argument('--text', required=True, help='the answer for the user')
+    _ = reply.add_argument(new_item_answer.NEW_ITEM_OPTION, default='', help=new_item_answer.NEW_ITEM_HELP)
     args = parser.parse_args(arguments)
     try:
         if cast(str, args.action) == "register":
@@ -1550,8 +1552,8 @@ def main(arguments: list[str]) -> int:
             for older in replaced:
                 print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
-            answer_question(review_link.review_root().resolve(), cast(str, args.id),
-                            cast(str, args.question), cast(str, args.text))
+            answer_question(review_link.review_root().resolve(), cast(str, args.id), cast(str, args.question),
+                            new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item)))
             print(f"answered {cast(str, args.id)} {cast(str, args.question)}")
         else:
             delete(review_link.review_root().resolve(), cast(str, args.id))

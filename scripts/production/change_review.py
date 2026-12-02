@@ -57,6 +57,7 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 
 from scripts.production import investigation, issues, record_store  # noqa: E402
 from scripts.production.proposals_folder import owner_docs, scope_docs  # noqa: E402
+
 from scripts.production import change_routing, delivery_state, session_staff, showrunner_tree, showrunners, staff, unit_config, unit_lookup
 from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
@@ -1353,7 +1354,11 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         selected: list[int] = []
         for index, change in enumerate(changes):
             if isinstance(change, PublicationChange):
-                if change in covered or (not merge_changes and _covered(existing, change, repo)):
+                if (change in covered or (not merge_changes and _covered(existing, change, repo))
+                        or _brought_by_another_row(existing, change, repo, merged)):
+                    continue
+                if (approved := image_store.approved_at(change.item.image)) is not None:
+                    print(f"covered: image {change.item.image} approved {approved.astimezone(user_zone()):%Y-%m-%d}")
                     continue
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
@@ -1528,6 +1533,26 @@ def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) 
         if ancestor.returncode == 0:
             return True
     return False
+
+
+def _brought_by_another_row(rows: list[dict[str, str]], change: PublicationChange, repo: Path, merged: str) -> bool:
+    """A row of another merge covers a checkpoint that its merge brought to main, whatever its words.
+
+    A merge brought the checkpoint when its first parent lacked it and the merge has it.
+    """
+    hashes = {found[0] for row in rows if (found := _HASH.search(row.get("Merged", ""))) is not None
+              and not (merged and (found[0].startswith(merged) or merged.startswith(found[0])))}
+    if not hashes:
+        return False
+    listed = subprocess.run(["git", "-C", str(repo), "rev-list", "--parents", "--ancestry-path",
+                             f"{change.checkpoint}..origin/main", "--"], capture_output=True, text=True, check=False)
+    if listed.returncode:
+        return False
+    lines = [line.split() for line in listed.stdout.splitlines()]
+    descendants = {line[0] for line in lines} | {change.checkpoint}
+    lengths = {len(short) for short in hashes}
+    brought = {line[0][:length] for line in lines if len(line) > 2 and line[1] not in descendants for length in lengths}
+    return not hashes.isdisjoint(brought)
 
 
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
@@ -2221,7 +2246,10 @@ class _ListItemsAPI(Protocol):
 
     def reported_change_keys(self, keys: Collection[str]) -> frozenset[str]: ...
 
-    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
+    def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                        kind: str = ...) -> str: ...
+
+    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> str: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
@@ -2532,6 +2560,7 @@ class _NewChangeItem:
     title: str
     key: str
     owner: staff.StaffId
+    kind: str
 
 
 def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Mapping[str, staff.StaffId],
@@ -2540,7 +2569,7 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
 
     1. A row that a match names gets that item in its Item cell.
     2. A row with no item and a closed verdict stays out of the List: its Item cell says "before the List".
-    3. A row with no item and no closed verdict gets a new open item.
+    3. A row with no item and no closed verdict gets a new open item, with the most likely type of its change.
     A rerun changes nothing, because each row then names its item or "before the List".
     Every row is planned, and every owner found, before the first write.
     """
@@ -2570,8 +2599,11 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
                 plan.append((row["#"], BEFORE_LIST))
             else:
                 counts["new open item"] += 1
-                plan.append((row["#"], _NewChangeItem(_change_item_title(row), key,
-                                                      _backfill_owner(path, row, router, owners))))
+                title = _change_item_title(row)
+                subjects = [commit.subject for commit in links.matching_commits(row, repos)]
+                kind = _list_items_api().likely_type(title, subjects)
+                counts[f"new open {kind}"] += 1
+                plan.append((row["#"], _NewChangeItem(title, key, _backfill_owner(path, row, router, owners), kind)))
         plans.append((path, plan))
     report: list[str] = []
     for path, plan in plans:
@@ -2579,8 +2611,9 @@ def write_items(paths: Sequence[Path], repo: Path, production: Path, owners: Map
         for number, target in plan:
             if isinstance(target, _NewChangeItem):
                 cells[number] = _list_items_api().add_change_item(target.title, owner=target.owner,
-                                                                  review_key=target.key, source=BACKFILL_SOURCE)
-                report.append(f"{target.key} | new open item | {cells[number]}")
+                                                                  review_key=target.key, source=BACKFILL_SOURCE,
+                                                                  kind=target.kind)
+                report.append(f"{target.key} | new open item | {cells[number]} | {target.kind}")
             else:
                 cells[number] = target
         if cells:

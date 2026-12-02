@@ -28,7 +28,7 @@ A held target admits only work that its hold rules permit.
   Names must be distinct and nonempty.
   Missing or unsupported kind, platform, or settings values raise `ConfigError` with the key.
   A missing settings file also raises `ConfigError`.
-  `BUILD_TARGETS_CONFIG` selects private test configuration.
+  `CONF_DIR` selects private test configuration.
 
 - `targets.py` re-exports those names, so callers import them from one place. `build_hold.py` imports `read_targets` from `target_config` directly; going through `targets` would form the import cycle `build_hold` → `targets` → `build_hold`.
 - A new `ssh` target needs a registry entry and its own settings file.
@@ -49,7 +49,8 @@ Standalone named module tests use the same default targets as full gates.
 Direct gates can use natedev or `mac-linux`.
 The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
-The controller writes a gate record for a full-suite guest request in the `mac-linux` folder of Buildlog.
+The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
+The record selection is `full` or `affected`, as on natedev. A named run writes no record.
 The record includes module times and Mac load at the start and end.
 A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
@@ -132,12 +133,14 @@ The retained remote helpers remain unreachable from these three commands.
 Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
 The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.
 The release time must be in the future.
-Both keep the target held until explicit release.
+Both keep the target held until the release time or an earlier release.
 A holder file uses its holder's fixed staff ID.
 Its `release_eta` stores the release instant; old `"unknown"` values remain readable.
-At that instant, status shows `release overdue since HH:MM <zone>`.
-The enforcer sends the holder one overdue message and keeps the hold in force.
-The holder releases the hold or repeats clear or drain with a later ETA.
+At that instant, the enforcer releases the hold and sends the holder one message (List 288).
+The user gets no message for a hold that ends.
+The holder can release the hold earlier, or repeat clear or drain with a later ETA to extend it.
+Under the release lock, the enforcer reads the holder file again, so an extended hold stays.
+If the enforcer does not run, status shows `release overdue since HH:MM <zone>`.
 `HolderIdentity.name` supplies the current display name.
 An explicit holder outside staff keeps its given key.
 Without `--holder`, the caller's native session must resolve to a staff member.
@@ -266,7 +269,7 @@ It saves no pass because a saved pass describes this machine.
 
 - An installed script writes one line to stderr and exits 2 when a guarded override is set, including an empty value.
   The guard checks `ADMISSION_SOCKET`, `CONF_DIR`, `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR`, `MAC_TEST_STATE_DIR`, and `MAC_TEST_CONFIG`.
-  It also checks `BUILD_TARGETS_SCRIPT`, `BUILD_TARGETS_CONFIG`, and `BUILD_TARGETS_NOW`.
+  It also checks `BUILD_TARGETS_SCRIPT` and `BUILD_TARGETS_NOW`.
   It refuses a `HOME` value that differs from the account home.
   A checkout's script accepts the overrides for tests.
   Run ownership comes from the staff row's `run` field.
@@ -504,7 +507,8 @@ clones, mktemp folders, scratchpad clones, scratch.py folders, other `/tmp`,
 Real budget and floor takes write one `sweep_trim` build-log row per affected
 target through `record.sweep_trim`. It records the host, absolute `folder`, UTC
 `at`, confirmed `bytes_freed`, `extent` (`whole` or `partial`) and `cause`
-(`budget take` or `floor take`). `whole` means none of the scanned build units
+(`budget take` or `floor take`). Mac session and mirror removals also write the causes
+`abandoned session` and `mirror removal`; the natedev readers skip them. `whole` means none of the scanned build units
 or incremental directories remain. Only successful last-link unlinks count as
 freed bytes; artifacts still linked from a clone free nothing. The floor writes
 the row before releasing the target's locks. Orphan cleanup alone writes no
