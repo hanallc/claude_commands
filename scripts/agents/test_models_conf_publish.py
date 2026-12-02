@@ -599,13 +599,12 @@ class RegistryPublishingTests(RegistryFixture):
     def test_identical_edit_publishes_after_interruption_following_the_atomic_write(self) -> None:
         before = self.dirty_state()
         program = '''
-from scripts.lib import models_registry
-name = 'write_text_atomic' if hasattr(models_registry, 'write_text_atomic') else '_atomic_write'
-write = getattr(models_registry, name)
+from scripts.lib import atomic_file, models_registry
+write = atomic_file.write_text_atomic
 def interrupted(path, text):
     write(path, text)
     raise SystemExit(17)
-setattr(models_registry, name, interrupted)
+atomic_file.write_text_atomic = interrupted
 p = models_registry.registry_path()
 text = p.read_text()
 models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gpt-b:max'), 'row edit')

@@ -45,7 +45,7 @@ else:
     from scripts.build_queue import admission_wire as wire
 from scripts.build_queue.system_clock import SystemClock
 
-from scripts.lib import conf, process_stat
+from scripts.lib import conf
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 
 BUILDS_SESSION = "builds"
@@ -853,6 +853,7 @@ def cpu_pool_path() -> Path:
 
 def _has_live_ancestor(owner_pid: int, owner_start: str) -> bool:
     from scripts.build_queue import admission_records as records
+    from scripts.lib import process_stat
 
     pid = os.getppid()
     seen: set[int] = set()

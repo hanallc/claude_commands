@@ -24,7 +24,6 @@ from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION_ENVIRONMENT
 from scripts.lib.operation_environment import agent_environment as agent_environment
-from scripts.lib.atomic_file import write_text_atomic
 
 if TYPE_CHECKING:
     from scripts.lib import waiting_rows
@@ -491,6 +490,7 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
 def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay, *,
              edit_after_fetch: Callable[[str], str] | None = None) -> bool:
     from scripts.lib import land_main, waiting_rows
+    from scripts.lib.atomic_file import write_text_atomic
     head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
     if len(head_and_branch) != 2 or not head_and_branch[1].startswith("refs/heads/"):
         raise OSError("registry publication refused: HEAD is not on a branch")
@@ -648,6 +648,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             replay = _catalog_replay(latest, result, changes)
         changed = registry_rows.values(latest) != registry_rows.values(result)
         if changed:
+            from scripts.lib.atomic_file import write_text_atomic
+
             if latest == before and not additive_catalog:
                 result = registry_rows.space_groups(after)
             write_text_atomic(path, result)

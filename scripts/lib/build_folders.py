@@ -29,13 +29,11 @@ import time
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final, overload, override
 from unicodedata import normalize
 
-from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, git_files, process_start
-from scripts.lib.boot_identity import boot_identity
+from scripts.lib import build_folder_lock
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
-from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR, LEGACY_GATE_STATE_DIR
-from scripts.lib.path_within import path_within
 
 if TYPE_CHECKING:
+    from scripts.lib import git_files, process_start
     from scripts.lib.conf import ConfigRead
 
 TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
@@ -102,7 +100,7 @@ def require_no_removal_mark(path: Path) -> None:
         raise BlockingIOError(errno.EWOULDBLOCK, "source removal has already started", str(folder))
 
 
-class _SourceObjectCache(dict[Path, git_files.AlternateEvidence]):
+class _SourceObjectCache(dict[Path, "git_files.AlternateEvidence"]):
     """Identify callbacks that occur while the scan reads an alternates file."""
 
     last_lookup: Path | None = None
@@ -123,6 +121,8 @@ class _SourceObjectCache(dict[Path, git_files.AlternateEvidence]):
 
 
 def _hold_git_source_claims(source: Path, stack: ExitStack) -> tuple[set[int], tuple[Path, ...]]:
+    from scripts.lib import git_files
+
     descriptors = set(stack.enter_context(build_folder_use(source)))
     root = build_root().resolve()
     checked: set[Path] = set()
@@ -270,6 +270,9 @@ class _GateSuiteOwner:
 
     @classmethod
     def current(cls) -> _GateSuiteOwner:
+        from scripts.lib import process_start
+        from scripts.lib.boot_identity import boot_identity
+
         pid = os.getpid()
         start = process_start.process_start(pid)
         if sys.platform == "darwin":
@@ -280,6 +283,8 @@ class _GateSuiteOwner:
             return cls(pid, start, _NoGateBootIdentity())
 
     def publish(self, path: Path, directory: int, folder: os.stat_result) -> None:
+        from scripts.lib import process_start
+
         fields = _read_folder_lease(path, directory)
         fields.update(pid=self.pid, device=folder.st_dev, inode=folder.st_ino)
         if isinstance(self.start, process_start.Started):
@@ -839,6 +844,8 @@ def _fixed_checkout_can_use_allocator(path: Path) -> bool:
             return True
         if isinstance(registration, FixedCheckoutNotRegistered):
             return False
+        from scripts.lib import git_files
+
         checkout = git_files.at(path)
         identity = CopyDirectoryIdentity.from_stat(checkout.common_dir_status)
         _ = _copy_git_checkout(path, checkout.common_dir, identity)
@@ -849,8 +856,9 @@ def _fixed_checkout_can_use_allocator(path: Path) -> bool:
 
 def _fixed_placement_scratch_paths() -> list[Path]:
     """List scratch roots that do not come from the checkout settings."""
-    from scripts.lib import session_folder
     from scripts.build_targets import target_config
+    from scripts.lib import session_folder
+    from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR, LEGACY_GATE_STATE_DIR
 
     paths = [
         Path("/tmp/claude"), session_folder.former_root(),
@@ -868,7 +876,7 @@ def _fixed_placement_scratch_paths() -> list[Path]:
 
 def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_checkout: bool = False) -> Path:
     """Check the placement before fixed checkouts can use the root."""
-    from scripts.lib import session_folder
+    from scripts.lib import cargo_target_config, session_folder
 
     if not root.is_absolute():
         raise InvalidFixedBuildRoot(f"{root}: the fixed build root must be absolute")
@@ -1357,6 +1365,8 @@ def make_test_runs_parent(parent: Path) -> None:
 
 def gate_parent_in_checkout(parent: Path) -> bool:
     """Check the gate parent or its first existing ancestor for a Git checkout."""
+    from scripts.lib import git_files
+
     resolved = parent.resolve()
     ancestor = next(path for path in (resolved, *resolved.parents) if path.is_dir())
     try:
@@ -1849,6 +1859,8 @@ def _linux_mount_points() -> tuple[Path, ...]:
 
 def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
+    from scripts.lib.path_within import path_within
+
     physical = path.resolve()
     root = _root_for_paths(physical)
     if (path_within(root, physical) or physical == Path("/build")
@@ -2245,11 +2257,15 @@ def _recorded_path(fields: Mapping[str, object], key: str) -> Path:
 
 def linked_build_checkout(path: Path, source: Path) -> git_files.Checkout:
     """Verify that a build checkout links to its source repository."""
+    from scripts.lib import git_files
+
     repository = git_files.at(source)
     return _copy_git_checkout(path, repository.common_dir, CopyDirectoryIdentity.from_stat(repository.common_dir_status))
 
 
 def _copy_git_checkout(path: Path, common: Path, common_identity: CopyDirectoryIdentity) -> git_files.Checkout:
+    from scripts.lib import git_files
+
     checkout = git_files.at(path)
     if (not stat.S_ISREG((path / ".git").lstat().st_mode)
             or checkout.common_dir != common
@@ -2308,6 +2324,8 @@ def _validate_numbered_copy_record(path: Path, form: BuildCopy, directory: int,
     if identity != CopyDirectoryIdentity.from_stat(os.stat(path.name, dir_fd=directory, follow_symlinks=False)):
         raise ValueError("copy directory identity changed")
     checkout = _copy_git_checkout(path, common, common_identity)
+    from scripts.lib import git_files
+
     if git_files.at(source).common_dir != common:
         raise ValueError("copy source changed")
     git_identity = CopyDirectoryIdentity.from_stat(checkout.git_dir_status)
@@ -2425,6 +2443,8 @@ def numbered_copy_envrc(envrc: Path, *, trusted_source: Callable[[Path], bool]) 
 
 
 def _copy_creation_fields(path: Path, info: os.stat_result, source: Path, fields: dict[str, object]) -> None:
+    from scripts.lib import git_files
+
     repository = git_files.at(source)
     fields.update(copy_path=str(path.absolute()), source_path=str(source),
                   copy_device=info.st_dev, copy_inode=info.st_ino,
@@ -2433,6 +2453,8 @@ def _copy_creation_fields(path: Path, info: os.stat_result, source: Path, fields
 
 
 def _prepare_copy_reuse(path: Path, directory: int, spec: BuildFolderSpec, fields: dict[str, object]) -> bool:
+    from scripts.lib import git_files
+
     form = BuildCopy(spec.repository, spec.unit, spec.number)
     if _copy_is_kept(path, directory):
         raise FileExistsError(f"{path}: numbered copy is kept")
@@ -2522,6 +2544,8 @@ def reset_numbered_copy_cargo(path: Path) -> bool:
 
 def record_numbered_copy_source(path: Path, source: Path, commit: str) -> None:
     """Publish the prepared commit while the maker holds the numbered copy lock."""
+    from scripts.lib import git_files
+
     form = _record_numbered_copy_path(path)
     with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
         _current_copy_lock(path, directory)
@@ -2988,6 +3012,8 @@ def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released:
         if released:
             record = _read_folder_lease(path, directory)
         else:
+            from scripts.lib import process_start
+
             started = process_start.process_start(spec.owner_pid or os.getpid())
             if isinstance(started, (process_start.Started, process_start.Zombie)):
                 record["process_start"] = started.start
@@ -3886,6 +3912,8 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
             children = folders | links
             layout.check_leases(path, directory, entries | folders, original=original)
             if review_root is not None:
+                from scripts.lib import git_files
+
                 review_path = review_root / path.relative_to(scan_root)
                 if ("pack" in folders or git_files.has_git_storage(review_path, folders, entries)
                         or any(len(name) in (38, 40, 62, 64) and _LOOSE_OBJECT_HASH.fullmatch(name) for name in files)):
@@ -4081,6 +4109,8 @@ def _check_unregistered_fixed_checkout(
     checkout: Path, source: FixedCheckoutSource | Literal["folder-only"], registration: FixedCheckoutRegistrationState,
 ) -> None:
     if isinstance(source, FixedCheckoutSource) and isinstance(registration, FixedCheckoutNotRegistered):
+        from scripts.lib import git_files
+
         repository = source.repository.resolve(strict=True)
         source = FixedCheckoutSource(repository, source.registration)
         _require_new_fixed_registration(checkout, source, git_files.at(repository).common_dir)
@@ -4089,6 +4119,8 @@ def _check_unregistered_fixed_checkout(
 def _worktree_registration_leftovers(
     checkout: Path, staging: Path, *, plan: FixedCheckoutRegistration,
 ) -> Iterator[FixedRegistrationFinding]:
+    from scripts.lib import git_files
+
     registry = staging.parent / "worktrees"
     try:
         parent = os.open(registry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -4140,6 +4172,8 @@ _FIXED_LEASE_TEMPORARY = re.compile(r"[0-9a-f]{16}\.tmp")
 def _fixed_registration_siblings(
     checkout: Path, *, plan: FixedCheckoutRegistration,
 ) -> Iterator[FixedRegistrationFinding]:
+    from scripts.lib import atomic_file
+
     lease_prefix = lease_path(checkout).name + "."
     try:
         with os.scandir(checkout.parent) as entries:
@@ -4182,6 +4216,8 @@ def _require_new_fixed_registration(
 
 def _register_fixed_build_checkout(source: Path, checkout: Path, commit: str, staging: Path) -> None:
     """Link the fixed folder to its source and preserve existing files."""
+    from scripts.lib import atomic_file
+
     locks = held_build_folder_descriptors()
     timeout = repository_git_timeout()
 
@@ -4215,6 +4251,8 @@ def fixed_build_checkout_preparation(
     source: Path, path: Path, commit: str, *, registration: FixedCheckoutRegistration,
 ) -> Generator[git_files.Checkout]:
     """Verify the checkout and record its source after the first preparation."""
+    from scripts.lib import git_files
+
     source = source.resolve(strict=True)
     with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
         _current_copy_lock(path, directory)
@@ -5164,6 +5202,7 @@ def run_build(owner: str, name: str, command: Sequence[str], *, showrunner: str 
     """Keep the folder until the command and its descendants stop."""
     import json
 
+    from scripts.lib.boot_identity import boot_identity
     from scripts.lib.removal_guard import OWNER_MARKER
 
     settings = _settings()
