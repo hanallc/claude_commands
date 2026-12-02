@@ -892,10 +892,11 @@ class GateWorker:
             while self.clock() < deadline:
                 try:
                     if not requested:
-                        reply = self.cleanup_call(self.box_region, 'terminate-instances', '--instance-ids',
-                                                  instance, deadline=deadline)
-                        if reply == 'deadline reached':
+                        timeout = self.cleanup_timeout('terminate-instances', deadline)
+                        if timeout == 'deadline reached':
                             break
+                        _ = self.regional_api(self.box_region).call('terminate-instances', '--instance-ids',
+                                                                  instance, timeout_s=timeout)
                         requested = True
                     api = self.regional_api(self.box_region)
                     timeout = self.cleanup_timeout('describe-instances', deadline)
