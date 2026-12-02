@@ -117,6 +117,12 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .tile-parts { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-bottom: 4px; }
 .tile-part { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; }
 .tile-outside .tile-usd, .tile-outside .tile-part { color: var(--warning); }
+/* The breakdown of a card: Used, Fixed with its Hana storage part, Booked and Total (nate, List 1023). */
+.tile-breakdown { display: grid; gap: 2px; margin: 6px 0; font-size: 0.86rem; }
+.tile-row { display: flex; justify-content: space-between; gap: 16px; color: var(--ink-2); }
+.tile-row .n { font-variant-numeric: tabular-nums; text-align: right; }
+.tile-row.sub { padding-left: 16px; color: var(--ink-3); }
+.tile-row.total { border-top: 1px solid var(--line); padding-top: 3px; margin-top: 2px; font-weight: 700; color: var(--ink); }
 #spend .note { margin-top: 12px; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
@@ -247,7 +253,6 @@ const SVG = "http://www.w3.org/2000/svg";
 const SHOW = [["spot", "Spot price", "Spot", "USD/h"], ["cost", costViewLabel(), "Gate", "USD"],
               ["quota", "Quota", "Fit", "boxes"]];
 const TYPES = [["standard", "Standard"], ["gpu", "GPU"]];
-const RUN_SCOPE_ALIASES = new Map([["merge-gate", "gate"], ["targeted-test", "test-affected"]]);
 const query = new URLSearchParams(location.search);
 let shown = new Set(data.regions);
 const measures = new Set(query.has("show") ? query.get("show").split(",") : SHOW.map(([key]) => key));
@@ -258,8 +263,7 @@ const QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts";
 let amountDrafts = null;
 // By default the price table hides a region with no Spot offer for any type.
 let offeredOnly = query.get("offers") !== "all";
-const savedScope = query.get("runs");
-let scope = RUN_SCOPE_ALIASES.get(savedScope) ?? savedScope;
+let scope = query.get("runs");
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -458,7 +462,17 @@ function drawSpend() {
     const parts = element("div", undefined, "tile-parts");
     parts.append(part(tile.usd, tile.inside ?? "", "tile-inside"));
     if (tile.outside) parts.append(part(tile.outside.usd, tile.outside.label, "tile-outside"));
-    box.append(element("div", tile.label, "tile-label"), parts, element("div", tile.note, "tile-note"));
+    box.append(element("div", tile.label, "tile-label"), parts);
+    if (tile.breakdown) {
+      const list = element("div", undefined, "tile-breakdown");
+      for (const row of tile.breakdown) {
+        const line = element("div", undefined, row.kind ? `tile-row ${row.kind}` : "tile-row");
+        line.append(element("span", row.label), element("span", row.usd, "n"));
+        list.append(line);
+      }
+      box.append(list);
+    }
+    box.append(element("div", tile.note, "tile-note"));
     if (tile.title) box.title = tile.title;
     return box;
   });

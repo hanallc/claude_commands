@@ -1698,6 +1698,7 @@ The execution guard still checks the token owner before cargo starts.
 The client reports the retry interval once when a connection fails.
 A successful connection resets that interval.
 At the limit, the client exits with status 2, and verify starts no cargo.
+The client writes one line to the shared limit record when the configured `unreachable_limit_seconds` stops or refuses work.
 
 Cancellation, a hold, and departure for the Mac release the token.
 A later local attempt takes the token again after its next grant.
@@ -2489,7 +2490,7 @@ For Verify, the running `verify.sh` process must lead the recorded command group
 The server checks that the Verify leader and the step holder belong to the record's run slice.
 Kill uses that record to stop the whole Verify call, including later steps.
 The Verify reference stays the same when a new step starts in the same call.
-A test run row (step `gate`, `test-affected`, `merge-gate` or `targeted-test`) gets Kill through its `copies.py` run (List 1010).
+A test run row with step `gate` or `test-affected` offers Kill through its `copies.py` run (List 1010).
 The service saves that run in the row's `owner_run` from the request's run identity; a local row uses its `run`.
 Kill needs a live `copies.py` with exactly one child, and that child is `gate.py`.
 The caller session must match exactly one staff row.

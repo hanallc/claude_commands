@@ -88,7 +88,11 @@ The index maps each former step and call field name in `index.FORMER_FIELDS` to 
    - `swap_used_bytes` is SwapTotal minus SwapFree.
    - The stall fields are the raw counters since boot, in microseconds.
    - `cpu_stall_some_us`, `cpu_stall_full_us`, `io_stall_some_us` and `io_stall_full_us` are optional PSI counters since boot, in microseconds, from `/proc/pressure/cpu` and `/proc/pressure/io` (`read_pressure(path) -> PartialStallTotals`). A missing file or a malformed counter makes only that counter `null`, and the sample is still written; CPU kernels may omit `full`.
-   - `cpu_idle_ticks`, `cpu_iowait_ticks` and `cpu_total_ticks` come from the aggregate `cpu ` line in `/proc/stat`, in USER_HZ ticks. `parse_cpu_ticks(text) -> CpuTicks(idle, iowait, total)` sums the first eight fields (user, nice, system, idle, iowait, irq, softirq, steal); guest fields are already included in user and nice. It raises `ValueError` on a missing or short line, and `read_cpu_ticks(path) -> CpuTicks | Unmeasured` turns that or an `OSError` into `Unmeasured`, which writes all three as `null`.
+   - `cpu_idle_ticks`, `cpu_iowait_ticks` and `cpu_total_ticks` come from the aggregate `cpu ` line in `/proc/stat`, in USER_HZ ticks.
+     `parse_cpu_ticks(text)` returns `CpuTicks` with the `user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`, and `steal` counters.
+     The `total` property sums those counters. The `user` and `nice` counters already include the guest ticks.
+     The parser raises `ValueError` if the aggregate line is missing, short, or has a malformed counter.
+     `read_cpu_ticks(path)` returns `Unmeasured` on `ValueError` or `OSError`. The sample then records all three fields as `null`.
    - The slice fields (`builds_anon_bytes`, `sccache_in_service`, `ci_anon_bytes`) are in `docs/as-built/build-memory-admission.md`.
    - `power_profile` is power-profiles-daemon's `Profile=` value under `[State]` (`performance`, `balanced`, `power-saver`); `power_profile_since` is the state file's mtime as `store.utc_iso`, the moment the daemon last wrote it. Both are `null` when `read_power_profile` answers `Unmeasured.VALUE`.
 2. The file sits in the host folder beside `<YYYY-MM>.jsonl`. `index.update()` already reads every `<root>/*/*.jsonl` and dispatches on `kind` through `ADDERS`, so `add_sample` picks the lines up incrementally with no special case. The hourly `buildlog sync` copies the host folder, so the Mac's index gets natedev's samples too.

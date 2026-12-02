@@ -27,6 +27,7 @@ from scripts.buildlog.parse import cargo_subcommand
 from scripts.lib import cargo_target_config, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import StepNames, command_script, read_step_names
+from scripts.mac_test import mac_cpu
 from scripts.build_queue import admission_records
 from scripts.message.unit_labels import UnitLabels
 from scripts.message import unit_labels
@@ -151,6 +152,7 @@ class MacBuildReading:
     error: str = ""
     unplaced_runs: tuple[UnplacedMacRun, ...] = ()
     home: str = ""
+    cpu: mac_cpu.MacCpuReading = dataclass_field(default_factory=mac_cpu.MacCpuReading)
 
 
 def mac_reading_path() -> Path:
@@ -262,7 +264,7 @@ def read_mac_builds() -> MacBuildReading:
         return MacBuildReading(float(cast(float, data["read_at"])), tuple(mac_build_from_record(row) for row in rows),
                                str(data.get("error", "")), tuple(unplaced_run_from_record(row)
                                    for row in cast(list[dict[str, object]], data.get("unplaced_runs", []))),
-                               str(data.get("home", "")))
+                               str(data.get("home", "")), mac_cpu.reading_from_record(data.get("cpu")))
     except (OSError, ValueError, TypeError, KeyError) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         return MacBuildReading(0, (), "Mac reading unavailable")
@@ -285,7 +287,8 @@ def rustc_cpu_source() -> str:
         rustc_cpu.cargo_record_name, rustc_cpu.records_folder, rustc_cpu.recorded_seconds, rustc_cpu.wrapper_active))
 
 
-def mac_build_script() -> str:
+def mac_build_script(previous_ticks: mac_cpu.HostCpuTicks | mac_cpu.HostCpuNotReported =
+                     mac_cpu.HOST_CPU_NOT_REPORTED) -> str:
     """Read cargo tile registrations and process trees in one SSH call."""
     return ("python3 - <<'MAC_READING'\n" + inspect.getsource(cargo_target_config) + rustc_cpu_source()) + r'''
 import ctypes
@@ -793,7 +796,7 @@ def read_reading():
 
 print(json.dumps(read_reading()))
 print("rc=0")
-''' + "MAC_READING\n"
+''' + mac_cpu.host_sample_source(previous_ticks) + "MAC_READING\n"
 
 
 def refresh_mac_builds() -> None:
@@ -805,10 +808,12 @@ def refresh_mac_builds() -> None:
     try:
         settings = conf.read("mac_test")
         result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o",
-            f"ConnectTimeout={settings.number('connect_timeout_s'):g}", settings.text("host"), mac_build_script()],
+            f"ConnectTimeout={settings.number('connect_timeout_s'):g}", settings.text("host"),
+            mac_build_script(previous.cpu.ticks)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=10)
-        if result.returncode or result.stderr or not result.stdout.endswith("rc=0\n"):
-            raise ValueError(" ".join(result.stderr.split()) or "Mac activity check failed")
+        sample, diagnostics = mac_cpu.split_host_sample(result.stderr)
+        if result.returncode or diagnostics or not result.stdout.endswith("rc=0\n"):
+            raise ValueError(" ".join(diagnostics.split()) or "Mac activity check failed")
         data = cast(dict[str, object], json.loads(result.stdout.removesuffix("rc=0\n")))
         records = cast(list[dict[str, object]], data["builds"])
         unplaced = tuple(unplaced_run_from_record(row) for row in
@@ -822,16 +827,18 @@ def refresh_mac_builds() -> None:
                 evidence = cast(dict[str, object], source)
                 evidence["parent_command"] = source_observed_program(str(evidence.get("parent_command", "")))
             builds.append(mac_build_from_record(row))
+        cpu = previous.cpu.update(sample, ((build.pid, build.started_at) for build in previous.builds),
+                                  ((build.pid, build.started_at) for build in builds))
         reading = MacBuildReading(now, tuple(sorted(builds, key=lambda build: build.started_at)),
-                                  unplaced_runs=unplaced, home=str(data.get("home", "")))
+                                  unplaced_runs=unplaced, home=str(data.get("home", "")), cpu=cpu)
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         reading = MacBuildReading(previous.read_at, previous.builds, "Mac reading unavailable",
-                                  previous.unplaced_runs, previous.home)
+                                  previous.unplaced_runs, previous.home, previous.cpu)
     write_text_atomic(mac_reading_path(), json.dumps({"read_at": reading.read_at, "error": reading.error,
         "builds": [mac_build_record(build) for build in reading.builds],
         "unplaced_runs": [unplaced_run_record(run) for run in reading.unplaced_runs],
-        "home": reading.home}), new_file_mode=0o644)
+        "home": reading.home, "cpu": mac_cpu.reading_record(reading.cpu)}), new_file_mode=0o644)
 
 def step_counter(step: admission_records.RunningStep) -> progress_profile.ProgressCounter | progress_profile.NoCounter:
     """Read the counter from the local memory reading."""

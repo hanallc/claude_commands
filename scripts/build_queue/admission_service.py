@@ -5880,7 +5880,7 @@ class AdmissionServer:
             stem = stem.with_name(stem.name + "0")
         if profile.step == "build":
             shape = build_shape(list(request.argv)).key
-        elif profile.step in {"gate", "merge-gate"}:
+        elif profile.step == "gate":
             shape = gate.gate_shape(request.argv)
         else:
             shape = ""
