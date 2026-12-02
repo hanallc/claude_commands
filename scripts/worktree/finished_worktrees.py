@@ -231,14 +231,15 @@ def main(arguments: list[str]) -> int:
     if len(arguments) != 3:
         print("usage: make_worktree.sh <repo-word> <unit> <short-name>", file=sys.stderr)
         return 2
-    repo, unit, short_name = arguments
+    repo, requested_unit, short_name = arguments
     try:
-        destination = build_folders.worktree_path(repo, unit, short_name).resolve()
+        snapshot = worktrees.make_staff_record()
+        owner = worktrees.require_make_owner(requested_unit, snapshot)
+        destination = build_folders.worktree_path(repo, owner.name, short_name).resolve()
         source = worktree_records.main_checkout_for_word(repo)
-        snapshot = worktrees.staff_record()
-        finished = finished_worktrees(source, destination, unit, snapshot)
+        finished = finished_worktrees(source, destination, owner.name, snapshot)
         if not finished:
-            print(worktrees.make(repo, unit, short_name, snapshot))
+            print(worktrees.make_staff_worktree(repo, short_name, source, snapshot, owner))
             return 0
     except worktree_records.Refused as error:
         print(error, file=sys.stderr)
@@ -246,7 +247,7 @@ def main(arguments: list[str]) -> int:
     except (OSError, ValueError, KeyError, staff.StaffRefused, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
-    print(f"{unit} has finished worktrees.", *finished, sep="\n", file=sys.stderr)
+    print(f"{owner.name} has finished worktrees.", *finished, sep="\n", file=sys.stderr)
     print("1. Get the showrunner's yes for each exact path.", file=sys.stderr)
     print("2. Write each record in ~/.local/state/removal-lists/by-hand.log as " +
           "~/.claude/docs/as-built/removal-by-hand.md specifies.", file=sys.stderr)

@@ -523,19 +523,37 @@ def staff_record() -> staff.StaffSnapshot:
         return staff.StaffSnapshot(())
 
 
-def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+def make_staff_record() -> staff.StaffSnapshot:
+    from scripts.production import staff
+
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.StaffSnapshot(())
+
+
+def require_make_owner(unit: str, snapshot: staff.StaffSnapshot) -> staff.StaffRow:
     from scripts.agents import remote
+    from scripts.production import staff
+
+    owner = snapshot.by_worktree(remote.local_machine(), Path.cwd())
+    if owner is None:
+        owner = snapshot.owner_of(staff.caller_identity())
+    if owner is None:
+        raise Refused(1, "make: the caller has no staff row or unit owner")
+    if unit != owner.name:
+        raise Refused(1, f"make: unit {unit!r} differs from the caller's current name {owner.name!r}")
+    return owner
+
+
+def caller_branch(repo: Path, owner: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
     from scripts.production import session_staff
 
-    resolver = session_staff.RowResolver(snapshot)
-    member = resolver.member_by_folder(remote.local_machine(), caller)
-    if isinstance(member, session_staff.MemberFound):
-        branch = resolver.merge_branch(member.row)
-        if isinstance(branch, session_staff.Branch):
-            return member.row.name, branch.name
-    # With no merge branch, no production merge ends the tree: it stays.
+    branch = session_staff.RowResolver(snapshot).merge_branch(owner)
+    if isinstance(branch, session_staff.Branch):
+        return branch.name
     head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
-    return "", head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
+    return head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
 
 
 def has_branch(repo: Path, branch: str) -> bool:
@@ -1257,16 +1275,25 @@ def _allow_copied_envrc(source: Path, checkout: Path) -> None:
 
 def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | FrozenWorktreeSource) -> Path:
     """Make a named worktree from the selected source."""
-    path = build_folders.worktree_path(repo, unit, short_name)
     if isinstance(snapshot, FrozenWorktreeSource):
         source = main_checkout(snapshot.checkout)
         if build_folders.repo_word(source) != repo:
             raise ValueError(f"{source}: the repo word {repo!r} differs from origin")
-        owner, merge_branch, start = unit, "", snapshot.commit
-    else:
-        source = main_checkout_for_word(repo)
-        owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
-        start = "HEAD"
+        return _make_named_checkout(repo, unit, short_name, source, snapshot.commit,
+                                    merge_branch="", fixed_base=True)
+    owner = require_make_owner(unit, snapshot)
+    return make_staff_worktree(repo, short_name, main_checkout_for_word(repo), snapshot, owner)
+
+
+def make_staff_worktree(repo: str, short_name: str, source: Path,
+                        snapshot: staff.StaffSnapshot, owner: staff.StaffRow) -> Path:
+    return _make_named_checkout(repo, owner.name, short_name, source, "HEAD",
+                                merge_branch=caller_branch(source, owner, snapshot), fixed_base=False)
+
+
+def _make_named_checkout(repo: str, unit: str, short_name: str, source: Path, start: str, *,
+                         merge_branch: str, fixed_base: bool) -> Path:
+    path = build_folders.worktree_path(repo, unit, short_name)
     branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
@@ -1274,8 +1301,8 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
         if refusal:
             raise Refused(1, f"make_worktree: {refusal}")
     return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
-                           output_record(repo, unit, short_name), owner=owner, merge_branch=merge_branch,
-                           fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
+                           output_record(repo, unit, short_name), owner=unit, merge_branch=merge_branch,
+                           fixed_base=fixed_base, use_recorded_branch=True,
                            carry_envrc_permission=True)
 
 
@@ -4757,7 +4784,7 @@ def main() -> int:
                 retire(cast(str, arguments.unit))
             case "make":
                 path = make(cast(str, arguments.repo), cast(str, arguments.unit),
-                            cast(str, arguments.short_name), staff_record())
+                            cast(str, arguments.short_name), make_staff_record())
                 print(path)
             case "move":
                 with redirect_stdout(sys.stderr):
