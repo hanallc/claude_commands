@@ -900,6 +900,7 @@ The recorder saves the canceled status, stopped outcome, reason, and notice in o
 After the stop or recorder cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
+An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
 `end` also closes a stopped pane whose only hold is the DONE wait of an interrupted pass; a live run still keeps it.
 Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
 The pane close keeps the staff row and native conversation.

@@ -1,6 +1,7 @@
 """Check tip records and branch changes with a private origin."""
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from unittest import mock
 from scripts.build_queue import admission_client, admission_records
 from scripts.agents import remote
 from scripts.build_queue.queue_fixture import head_reading, queue_read_fixture
-from scripts.lib import build_copies
+from scripts.lib import build_copies, build_folders
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.production import land_runs, merge_checkpoint, staff
@@ -145,6 +146,37 @@ class TipTests(unittest.TestCase):
         _ = self.push("other-item", self.second)
         self.assertNotIn("example-disk-r1", self.branches())
         self.assertEqual(self.rows()["example-disk-r1"]["state"], "deleted")
+
+    def write_copy_sidecars(self, repository: str) -> Path:
+        copy = build_folders.copy_path(repository, "worker", 1)
+        copy.parent.mkdir(parents=True)
+        copy.with_suffix(".lock").touch()
+        _ = build_folders.lease_path(copy).write_text("{", encoding="utf-8")
+        return copy
+
+    def test_free_copy_sidecars_without_a_folder_do_not_keep_a_tip(self) -> None:
+        copy = self.write_copy_sidecars("sample")
+        _ = self.push("disk", self.first)
+
+        output = self.push("disk", self.second)
+        self.assertIn("branch: deleted — origin/example-disk-r1", output)
+        self.assertNotIn("example-disk-r1", self.branches())
+        self.assertEqual(self.rows()["example-disk-r1"]["state"], "deleted")
+        self.assertFalse(copy.exists())
+        self.assertTrue(copy.with_suffix(".lock").is_file())
+        self.assertTrue(build_folders.lease_path(copy).is_file())
+
+    def test_held_copy_with_an_unreadable_lease_keeps_a_tip(self) -> None:
+        copy = self.write_copy_sidecars("other")
+        copy.mkdir()
+        _ = self.push("disk", self.first)
+
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            output = self.push("disk", self.second)
+            self.assertIn(f"cannot read the copy lease at {copy}", output)
+            self.assertEqual(self.branches()["example-disk-r1"], self.first)
+            self.assertEqual(self.rows()["example-disk-r1"]["state"], "waits for its use to end")
 
     def test_changed_origin_tip_stays(self) -> None:
         _ = self.push("disk", self.first)
