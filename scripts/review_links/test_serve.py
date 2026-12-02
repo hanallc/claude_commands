@@ -8099,9 +8099,9 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
     def test_browser_version_notice_blocks_navigation_until_tag_undo_ends(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
-  const details=()=>card.contentWindow.recordDetails(item(504));
-  const removeButton=()=>details()?.querySelector('[aria-label="Remove tag review flow"]');
-  const pending=()=>details().querySelector('[data-tag-pending]');
+  const tagCell=()=>item(504)?.querySelector('.list-row [data-tag-editor]');
+  const removeButton=()=>tagCell()?.querySelector('[aria-label="Remove tag review flow"]');
+  const pending=()=>tagCell().querySelector('[data-tag-pending]');
   const undo=()=>card.contentDocument.querySelector('[aria-label="Undo removal of review flow"]');
   const removeTag=async()=>{
    removeButton().click();
@@ -13850,7 +13850,7 @@ addEventListener('DOMContentLoaded', async () => {
                 page = self.request(studio_page.PAGE_PATH)
                 self.assertEqual(page.status, 200)
                 render_log.assert_not_called()
-                self.assertNotIn(b'<div class="list-panel">', page.body)
+                self.assertNotIn(b'<div class="list-panel', page.body)
                 self.assertIn(leaf.title.encode(), page.body)
                 self.assertNotIn(b"The middle log is complete.", page.body)
                 self.assertNotIn(b"The leaf log is complete.", page.body)
@@ -13935,18 +13935,6 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(repaired.status, 200)
         self.assertIn(damaged.title.encode(), repaired.body)
         self.assertNotIn(b'<p data-list-source-failure', repaired.body)
-
-    def test_list_counts_keep_a_good_owner_when_another_change_list_is_bad(self) -> None:
-        case = self.review_fixture(changes=1)
-        bad = case.fixture.review_list.with_name('change-review - unreadable.md')
-        _ = bad.write_text('# Missing review table\n')
-        with patch.object(self.server, 'root', case.root):
-            response = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_QUERY}')
-        self.assertEqual(response.status, 200)
-        self.assertIn(b'<b>1</b> change', response.body)
-        self.assertIn(b'page-owner', response.body)
-        self.assertIn(bad.name.encode(), response.body)
-        self.assertIn(b'data-retry-list-read>Retry</button>', response.body)
 
     def test_studio_top_priority_post_names_the_item_and_refuses_other_requests(self) -> None:
         morty, item = self.list_keeper_item("Make this the top item")

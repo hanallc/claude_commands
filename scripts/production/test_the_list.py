@@ -6,6 +6,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -204,6 +205,26 @@ class TheListTests(unittest.TestCase):
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
 
+    def old_record(self, title: str = "Deliver the page", *,
+                   changes: the_list.ItemChanges | None = None) -> the_list.ListItem:
+        """Item 753: only a record from before the type field has no type, in its fields or in its log."""
+        item = self.add(title, changes=changes)
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        stored = re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE)
+
+        def untyped(line: str) -> str:
+            if not line.startswith("- {"):
+                return line
+            entry = cast(dict[str, object], json.loads(line[2:]))
+            fields = entry.get("fields")
+            if isinstance(fields, dict):
+                _ = cast(dict[str, object], fields).pop("item_type", None)
+            return "- " + json.dumps(entry, ensure_ascii=False)
+
+        _ = path.write_text("".join(untyped(line.removesuffix("\n")) + line[len(line.removesuffix("\n")):]
+                                    for line in stored.splitlines(keepends=True)))
+        return the_list.load(MORTY.id, item.id)
+
     def test_reached_main_reads_the_state_and_the_states_before_a_close(self) -> None:
         cases = {the_list.ItemState.WORKING: False, the_list.ItemState.BLOCKED: False,
                  the_list.ItemState.DELIVERED: True}
@@ -277,6 +298,29 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(the_list.sequence_steps(items, alone.number), ())
         _ = the_list.update(MORTY.id, end.id, {"blocked_by": ()}, source="morty")
         self.assertNotIn(end.number, the_list.after_links(MORTY.id))
+
+    def test_link_item_adds_a_related_or_after_link_and_refuses_bad_numbers(self) -> None:
+        before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
+        other = self.add("Other", changes={"state": the_list.ItemState.WORKING})
+        item = self.add("Links", changes={"state": the_list.ItemState.WORKING})
+
+        def link(number: int, order: str) -> the_list.ListItem:
+            request = the_list.PageRequest(uuid4().hex, "link-item", json.dumps([number, order]))
+            return the_list.save_link_item(MORTY.id, item.id, request)
+
+        related = link(other.number, "related")
+        self.assertEqual((related.state, related.related_to), (the_list.ItemState.WORKING, (other.number,)))
+        waits = link(before.number, "after")
+        self.assertEqual((waits.state, the_list.after_numbers(waits)), (the_list.ItemState.BLOCKED, (before.number,)))
+        refusals = ((item.number, "related", "An item cannot link to itself."),
+                    (other.number, "after", f"Item {other.number} is already linked."),
+                    (before.number, "related", f"Item {before.number} is already linked."),
+                    (9999, "related", "Item 9999 does not exist."),
+                    (other.number, "later", "Choose Related or After."))
+        for number, order, message in refusals:
+            with self.subTest(number=number, order=order), self.assertRaisesRegex(the_list.ListError, re.escape(message)):
+                _ = link(number, order)
+        self.assertEqual(the_list.load(MORTY.id, item.id), waits)
 
     def test_link_order_makes_an_item_wait_and_start_and_refuses_a_circle(self) -> None:
         before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
@@ -477,7 +521,7 @@ class TheListTests(unittest.TestCase):
 
     def test_previous_reader_accepts_tag_add_and_last_removal(self) -> None:
         previous = self.previous_list_reader()
-        item = self.add(changes={"latest_status": "The page is ready."})
+        item = self.old_record(changes={"latest_status": "The page is ready."})
         original = previous.load(MORTY.id, item.id)
         tag = the_list.Tag('Review "flow"')
         added = the_list.add_tag(MORTY.id, item.id, tag, source="morty")
@@ -512,7 +556,7 @@ class TheListTests(unittest.TestCase):
                          [{"tags": (tag,)}, {"next_step": "Run checks."}, {"tags": ()}])
 
     def test_tag_edits_leave_unread_and_mark_read_target_unchanged(self) -> None:
-        item = self.add()
+        item = self.old_record()
         target = the_list.unread_update(item)
         assert isinstance(target, the_list.UnreadUpdate)
         tag = the_list.Tag("build")
@@ -536,9 +580,9 @@ class TheListTests(unittest.TestCase):
 
     def test_previous_reader_keeps_added_fields_and_status_time_with_tags(self) -> None:
         previous = self.previous_list_reader()
-        original = self.add(changes={"latest_status": "The page is ready."})
+        original = self.old_record(changes={"latest_status": "The page is ready."})
         tag = the_list.Tag("review flow")
-        tagged = self.add(changes={"latest_status": original.latest_status, "tags": (tag,)})
+        tagged = self.old_record(changes={"latest_status": original.latest_status, "tags": (tag,)})
         original_saved = previous.load(MORTY.id, original.id)
         tagged_saved = previous.load(MORTY.id, tagged.id)
         with self.subTest(operation="add"):
@@ -3385,7 +3429,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")
-        item = self.add()
+        item = self.old_record()
         key = "runner/C11"
         single = "Check the margin."
         multiple = single + "\r\n\nKeep the second paragraph."
@@ -4397,7 +4441,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn('unread_since: ""\n', path.read_text())
 
     def test_item_type_reads_the_stored_type_the_report_kind_or_a_question(self) -> None:
-        item = self.add()
+        item = self.old_record()
         self.assertIs(the_list.item_type(item), the_list.NoItemType.ABSENT)
         stored = replace(item, item_type=the_list.ItemType.ENHANCEMENT,
                          report=the_list.ListReport(the_list.ReportKind.BUG, "key", "words"))
@@ -4433,8 +4477,30 @@ the_list.fire_scheduled(timedelta(minutes=2))
         changed = the_list.update(MORTY.id, item.id, {"item_type": the_list.ItemType.PROPOSAL}, source="morty")
         loaded = the_list.load(MORTY.id, item.id)
         self.assertEqual((loaded, loaded.item_type), (changed, the_list.ItemType.PROPOSAL))
-        untyped = self.add("No type yet")
-        self.assertNotIn("item_type", (the_list.folder(MORTY.id) / f"{untyped.id}.md").read_text())
+        old = self.old_record("No type yet")
+        self.assertIs(old.item_type, the_list.NoItemType.ABSENT)
+        self.assertNotIn("\nitem_type:", (the_list.folder(MORTY.id) / f"{old.id}.md").read_text())
+
+    def test_every_new_item_gets_a_type(self) -> None:
+        picked: the_list.ItemChanges = {"item_type": the_list.ItemType.TASK}
+        none: the_list.ItemChanges = {}
+        cases = (("Bug: the page is slow", none, the_list.ItemType.BUG),
+                 ("Why is the gate slow", none, the_list.ItemType.INVESTIGATION),
+                 ("A wider box", none, the_list.ItemType.ENHANCEMENT),
+                 ("Bug: picked by its producer", picked, the_list.ItemType.TASK))
+        for title, changes, expected in cases:
+            with self.subTest(title=title):
+                item = self.add(title, changes=changes)
+                path = the_list.folder(MORTY.id) / f"{item.id}.md"
+                self.assertIs(item.item_type, expected)
+                self.assertIn(f'item_type: "{expected.value}"\n', path.read_text())
+                self.assertIs(the_list.load(MORTY.id, item.id).item_type, expected)
+        for kind, expected in the_list.TYPE_BY_REPORT.items():
+            with self.subTest(report=kind):
+                report = the_list.ListReport(kind, f"sdlc/{kind.value}", "Check the change.")
+                destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id,
+                                                   producer=MORTY.id, unit="", source="nate")
+                self.assertIs(the_list.item_type(the_list.load(destination.keeper, f"L{destination.number}")), expected)
 
     def test_cli_add_needs_a_type_and_update_sets_one(self) -> None:
         before = the_list.records(MORTY.id)
@@ -4448,6 +4514,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(the_list.load(MORTY.id, identity).item_type, the_list.ItemType.INVESTIGATION)
         self.assertEqual(self.command("update", "--id", identity, "--item-type", "Bug", "--source", "morty")[0], 0)
         self.assertIs(the_list.load(MORTY.id, identity).item_type, the_list.ItemType.BUG)
+
+    def test_a_closed_item_takes_a_type_and_stays_closed(self) -> None:
+        item = self.add("Bug: the page is slow")
+        closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+        code, _, error = self.command("update", "--id", item.id, "--item-type", "Task", "--source", "morty")
+        self.assertEqual((code, error), (0, ""))
+        typed = the_list.load(MORTY.id, item.id)
+        self.assertIs(typed.item_type, the_list.ItemType.TASK)
+        self.assertIs(typed.state, the_list.ItemState.CLOSED)
+        self.assertEqual((typed.closed, typed.unread_since), (closed.closed, closed.unread_since))
+        code, _, error = self.command("update", "--id", item.id, "--item-type", "Bug", "--title", "New words",
+                                      "--source", "morty")
+        self.assertNotEqual(code, 0)
+        self.assertIn("reopen the Closed item", error)
+        with self.assertRaisesRegex(the_list.ListError, "reopen the Closed item"):
+            _ = the_list.update(MORTY.id, item.id, {"title": "New words"}, source="morty")
+        self.assertEqual(the_list.load(MORTY.id, item.id), typed)
 
     def test_likely_type_reads_the_title_then_the_commit_lead(self) -> None:
         cases = {
@@ -4472,10 +4555,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertIs(the_list.likely_type(title, subjects), expected)
 
     def test_type_move_sets_the_likely_type_only_with_write(self) -> None:
-        bug = self.add("Bug: the page is slow")
-        enhancement = self.add("A wider box")
+        bug = self.old_record("Bug: the page is slow")
+        enhancement = self.old_record("A wider box")
         typed = self.add("Bug: picked by its producer", changes={"item_type": the_list.ItemType.TASK})
-        proposal = self.add("Plan the year")
+        proposal = self.old_record("Plan the year")
         before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
         expected = (
             "{heading}",
