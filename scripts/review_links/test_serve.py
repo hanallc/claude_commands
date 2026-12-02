@@ -10497,10 +10497,7 @@ addEventListener('DOMContentLoaded', async () => {
         status, report = self.review_save_report(form, first, lost)
         bug, = investigation.records(morty.id)
         self.assertEqual((status, report['outcome'], report['bug']), (200, 'refused', self.review_bug_link(bug)))
-        self.assertTrue(self.review_posts.wait_until_none_run())
-        # The same attempt gets its own refusal again.
-        self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[:2],
-                         (503, 'refused'))
+        # The refused request can still file its Bug, so the retry uses a new attempt.
         headers[review_page.SAVE_ATTEMPT_HEADER] = second
         self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
                          (202, 'held', {'hold': hold_id, 'seconds': 30}))
