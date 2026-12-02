@@ -9,6 +9,7 @@ except FileNotFoundError:
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import pairwise
 import json
 import re
 import shlex
@@ -19,11 +20,12 @@ from scripts.copies import shell_syntax as shell
 from scripts.hooks.tool_call_text import HookPayload
 
 
-PROC_FD = re.compile(r"/proc/([^/]+)/fd(?:/.*)?", re.DOTALL)
+PROC_FD = re.compile(r"/+proc/+([^/]+)/+fd(?:/.*)?", re.DOTALL)
 PID = re.compile(r"[0-9]+")
 PARAMETER = re.compile(r"\$(?:\{[^/]+\}|[A-Za-z_][A-Za-z_0-9]*|[0-9?@*#!$-])")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
 RAW_WORD = re.compile(r"""[^\s"'`();<>|&]+""")
+BASH_PREFIXES = re.compile(r"^(?:[ \t]*(?:time(?:[ \t]+-p)?|!)(?=[ \t]|$))+")
 SHELL_SYNTAX = frozenset(";|&()<>\n$`#")
 SAFE_PROGRAMS = frozenset({"ls", "readlink", "realpath", "stat"})
 UNSAFE_FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"})
@@ -80,8 +82,10 @@ def is_proc_fd(word: str) -> bool:
 def wrapper_end(words: list[str], index: int, wrapper: str) -> int:
     """Find the first operand after the wrapper options."""
     value_options = WRAPPER_VALUE_OPTIONS[wrapper]
-    while index < len(words) and words[index].startswith("-") and words[index] != "-":
+    while index < len(words) and words[index].startswith("-"):
         option = words[index]
+        if option == "-" and wrapper != "env":
+            break
         index += 1
         if option == "--":
             break
@@ -118,8 +122,12 @@ def read_in_command(words: list[str], redirects: tuple[tuple[str, str], ...] = (
             yield ProcFdRead(program, path)
     if not command or program in SAFE_PROGRAMS:
         return
-    if program == "find" and UNSAFE_FIND_ACTIONS.isdisjoint(arguments):
-        return
+    if program == "find":
+        for option, path in pairwise(arguments):
+            if option == "-files0-from" and is_proc_fd(path):
+                yield ProcFdRead(program, path)
+        if UNSAFE_FIND_ACTIONS.isdisjoint(arguments):
+            return
     for word in [*arguments, *(path for _, path in targets)]:
         path = word if word.startswith("/") else word.partition("=")[2]
         if is_proc_fd(path):
@@ -183,7 +191,7 @@ def raw_reads(command: str) -> Iterator[ProcFdRead]:
 def proc_fd_reads(command: str) -> Iterator[ProcFdRead]:
     try:
         if SHELL_SYNTAX.isdisjoint(command):
-            yield from read_in_command(shlex.split(command))
+            yield from read_in_command(shlex.split(BASH_PREFIXES.sub("", command, count=1)))
         else:
             yield from program_reads(shell.parse(command, grammar=shell.ShellGrammar.SHOWRUNNER_PIPELINE))
     except ValueError:

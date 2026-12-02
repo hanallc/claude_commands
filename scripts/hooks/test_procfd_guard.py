@@ -1,4 +1,9 @@
-"""Check Bash reads of process file descriptors."""
+"""Check Bash reads of process file descriptors.
+
+The refusal covers the Bash tool only: hook_dispatch.py runs the guard for
+PreToolUse calls that match "Bash". The Grep and Read tools are not covered,
+because settings.json does not send them to hook_dispatch.py (List 1189).
+"""
 from __future__ import annotations
 
 import json
@@ -52,6 +57,13 @@ class ProcFdGuardTests(unittest.TestCase):
     def test_refuses_cat(self) -> None:
         self.assert_refused("cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
 
+    def test_refuses_reads_with_repeated_slashes(self) -> None:
+        for path in ("//proc/123/fd/4", "/proc//123/fd/4", "/proc/123//fd/4", "/proc/123/fd//4",
+                     "//proc//123//fd//4", "//proc//123//fd//"):
+            with self.subTest(path=path):
+                self.assert_refused(f"cat {path}", "cat", path)
+        self.assertEqual(self.run_hook("ls -l //proc//123//fd//"), "")
+
     def test_refuses_head(self) -> None:
         self.assert_refused("head -c 10 /proc/*/fd/7", "head", "/proc/*/fd/7")
 
@@ -70,6 +82,11 @@ class ProcFdGuardTests(unittest.TestCase):
     def test_refuses_find_exec(self) -> None:
         self.assert_refused(r"find /proc/*/fd -exec cat {} \;", "find", "/proc/*/fd")
 
+    def test_refuses_find_reading_starting_points_from_an_fd(self) -> None:
+        self.assert_refused("find / -files0-from /proc/123/fd/4", "find", "/proc/123/fd/4")
+        self.assert_refused("true; find -files0-from /proc/123/fd/4", "find", "/proc/123/fd/4")
+        self.assertEqual(self.run_hook("find -files0-from paths -lname /proc/123/fd/4"), "")
+
     def test_allows_ls(self) -> None:
         self.assertEqual(self.run_hook("ls -l /proc/*/fd"), "")
 
@@ -84,6 +101,21 @@ class ProcFdGuardTests(unittest.TestCase):
 
     def test_allows_stat(self) -> None:
         self.assertEqual(self.run_hook("stat /proc/1/fd/0"), "")
+
+    def test_checks_the_program_after_bash_keywords(self) -> None:
+        for prefix in ("time", "time -p", "!", "! time -p"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.run_hook(f"{prefix} stat /proc/123/fd/4"), "")
+                self.assertEqual(self.run_hook(f"true; {prefix} ls -l /proc/123/fd/4"), "")
+                self.assert_refused(f"{prefix} cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
+                self.assert_refused(f"true; {prefix} cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
+        self.assert_refused("'time' ls /proc/123/fd/4", "time", "/proc/123/fd/4")
+
+    def test_checks_the_program_after_env_clears_the_environment(self) -> None:
+        for option in ("-", "-i", "--ignore-environment"):
+            with self.subTest(option=option):
+                self.assertEqual(self.run_hook(f"env {option} ls -l /proc/123/fd"), "")
+                self.assert_refused(f"env {option} cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
 
     def test_allows_fdinfo(self) -> None:
         self.assertEqual(self.run_hook("cat /proc/1/fdinfo/4"), "")
