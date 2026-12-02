@@ -2161,6 +2161,17 @@ function installCardTransport(view){
                 details = snapshot.body(key).decode()
                 self.assertIn(f'Owner: {owner_html} · Source: {unit_html}</p>', details)
 
+    def test_each_worker_build_writes_one_report_line_with_its_count_seconds_and_cause(self) -> None:
+        lines: list[str] = []
+        cache = review_page.ReviewSnapshotCache(self.root, report=lines.append)
+        self.addCleanup(cache.close)
+        _ = cache.get()
+        built = len(lines)
+        cache.invalidate()
+        cache.synchronize()
+        self.assertEqual(len(lines), built + 1)
+        self.assertRegex(lines[built], rf'^Review build {built + 1}: \d+\.\d\d s, CPU \d+\.\d\d s \(asked\)$')
+
     def test_send_rejects_a_snapshot_built_before_publication(self) -> None:
         owner = self.ready_submission_recipient()
         cache = review_page.ReviewSnapshotCache(self.root)
