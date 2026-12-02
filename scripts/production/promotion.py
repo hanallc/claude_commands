@@ -157,8 +157,11 @@ def require_exact_commit(source: Path, tip: str) -> None:
 
 
 def _push_exact(source: Path, tip: str, destination: str, run_push: PushCommand) -> None:
+    def publish(checkout: Path, _command: str, _remote: str, refspec: str) -> str:
+        return land_main.push_to_origin(checkout, refspec, run_push)
+
     try:
-        integration_push.push_exact(source, tip, destination, run_push)
+        integration_push.push_exact(source, tip, destination, publish)
     except integration_push.PushStop as error:
         raise stop("promote", error) from error
 

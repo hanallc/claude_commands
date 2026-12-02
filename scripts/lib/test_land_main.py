@@ -116,12 +116,13 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
               redirect_stderr(io.StringIO()) as errors):
             result = land_main.land(linked, commit, retry_source=self.repo)
             self.assertIsInstance(land_main.land(linked, commit).push, land_main.AlreadyLanded)
-            finished_output.submit_unused_folder_sweep(finished_output.RetiringUnitSweep(linked, "fixture"))
+            finished_output.submit_unused_folder_sweep(
+                linked, owner=finished_output.RetiringUnitOwner("showrunner", "fixture"))
         self.assertIsInstance(result.push, land_main.Pushed)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                    sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command, [*command, "--unit", "fixture"]])
+        self.assertEqual(submissions, [command, [*command, "--unit", "fixture", "--showrunner", "showrunner"]])
         self.assertIn("lint sweep: submission failed:", errors.getvalue())
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:

@@ -19,6 +19,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
+from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -157,6 +158,15 @@ def checked_git(checkout: Path, *arguments: str,
                       arguments[0]).strip()
 
 
+def push_to_origin(checkout: Path, refspec: str, run_push: Callable[[Path, str, str, str], str], *,
+                   sweep_source: Path | None = None) -> str:
+    """Submit the sweep after a successful push to main."""
+    output = run_push(checkout, "push", "origin", refspec)
+    if refspec.rsplit(":", 1)[-1] in ("main", "refs/heads/main"):
+        finished_output.submit_unused_folder_sweep(sweep_source or checkout)
+    return output
+
+
 def remote_branch_commit(checkout: Path, remote: str, branch: str, *,
                          time_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT,
                          environment: dict[str, str] | None = None) -> str:
@@ -268,10 +278,10 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
             return Landed(sha, branch, AlreadyLanded(), HookSkipped())
         pushed: Pushed | AlreadyLanded = AlreadyLanded()
         if needs_push:
-            _ = checked("push", "origin", f"{sha}:{ref}")
+            _ = push_to_origin(checkout, f"{sha}:{ref}",
+                               partial(checked_git, time_limit=time_limit, environment=environment),
+                               sweep_source=retry_source)
             pushed = Pushed()
-            if branch == "main":
-                finished_output.submit_unused_folder_sweep(finished_output.RepositorySweep(retry_source or checkout))
         if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
         top, common = checked("rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir").splitlines()

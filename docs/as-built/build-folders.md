@@ -343,8 +343,11 @@ The guest keeps the shell cache under `~/build/hana/main/shells` and holds the m
 
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
-After a push to origin/main, the checkpoint gate and promotion submit the sweep with `--repo <main checkout>`.
-After retirement removes the primary checkout, it submits the sweep on the worktree host with `--repo <main checkout> --unit <name>`.
+After a push to origin/main, the shared push helper submits the sweep with `--repo <main checkout>`.
+After retirement removes the primary checkout, it submits the sweep on the worktree host.
+The retirement sweep takes `--repo <main checkout> --unit <name> --showrunner <name>`.
+It scans only the selected unit and selects copies whose leases name that unit and showrunner.
+It checks the copy owner again before removal.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
 The nightly sweep uses both hosts and all managed repositories.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.

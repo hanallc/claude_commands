@@ -64,7 +64,7 @@ from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_folders, conf, finished_output, removal_guard
+from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard
 from scripts.production import staff
 from scripts.worktree import finished_worktrees, worktree_records
 from scripts.lib.display_text import display_field
@@ -5776,7 +5776,6 @@ class NoSweepNotices:
 
 
 SWEEP_NOTICES: ContextVar[SweepNotices | NoSweepNotices] = ContextVar("SWEEP_NOTICES", default=NoSweepNotices())
-ALL_REPOSITORIES = Path()
 
 
 def send_sweep_keep(path: Path, key: str, reason: str) -> None:
@@ -5790,8 +5789,7 @@ def send_sweep_keep(path: Path, key: str, reason: str) -> None:
 
 
 def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
-                           scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS,
-                           relative: Path = ALL_REPOSITORIES) -> list[FinishedWorktree]:
+                           scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[FinishedWorktree]:
     """List the finished worktrees of each unit under the worktree root."""
     root = copy_record.worktree_root()
     if not removal_guard.is_real_directory(root):
@@ -5803,19 +5801,26 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"kept every finished worktree: {removal_guard.single_line(error)}")
         return []
-    units = ({scope.unit} if isinstance(scope, finished_output.RetiringUnitSweep)
+    units = ({scope.owner.unit} if isinstance(scope, finished_output.RetiringUnitSweep)
              else {row.name for row in snapshot.rows if row.kind == "unit"})
     rows: list[FinishedWorktree] = []
     notices = SWEEP_NOTICES.get()
-    repositories = sorted(root.iterdir()) if isinstance(scope, finished_output.AllSweepFolders) else [root / relative.parts[0]]
+    if isinstance(scope, finished_output.AllSweepFolders):
+        repositories = sorted(root.iterdir())
+    else:
+        repo = scope.repository if isinstance(scope, finished_output.RetiringUnitSweep) else scope
+        repositories = [root / repo.word]
     for repository in repositories:
         if repository.name.startswith(".") or not removal_guard.is_real_directory(repository):
             continue
-        try:
-            source = worktree_records.main_checkout_for_word(repository.name)
-        except (OSError, ValueError):
-            continue
-        unit_folders = ([repository / scope.unit] if isinstance(scope, finished_output.RetiringUnitSweep)
+        if isinstance(scope, finished_output.AllSweepFolders):
+            try:
+                source = worktree_records.main_checkout_for_word(repository.name)
+            except (OSError, ValueError):
+                continue
+        else:
+            source = (scope.repository if isinstance(scope, finished_output.RetiringUnitSweep) else scope).checkout
+        unit_folders = ([repository / scope.owner.unit] if isinstance(scope, finished_output.RetiringUnitSweep)
                         else sorted(repository.iterdir()))
         for unit_folder in unit_folders:
             if unit_folder.name not in units or not removal_guard.is_real_directory(unit_folder):
@@ -5862,13 +5867,29 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
         print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
         return 0
     size = directory_blocks(str(row.path))
-    result = worktree_records.git(row.source, "worktree", "remove", str(row.path), check=False)
-    if result.returncode:
-        detail = f"git worktree remove: {removal_guard.single_line(result.stderr)}"
-        print(f"kept {str(row.path)!r}: {detail}")
-        return 1
-    print(f"removed worktree {str(row.path)!r}")
-    return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
+    try:
+        result = worktree_records.git(row.source, "worktree", "remove", str(row.path), check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = removal_guard.single_line(error)
+    else:
+        if not result.returncode:
+            print(f"removed worktree {str(row.path)!r}")
+            return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
+        detail = removal_guard.single_line(result.stderr or result.stdout or f"exit {result.returncode}")
+    detail = f"git worktree remove: {detail}"
+    print(f"kept {str(row.path)!r}: {detail}")
+    if not worktree_locked(row.path):
+        SWEEP_NOTICES.get().record_failure(row.path, finished_output.SweepFailure(
+            finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+    return 1
+
+
+def worktree_locked(path: Path) -> bool:
+    """Check if Git has a lock record for this worktree."""
+    try:
+        return (git_files.at(path).git_dir / "locked").exists()
+    except (OSError, ValueError):
+        return False
 
 
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
@@ -5879,18 +5900,10 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     """
     _ = lint_settings
-    if isinstance(scope, finished_output.AllSweepFolders):
-        relative = ALL_REPOSITORIES
-    else:
-        repo = build_folders.repo_word(scope.repository)
-        if worktree_records.main_checkout_for_word(repo) != scope.repository:
-            raise ValueError(f"{scope.repository}: expected the configured main checkout")
-        relative = Path(repo, scope.unit) if isinstance(scope, finished_output.RetiringUnitSweep) else Path(repo)
-
     notices = SweepNotices()
     token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
     try:
-        status = assess_unused_folders(dry_run, now, scope, relative, notices)
+        status = assess_unused_folders(dry_run, now, scope, notices)
         if not dry_run:
             notices.publish()
         return status
@@ -5899,17 +5912,17 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
 
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
-                          relative: Path, notices: SweepNotices) -> int:
+                          notices: SweepNotices) -> int:
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
     finished = (finished_output.finished_build_folders(
-        root, plan, cutoff, scope_root=root / relative, on_assess=notices.observed.add, on_failure=notices.record_failure)
+        root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure)
                 if removal_guard.is_real_directory(root)
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
-                     else finished_worktree_rows(plan, scope=scope, relative=relative))
+                     else finished_worktree_rows(plan, scope=scope))
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()
@@ -5945,6 +5958,7 @@ class UnusedFolderArguments(argparse.Namespace):
     dry_run: bool = False
     repo: Path | None = None
     unit: str | None = None
+    showrunner: str | None = None
 
 
 def unused_folders_main(argv: list[str]) -> int:
@@ -5952,16 +5966,19 @@ def unused_folders_main(argv: list[str]) -> int:
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--repo", type=Path)
     _ = parser.add_argument("--unit")
+    _ = parser.add_argument("--showrunner")
     args = parser.parse_args(argv, namespace=UnusedFolderArguments())
-    if args.unit is not None and (args.repo is None or not removal_guard.NAME.fullmatch(args.unit)
+    if args.unit is not None and (args.repo is None or not args.showrunner or not removal_guard.NAME.fullmatch(args.unit)
                                   or ".." in args.unit or args.unit in ("main", "ci")):
-        parser.error("--unit requires --repo and a valid unit name")
-    scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
-    if args.repo is not None:
-        repo = args.repo.expanduser().resolve()
-        scope = (finished_output.RetiringUnitSweep(repo, args.unit) if args.unit is not None
-                 else finished_output.RepositorySweep(repo))
+        parser.error("--unit requires --repo, --showrunner and a valid unit name")
+    if args.showrunner is not None and args.unit is None:
+        parser.error("--showrunner requires --unit")
     try:
+        scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
+        if args.repo is not None:
+            repo = finished_output.RepositorySweep(args.repo.expanduser().resolve())
+            scope = (finished_output.RetiringUnitSweep(repo, finished_output.RetiringUnitOwner(args.showrunner, args.unit))
+                     if args.unit is not None and args.showrunner is not None else repo)
         return sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
         print(f"lint sweep: {removal_guard.single_line(error)}", file=sys.stderr)

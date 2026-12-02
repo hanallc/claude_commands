@@ -966,7 +966,7 @@ Path({str(marker)!r}).write_text(merge)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.git(self.origin, "rev-parse", branch), self.git(checkout, "rev-parse", "HEAD"))
                 if branch == "main":
-                    submit.assert_called_once_with(finished_output.RepositorySweep(checkout))
+                    submit.assert_called_once_with(checkout)
                 else:
                     submit.assert_not_called()
 

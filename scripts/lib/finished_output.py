@@ -52,31 +52,57 @@ class AllSweepFolders:
 
 @dataclass(frozen=True)
 class RepositorySweep:
-    repository: Path
+    checkout: Path
+    word: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        word = build_folders.repo_word(self.checkout)
+        if worktree_records.main_checkout_for_word(word) != self.checkout:
+            raise ValueError(f"{self.checkout}: expected the configured main checkout")
+        object.__setattr__(self, "word", word)
+
+
+@dataclass(frozen=True)
+class RetiringUnitOwner:
+    showrunner: str
+    unit: str
+
+    def owns_copy(self, path: Path) -> bool:
+        try:
+            lease = build_folders.folder_lease_fields(path)
+        except (OSError, ValueError):
+            return False
+        return lease.get("showrunner") == self.showrunner and lease.get("unit") == self.unit
 
 
 @dataclass(frozen=True)
 class RetiringUnitSweep:
-    repository: Path
-    unit: str
+    repository: RepositorySweep
+    owner: RetiringUnitOwner
 
 
+@dataclass(frozen=True)
+class AnyCopyOwner:
+    """The sweep can select copies of any owner."""
+
+
+ANY_COPY_OWNER = AnyCopyOwner()
 ALL_SWEEP_FOLDERS = AllSweepFolders()
 ScopedSweep = RepositorySweep | RetiringUnitSweep
 SweepScope = AllSweepFolders | ScopedSweep
 
 
-def submit_unused_folder_sweep(scope: ScopedSweep) -> None:
+def submit_unused_folder_sweep(source: Path, *, owner: RetiringUnitOwner | AnyCopyOwner = ANY_COPY_OWNER) -> None:
     """Start the sweep on this host and report a failed submission."""
     try:
-        checkout = git_files.locate(scope.repository)
+        checkout = git_files.locate(source)
         repository = checkout.common_dir.parent
         if worktree_records.main_checkout_path(build_folders.repo_word(repository)).resolve() != repository:
             return
         script = Path(__file__).resolve().parents[1] / "lint/sweep.py"
         command = [sys.executable, "-u", str(script), "--unused-folders", "--repo", str(repository)]
-        if isinstance(scope, RetiringUnitSweep):
-            command.extend(("--unit", scope.unit))
+        if isinstance(owner, RetiringUnitOwner):
+            command.extend(("--unit", owner.unit, "--showrunner", owner.showrunner))
         if sys.platform == "linux":
             _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
                                check=True, timeout=build_folders.repository_git_timeout())
@@ -978,6 +1004,7 @@ class FinishedNumberedCopy:
     """A numbered copy selected for the guarded removal check."""
 
     path: Path
+    owner: RetiringUnitOwner | AnyCopyOwner = ANY_COPY_OWNER
 
 
 @dataclass(frozen=True)
@@ -992,24 +1019,70 @@ def ignore_sweep_path(_path: Path) -> None:
     """Discard path data when the caller makes no sweep notices."""
 
 
+def scoped_build_units(root: Path, scope: ScopedSweep) -> Iterator[Path]:
+    repo = scope.repository if isinstance(scope, RetiringUnitSweep) else scope
+    repository = root / repo.word
+    if (repository.name in build_folders.BUILD_ROOT_EXCEPTIONS or repository.name in removal_guard.PROTECTED_TOP
+            or repository.name.startswith("old-") or not removal_guard.is_real_directory(repository)):
+        return
+    entries = (repository / scope.owner.unit,) if isinstance(scope, RetiringUnitSweep) else sorted(repository.iterdir())
+    yield from (entry for entry in entries if removal_guard.is_real_directory(entry))
+
+
+def scoped_build_forms(units: Sequence[Path]) -> Iterator[tuple[Path, build_folders.FolderForm]]:
+    for unit in units:
+        paths = (unit,) if unit.name == "main" else unit.iterdir()
+        for path in paths:
+            if not removal_guard.is_real_directory(path):
+                continue
+            form = build_folders.parse_form(path)
+            if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
+                                 build_folders.MainOutput, build_folders.CiOutput)):
+                yield path, form
+            elif isinstance(form, build_folders.UnverifiedFolderPath):
+                print(f"build folders: {path}: {form.error}", file=sys.stderr)
+
+
+def saved_copy_removals(units: Sequence[Path]) -> Iterator[build_folders.NumberedCopyRemovalPending]:
+    for unit in units:
+        if unit.name in ("main", "ci") or build_folders.is_temporary_build_folder(unit):
+            continue
+        try:
+            numbers = build_folders.copy_numbers(unit)
+        except OSError:
+            continue
+        for number in sorted(numbers):
+            record = build_folders.numbered_copy_record(unit / str(number))
+            if isinstance(record, build_folders.NumberedCopyRemovalPending):
+                yield record
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
-                           cutoff: float, *, scope_root: Path | AllSweepFolders = ALL_SWEEP_FOLDERS,
+                           cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output."""
+    owner = scope.owner if isinstance(scope, RetiringUnitSweep) else ANY_COPY_OWNER
+    if isinstance(scope, AllSweepFolders):
+        records = build_folders.numbered_copy_records()
+        forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
+    else:
+        units = tuple(scoped_build_units(root, scope))
+        records = saved_copy_removals(units)
+        forms = scoped_build_forms(units)
     copy_paths: set[Path] = set()
-    for record in build_folders.numbered_copy_records():
+    for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
-            if isinstance(scope_root, Path) and not path.is_relative_to(scope_root):
+            if isinstance(owner, RetiringUnitOwner) and not owner.owns_copy(path):
                 continue
             copy_paths.add(path)
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
     finished: list[Path] = []
-    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
-        if isinstance(scope_root, Path) and not path.is_relative_to(scope_root):
+    for path, form in forms:
+        if isinstance(form, build_folders.BuildCopy) and isinstance(owner, RetiringUnitOwner) and not owner.owns_copy(path):
             continue
         on_assess(path)
         if (isinstance(form, build_folders.WorktreeOutput)
@@ -1035,7 +1108,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             uses = process_uses([str(path) for path in finished])
             for path in finished:
                 assess_whole_folder(guard, path, plan, FINISHED_REASON, uses, on_failure=on_failure)
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path, owner) for path in sorted(copy_paths)))
 
 
 def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
@@ -1044,13 +1117,22 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
     path = str(row.path)
     status = 0
     try:
-        size = _folder_file_bytes(path)
-        try:
-            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
-        except build_copies.CopyGitFailure as error:
-            print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
-            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, removal_guard.single_line(error)))
-            status = 1
+        with ExitStack() as allocation:
+            if isinstance(row.owner, RetiringUnitOwner):
+                try:
+                    _ = allocation.enter_context(build_folders.unit_allocation_lock(row.path.parent, exclusive=True))
+                except BlockingIOError as error:
+                    print(f"kept {path!r}: {removal_guard.single_line(error)}")
+                    return 1
+                if not row.owner.owns_copy(row.path):
+                    return 0
+            size = _folder_file_bytes(path)
+            try:
+                _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
+            except build_copies.CopyGitFailure as error:
+                print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
+                on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, removal_guard.single_line(error)))
+                status = 1
     except build_copies.CopyNoLongerExpired as error:
         print(f"kept {path!r}: {error}")
         return 0

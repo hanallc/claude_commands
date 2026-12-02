@@ -42,7 +42,7 @@ from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
 from scripts.message import send_budget, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
-from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, removal_guard
+from scripts.lib import atomic_file, build_copies, build_folders, conf, copy_record, finished_output, removal_guard
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
@@ -529,14 +529,17 @@ class SweepTests(SweepCase):
               mock.patch.object(finished_output, "remove_finished_numbered_copy") as remove_copy,
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send,
               redirect_stdout(io.StringIO()) as printed):
-            args = ["--unused-folders", "--repo", str(source), "--unit", "unit"]
+            args = ["--unused-folders", "--repo", str(source), "--unit", "unit", "--showrunner", "fixture"]
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
         self.assertEqual(assess.call_count, 2)
         assert assess.call_args is not None
         self.assertEqual(assess.call_args.args[:3], (source, unit, "unit"))
         assert assess_outputs.call_args is not None
-        self.assertEqual(assess_outputs.call_args.kwargs["scope_root"], repo_output / "fixture/unit")
+        scope = cast(finished_output.RetiringUnitSweep, assess_outputs.call_args.kwargs["scope"])
+        self.assertEqual(scope.repository.checkout, source)
+        self.assertEqual(repo_output / scope.repository.word / scope.owner.unit, repo_output / "fixture/unit")
+        self.assertEqual(scope.owner.showrunner, "fixture")
         for remove in (remove_output, remove_checkout, remove_copy):
             remove.assert_not_called()
         for path in (canary, finished / "file", *(row.path / "file" for row in rows)):
@@ -565,6 +568,113 @@ class SweepTests(SweepCase):
         assert send.call_args is not None
         self.assertEqual(send.call_args.args[0], path)
         self.assertEqual(send.call_args.args[2], "fixture refusal")
+
+    def test_retirement_lists_only_copies_of_its_recorded_owner(self) -> None:
+        root = self.output_root / "build"
+        unit = root / "fixture/unit"
+        selected = write(unit / "1/file").parent
+        other = write(unit / "2/file").parent
+        pending = unit / "3"
+        wrong_owner_pending = unit / "4"
+        source = self.output_root / "source"
+        owner = finished_output.RetiringUnitOwner("retiring", "unit")
+
+        def source_record(path: Path) -> build_folders.NumberedCopyRecord:
+            if path in (pending, wrong_owner_pending):
+                identity = build_folders.CopyDirectoryIdentity(1, 2)
+                return build_folders.NumberedCopyRemovalPending(build_folders.NumberedCopySource(
+                    path, source, "a" * 40, identity, source / ".git/worktrees/copy", identity, source / ".git", identity))
+            return build_folders.NoNumberedCopySource()
+
+        leases = {path: {"showrunner": "retiring" if path in (selected, pending) else "other", "unit": "unit"}
+                  for path in (selected, other, pending, wrong_owner_pending)}
+        with (mock.patch.object(build_folders, "build_root", return_value=root),
+              mock.patch.object(build_folders, "repo_word", return_value="fixture"),
+              mock.patch.object(worktree_records, "main_checkout_for_word", return_value=source),
+              mock.patch.object(build_folders, "numbered_copy_record", side_effect=source_record),
+              mock.patch.object(build_folders, "copy_numbers", return_value={1: True, 2: True, 3: False, 4: False}),
+              mock.patch.object(build_folders, "folder_lease_fields", side_effect=leases.__getitem__),
+              mock.patch.object(build_folders, "expired_folder", return_value=True),
+              mock.patch.object(build_copies, "remove_numbered_copy") as remove,
+              redirect_stdout(io.StringIO()) as printed):
+            scope = finished_output.RetiringUnitSweep(finished_output.RepositorySweep(source), owner)
+            rows = finished_output.finished_build_folders(root, removal_guard.ListMode.PRINT_ONLY, 1, scope=scope)
+            self.assertEqual(tuple(row.path for row in rows.numbered_copies), (selected, pending))
+            self.assertEqual(rows.numbered_copies,
+                             (finished_output.FinishedNumberedCopy(selected, owner),
+                              finished_output.FinishedNumberedCopy(pending, owner)))
+            leases[selected]["showrunner"] = "replacement"
+            self.assertEqual(finished_output.remove_finished_numbered_copy(rows.numbered_copies[0], cutoff=1), 0)
+            remove.assert_not_called()
+        self.assertIn(str(selected), printed.getvalue())
+        self.assertIn(str(pending), printed.getvalue())
+        self.assertNotIn(str(other), printed.getvalue())
+        self.assertNotIn(str(wrong_owner_pending), printed.getvalue())
+
+    def test_retirement_scans_only_the_selected_build_unit(self) -> None:
+        root = self.output_root / "build"
+        source = self.output_root / "source"
+        selected = write(root / "fixture/unit/1/file").parent
+        _ = write(root / "fixture/other/1/file")
+        _ = write(root / "elsewhere/unit/1/file")
+        with (mock.patch.object(build_folders, "build_root", return_value=root),
+              mock.patch.object(build_folders, "repo_word", return_value="fixture"),
+              mock.patch.object(worktree_records, "main_checkout_for_word", return_value=source),
+              mock.patch.object(build_folders, "copy_numbers", wraps=build_folders.copy_numbers) as numbers,
+              mock.patch.object(build_folders, "numbered_copy_record",
+                                return_value=build_folders.NoNumberedCopySource()) as records,
+              mock.patch.object(build_folders, "parse_form", wraps=build_folders.parse_form) as forms):
+            scope = finished_output.RetiringUnitSweep(
+                finished_output.RepositorySweep(source), finished_output.RetiringUnitOwner("fixture", "unit"))
+            _ = finished_output.finished_build_folders(root, removal_guard.ListMode.PRINT_ONLY, 1, scope=scope)
+        numbers.assert_called_once_with(selected.parent)
+        records.assert_called_once_with(selected)
+        forms.assert_called_once_with(selected)
+
+    def test_repository_worktree_scope_uses_the_resolved_repository(self) -> None:
+        workspace = self.output_root / "worktrees"
+        source = self.output_root / "source"
+        unit = workspace / "fixture/unit"
+        unit.mkdir(parents=True)
+        (workspace / "elsewhere/unit").mkdir(parents=True)
+        finished = unit / "landed"
+        identity = staff.StaffId("fixture")
+        snapshot = staff.StaffSnapshot((staff.StaffRow(
+            identity, "unit", "unit", staff.STAFF_ROOT, current_session=identity),))
+        with (mock.patch.object(copy_record, "worktree_root", return_value=workspace),
+              mock.patch.object(build_folders, "repo_word", return_value="fixture"),
+              mock.patch.object(worktree_records, "main_checkout_for_word", return_value=source),
+              mock.patch.object(staff, "snapshot", return_value=snapshot),
+              mock.patch.object(finished_worktrees, "assess_unit_worktrees",
+                                return_value=(finished_worktrees.FinishedWorktree(finished),)) as assess):
+            scope = finished_output.RepositorySweep(source)
+            rows = sweep.finished_worktree_rows(removal_guard.ListMode.PRINT_ONLY, scope=scope)
+            with self.assertRaisesRegex(ValueError, "expected the configured main checkout"):
+                _ = finished_output.RepositorySweep(source.with_name("elsewhere"))
+        self.assertEqual(rows, [sweep.FinishedWorktree(source, unit, finished)])
+        assess.assert_called_once_with(source, unit, "unit", snapshot, keep_unstarted=True)
+
+    def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
+        path = write(self.output_root / "worktrees/fixture/unit/landed/file").parent
+        row = sweep.FinishedWorktree(self.output_root / "source", path.parent, path)
+        failure = "cannot remove worktree: Permission denied"
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
+              mock.patch.object(worktree_records, "git", return_value=subprocess.CompletedProcess([], 1, "", failure)),
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                notices = sweep.SweepNotices()
+                token = sweep.SWEEP_NOTICES.set(notices)
+                try:
+                    self.assertEqual(sweep.remove_finished_worktree(row), 1)
+                finally:
+                    sweep.SWEEP_NOTICES.reset(token)
+                notices.publish()
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], "git worktree remove: " + failure)
+        self.assertTrue(path.is_dir())
 
     def test_budget_requires_a_recent_window_before_it_can_remove_output(self) -> None:
         target = self.target()

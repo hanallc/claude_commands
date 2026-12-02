@@ -1934,7 +1934,8 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
         return [str(error)]
     if os.path.lexists(unit.worktree):
         raise RetirementDeferred(f"{unit.worktree}: the worktree still exists")
-    finished_output.submit_unused_folder_sweep(finished_output.RetiringUnitSweep(unit.production.checkout, unit.name))
+    finished_output.submit_unused_folder_sweep(
+        unit.production.checkout, owner=finished_output.RetiringUnitOwner(unit.production.name, unit.name))
     if not unit.branch:
         return []
     if (rebasing := retirement_rebase(unit, settings=settings)) is not None:

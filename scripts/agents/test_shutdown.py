@@ -123,7 +123,8 @@ class EnrolledProductionShutdownTests(StaffTestCase):
                     self.assertEqual(notices.getvalue(), "")
                     submit.assert_not_called()
                 else:
-                    submit.assert_called_once_with(finished_output.RetiringUnitSweep(production.checkout, unit.name))
+                    submit.assert_called_once_with(
+                        production.checkout, owner=finished_output.RetiringUnitOwner(production.name, unit.name))
                 self.assertEqual(target.exists(), kept)
                 self.assertEqual(bool(self.git("branch", "--list", branch)), kept)
                 self.assertEqual(bool(self.git("ls-remote", "--heads", "origin", branch)), keep_origin)
