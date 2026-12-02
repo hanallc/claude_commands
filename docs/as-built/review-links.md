@@ -1151,6 +1151,11 @@ Files such as the console's news record do not trigger a build when they share a
 The background worker checks source timestamps every half second.
 Each input of a build has a timestamp, so the worker has no timed full check.
 The inputs include each change image folder, the reply proof folder, the configuration files and each document's `.git` entry.
+A moved timestamp starts a build only when a read can change (List 1104).
+A moved folder with the same entry names and inodes reads the same, so the worker keeps the snapshot with the new timestamp.
+A moved Git ref reads the same when the commits that it adds or drops do not change the document.
+Another moved Git input runs the history read again, and a changed result starts a build.
+Each other moved timestamp starts a build.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
