@@ -463,7 +463,9 @@ class AdmissionAlertSend:
     def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
-            return send_admission_alert(recipient, message, once_key=once_key)
+            if once_key:
+                return send_admission_alert(recipient, message, once_key=once_key)
+            return send_admission_alert(recipient, message)
         finally:
             _ALERT_SEND.reset(token)
 
