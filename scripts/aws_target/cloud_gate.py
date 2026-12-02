@@ -29,7 +29,7 @@ import sys
 import tempfile
 from threading import Lock, local
 import time
-from typing import BinaryIO, Final, Literal, cast, final
+from typing import BinaryIO, Final, Literal, cast, final, get_args
 from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
@@ -905,31 +905,45 @@ class GateWorker:
             raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup')
         self.book.resolve_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), cleanup=targets)
 
-    def termination_call(self, region: str, operation: str, instances: Sequence[str], deadline: float) -> dict[str, object]:
+    def termination_call(self, region: str, operation: Literal['terminate-instances', 'describe-instances'],
+                         instances: Sequence[str], deadline: float) -> dict[str, object] | None:
+        values = settings()
         remaining = deadline - self.clock()
+        if operation == 'describe-instances' and remaining < values.number('result_poll_s'):
+            return None
         if remaining <= 0:
             raise AwsUnavailable('The trial cleanup deadline passed')
         return self.regional_api(region).call(operation, '--instance-ids', *instances,
-            timeout_s=min(settings().number('api_timeout_s'), remaining))
+            timeout_s=min(values.number('api_timeout_s'), remaining))
 
     def confirmed_ends(self, region: str, operation: Literal['terminate-instances', 'describe-instances'],
-                       instances: Sequence[str], deadline: float) -> set[str]:
+                       instances: Sequence[str], deadline: float, *,
+                       last_states: dict[str, ledger.InstanceState] | None = None) -> set[str]:
         try:
             reply = self.termination_call(region, operation, instances, deadline)
-            if operation == 'terminate-instances':
+            if reply is None or operation == 'terminate-instances':
                 return set()
-            return {ledger.text(row, 'InstanceId') for group in ledger.rows(reply, 'Reservations')
-                    for row in ledger.rows(group, 'Instances')
-                    if ledger.text(ledger.mapping(row['State']), 'Name') == 'terminated'}
+            ended: set[str] = set()
+            for group in ledger.rows(reply, 'Reservations'):
+                for row in ledger.rows(group, 'Instances'):
+                    instance = ledger.text(row, 'InstanceId')
+                    state = ledger.text(ledger.mapping(row['State']), 'Name')
+                    if last_states is not None and state in get_args(ledger.InstanceState) and state != 'unknown':
+                        last_states[instance] = cast(ledger.InstanceState, state)
+                    if state == 'terminated':
+                        ended.add(instance)
+            return ended
         except AwsUnavailable as error:
             if instance_not_found(error):
                 if len(instances) == 1:
                     return set(instances)
                 # A batch refusal does not identify the absent instances.
-                return {ended for instance in instances for ended in self.confirmed_ends(region, operation, (instance,), deadline)}
-            print('paired cleanup: ' + str(error), file=sys.stderr)
+                return {ended for instance in instances for ended in self.confirmed_ends(
+                    region, operation, (instance,), deadline, last_states=last_states)}
+            kind = aws_error_code(error) or type(error).__name__
+            print(f'paired cleanup: {operation}: {kind}', file=sys.stderr)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            print('paired cleanup: ' + str(error), file=sys.stderr)
+            print(f'paired cleanup: {operation}: {type(error).__name__}', file=sys.stderr)
         return set()
 
     def record_ends(self, boxes: Sequence[GateTermination], region: str, ended: set[str]) -> GateTerminationProgress:
@@ -987,20 +1001,33 @@ class GateWorker:
 
     def confirm_terminations(self, boxes: Sequence[GateTermination], deadline: float) -> bool:
         """Record confirmed terminations under one shared deadline."""
+        values = settings()
+        poll_seconds = values.number('result_poll_s')
         confirmed: dict[str, set[str]] = {box.targets.region: set() for box in boxes}
+        states: dict[str, dict[str, ledger.InstanceState]] = {region: {} for region in confirmed}
         pending = list(boxes)
         skipped = False
-        while pending and self.clock() < deadline:
+        while pending and deadline - self.clock() >= poll_seconds:
             for region, known in confirmed.items():
                 instances = tuple(dict.fromkeys(instance for box in pending if box.targets.region == region
                                                 for instance in box.targets.instances if instance not in known))
-                if instances and self.clock() < deadline:
-                    known.update(self.confirmed_ends(region, 'describe-instances', instances, deadline))
+                if instances:
+                    known.update(self.confirmed_ends(region, 'describe-instances', instances, deadline,
+                                                    last_states=states[region]))
                 progress = self.record_ends(pending, region, known)
                 pending = progress.pending
                 skipped = skipped or progress.skipped
             if pending:
-                self.pause(max(0, min(settings().number('result_poll_s'), deadline - self.clock())))
+                remaining = deadline - self.clock()
+                if remaining < poll_seconds:
+                    break
+                self.pause(poll_seconds)
+        timeout = values.number('termination_timeout_s')
+        for region in dict.fromkeys(box.targets.region for box in pending):
+            last_states = {states[region].get(instance, 'unknown') for box in pending if box.targets.region == region
+                           for instance in box.targets.instances}
+            print(f'gate cleanup: termination not confirmed in {timeout:g} s in {region}; '
+                  + f'last state: {", ".join(sorted(last_states))}', file=sys.stderr)
         return not pending and not skipped
 
     def cleanup_due(self, reservation: ledger.GateReservation) -> bool:

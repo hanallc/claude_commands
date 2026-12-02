@@ -1857,7 +1857,15 @@ Metadata, results, and logs remain for comparison.
 A restart uses saved hashes and uploaded inputs when upload completed.
 A failure before upload requires a new preparation.
 
-The service confirms termination before another launch.
+Cleanup reports the last known states for each region with unconfirmed terminations.
+Cleanup stops querying AWS when less than `result_poll_s` remains before its deadline.
+The worker saves a complete result if termination is still pending.
+The assigned Hana caller returns the saved result and reports pending termination on stderr.
+The queue retains the claim until cleanup is confirmed.
+The booking stays open until reconciliation confirms termination.
+A size trial saves the current box result and waits for cleanup before it can resume with another box.
+A Hana worker waits for earlier GPU bookings to close before launch.
+It checks every `gpu_size_trial_result_poll_s` seconds until its stop time.
 The guest stops five minutes before the lifetime ends.
 The expiry tag triggers two minutes before the lifetime ends.
 `ExecStopPost` cleans known boxes and uncertain launches.
