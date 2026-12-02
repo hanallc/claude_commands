@@ -5227,34 +5227,19 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             self.assertEqual(evidence.eligibility, ALLOWED_HOST)
             self.assertEqual(warnings.getvalue().count("max_steps='2'"), 1)
 
-    def test_mac_probe_recovers_the_committed_mirror_root(self) -> None:
-        with PlacementFixture() as fixture, redirect_stderr(io.StringIO()) as warnings:
+    def test_mac_probe_allows_a_step_without_an_old_mirror(self) -> None:
+        with PlacementFixture() as fixture:
             settings, request, destination = self.target_settings_fixture(fixture, platform="macos")
             _ = write_config_fixture(settings, "linux_only.hana=\n")
-            mac_settings = fixture.root / "mac_test.conf"
-            _ = write_config_fixture(mac_settings, "mirror_root=~/fixture-mirrors\n")
-            self.commit_settings(mac_settings)
-            _ = mac_settings.write_text(mac_settings.read_text().replace(
-                "mirror_root=~/fixture-mirrors", "mirror_root=/outside"))
-            reply = offload.CommandOutput(0, "mirror_setup=0\tready\nfree_gib=1000\nhost=fixture\nrc=0\n", "")
-            mirror = eligibility.LegacyMirrorName("hana")
-            probe_mac_host = offload.probe_mac_host
-
-            def check_setup(controller: offload.ProcessController, config: eligibility.SshProbeSettings,
-                            target: str, mirrors: Sequence[str], *,
-                            setup_mirrors: Sequence[eligibility.LegacyMirrorName] = ()) -> offload.MacHostProbeSnapshot:
-                probe = probe_mac_host(controller, config, target, mirrors, setup_mirrors=setup_mirrors)
-                assert isinstance(probe, offload.MacHostProbeSnapshot), probe
-                self.assertEqual(probe.setup, {mirror: offload.MacMirrorSetup.READY})
-                return probe
+            _ = write_config_fixture(fixture.root / "mac_test.conf", "mirror_root=~/fixture-mirrors\n")
+            reply = offload.CommandOutput(0, "free_gib=1000\nhost=fixture\nrc=0\n", "")
 
             server = fixture.server
             key = server.host_evidence_key(request, destination)
             server.host_requests[key] = request
             worker = ManualEvidenceWorker(key, fixture.read_host_evidence, fixture.clock, server.reading_events, 1)
             try:
-                with (mock.patch.object(offload.ProcessController, "capture", return_value=reply) as capture,
-                      mock.patch.object(offload, "probe_mac_host", side_effect=check_setup)):
+                with mock.patch.object(offload.ProcessController, "capture", return_value=reply) as capture:
                     worker.probe_mac_cycle()
                     evidence = worker.evidence(key)
             finally:
@@ -5263,9 +5248,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             self.assertEqual(evidence.eligibility, ALLOWED_HOST)
             capture.assert_called_once()
             script = cast(list[str], capture.call_args.args[0])[-1]
-            self.assertIn("'fixture-mirrors'/'hana'", script)
-            self.assertIn("fixture-mirrors".encode().hex(), script)
-            self.assertEqual(warnings.getvalue().count("mirror_root='/outside'"), 1)
+            self.assertNotIn("mirror_setup", script)
+            self.assertNotIn("fixture-mirrors", script)
 
     def test_edit_during_read_uses_the_stamp_of_the_read_contents(self) -> None:
         with PlacementFixture() as fixture, conf.report_key_changes(), redirect_stderr(io.StringIO()) as warnings:
@@ -6390,7 +6374,7 @@ class LostMacPlacementTests(unittest.TestCase):
             key = fixture.server.host_evidence_key(request, destination)
             worker = fixture.server.host_readers[key].worker
             assert isinstance(worker, ManualEvidenceWorker)
-            answer = offload.MacHostProbeSnapshot(offload.ProbeSnapshot(1000, "fixture-mac"), {}, {})
+            answer = offload.MacHostProbeSnapshot(offload.ProbeSnapshot(1000, "fixture-mac"), {})
             with mock.patch.object(offload, "probe_mac_host", return_value=answer) as probe:
                 worker.probe_mac(key)
                 probe.assert_not_called()
@@ -6527,7 +6511,7 @@ class LostMacPlacementTests(unittest.TestCase):
                                  placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT))
 
             fixture.clock.advance(1)
-            answer = offload.MacHostProbeSnapshot(offload.ProbeSnapshot(1000, "fixture-mac"), {}, {})
+            answer = offload.MacHostProbeSnapshot(offload.ProbeSnapshot(1000, "fixture-mac"), {})
             with mock.patch.object(offload, "probe_mac_host", return_value=answer) as probe:
                 worker.probe_mac(key)
                 probe.assert_called_once()
