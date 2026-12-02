@@ -17,7 +17,7 @@ HOLD = timedelta(minutes=10)
 CLEAN_READS = 3
 LOGIN_FAULT = "* claude3: usage unavailable; login token expired; a probe session at 00:50 failed; log in on it by hand"
 LOGIN_STEP = ("* claude3: usage unavailable; login token expired; a probe session at 01:50 failed; "
-              + "run claude3 in a terminal, then /login as claude3")
+              + "Run claude3 login in a terminal.")
 WARNING = "* accounts: read warning; worker pane evidence incomplete at 13:58"
 
 

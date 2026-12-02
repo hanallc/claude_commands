@@ -694,7 +694,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         reason = quota_alert.TargetLoginRenewalFailed("timed out after 120 s")
         self.assertEqual(quota_alert.blocked_next_move_line("units", "claude4", "head", reason),
             "units 1 → claude4 due, claude4's login expired, and a probe session on it failed "
-            + "(timed out after 120 s). Log in on claude4 by hand.")
+            + "(timed out after 120 s). Run claude4 login in a terminal.")
         self.assertNotEqual(quota_alert.blocked_next_move_reason_key(reason),
             quota_alert.blocked_next_move_reason_key(quota_alert.TargetReadingUnavailable(quota_alert.NoTargetReading())))
 

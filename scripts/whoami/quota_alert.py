@@ -50,7 +50,7 @@ from scripts.lib import conf, file_lock, models_registry  # noqa: E402
 from scripts.lib.user_zone import user_zone
 from scripts.alerts import switch
 from scripts.whoami import agent_accounts
-from scripts.accounts import moves, next_moves, refusals, role_map
+from scripts.accounts import claude_login, moves, next_moves, refusals, role_map
 from scripts.whoami import quota_state, run_out, usage_store
 
 from scripts.notify import review, silence
@@ -1601,7 +1601,7 @@ def blocked_next_move_line(group: str, target: str, _entry_id: str, reason: Bloc
         return f"{group} 1 → {target} due, {reason.reason}"
     if isinstance(reason, TargetLoginRenewalFailed):
         return (f"{group} 1 → {target} due, {target}'s login expired, and a probe session on it failed "
-                f"({reason.detail}). Log in on {target} by hand.")
+                f"({reason.detail}). {claude_login.step(target)}")
     if isinstance(reason, TargetIsCurrentAccount):
         return f"{group} 1 → {target} due, {target} is already the current account"
     if isinstance(reason, TargetReadingUnavailable):
