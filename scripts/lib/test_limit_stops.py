@@ -15,6 +15,7 @@ from unittest.mock import patch
 from scripts.lib import limit_stops
 
 ZONE = "America/New_York"
+LIVE_THIS_MACHINE = limit_stops._this_machine  # pyright: ignore[reportPrivateUsage]
 
 
 @final
@@ -62,6 +63,15 @@ class LimitStopsTests(unittest.TestCase):
         [line] = self.lines()
         self.assertEqual((line["limit"], line["value"], line["work"]),
                          ("shutdown.conf start_seconds", 20, "resume of Codex session a: start not confirmed"))
+
+    def test_this_machine_is_a_configured_alias_read_with_no_warning(self) -> None:
+        from scripts.lib import conf
+
+        errors = io.StringIO()
+        with patch.object(limit_stops, "_this_machine", new=LIVE_THIS_MACHINE), redirect_stderr(errors):
+            alias = limit_stops._this_machine()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(alias, conf.read("machines").words("aliases"))
+        self.assertEqual(errors.getvalue(), "")
 
     def test_a_failed_write_prints_one_anomaly_and_returns(self) -> None:
         _ = (self.root / "state").write_text("not a folder", encoding="utf-8")
