@@ -262,6 +262,16 @@ class RunOutTests(unittest.TestCase):
         self.assertLess(idle[1].at, idle[-1].at - REACH)
         self.assertEqual(rate(idle), run_out.NoUsageRate())
 
+    def test_page_rate_ignores_duplicate_times_when_it_uses_the_last_rise(self) -> None:
+        flat = climb([70, 70, 71, 71, 71, 71, 71, 71, 71, 71, 71])
+        readings = [*flat[:2], Reading(flat[2].at, 70), *flat[2:4], flat[3], *flat[4:]]
+        current = flat[-1]
+        rate = run_out.page_usage_rate("claude4", current, current.at, last_rise_reach=REACH,
+                                      lookback=timedelta(hours=1), histories={"claude4": readings},
+                                      current_reset=NoResetKnown(), arrivals=())
+        self.assertEqual(rate, run_out.LastStepRate(
+            run_out.ObservedUsage(1, timedelta(minutes=90), flat[1].at, current.at)))
+
     def test_page_rate_sums_only_roles_with_a_same_tool_rate(self) -> None:
         lookback = timedelta(minutes=40)
         now = START + timedelta(minutes=4)

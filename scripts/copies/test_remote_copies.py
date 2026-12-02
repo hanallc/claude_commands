@@ -28,7 +28,7 @@ from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
-from scripts.lib import build_folder_lock, build_folders, conf, file_lock
+from scripts.lib import build_folder_lock, build_folders, conf, file_lock, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 from scripts.lint import tmp_sweep
@@ -115,6 +115,82 @@ class RemoteCopiesTests(unittest.TestCase):
         self.assertEqual(record.read_bytes(), before)
         self.assertEqual(output.read_text(), "Cargo output\n")
         remove.assert_called_once_with(mirror)
+
+    def assert_floor_claim_refusal(self, reply: dict[str, object], expected: str, *, remote: bool = False) -> None:
+        mirror = replace(self.remote(path=str(self.mirror)), session="removal-request")
+        self.mirror.mkdir(parents=True)
+        copies.mark_mirror(self.mirror, mirror.owner, mirror.repository.name, mirror.session)
+        empty: dict[str, object] = {"repositories": [], "mirrors": []}
+        replies = (empty, reply) if remote else (reply, empty)
+        with (mock.patch.object(floor_claims, "claim_reader_reply", side_effect=replies),
+              self.assertRaises(copies.CopyError) as error):
+            _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
+        self.assertEqual(str(error.exception), f"{self.mirror}: busy; {expected}")
+        self.assertTrue((self.mirror / floor_claims.MIRROR_RECORD).is_file())
+
+    def test_mirror_removal_names_the_repository_claim_holder(self) -> None:
+        name = self.source.name
+        self.assert_floor_claim_refusal({
+            "repositories": [name],
+            "holders": {name: {"session": "claim-holder", "what": "mac-linux test-affected"}},
+            "mirrors": [],
+        }, "held by session claim-holder (mac-linux test-affected)", remote=True)
+
+    def test_mirror_removal_cleans_holder_fields_from_old_replies(self) -> None:
+        name = self.source.name
+        limit = floor_claims.DIAGNOSTIC_FIELD_CHARS
+        session = ("claim holder " + "s" * limit)[:limit]
+        what = ("gate tests " + "w" * limit)[:limit]
+        self.assert_floor_claim_refusal({
+            "repositories": [name],
+            "holders": {name: {"session": "claim\nholder\x00 " + "s" * limit,
+                               "what": "gate\ttests\x1b " + "w" * limit}},
+            "mirrors": [],
+        }, f"held by session {session} ({what})")
+
+    def test_mirror_removal_names_the_matching_mirror_session(self) -> None:
+        self.assert_floor_claim_refusal({
+            "repositories": [],
+            "mirrors": [{"host": "host", "path": str(self.mirror.parent), "session": "other\nmirror\x1b"}],
+        }, "held by session other mirror")
+
+    def test_a_live_mirror_lease_requires_a_matching_registration_to_name_the_holder(self) -> None:
+        owner, holder = self.list_members()
+        mirror = replace(self.remote(str(owner.id), str(self.mirror.parent)), session=holder.current_session)
+        self.mirror.mkdir(parents=True)
+        with copies.remote_lease(mirror):
+            copies.record_remote_holder(mirror)
+            key = file_lock.device_key(copies.remote_lease_path(mirror))
+            identity = floor_claims.MirrorIdentity(mirror.host, mirror.path)
+            record = copies.remote_record_path(mirror)
+            fields = cast(dict[str, object], json.loads(record.read_text()))
+            start = fields["holder_start"]
+            assert isinstance(start, str)
+            unknown = floor_claims.UnknownClaimHolder()
+            rows = [
+                (fields, os.getpid(), process_start.Started(start), floor_claims.HeldMirror(identity, mirror.session)),
+                (fields, os.getpid() + 1, process_start.Started(start), unknown),
+                (fields, os.getpid(), process_start.Started(start + "1"), unknown),
+                (fields, os.getpid(), process_start.Unreadable("fixture"), unknown),
+            ]
+            if sys.platform != "darwin":
+                rows.extend((
+                    ({**fields, "holder_boot_id": "previous-boot"}, os.getpid(), process_start.Started(start), unknown),
+                    ({key: value for key, value in fields.items() if key != "holder_boot_id"},
+                     os.getpid(), process_start.Started(start), unknown),
+                ))
+            for saved, pid, live_start, expected in rows:
+                with (self.subTest(pid=pid, live_start=live_start, boot=saved.get("holder_boot_id")),
+                      mock.patch.object(file_lock, "held_flock_pids", return_value={key: pid}),
+                      mock.patch.object(process_start, "process_start", return_value=live_start)):
+                    _ = record.write_text(json.dumps(saved))
+                    claims = floor_claims.ClaimSnapshot(frozenset(), copies.held_remote_mirrors())
+                    self.assertEqual(claims.matching_claim(str(self.mirror), self.root), expected)
+                    self.assertTrue(claims.holds(str(self.mirror), self.root))
+
+    def test_mirror_removal_with_an_old_claim_reply_has_no_holder_session(self) -> None:
+        self.assert_floor_claim_refusal({"repositories": [self.source.name], "mirrors": []},
+                                        "held by a live claim")
 
     def test_mirror_remove_refuses_an_idle_fixed_folder(self) -> None:
         with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="alpha") as folder:
@@ -467,7 +543,7 @@ class RemoteCopiesTests(unittest.TestCase):
     def test_list_requires_matching_pid_before_naming_the_recorded_holder(self) -> None:
         owner, holder = self.list_members()
         for evidence, session in (("different-pid", "not recorded"), ("missing-pid", "not recorded"),
-                                  ("missing-holder", "unavailable")):
+                                  ("missing-start", "not recorded"), ("missing-holder", "unavailable")):
             with self.subTest(evidence=evidence):
                 stored_session = "pid-2147483000" if evidence == "missing-holder" else holder.current_session
                 mirror = copies.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
@@ -480,6 +556,8 @@ class RemoteCopiesTests(unittest.TestCase):
                         record["holder_pid"] = os.getpid() + 1
                     elif evidence == "missing-pid":
                         del record["holder_pid"]
+                    elif evidence == "missing-start":
+                        del record["holder_start"]
                     _ = record_path.write_text(json.dumps(record))
                     row = next(row for row in self.list_rows() if row["path"] == mirror.path)
                     self.assertEqual((row["state"], row["session"], row["holder_pid"]),
