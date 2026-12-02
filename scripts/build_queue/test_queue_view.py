@@ -523,6 +523,13 @@ class MacQueueViewTests(unittest.TestCase):
                     ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
                     ("mac host cpu 60 20 120 0 40\n", BoxCpu(40, 40)),
                     ("mac host cpu 120 40 140 0 80\n", BoxCpu(80, 60)))),
+                ("03:06", 186, (
+                    ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
+                    ("mac host cpu 30 10 160 0 0\n", BoxCpu(0, 0)),
+                    ("", CpuNotReported()),
+                    ("", CpuNotReported()),
+                    ("mac host cpu 60 20 220 0 -\n", CpuNotReported()),
+                    ("mac host cpu 100 40 260 0 60\n", BoxCpu(60, 30)))),
             ):
                 with self.subTest(elapsed=elapsed):
                     stdout = json.dumps({"builds": [{"pid": 710001, "folder": "/Users/nate/mac clone",

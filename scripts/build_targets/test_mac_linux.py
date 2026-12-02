@@ -827,13 +827,18 @@ class GuestEntryTests(unittest.TestCase):
 
     def test_guest_cpu_reports_the_latest_sample_and_the_attempt_mean(self) -> None:
         proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        stats = iter(("cpu 10 0 0 80 10 0 0 0 9 0\n",
-                      "cpu 30 0 0 150 20 0 0 0 99 0\n",
-                      "cpu 110 0 0 170 20 0 0 0 999 0\n"))
+        cases = (
+            ("cpu 10 0 0 80 10 0 0 0 9 0\n", None),
+            ("cpu 30 0 0 150 20 0 0 0 99 0\n", {'now': 20.0, 'average': 20.0}),
+            ("cpu 110 0 0 170 20 0 0 0 999 0\n", {'now': 80.0, 'average': 50.0}),
+            ("cpu 100 0 10 270 20 0 0 0 999 0\n", None),
+            ("cpu 150 0 10 320 20 0 0 0 999 0\n", {'now': 50.0, 'average': 50.0}),
+        )
+        stats = iter(text for text, _ in cases)
         read_ticks = machine_sample.read_cpu_ticks
 
         def fixture_ticks(path: Path) -> machine_sample.CpuTicks | machine_sample.Unmeasured:
-            _ = path.write_text(next(stats, "cpu 110 0 0 170 20 0 0 0 999 0\n"))
+            _ = path.write_text(next(stats, cases[-1][0]))
             return read_ticks(path)
 
         read_fd, write_fd = os.pipe()
@@ -844,7 +849,7 @@ class GuestEntryTests(unittest.TestCase):
               patch.object(mac_linux, 'guest_resident_bytes', return_value=1),
               patch.object(admission_records, 'GUEST_MEMORY_INTERVAL_SECONDS', 0.05),
               mac_linux.report_guest_memory('fixture-attempt', write_fd, Lock())):
-            for expected in (None, {'now': 20.0, 'average': 20.0}, {'now': 80.0, 'average': 50.0}):
+            for _, expected in cases:
                 self.assertTrue(select.select([pipe], [], [], 3)[0])
                 line = pipe.readline().removeprefix(mac_linux.GUEST_MEMORY.encode())
                 report = admission_records.parse_guest_memory_report(line)

@@ -3732,11 +3732,12 @@ def report_guest_memory(attempt: str, reply: int, reply_lock: Lock) -> Generator
             while not stopped.is_set():
                 ticks = machine_sample.read_cpu_ticks(PROC_ROOT / 'stat')
                 busy = None
-                if isinstance(previous, machine_sample.CpuTicks) and isinstance(ticks, machine_sample.CpuTicks):
+                if (isinstance(previous, machine_sample.CpuTicks) and isinstance(ticks, machine_sample.CpuTicks)
+                        and all(current >= before for current, before in zip(ticks, previous, strict=True))):
                     elapsed = ticks.total - previous.total
                     idle = ticks.idle - previous.idle
                     waiting = ticks.iowait - previous.iowait
-                    if elapsed > 0 and idle >= 0 and waiting >= 0 and idle + waiting <= elapsed:
+                    if elapsed > 0:
                         busy = 100 * (elapsed - idle - waiting) / elapsed
                         busy_total += busy
                         busy_samples += 1

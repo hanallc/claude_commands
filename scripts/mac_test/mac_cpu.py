@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
@@ -95,14 +95,23 @@ def split_host_sample(stderr: str) -> tuple[HostCpuSample | HostCpuNotReported, 
 
 
 @dataclass(frozen=True)
+class MacCpuMeanOnly:
+    """The latest refresh has no CPU percentage for this run."""
+
+    average: float
+
+
+@dataclass(frozen=True)
 class MacRunCpu:
     pid: int
     started_at: float
-    share: BoxCpu
+    share: BoxCpu | MacCpuMeanOnly
     samples: int
 
     def __post_init__(self) -> None:
-        if self.samples < 1 or not (0 <= self.share.now <= 100 and 0 <= self.share.average <= 100):
+        if self.samples < 1 or not 0 <= self.share.average <= 100:
+            raise ValueError("invalid Mac run CPU history")
+        if isinstance(self.share, BoxCpu) and not 0 <= self.share.now <= 100:
             raise ValueError("invalid Mac run CPU history")
 
 
@@ -128,11 +137,13 @@ class MacCpuReading:
                 average = prior.share.average + (now - prior.share.average) / count if prior is not None else now
                 runs.append(MacRunCpu(pid, started_at, BoxCpu(now, average), count))
             elif prior is not None:
-                runs.append(prior)
+                runs.append(replace(prior, share=MacCpuMeanOnly(prior.share.average)))
         return MacCpuReading(sample.ticks if isinstance(sample, HostCpuSample) else sample, tuple(runs))
 
     def share_for(self, pid: int, started_at: float) -> BoxCpu | CpuNotReported:
-        return next((run.share for run in self.runs if (run.pid, run.started_at) == (pid, started_at)), CpuNotReported())
+        return next((run.share for run in self.runs
+                     if (run.pid, run.started_at) == (pid, started_at) and isinstance(run.share, BoxCpu)),
+                    CpuNotReported())
 
 
 def reading_record(reading: MacCpuReading) -> object:

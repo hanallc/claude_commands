@@ -2211,11 +2211,13 @@ process.stdout.write($("leftover-rows").innerHTML);
             placement_candidates=gate_candidates(placement.AllowedHost()))
         # Before the consume, the queue has no start time and the gate starts nothing on the guest.
         available = replace(consumed, session_id="available-session", started_at=0.0)
+        hand_made = replace(available, session_id="hand-made-session", step=HAND_MADE.step, job=HAND_MADE,
+                            mac_placement="hand-made/attempt", counter=progress_profile.NoCounter())
         native = GatePlacementStep("mac-session", "fixture mac gate", "gate", "/Mac/claude_commands", 0,
             admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
             pid=8300, started_at=now - 20, assignment_host="mac", mac_placement="episode/native-attempt",
             job=StepJob("gate"))
-        running = (consumed, available, native)
+        running = (consumed, available, hand_made, native)
         explained = tuple(admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
             0, 0, 0, owner=str(index)) for index, step in enumerate(running))
         reading = replace(base, view=replace(base.view, running=running),
@@ -2230,7 +2232,11 @@ process.stdout.write($("leftover-rows").innerHTML);
         guest = next(row for row in remote if row["started_at"] == consumed.started_at)
         self.assertEqual((guest.get("machine"), guest.get("guest_unconfirmed")), ("mac-linux", "starting"))
         self.assertNotIn("guest_run", guest)
-        waiting = next(row for row in remote if row["started_at"] == 0)
+        hand, = (row for row in remote if "run_folder" not in row)
+        self.assertIsInstance(hand.get("used"), admission_records.RunUseUnavailable)
+        self.assertNotIn("read_at", hand)
+        self.assertNotIn("cpu_share", hand)
+        waiting = next(row for row in remote if row["started_at"] == 0 and row is not hand)
         self.assertEqual(waiting.get("machine"), "linux-guest")
         self.assertNotIn("guest_unconfirmed", waiting)
         host_row = next(row for row in remote if row["pid"] == native.pid)
@@ -2238,9 +2244,10 @@ process.stdout.write($("leftover-rows").innerHTML);
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         counts = {name: table.count(f'data-tip="row:{row.get("key")}" tabindex="0"')
-                  for name, row in (("guest", guest), ("waiting", waiting), ("host", host_row), ("mac", mac_row))}
+                  for name, row in (("guest", guest), ("waiting", waiting), ("hand made", hand),
+                                    ("host", host_row), ("mac", mac_row))}
         # The Mac host run shows once, as its Mac build row; the guest run shows once, as its queue row.
-        self.assertEqual(counts, {"guest": 1, "waiting": 0, "host": 0, "mac": 1})
+        self.assertEqual(counts, {"guest": 1, "waiting": 0, "hand made": 0, "host": 0, "mac": 1})
         # The Machine cell shows the bright guest icon and the confirmation status.
         self.assertIn('class="machine machine-icon run" data-machine="mac-linux"', table)
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
