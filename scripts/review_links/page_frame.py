@@ -454,7 +454,8 @@ def with_version_notice(content: bytes, endpoint: str) -> bytes:
               + action_failure("version-clear-failure") + '<ul></ul><div data-version-cards></div></form></section>')
     return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
             .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
-            .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
+            .replace(b"</body>", ("<script>" + RECORD_CARD_TOGGLE_SCRIPT + _VERSION_SCRIPT
+                                  + "</script></body>").encode(), 1))
 
 
 _VERSION_STYLE = '<style>' + console_theme.scoped_tokens(' .workspace:has(>.version-notice:not([hidden]))') + '''
@@ -490,6 +491,15 @@ margin:0;padding:0;border:0;overflow:hidden;visibility:hidden}
 .version-notice li,.version-notice header{gap:8px}.version-notice button{min-height:40px}}
 </style>'''
 
+RECORD_CARD_TOGGLE_SCRIPT = r'''function bindRecordCardToggle(root,{keyFromClick,isOpen,open,close}){
+ root.addEventListener('click',event=>{
+  const key=keyFromClick(event);
+  if(key===undefined) return;
+  (isOpen(key) ? close : open)(key);
+ });
+}
+'''
+
 _VERSION_SCRIPT = r'''(() => {
  const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
@@ -514,7 +524,7 @@ _VERSION_SCRIPT = r'''(() => {
    hiddenCards.set(requested,card);
   }else card?.remove();
   card=null;
-  requested='';
+  requested=revealKey='';
   selectItem('');
   const link=itemLink(opener);
   if(link && !link.closest('li').hidden) link.focus({preventScroll:true});
@@ -703,12 +713,16 @@ _VERSION_SCRIPT = r'''(() => {
   syncRows();
   return true;
  }
- rows.addEventListener('click',event=>{
-  const link=event.target.closest('a');
-  if(!link || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  const key=link.dataset.versionItem;
-  if(openCard(key)) opener=key;
+ bindRecordCardToggle(rows,{
+  keyFromClick:event=>{
+   const link=event.target.closest('a');
+   if(!link || event.button!==0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+   event.preventDefault();
+   return link.dataset.versionItem;
+  },
+  isOpen:key=>key===requested,
+  open:key=>{if(openCard(key)) opener=key;},
+  close:closeCard,
  });
  document.addEventListener('keydown',event=>{
   if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();closeCard();}

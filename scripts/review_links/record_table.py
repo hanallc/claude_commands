@@ -444,6 +444,7 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 '''
 
 SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+          + page_frame.RECORD_CARD_TOGGLE_SCRIPT
           + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
           + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
@@ -1660,15 +1661,20 @@ function bind(){
  content.addEventListener('pointerdown',event=>{
   pressedInField=event.target instanceof Element && Boolean(event.target.closest('input,textarea,[contenteditable]'));
  },true);
- content.addEventListener('click',event=>{
-  // A keyboard click (detail 0) has no press of its own.
-  const fromField=pressedInField && event.detail>0;pressedInField=false;
-  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item || fromField) return;
-  // A click in a field of the row, such as the tag field, edits; it does not toggle the row.
-  if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
-  const key=item.dataset.key,expanded=!opened.has(key);
-  if(expanded) openCard(key);else closeCard(key,{write:false});
-  apply(true,{animate:true});
+ const drawToggle=()=>apply(true,{animate:true});
+ bindRecordCardToggle(content,{
+  keyFromClick:event=>{
+   // A keyboard click has no pointer press.
+   const fromField=pressedInField && event.detail>0;pressedInField=false;
+   const item=event.target.closest('.list-row')?.closest('[data-list-item]');
+   if(!item || fromField) return;
+   // Field controls keep their own click actions.
+   if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
+   return item.dataset.key;
+  },
+  isOpen:key=>opened.has(key),
+  open:key=>{openCard(key);drawToggle();},
+  close:options.dismissCard ?? (key=>{closeCard(key,{write:false});drawToggle();}),
  });
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,

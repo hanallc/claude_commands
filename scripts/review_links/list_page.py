@@ -5806,6 +5806,7 @@ function decodeListKeys(list){
 decodeListKeys(content);
 const versionItem=content.hasAttribute('data-version-item') ? content.querySelector('[data-list-item]').dataset.key : '';
 const versionHost=versionItem && window.frameElement?.hasAttribute('data-version-card') ? window.frameElement : null;
+const dismissVersionCard=()=>versionHost.dispatchEvent(new Event('version-card-closed'));
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
@@ -6893,6 +6894,7 @@ const tableView=createRecordTable({content:()=>content,
  firstFilter:root=>root.querySelector('[data-picker="owner"] [data-picker-open]'),
  closeHiddenItem:changingFilters=>changingFilters || !saving,
  ownsFocus:listOwnsFocus,
+ dismissCard:versionHost ? dismissVersionCard : undefined,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
   resetTitleEditor(item.querySelector('[data-title-editor]'));
@@ -7530,7 +7532,11 @@ function bindFeedbackForm(form,view=tableView){
    ...signed,
    request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
   });
-  const draft=drafts.get(key);if(draft) words.value=draft.words;
+  const draft=drafts.get(key);
+  if(draft){
+   words.value=draft.words;
+   document.renderPastedImagePreviews?.(words);
+  }
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
@@ -8723,7 +8729,6 @@ function applyListSnapshot(fresh){
    nextItem.dataset.listCardVersion=item.dataset.listCardVersion;
  }
  if(nextItem) restoreLinkedChanges(recordDetails(nextItem),openLinkedChanges(recordDetails(tableView.openItem)));
- if(versionHost && nextItem) nextItem.querySelector('.list-toggle').disabled=true;
  if(key && !nextItem) tableView.closeCard(key);
  const deferred=retainOpenStudioQuestion(tableView.openItem,nextItem);
  // Keep the caret open when the refresh first measures the new header.
@@ -9656,10 +9661,9 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  dialog.setAttribute('aria-label','List item');
  close.type='button';close.className='list-review-close';close.dataset.close='';close.textContent='Close';
  header.append(close);content.before(dialog);dialog.append(header,content);
- const dismiss=()=>versionHost.dispatchEvent(new Event('version-card-closed'));
- bindConsoleDialog(dialog,dismiss);
+ bindConsoleDialog(dialog,dismissVersionCard);
  dialog.addEventListener('keydown',event=>{
-  if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismiss();}
+  if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismissVersionCard();}
  });
  dialog.addEventListener('click',event=>{
   const link=event.target.closest('a[data-record-jump],a[data-list-linked-card]');
@@ -9679,8 +9683,6 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  });
  document.addEventListener('paste-image-idle',publishVersionCardIdle);
  versionHost.addEventListener('version-card-shown',publish);
- const toggle=tableView.openItem.querySelector('.list-toggle');
- toggle.disabled=true;
  const syncVersionOpen=trackDialogRoot(dialog,'data-list-review-open');
  document.documentElement.setAttribute('data-version-list-view','');
  // The notice frame takes the bottom of the lowest open window or Later menu, so the item shows whole.

@@ -83,6 +83,7 @@ function preview(box) {
  found.previews.hidden = !names.length;
  if (names.length) shown.add(box); else shown.delete(box);
 }
+document.renderPastedImagePreviews = preview;
 function deleteImage(box, name) {
  const kept = box.value.split('\n').filter(line =>
   !(line.startsWith(PREFIX) && NAME.exec(line.slice(PREFIX.length).trim())?.[1] === name));

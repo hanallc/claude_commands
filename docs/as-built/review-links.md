@@ -4289,6 +4289,9 @@ The item shows whole, down to its buttons, with no scroll bar of its own.
 While an item is open, the notice has no height limit, and the console page moves down below it.
 The page scrolls to show the item down to its buttons, and it keeps the row of the item in view.
 A click on another row opens that item under its row.
+A click on the number of the open item closes it, as in the Studio List (List 1249).
+This also works while the item loads or while a linked Review is open.
+A draft, with its pasted image, stays after the close and shows again when the item opens.
 Escape, Close or the Clear button of the row closes the item. The item also closes when its row goes away.
 The item frame does not move in the page, because a move loads its page again. The flex order puts it under its row.
 A held action on a List item from the New version loaded notice hides the item and its notice row when the Undo toast appears.

@@ -41,7 +41,7 @@ from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, go_ledger, image_store, list_page, org_chart, page_frame, serve, settings_page,
                                   staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
-from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
+from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, version_notice
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
@@ -1039,6 +1039,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         source = self.add("Check the first card", number=1)
         target = self.add("Check the linked card", number=2)
         _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        review = investigation.file(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
+        _ = the_list.link(MORTY.id, source.id, (review_items.investigation_record_key(review),), source="morty")
         root = self.root / "reviews"
         markup = list_page.render(root, include_counts=False)
         self.assertEqual(re.findall(rb'<tr data-detail[^>]*><td[^>]*>(.*?)</td>', markup), [b"", b""])
@@ -1131,6 +1133,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(list_page, "recover_pending"),
+              patch.object(console, "read_rebuilds", return_value=console.UnavailablePage()),
+              patch.object(review_submissions, "pasted_image_folder", return_value=root / "pasted"),
               started_review_server(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
@@ -1146,6 +1150,73 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                     "awaitPromise": True, "returnByValue": True}, browser.session)
                 self.assertNotIn("exceptionDetails", changed, changed)
                 self.assertIs(cast(dict[str, object], changed["result"])["value"], True)
+                _ = (root / version_notice.FILE).write_text(json.dumps({
+                    "revision": "a" * 40,
+                    "changes": [{"number": source.number, "key": f"{MORTY.id}/{source.id}",
+                                 "title": source.title, "cleared": False}],
+                    "pending": [],
+                }))
+                browser.navigate(f"http://127.0.0.1:{server.server_port}/console/?page=studio")
+                self.assertIs(self.title_eval(browser, r"""(async()=>{
+ const ready=(test,scope=document.body)=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(read);
+  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The notice did not change.'));},6000);
+  function read(){if(test()){clearTimeout(timer);observer.disconnect();resolve();}}
+  observer.observe(scope,{attributes:true,childList:true,subtree:true});read();
+ });
+ const link=()=>document.querySelector('a[data-version-item]');
+ const frame=()=>document.querySelector('iframe[data-version-card]');
+ const field=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] textarea[name="words"]');
+ const expanded=()=>link().getAttribute('aria-expanded')==='true';
+ const open=async()=>{link().click();await ready(()=>expanded() && field());};
+ const checkClosed=()=>{
+  if(expanded() || frame()) throw new Error('The notice item did not close.');
+ };
+ await ready(link);
+ link().click();
+ if(!frame() || expanded()) throw new Error('The notice item must be loading.');
+ link().click();
+ checkClosed();
+
+ await open();
+ const words=field();
+ const page=words.ownerDocument,view=page.defaultView;
+ words.value='Keep this draft.';
+ words.dispatchEvent(new view.Event('input',{bubbles:true}));
+ words.setSelectionRange(words.value.length,words.value.length);
+ const canvas=page.createElement('canvas');
+ canvas.width=canvas.height=4;
+ const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+ const clipboard=new view.DataTransfer();
+ clipboard.items.add(new view.File([png],'pasted.png',{type:'image/png'}));
+ words.dispatchEvent(new view.ClipboardEvent('paste',{clipboardData:clipboard,bubbles:true,cancelable:true}));
+ const preview=box=>box.nextElementSibling?.querySelector('img');
+ await ready(()=>preview(words),page.body);
+ await preview(words).decode();
+ const draft=words.value;
+ if(!draft.includes('Image: ')) throw new Error('The image line did not appear.');
+
+ link().click();
+ checkClosed();
+ await open();
+ const restored=field();
+ if(restored.value!==draft || !preview(restored) ||
+    !restored.nextElementSibling.querySelector('[aria-label="Delete image"]'))
+  throw new Error('The draft did not reopen with its image preview and Delete image button.');
+ await preview(restored).decode();
+ restored.ownerDocument.querySelector('.list-toggle').click();
+ checkClosed();
+
+ await open();
+ const itemPage=field().ownerDocument;
+ const reviewLink=()=>itemPage.querySelector('[data-version-list-dialog] a[data-list-review-card]');
+ await ready(reviewLink,itemPage.body);
+ reviewLink().click();
+ await ready(()=>!expanded() && itemPage.querySelector('dialog[open] iframe[title="Review card"]'));
+ link().click();
+ checkClosed();
+ return true;
+})()"""), True)
             finally:
                 browser.navigate("about:blank")
                 server.shutdown()
