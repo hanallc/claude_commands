@@ -735,17 +735,31 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  const shown=view=>button(view).getAttribute('aria-pressed')==='true';
  const checkActiveView=view=>check(document.body.dataset.studioActiveView===view,
   'The body names the active view '+view+'.');
+ const checkSwitch=()=>{
+  const group=document.querySelector('[data-studio-view]');
+  const [list,org]=group.querySelectorAll('button');
+  check(list.textContent==='List' && org.textContent==='Org','The buttons say List and Org.');
+  const [listWidth,orgWidth]=[list,org].map(button=>button.getBoundingClientRect().width);
+  const height=group.getBoundingClientRect().height;
+  check(height>0 && getComputedStyle(group).visibility==='visible','The switch is visible.');
+  check(listWidth>0 && orgWidth>0,'Each button has a positive width.');
+  // Allow subpixel rounding of equal grid columns.
+  check(Math.abs(listWidth-orgWidth)<0.05,'The buttons have equal widths: '+listWidth+' and '+orgWidth+'.');
+  check(height<=32,'The switch is at most 32 px tall.');
+ };
  try{
-  check(parts.length===3 && parts.every(hidden) && !hidden(chart) && !hidden(button('org-chart')) &&
-   shown('org-chart') && !shown('list'),'The saved Org chart hides the List and keeps the switch visible.');
+  check(parts.length===3 && parts.every(hidden) && !hidden(chart) && shown('org-chart') && !shown('list'),
+   'The saved Org chart hides the List.');
+  checkSwitch();
   button('list').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
    'List restores the rows and controls.');
   checkActiveView('list');
+  checkSwitch();
   button('org-chart').click();
   await new Promise(resolve=>setTimeout(resolve,0));
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
-   'Org chart hides the rows and saves the view.');
+   'The Org button hides the rows and saves the view.');
   checkActiveView('org-chart');
   chart.querySelector('.org-num').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') &&
@@ -762,8 +776,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 })();
 </script>'''.replace('ITEM_KEY', json.dumps(list_page.ListRecord(MORTY.id, item).key))
         if shutil.which("google-chrome"):
-            with self.subTest(browser="Chrome"):
-                self.browser_actions(markup, setup, probe)
+            for width in (1366, 390):
+                with self.subTest(browser="Chrome", width=width):
+                    self.browser_actions(markup, setup, probe, window_size=(width, 900))
         if shutil.which("firefox"):
             with self.subTest(browser="Firefox"):
                 page = markup.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>')

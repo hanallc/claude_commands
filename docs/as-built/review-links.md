@@ -3176,7 +3176,10 @@ The Studio uses the List status age limit and has no `status.studio` key.
 
 #### Org chart view
 
-The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
+The **List** and **Org** buttons switch between the List and the org chart (Lists 1103 and 1239).
+The buttons have equal widths in a 32 px high switch.
+The switch sits at the right end of the Live status row.
+In a narrow window, the switch has its own row below the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
 The body holds the current view. The switch updates the pressed state of both buttons.

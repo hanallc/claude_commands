@@ -140,10 +140,10 @@ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .list-top-meta small{color:var(--ink-3);font-size:12px}
 .list-top-flag{width:14px;height:14px;fill:currentColor;flex:none}
 .list-top-mark{display:inline-flex;vertical-align:-2px;margin-right:4px;color:var(--warning)}
-/* List 1103: the view switch at the right end of the Live status row (morty, Dec 1), so the frozen top stays short.
-   The Org chart view hides the List, its tabs and its filters. */
-.studio-view{display:inline-flex;justify-self:end;padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
-.studio-view button{height:26px;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
+/* List 1239: the view switch has equal columns and a height of 32 px. */
+.studio-view{display:inline-grid;grid-auto-flow:column;grid-auto-columns:1fr;justify-self:end;
+padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.studio-view button{height:26px;min-height:0;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
 color:var(--ink-2)}
 .studio-view button[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink,var(--ink));font-weight:600}
 body[data-studio-active-view=org-chart] :is([data-list]>:not(.page-top),[data-page-top-controls]){display:none}
@@ -252,7 +252,7 @@ box-shadow:0 8px 16px rgb(0 0 0/.42),0 1px 3px rgb(0 0 0/.4);cursor:grabbing;poi
 }
 </style>'''
 
-VIEWS = (("list", "List"), ("org-chart", "Org chart"))
+VIEWS = (("list", "List"), ("org-chart", "Org"))
 VIEW_KEY = "studio-view"
 # The Studio path reads the chart with ?org-chart=1 and the open queue with &person=<staff id>.
 CHART_QUERY = "org-chart"
@@ -260,7 +260,7 @@ PERSON_QUERY = "person"
 
 
 def view_switch() -> str:
-    """The List and Org chart buttons. The saved view applies before the List shows, so the page does not flash."""
+    """Render the List and Org buttons. Apply the saved view before the List appears."""
     buttons = ''.join(f'<button type="button" data-studio-view-button="{view}" aria-pressed="{str(view == "list").lower()}">'
                       + f'{label}</button>' for view, label in VIEWS)
     return ('<div class="studio-view" role="group" aria-label="View" data-studio-view>' + buttons + '</div>'
