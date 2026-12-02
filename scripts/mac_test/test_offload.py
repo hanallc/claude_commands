@@ -438,11 +438,15 @@ class RunnerCompletionTests(unittest.TestCase):
             "received_bytes": len(wire.encode("utf-8")), "complete": True,
         }])
 
-        for reply in (b"mac_exit=0\r", b"mac_exit=0", b"mac_exit=0\r\r\n"):
+        for reply in (b"mac_exit=0\r", b"mac_exit=0\r\r\n"):
             with (self.subTest(reply=reply), fixture_ssh_process(reply, b"", 0) as process,
                   mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
                 self.assertIsInstance(
                     offload.ProcessController().stream_mac_run(["ssh", "fixture", "run"]), offload.MissingMacStatus)
+        with (fixture_ssh_process(b"mac_exit=0", b"", 0) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+            self.assertEqual(
+                offload.ProcessController().stream_mac_run(["ssh", "fixture", "run"]), offload.ReportedMacStatus(0))
 
 
     def test_mac_keepalive_reports_the_first_missed_answer(self) -> None:
