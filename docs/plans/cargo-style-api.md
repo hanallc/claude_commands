@@ -84,7 +84,7 @@ The other four subcommands use the same envelope. `queue` returns ordered ticket
 
 | Input | Cache key | Read |
 | --- | --- | --- |
-| Rust blob facts (tokens, declarations, names, modules, code identity) | blob id + reader version | One time ever. Blobs are immutable, so the entry never goes stale. |
+| Rust blob facts (tokens, declarations, names, modules, code identity) | none | Parsed again from the Git blob on each request. Since `s6-facts` (2026-12-02), no store keeps them: parsing again is faster than reading a stored reading. |
 | Tree membership, ignores, manifests | tree id | One time per tree. One manifest reader and one ignore reader. |
 | Rule catalog and rule metadata | rule pin set | One time per request. |
 | Decision files | path + blob id | One time per request. |
@@ -104,11 +104,10 @@ A wrong stored answer is worse than a slow answer. So the key holds every input 
 | Ledger version | Tickets, findings, approvals, judgments, sync, reservations held in the ledger | SQLite triggers (below) |
 | Decision digest | The decision files `next` reads (approval and open state). They live in hanadocs and can have open changes, so the key holds a hash of their bytes, not a commit. | the decision writers |
 | State digest | The `--state` file: board reservations and other units' dirty paths | the adapter |
-| Reader version | Fact output. A hash of the fact source files, made at build time. | the build |
 | Program version | Selection code and reply schema. A hash of the whole `cargo-style` source, made at build time. The Python reader client checks the installed crate version and protocol. | the build |
 | Unit | The unit asked about | the request |
 
-Facts are keyed by the reader version only, so a selection change keeps every fact. Derived rows and stored answers use the program version.
+Derived rows and stored answers use the program version. Facts have no stored rows, so they need no key (`s6-facts`, 2026-12-02).
 
 The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each ledger table except the Python refill memo tables gives it a new random value on each insert, update and delete. A random value, not a count, also changes when an older copy replaces the ledger and is written again. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
 
