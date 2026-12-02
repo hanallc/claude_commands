@@ -300,6 +300,14 @@ The relay checks the current registry, connected peer PID, and process start bef
 
 The relay runs `command claude -p` with Sonnet, auto mode, and only the `SendMessage` tool.
 It disables MCP, slash commands, and settings sources and removes inherited `CLAUDE_*` variables.
+For a unit, showrunner, producer, or worker, the relay reads the sender's staff role and the current role map.
+The relay uses the workers account while its Claude route is active.
+The relay uses the existing caller account selection when the role has no account or the sender has no staff role.
+If a staff sender falls back to the default home, the relay checks credit for the numbered account that matches its login.
+An account refusal returns `REFUSED` before the relay starts and creates no queue entry.
+The queue saves the sender's fixed staff ID when it identifies a staff role.
+Socket queue recovery uses that ID to find the sender's current role.
+The saved native sender ID still identifies the sender in the message.
 The relay prompt gives the target, the summary and the short `RELAY_MESSAGE_STAND_IN` text.
 The prompt does not carry the message, so a long message takes no longer to relay than a short one.
 The PreToolUse hook approves the first `SendMessage` call and sets its `to`, `message`, and `summary` to the approved values.

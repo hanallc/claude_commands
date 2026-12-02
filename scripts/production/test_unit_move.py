@@ -836,6 +836,7 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     self.assertEqual(retry.returncode, 0, retry.stderr)
                     expected_name = self.new_name if operation == "rename" else self.old_name
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=expected_name,
+                        former_names=(self.owner.name,) if operation == "rename" else (),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
                                      f"cargo-liner-{expected_name}")
@@ -1596,7 +1597,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             result = invoke_cli(shutdown, lambda: shutdown.main(arguments), arguments, dict(os.environ), self.checkout)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(path.exists())
-        self.assertEqual(staff.by_id(row.id), replace(row, name="startup"))
+        self.assertEqual(staff.by_id(row.id), replace(row, name="startup", former_names=(*row.former_names, row.name)))
         self.assertTrue(source.is_dir())
         self.assertFalse(destination.exists())
         self.assertEqual(self.git("branch", "--show-current", cwd=source), "tool-based-ui-startup")
@@ -1652,6 +1653,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertFalse(self.destination.exists())
                 self.assertEqual(self.git("branch", "--show-current", cwd=destination), f"cargo-liner-{name}")
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
+                    former_names=(self.owner.name,) if name != self.owner.name else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), destination)))
 
     def test_unstarted_pending_name_finishes_its_recorded_move(self) -> None:
@@ -1725,7 +1727,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             # Nate: "i don't want links at the old path".
             self.assertFalse(os.path.lexists(self.source))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
-            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual((backend.starts, backend.stops), ([], []))
             self.assertTrue(backend.live)
@@ -1765,7 +1767,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                         dict(os.environ), self.checkout)
                     self.assertEqual((result.returncode, result.stderr),
                                      (0, f"anomaly: branch feature does not end with -{self.old_name}\n"))
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name))
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name, former_names=(self.owner.name,)))
                     self.assertEqual(unit_move.pending_rename(self.owner.id), unit_move.PendingRename(
                         self.source, self.destination, "feature", "feature", self.new_name))
                     movement = unit_move.json_object(unit_move.read_json(unit_move.rename_move_path(self.owner.id)))
@@ -1791,7 +1793,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     result = invoke_cli(shutdown, lambda: shutdown.main(other), other, dict(os.environ), self.checkout)
                     self.assertEqual((result.returncode, result.stderr),
                                      (0, f"anomaly: branch feature does not end with -{self.new_name}\n"))
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="omega",
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="omega", former_names=(self.owner.name, self.new_name),
                         worktree=staff.PresentWorktree(remote.local_machine(), destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=destination), "feature")
                     self.assertFalse(shutdown.rename_notice_path(self.owner.id).exists())
@@ -2102,7 +2104,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((backend.resumes, backend.stops, backend.starts), ([], [], []))
                 self.assertTrue(backend.live)
-                self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+                self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                     worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                 self.assertEqual(list(self.records.iterdir()), [])
                 restore()
@@ -2151,7 +2153,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                             self.assertEqual(self.command().returncode, 0)
                         if state in {"snapshot copy", "shell"}:
                             self.assertIn("rerun rename when idle", result.stdout)
-                            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name))
+                            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name, former_names=(self.owner.name,)))
                             self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-source")
                             self.assertFalse(self.destination.exists())
                             self.assertEqual((backend.starts, backend.stops), ([], []))
@@ -2278,7 +2280,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(backend.starts, [])
             self.assertFalse(backend.live)
-            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
             self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "cargo-liner-destination").splitlines(),
@@ -2489,16 +2491,19 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     # Nate: "i don't want links at the old path".
                     self.assertFalse(os.path.lexists(self.source))
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), explicit_branch or "cargo-liner-destination")
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(staff.by_id(worker.id), worker)
                     self.assertEqual((backend.starts, backend.stops), ([], []))
                     self.assertFalse(backend.live)
-                    for row in (self.owner, worker):
-                        command = f"agents restart --only {row.id}"
-                        lines = [line for line in (result.stdout + result.stderr).splitlines() if command in line]
-                        self.assertEqual(len(lines), 1, result.stdout + result.stderr)
-                        self.assertIn("info", lines[0].lower())
+                    # sdlc 2026-12-02: the rename stops nothing; an idle worker needs a dispatch, not a restart.
+                    output = (result.stdout + result.stderr).splitlines()
+                    director = [line for line in output if f"agents restart --only {self.owner.id}" in line]
+                    self.assertEqual(len(director), 1, result.stdout + result.stderr)
+                    self.assertRegex(director[0], f"^info: .+: was already stopped; agents restart --only {self.owner.id}$")
+                    self.assertEqual([line for line in output if worker.id in line], [])
+                    self.assertEqual([line for line in output if "idle worker" in line],
+                                     ["info: 1 idle worker not running; a dispatch resumes them"])
                     before = file_versions(self.root)
                     rerun = rename_command()
                     self.assertEqual(rerun.returncode, 0, rerun.stderr)
@@ -2555,7 +2560,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertTrue(self.source.is_dir())
                     self.assertFalse(self.destination.exists())
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-source")
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination"))
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,)))
                     self.assertEqual(staff.by_id(workers[0].id), workers[0])
                     self.assertIn("folder and branch kept", result.stdout)
                 else:
@@ -2563,7 +2568,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertFalse(os.path.lexists(self.source))
                     self.assertTrue(self.destination.is_dir())
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
-                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
 
     def test_f007_no_lifecycle_call_starts_after_the_shared_deadline(self) -> None:
@@ -2679,6 +2684,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 self.assertEqual(result.stdout.splitlines()[-1], "done")
                 name = "source" if operation == "folder" else "destination"
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
+                    former_names=(self.owner.name,) if operation == "rename" else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                 self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), f"cargo-liner-{name}")
                 self.assertEqual((displays.pane, displays.tab), (name, name))

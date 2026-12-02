@@ -1147,7 +1147,6 @@ def render() -> str:
     <div class="page-state-box">
      <div class="route-steps">
       <div><strong>You</strong></div>{_ROUTE_ARROW}
-      <div><strong data-route-producer></strong><small>tracks it</small></div>{_ROUTE_ARROW}
       <div>
        <div class="route-assignment"><strong data-route-assignee></strong>
         <button type="button" data-route-change aria-expanded="false" hidden>Change {page_frame.icon_svg("chevron-down")}</button>
@@ -1217,7 +1216,7 @@ def render() -> str:
 '''
     dialog = page_frame.console_dialog('review-new-item', 'new-item-title', 'New item', body,
                                        footer=footer, form=True, body_class='new-item-body')
-    return (f'<style>{STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
+    return (f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
             f'<script>{page_frame.HELD_SEND_SCRIPT}{SCRIPT.replace("__LIMITS__", limits)}</script>')
 
 
@@ -1242,15 +1241,26 @@ PAGE_STATE_STYLE = '''
 '''
 
 
+PASTE_IMAGE_PREVIEW_STYLE = '''
+.paste-image-preview{display:grid;grid-template-columns:auto auto;align-items:start;gap:5px}
+.paste-image-preview .paste-image-remove{display:grid;place-items:center;box-sizing:border-box;
+ width:28px;height:28px;min-width:28px;min-height:28px;margin:0;padding:0;
+ border:1px solid light-dark(#303030,#747474);border-radius:50%;font:18px/1 system-ui,sans-serif;
+ color:#fff;background:light-dark(#505050,#393939);cursor:pointer}
+.paste-image-preview .paste-image-remove:is(:hover,:focus-visible){background:light-dark(#303030,#555)}
+.paste-image-preview .paste-image-remove:focus-visible{outline:2px solid var(--accent,#5287d1);outline-offset:1px}
+'''
+
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
 :root[data-new-item-open] { overflow-anchor: none; }
-:is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close])) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
+:is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close], .paste-image-remove)) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
 :is(#review-new-item,[data-new-item-draft]) button:disabled { opacity: .55; cursor: default; }
-:is(#review-new-item,[data-new-item-draft]) button:focus-visible, :is(#review-new-item,[data-new-item-draft]) textarea:focus-visible,
+:is(#review-new-item,[data-new-item-draft]) button:where(:not(.paste-image-remove)):focus-visible,
+:is(#review-new-item,[data-new-item-draft]) textarea:focus-visible,
 :is(#review-new-item,[data-new-item-draft]) input:focus-visible + span { outline: 2px solid var(--accent, #3987e5); outline-offset: 2px; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-body {
- display: grid; align-content: start; gap: 18px;
+ display: grid; align-content: start; gap: 16px;
 }
 :is(#review-new-item,[data-new-item-draft]) fieldset { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
 :is(#review-new-item,[data-new-item-draft]) legend, :is(#review-new-item,[data-new-item-draft]) h3 {
@@ -1291,7 +1301,7 @@ STYLE = '''
 }
 .new-item-route .route-steps {
  display: grid; gap: 8px;
- grid-template-columns: max-content minmax(16px, 1fr) minmax(0, 1.45fr) minmax(16px, 1fr) minmax(0, 2.8fr);
+ grid-template-columns: max-content 16px minmax(0, 1fr);
 }
 .new-item-route .route-steps strong { font-weight: 650; }
 .new-item-route .route-steps small:not([hidden]) { display: block; color: var(--ink-3); font-size: 12px; }
@@ -1354,12 +1364,6 @@ STYLE = '''
  background: var(--bg, #121211); color: inherit; font: 16px/1.45 system-ui, sans-serif;
 }
 :is(#review-new-item,[data-new-item-draft]) textarea::placeholder { color: var(--ink-3, #9a988f); }
-/* In a short window the box stays on the bottom edge of the scrolled body, so three lines always show. */
-#review-new-item .new-item-body { --body-end: 20px; padding-bottom: var(--body-end); }
-#review-new-item textarea {
- position: sticky; bottom: calc(-1 * var(--body-end)); z-index: 1;
- box-shadow: 0 0 0 4px var(--card, #1a1a19);
-}
 :is(#review-new-item,[data-new-item-draft])[data-page-bug] textarea { resize: none; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-page-capture:not([hidden]) { display: flex; align-items: center; gap: 9px; margin: 0; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-page-capture input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
@@ -1367,6 +1371,9 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .sent-details h4 { margin: 0 0 11px; }
 :is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] { margin: 0 0 12px; padding: 0 0 12px; border-bottom: 1px solid var(--line); }
 :is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] dd { min-width: 0; overflow-wrap: anywhere; }
+:is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] .page-address {
+ white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 :is(#review-new-item,[data-new-item-draft]) .sent-details p { margin: 8px 0 0; font-size: 13px; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]) .sent-details .new-item-page-capture { font-size: 14px; }
 :is(#review-new-item,[data-new-item-draft]) .sent-details .new-item-previews { margin-top: 10px; }
@@ -1429,14 +1436,11 @@ STYLE = '''
  border-top-color: var(--accent); border-right-color: var(--accent); border-radius: 50%;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-previews:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-preview {
- position: relative; border: 1px solid var(--line, #34332f); border-radius: 7px;
- max-width: 100%; background: var(--bg, #121211);
-}
-:is(#review-new-item,[data-new-item-draft]) .new-item-preview img { display: block; width: 145px; height: 80px; object-fit: contain; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-preview button {
- position: absolute; top: 3px; right: 3px; width: 28px; height: 28px; padding: 0;
- border: 1px solid #6c6b66; border-radius: 5px; background: #1a1a19; color: #f0efec;
+:is(#review-new-item,[data-new-item-draft]) .new-item-preview { max-width: 100%; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-preview img {
+ display: block; width: 145px; height: 80px; object-fit: contain;
+ outline: 1px solid var(--line, #34332f); outline-offset: -1px; border-radius: 7px;
+ background: var(--bg, #121211);
 }
 :is(#review-new-item,[data-new-item-draft]) footer { padding-block: 0 20px; }
 :is(#review-new-item,[data-new-item-draft]) footer > div:not([hidden]) {
@@ -1540,7 +1544,7 @@ function bindDraft(dialog, fresh = false) {
  const ownerReason = dialog.querySelector('[data-owner-reason]');
  const ownerReasonText = ownerReason.querySelector('span');
  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
- const routeProducer = route.querySelector('[data-route-producer]'), routeAssignee = route.querySelector('[data-route-assignee]');
+ const routeAssignee = route.querySelector('[data-route-assignee]');
  const routeAssigned = route.querySelector('[data-route-assigned]'), mockup = dialog.querySelector('[data-mockup]');
  const assigneeGroup = route.querySelector('[data-assignees]');
  const assigneeMenu = assigneeGroup.querySelector('[data-assignee-menu]');
@@ -1793,7 +1797,6 @@ function bindDraft(dialog, fresh = false) {
   const subject = producer?.name || 'The producer';
   // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
   const task = form.elements.kind.value === 'task';
-  routeProducer.textContent = producer?.name || 'a producer';
   routeAssignee.textContent = assignee?.name || (task ? subject : subject + ' assigns it');
   routeAssigned.textContent = task ? 'does it' : 'assigned';
   routeAssigned.hidden = !assignee && !task;
@@ -1891,11 +1894,11 @@ function bindDraft(dialog, fresh = false) {
 
  function addImagePreviews(files) {
   for (const file of files) {
-   const row = node('div', '', 'new-item-preview'), photo = node('img');
+   const row = node('div', '', 'new-item-preview paste-image-preview'), photo = node('img');
    const url = URL.createObjectURL(file);
    photo.src = url;
    photo.alt = 'Pasted image';
-   const remove = node('button', '×');
+   const remove = node('button', '×', 'paste-image-remove');
    remove.type = 'button';
    remove.setAttribute('aria-label', 'Remove pasted image');
    const image = {file, row, url};
@@ -2269,8 +2272,14 @@ function bindDraft(dialog, fresh = false) {
   ];
   if (state.notices.length) rows.push(['Error lines', state.notices.join('\n'), true]);
   if (state.script_errors.length) rows.push(['Script errors', state.script_errors.map(error => error.message).join('\n'), true]);
-  bugStateBox.querySelector('dl').replaceChildren(...rows.flatMap(([label, value, failed]) =>
-   [node('dt', label), node('dd', value, failed ? 'error-line' : '')]));
+  bugStateBox.querySelector('dl').replaceChildren(...rows.flatMap(([label, value, failed]) => {
+   const cell = node('dd', value, failed ? 'error-line' : '');
+   if (label === 'Address') {
+    cell.classList.add('page-address');
+    cell.title = value;
+   }
+   return [node('dt', label), cell];
+  }));
  }
 
  function hasCaptureSpace(image) {

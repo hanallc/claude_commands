@@ -514,7 +514,7 @@ def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, 
         tuple(adopted), tuple(cleanup), tuple(executions), holder, diagnostic)
 
 
-GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload merge-gates --approve-resources'
+GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 GPU_SELECTION_REQUIRED = 'This target requires a configured Hana package and integration test'
 GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
 # The cargo subcommand of each verify.sh kind that a Hana GPU box runs besides test.
@@ -638,25 +638,31 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
+    reconcile_trials: set[str] = set()
     with claim_state.locked(paths.lock):
         for held in claim_state.read_claims(paths):
             record = held.record
             running = process_start.process_start(record['pid'])
-            if (not isinstance(running, process_start.Unreadable)
-                    and running != process_start.Started(record['proc_start'])
-                    and (not record.get('cleanup_pending') or gpu_size_trial.assigned_gpu_cleanup_confirmed(record['claim_id']))):
+            holder_ended = (not isinstance(running, process_start.Unreadable)
+                            and running != process_start.Started(record['proc_start']))
+            cleanup_pending = record.get('cleanup_pending')
+            if holder_ended and (not cleanup_pending or gpu_size_trial.assigned_gpu_cleanup_confirmed(record['claim_id'])):
                 held.path.unlink()
                 continue
             reference = placement.ProviderClaimReference('ssh', destination.target, held.scope,
                 record['claim_id'], record['episode'], record['attempt'])
-            if record.get('cleanup_pending'):
+            if cleanup_pending:
                 cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending'))
+                if holder_ended:
+                    reconcile_trials.add(record['claim_id'])
             elif 'remote_host' in record:
                 sid = record['submitting_session']
                 adopted.append(placement.AdoptedProviderClaim(reference,
                     placement.ClaimHolderIdentity(store.host_name(), record['pid'], record['proc_start']),
                     OwningSession(sid) if sid else NoOwningSession(), record['remote_host'],
                     record.get('instance_generation', '')))
+    for trial in reconcile_trials:
+        gpu_size_trial.request_assigned_gpu_cleanup(trial)
     if isinstance(policy, placement.AllowedHost):
         if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session), mac_test.NoMacBlock):
             policy = placement.TemporaryExclusion('blocked')
@@ -804,6 +810,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         result = HanaStepRefused(str(error))
     service_started = False
     settled = not claimed
+    cleanup_confirmed = False
     if claimed:
         # Keep the assignment pending if the exact claim cannot be read or released.
         service_started = True
@@ -811,8 +818,9 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             with claim_state.locked(paths.lock):
                 current = claim_state.read_run(path)
                 service_started = current != record
-                if current == record or (current == dict(record, cleanup_pending=True)
-                        and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id)):
+                cleanup_confirmed = (current == dict(record, cleanup_pending=True)
+                                     and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id))
+                if current == record or cleanup_confirmed:
                     path.unlink()
                     settled = True
         except (OSError, claim_state.StateReadError):
@@ -847,8 +855,10 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         print(result.stderr, end='', file=sys.stderr, flush=True)
         word = 'passed' if result.exit_code == 0 else 'failed'
         write_text_atomic(result_file, f'outcome={word}\nseconds={time.monotonic() - started:.3f}\n')
+        evidence_message = ('The GPU box has terminated' if cleanup_confirmed else
+                            'The GPU command ended; the end of the machine is not yet confirmed')
         report = wire.ExecutionReport(admission_client.request_id(), assignment, reference,
-            execution_identity.ExecutionEvidenceUnavailable('The GPU box has terminated', time.time()),
+            execution_identity.ExecutionEvidenceUnavailable(evidence_message, time.time()),
             placement.AttemptCompleted(result.exit_code), dispatch)
         status = result.exit_code
     try:

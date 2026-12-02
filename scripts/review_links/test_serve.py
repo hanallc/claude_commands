@@ -73,7 +73,7 @@ from scripts.production import (
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
@@ -538,6 +538,7 @@ class ReviewLinksServerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.addCleanup(change_routing.set_unrouted_alert_policy, change_routing.unrouted_alert_policy)
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-server-test-")))
         self.root = temporary / "root"
         self.root.mkdir()
@@ -8216,6 +8217,67 @@ addEventListener('DOMContentLoaded', async () => {
   banner(504).click();
   await until(()=>item(504),'The source item did not reopen after Close.');
   check(wordsBox(504).value===words,'Closing the overlay keeps the Tell draft.');
+
+  const studio=document.querySelector('iframe[data-console-page="studio"]');
+  studio.src=banner(504).href;
+  const studioWords=()=>studio.contentDocument?.querySelector('textarea[name="words"][id$="-L504"]');
+  await until(studioWords,'The Studio did not open the same item.');
+  const pasteImage=async box=>{
+   const win=box.ownerDocument.defaultView;
+   const canvas=box.ownerDocument.createElement('canvas');
+   canvas.width=canvas.height=4;
+   const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+   const clipboard=new win.DataTransfer();
+   clipboard.items.add(new win.File([png],'pasted.png',{type:'image/png'}));
+   const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
+   Object.defineProperty(paste,'clipboardData',{value:clipboard});
+   box.focus();
+   box.setSelectionRange(box.value.length,box.value.length);
+   box.dispatchEvent(paste);
+   return paste.defaultPrevented;
+  };
+  for (const [view,box] of [['Studio',studioWords()],['New version loaded',wordsBox(504)]]) {
+   check(await pasteImage(box),view+' did not handle the image paste.');
+   const preview=()=>box.nextElementSibling?.querySelector('img');
+   await until(preview,view+' did not show the pasted image preview.');
+   const saved=await fetch(preview().src);
+   const image=await createImageBitmap(await saved.blob());
+   check(saved.ok && box.value.includes('Image: ') && image.width===4,view+' did not add the saved image.');
+   image.close();
+  }
+
+  const uploading=frame(),realm=uploading.contentWindow,send=realm.fetch.bind(realm);
+  const savedImage=Promise.withResolvers(),releaseUpload=Promise.withResolvers();
+  realm.fetch=async (url,init)=>{
+   const response=await send(url,init);
+   if(url==='/console/pasted-image' && init?.method==='POST'){
+    savedImage.resolve(await response.clone().json());
+    await releaseUpload.promise;
+   }
+   return response;
+  };
+  const draft=wordsBox(504).value;
+  const close=uploading.contentDocument.querySelector('[data-version-list-dialog] [data-close]');
+  check(await pasteImage(wordsBox(504)),'The card did not handle the second image paste.');
+  await step('The image upload did not reach the server.');
+  const {path}=await savedImage.promise;
+  check(typeof path==='string','The server did not save the second image.');
+  try{
+   close.click();
+   const hidden=uploading.isConnected && uploading.hidden;
+   banner(504).click();
+   await until(()=>item(504) && !frame().hidden,'The card did not reopen during the image upload.');
+   check(hidden && frame()===uploading,'Close discarded the item while the image was uploading.');
+   close.click();
+  }finally{
+   releaseUpload.resolve();
+  }
+  await until(()=>!uploading.isConnected,'The hidden card did not close after the image upload.');
+  banner(504).click();
+  await until(()=>item(504),'The card did not reopen after the image upload.');
+  const restored=wordsBox(504).value;
+  check(restored.startsWith(draft) && restored.slice(draft.length).split('\n').includes('Image: '+path),
+        'Reopening the card did not restore the draft with the second image.');
 """), linked_items=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
@@ -8949,6 +9011,7 @@ addEventListener('DOMContentLoaded', async () => {
         bind = serve.ReviewLinksServer.server_bind
 
         def check_bind(server: serve.ReviewLinksServer) -> None:
+            self.assertIs(change_routing.unrouted_alert_policy, change_routing.UnroutedAlertPolicy.LOG_ONLY)
             authority.assert_not_called()
             bind(server)
 
@@ -14606,6 +14669,76 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(chips["show", "parked"], ("false", "3"))
         self.assertEqual(chips["show", "new"], ("false", "2"))
 
+    def unrouted_change_fixture(self) -> test_review_page.ReviewPageTests:
+        case = self.review_fixture(changes=1)
+        listing = case.fixture.review_list
+        original = listing.read_text(encoding='utf-8')
+        replaced = original.replace(case.fixture.unit.id, 'unrouted-fixture-owner')
+        self.assertNotEqual(original, replaced)
+        _ = listing.write_text(replaced, encoding='utf-8')
+        return case
+
+    def test_change_page_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        folder = case.root / 'z12345'
+        folder.mkdir()
+        manifest: change_page.PageManifest = {"review_list": str(listing), "production": str(case.fixture.production),
+                                              "rows": ["C1"], "token": "test-token"}
+        _ = (folder / change_page.MANIFEST).write_text(json.dumps(manifest), encoding='utf-8')
+        with (production_staff_record(), patch.object(self.server, 'root', case.root),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            response = self.request('/z12345/changes.html')
+            self.assertEqual(response.status, 200, response.body)
+            self.assertIn(b'unrouted/C1', response.body)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_review_build_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        with (production_staff_record(),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            snapshot = review_page.build_snapshot(case.root)
+            self.assertIn('page-owner/C1', snapshot.records)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_studio_detail_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, 'Read the unrouted change', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, ('page-owner/C1',), source='nate')
+        with (production_staff_record(), patch.object(self.server, 'root', case.root),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(self.server, 'list_review_records', return_value={}),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            detail = self.studio_detail(keeper, item)
+            self.assertIn(b'>unrouted/C1</a>', detail.body)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_cli_default_sends_one_unrouted_row_alert(self) -> None:
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        with (production_staff_record(),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify):
+            queue = change_review.change_queue(listing, change_review.WholeReviewList.ALL_ROWS)
+            self.assertEqual([entry.item['#'] for entry in queue.entries], ['unrouted/C1'])
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[1], 'page-owner')
+            self.assertEqual(notify.call_args.args[2]['#'], 'C1')
+
     def test_list_reads_a_change_missing_from_a_partial_review_snapshot(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
@@ -18374,6 +18507,7 @@ class ServerAddressHealthTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.addCleanup(change_routing.set_unrouted_alert_policy, change_routing.unrouted_alert_policy)
         root = self.enterContext(tempfile.TemporaryDirectory(prefix="review-address-test-"))
         folder = Path(root)
         configuration = folder / "config"

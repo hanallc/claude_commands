@@ -401,7 +401,8 @@ At startup, the server scans the review lists and resumes pending records with t
 It ignores legacy page context and reads the current owner and production document through the same function as the browser.
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
-The router alerts `unrouted_alert_recipient` once for each unrouted row and reason.
+The console server logs each unrouted row and sends no alert.
+A command outside the server alerts `unrouted_alert_recipient` once for each unrouted row and reason.
 It alerts only for a list in the real change-review folder; a list elsewhere never alerts.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
 This config key starts at `natedev`.

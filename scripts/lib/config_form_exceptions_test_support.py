@@ -255,6 +255,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/lib/removal_guard.py", "LIST_NAME_TOKEN_BYTES",
         "Name each removal list file with a fixed-size random token.",
     ),
+    InternalLiteral(
+        "scripts/mac_test/floor_claims.py", "DIAGNOSTIC_FIELD_CHARS",
+        "Keep each displayed diagnostic field to a fixed length.",
+    ),
     ExternalLiteral(
         "scripts/message/postmaster.py", "MAX_SAFE_INTEGER",
         "JavaScript Number.MAX_SAFE_INTEGER limits exact integer exchange with the browser.",
@@ -290,6 +294,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/review_links/reply_tokens.py", "KEY_BYTES",
         "Reply tokens use a fixed 32-byte key.",
+    ),
+    InternalLiteral(
+        "scripts/review_links/studio_cache.py", "MAX_QUERY_SLOTS",
+        "Keep a fixed number of Studio query pages (morty, List 713: a fixed number in code).",
     ),
     InternalLiteral(
         "scripts/review_links/studio_page.py", "MAX_AVATAR_BYTES",

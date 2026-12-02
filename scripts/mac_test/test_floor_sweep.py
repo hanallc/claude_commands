@@ -19,8 +19,9 @@ import unittest
 from typing import TextIO, cast, override
 from unittest import mock
 
+from scripts.agents import worker_lifecycle
 from scripts.mac_test import eligibility, offload
-from scripts.lib import conf, free_space
+from scripts.lib import conf, free_space, test_hang_guard
 from scripts.lint import sweep
 from scripts.mac_test.offload_test_commands import write_shell
 from scripts.mac_test.offload_test_support import OFFLOAD_COMMAND_STUB, OffloadCommandFixture
@@ -212,7 +213,7 @@ class FloorSweepTests(unittest.TestCase):
         script = "osascript() { printf '128849018880\\n'; }\n"
         script += "hostname() { printf 'fake-mac\\n'; }\n"
         script += offload.probe_script(self.repository)
-        mirror = home / offload.remote_mirror(self.repository)
+        mirror = home / offload.mac_mirror_root().relative / self.repository.name
         answer = subprocess.run(["sh", "-c", script], env={**os.environ, "HOME": str(home)},
                                 capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual(answer.returncode, 0, answer.stderr)
@@ -256,7 +257,7 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
             with self.subTest(root=root):
                 _ = write_config_fixture(self.settings, f"mirror_root={root}\n")
                 with self.assertRaisesRegex(ValueError, "mirror_root"):
-                    _ = offload.remote_mirror(self.repository)
+                    _ = offload.mac_mirror_root()
 
     def test_sweep_rejects_invalid_mirror_roots(self) -> None:
         for root in ("~//tmp", "~/", "/abs", "~/a/../b", "~/a b", "~/a/./b", "~/a/", "~/a//b", "~/a$b"):
@@ -361,7 +362,7 @@ select_leftovers
         root = "~/fixture-mirrors"
         _ = write_config_fixture(self.settings,
             f"mirror_root={root}\nsweep_floor_roots=/tmp ~/rust {root}\n")
-        self.assertEqual(offload.remote_mirror(self.repository), "fixture-mirrors/hana")
+        self.assertEqual(offload.mac_mirror_root().relative, "fixture-mirrors")
         self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload.ALL_MIRRORS))
         _, roots = sweep.mac_floor_settings(conf.read(self.settings))
         self.assertIn(root, roots)
@@ -419,13 +420,22 @@ class FloorSweepCommandTests(OffloadCommandFixture):
         self.assertEqual(self.events_for("rsync"), [])
         self.assertFalse(self.claim_file.exists())
 
+    def assert_lock_available(self, path: Path) -> None:
+        with path.open("a+") as lock:
+            try:
+                worker_lifecycle.acquire_flock(lock, deadline=time.monotonic() + 3)
+            except worker_lifecycle.OperationDeadlineExpired:
+                self.fail(f"Timed out acquiring {path}.")
+
     def test_cancel_during_sweep_releases_the_sweep_and_claim_locks(self) -> None:
+        self.config["floor_sweep_timeout_s"] = str(test_hang_guard.TEST_HANG_GUARD_SECS + 10)
+        self.sync_config()
         os.mkfifo(self.stub_directory / "continue-sweep")
+        state_lock = self.state_directory / "state.lock"
         process = self.start_command()
         try:
             self.wait_for_path(self.stub_directory / "sweeps")
-            with (self.state_directory / "state.lock").open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_lock_available(state_lock)
             process.send_signal(signal.SIGTERM)
             output, _ = process.communicate(timeout=20)
         finally:
@@ -433,12 +443,12 @@ class FloorSweepCommandTests(OffloadCommandFixture):
                 process.kill()
                 _ = process.communicate(timeout=20)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
+        self.assertNotIn("mac_test: floor sweep", output)
         self.assertFalse(self.claim_file.exists())
         locks = list(self.state_directory.glob("floor-sweep-*.lock"))
         self.assertEqual(len(locks), 1)
-        for path in [*locks, self.state_directory / "state.lock"]:
-            with path.open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path in [*locks, state_lock]:
+            self.assert_lock_available(path)
         self.assertFalse((self.stub_directory / "sweep-finished").exists())
 
 
