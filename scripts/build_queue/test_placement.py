@@ -2752,6 +2752,12 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(saved.repository, "fixture")
 
     def test_local_gate_saves_inherited_rank_after_a_silent_guest_proves_no_start(self) -> None:
+        self.assert_local_gate_saves_rank_after_guest_settlement(journal_unreadable=False)
+
+    def test_local_gate_saves_inherited_rank_when_the_settled_guest_journal_is_unreadable(self) -> None:
+        self.assert_local_gate_saves_rank_after_guest_settlement(journal_unreadable=True)
+
+    def assert_local_gate_saves_rank_after_guest_settlement(self, *, journal_unreadable: bool) -> None:
         from scripts.build_queue.test_place_take import unit_place
 
         with (PlacementFixture(private_child_starts=True) as fixture,
@@ -2780,8 +2786,29 @@ class PlacementTests(unittest.TestCase):
             assert isinstance(worker, ManualEvidenceWorker)
             self.assertEqual(worker.probe_next(), key)
             self.assertIsInstance(worker.dispatch_observations[attempt].result, service.GuestNoStartSettled)
+            fixture.hold_starts()
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("disk"))
+            _ = fixture.run_pass()
+            settled = fixture.server.assignments[attempt]
+            reason = service.GUEST_SETTLEMENT_REQUESTED.reason
+            self.assertEqual(settled.state, placement.ClosedAssignment(reason))
+            assert isinstance(settled.terminal_report, placement.TerminalAttemptReport), settled
+            self.assertEqual(settled.terminal_report.outcome, placement.PrelaunchRefused(reason))
+            self.assertEqual(settled.terminal_report.path, placement.DispatchPathSettled())
+            self.assertNotIn(request.episode, fixture.server.reservations)
+            reply, = fixture.server.handle_request(status_wire.PlacementStatusRequest(
+                remote.episode, remote.attempt, include_permission=True))
+            assert isinstance(reply, status_wire.PlacementStatusReply), reply
+            assert isinstance(reply.status, status_wire.KnownPlacementStatus), reply
+            self.assertEqual(reply.status.report, replace(settled.terminal_report,
+                                                         outcome=service.GUEST_SETTLEMENT_REQUESTED))
+            if journal_unreadable:
+                journal = mac_linux_end_proof_journal()
+                journal.unlink()
+                journal.mkdir()
 
+            write_pressure_reading(fixture.readings.pressure_path)
+            _ = fixture.run_pass()
             local, = fixture.server.handle_request(request)
             assert isinstance(local, wire.LocalPlacementGranted), local
             self.assertIsInstance(fixture.server.assignments[attempt].state, placement.ClosedAssignment)

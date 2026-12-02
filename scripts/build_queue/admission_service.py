@@ -2510,6 +2510,7 @@ SCALER_SETTLEMENT_REQUESTED = placement.AttemptDeclined("scaler settlement reque
 # A cancelled AWS claim stays current until the provider settlement closes it.
 AWS_CANCEL_PENDING = "provider settlement remains pending"
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
+GUEST_SETTLED_WITHOUT_START = placement.PrelaunchRefused(GUEST_SETTLEMENT_REQUESTED.reason)
 # AWS is not eligible while every cloud gate slot is in use; the wait row shows this reason.
 CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
 
@@ -2533,23 +2534,10 @@ def _guest_start_observed(saved: records.SavedPlacementAssignment) -> bool:
 
 
 def _ssh_attempt_proved_no_start(saved: records.SavedPlacementAssignment) -> bool:
-    destination = saved.assignment.destination
     report = saved.terminal_report
-    if (destination.provider != "ssh" or _guest_start_observed(saved)
-            or not isinstance(report, placement.TerminalAttemptReport)):
-        return False
-    if isinstance(report.outcome, BeforeLaunchRefusal):
-        return True
-    if (not is_mac_linux_guest(destination) or not isinstance(saved.state, placement.ClosedAssignment)
-            or not isinstance(report.outcome, placement.AttemptDeclined)
-            or not isinstance(report.path, placement.DispatchPathSettled)
-            or not isinstance(saved.provider, placement.ProviderClaimReference)):
-        return False
-    # The journal keeps the claim's proof after settlement closes the assignment.
-    try:
-        return _guest_no_start_proven(saved.provider)
-    except OSError:
-        return False
+    return (saved.assignment.destination.provider == "ssh" and not _guest_start_observed(saved)
+            and isinstance(report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, BeforeLaunchRefusal))
 
 
 def _guest_retry_released(saved: records.SavedPlacementAssignment) -> bool:
@@ -6874,8 +6862,8 @@ done
     def _target_retry(self, request: wire.PlacementRequest,
                       destination: placement.PlacementDestination, keys: PlacementEvidenceKeys
                       ) -> placement.RetryDecision | placement.EvidenceNeeded | RetryAfterAvailability:
-        if is_mac_linux_guest(destination) and any(_guest_retry_applies(saved, request)
-                                                  for saved in self.assignments.values()):
+        guest = is_mac_linux_guest(destination)
+        if guest and any(_guest_retry_applies(saved, request) for saved in self.assignments.values()):
             return placement.DoNotRetry(MAC_LINUX_START_UNCONFIRMED)
         saved = next((saved for saved in reversed(self.assignments.values())
             if saved.assignment.destination == destination and isinstance(saved.state, placement.ClosedAssignment)
@@ -6884,10 +6872,12 @@ done
             return placement.RetryAt(0)
         retry = saved.retry
         report = saved.terminal_report
+        # A guest retry after settlement can reuse the current availability reading.
         if (isinstance(retry, placement.RetryAt)
-                and (destination.provider == "scaler" or is_mac_linux_guest(destination))
+                and (destination.provider == "scaler" or guest)
                 and isinstance(report, placement.TerminalAttemptReport)
-                and isinstance(report.outcome, placement.PrelaunchRefused)):
+                and isinstance(report.outcome, placement.PrelaunchRefused)
+                and not (guest and report.outcome == GUEST_SETTLED_WITHOUT_START)):
             return RetryAfterAvailability(report.received_at, report.outcome.reason)
         if (isinstance(retry, placement.DoNotRetry) and retry.reason in placement.SETTINGS_REFUSAL_REASONS
                 and saved.state == placement.ClosedAssignment(retry.reason)):
@@ -8342,6 +8332,10 @@ done
             report = placement.TerminalAttemptReport(
                 placement.AttemptCancelled("The Mac Linux guest ended without a verdict"),
                 placement.DispatchPathSettled(), self.clock.now())
+        elif (isinstance(settlement.result, GuestNoStartSettled)
+                and isinstance(report, placement.TerminalAttemptReport)
+                and report.outcome == GUEST_SETTLEMENT_REQUESTED):
+            report = replace(report, outcome=GUEST_SETTLED_WITHOUT_START)
         terminal = (replace(report, path=placement.DispatchPathSettled())
                     if isinstance(report, placement.TerminalAttemptReport) else self._lost_report())
         # Keep the settlement time for a reused submission after the worker forgets the attempt.
@@ -9023,6 +9017,11 @@ done
                 return [status_wire.PlacementStatusReply(saved)]
             if request.include_permission:
                 permission, report = saved.permission, saved.terminal_report
+                # Preserve the launch status for Mac Linux settlement.
+                if (is_mac_linux_guest(saved.assignment.destination)
+                        and isinstance(report, placement.TerminalAttemptReport)
+                        and report.outcome == GUEST_SETTLED_WITHOUT_START):
+                    report = replace(report, outcome=GUEST_SETTLEMENT_REQUESTED)
             else:
                 permission, report = status_wire.LAUNCH_PERMISSION_NOT_REPORTED, placement.NoTerminalReport()
             status = status_wire.KnownPlacementStatus(saved.assignment, self._assignment_state(saved), saved.provider,
