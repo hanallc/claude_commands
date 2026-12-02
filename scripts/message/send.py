@@ -7365,7 +7365,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     elif not remote_producer and not isinstance(route, CodexPaneRecipient):
         # An undelivered emergency releases its claim for a later attempt.
         # Other queued or kept messages retain their claims until delivery.
-        if (key is not None and not refused and not unproved_claude and held is None
+        # A copy the repeat guard holds keeps its claim, so the key window skips the next copies.
+        guard_held = isinstance(result, RepeatGuardHeld) and not emergency
+        if (key is not None and not refused and not unproved_claude and held is None and not guard_held
                 and isinstance(claim_result, ClaimGranted)
                 and not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed))
                 and ((emergency and result.outcome != "sent")
@@ -7376,7 +7378,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 forget_sent(push_identity, started)
         elif (key is not None and not refused and held is None and isinstance(claim_result, ClaimGranted)
               and not isinstance(result, RecordedDeliveryAcceptance)
-              and result.outcome in {"sent", "queued", "kept", "replaced", "skipped"}):
+              and (guard_held or result.outcome in {"sent", "queued", "kept", "replaced", "skipped"})):
             accept_sent(key, attempt_recipient.value, started, delivered=result.outcome == "sent", push=push_identity)
     if message.to == USER and (result.outcome == "failed" or (result.outcome == "held" and isinstance(result.failure, FailedPush))):
         result = user_failure(message, options.action, result, options.need, options.text_id)
