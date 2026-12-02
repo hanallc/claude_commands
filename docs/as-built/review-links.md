@@ -238,6 +238,7 @@ If the dialog cannot confirm the save, **Retry** sends the original submitted fi
 A retry of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, supporting unit names, staff names in log sources, and showrunner names in the count strip.
+If a stored unit value is a staff ID, the List shows the staff name when the snapshot has that row.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
@@ -3689,6 +3690,7 @@ Tabs show each showrunner and its waiting count.
 `scripts/production/change_routing.py` owns the routing rule for the page, the status line, and `/next`.
 Each row stores one fixed staff id in the `Producer` cell.
 The cell stores no name.
+If a new row's Producer ID is absent from the staff snapshot, the writer uses the Production showrunner's ID.
 The router reads the name and parent ids from the staff record at use.
 A unit producer belongs to its current staff showrunner.
 A showrunner producer belongs to that showrunner.
@@ -3737,7 +3739,7 @@ A missing document reference in the source list does not block a row with an ava
 An unrouted row retains verdict controls when its list's staff showrunner has an available document.
 In that case, its owner remains unrouted and receives no message.
 
-`merge_checkpoint` and `gate` call `change_review.list_ready` to store each checkpoint unit's Producer ID.
+`merge_checkpoint` and `gate` call `change_review.list_ready` to add checkpoint changes with their Producer IDs.
 A row covers a text-matched change when its merge contains that checkpoint or its merge is unknown.
 A row of another merge covers a checkpoint that its merge brought, with any words.
 An approved Mockups page answer for the line's picture covers the line, and no row is added.

@@ -4603,6 +4603,21 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertRegex(body, r'data-color-text="role.producer"[^>]*>morty</span>')
         self.assertIn('<td data-label="Owner"><span class="list-owner-name"><span>nate</span></span></td>', body)
 
+    def test_legacy_unit_id_shows_the_staff_name_in_the_list_row(self) -> None:
+        item = self.add("Legacy unit")
+        _ = the_list.update(MORTY.id, item.id, {"unit": "old-unit"}, source="test")
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        stored = path.read_text().replace('unit: "old-unit"\n', f'unit: "{OWNER.id}"\n', 1)
+        _ = path.write_text(stored)
+        self.assertEqual(the_list.load(MORTY.id, item.id).unit, OWNER.id)
+        body = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertIsNotNone(re.search(r'<small><span[^>]*data-color-text="role.showrunner"[^>]*>sdlc</span></small>', body))
+        self.assertEqual(path.read_text(), stored)
+
+        names = staff_names.StaffNames(staff.StaffSnapshot((), retired_producers=(DWIGHT,)))
+        self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names), DWIGHT.name)
+        self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names), "old-unit")
+
     def test_added_log_shows_staff_colors_local_eta_and_field_labels(self) -> None:
         item = self.add("Log labels")
         _ = the_list.update(MORTY.id, item.id, {"unit": "fixture-unit"}, source="morty")

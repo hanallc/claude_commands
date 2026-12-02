@@ -1334,8 +1334,11 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
 
     identities = [str(unit_lookup.doc_owner(owner, record).id)
                   if isinstance(change, PublicationChange)
-                  else str(producer) if isinstance(producer, str) else row_production(owner, record)
+                  else str(producer) if isinstance(producer, str) and producer in record.rows_by_id
+                  else row_production(owner, record)
                   for change, owner, producer in zip(changes, row_owners, row_producers)]
+    producer_cells = [(str(producer) if producer in record.rows_by_id else identity) if isinstance(producer, str) else ""
+                      for producer, identity in zip(row_producers, identities)]
     unregistered: set[str] = set()
     pending_rows: list[str] = []
 
@@ -1401,7 +1404,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         rows = [_row(path, columns, {**dict.fromkeys(columns, ""),
                                      "#": f"C{number + offset}", "Change": _cell(items[index].change), "Merged": when,
                                      "On the Mac build": NOT_YET, CHECK: _cell(items[index].how()), URGENCY: _cell(rank),
-                                     KIND: "", PRODUCER: str(row_producers[index]) if isinstance(row_producers[index], str) else "",
+                                     KIND: "", PRODUCER: producer_cells[index],
                                      PRODUCTION: _cell(identities[index]),
                                      IMAGE: row_images[index], ADD_REQUEST: request_id})
                 for offset, index in enumerate(selected)]

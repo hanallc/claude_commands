@@ -1089,6 +1089,19 @@ class ProducerWriterTests(ProducerFixture):
                 self.assertNotIn(self.unit.name, row["Producer"])
                 self.assertEqual(row["Production"], production.owner.id)
 
+    def test_append_rows_uses_the_production_showrunner_for_a_removed_producer(self) -> None:
+        record = staff.snapshot()
+        showrunner = unit_lookup.doc_owner(self.doc, record)
+        remaining = replace(record, rows=tuple(row for row in record.rows if row.id != self.unit.id))
+        source = change_review.UnitSource(self.doc, change_review.MissingUnitWorktree(), self.unit.name, self.unit.id)
+        change = change_review.PublicationChange(Visible("Publication", "Read", "Proof"), source,
+                                                 self.unit.id, "a" * 40, self.unit.name)
+        changes = pictured_changes([change, Visible("Manual", "Read", "Proof")])
+        _ = change_review.append_rows(self.listing, changes, date(2026, 11, 2), "", self.doc,
+                                      producers=[self.unit.id, self.unit.id], record=remaining)
+        rows = change_review.pending(self.listing)
+        self.assertEqual([(row["Producer"], row["Production"]) for row in rows], [(showrunner.id, showrunner.id)] * 2)
+
     def test_unit_merge_with_an_unmatched_slug_writes_the_units_staff_id(self) -> None:
         merged = self.merge("unmatched-checkpoint-slug")
         production = Production(self.doc, "top", "main", self.repo, self.root / "log", ZoneInfo("UTC"),
