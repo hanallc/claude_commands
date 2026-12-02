@@ -19,23 +19,25 @@
 
 Scope of each unit:
 
-- **resources-unit** — what a build may use and when it starts: memory admission, build holds, build targets and their slots, the cargo wrapper, and the sweeps that keep `/tmp` and the disk under their limits. Its `/etc/nixos` changes (steve slots, `builds.slice`, `modules/linux/disk-floor.nix`, the buildlog timers) go through the natedev session. Memory admission moves to queue-unit as resources' in-flight admission phases land.
-- **report-unit** — what the build log records and what its reports show: `/build:report`, `/build:mac_report` and the `/build:status` table. In `scripts/buildlog/`, verify-unit owns `port_lint.py`, `mac_idle.py` and their tests, and natedev's screenshot-unit owns the one `buildlog hourly` call site.
-- **verify-unit** — `verify.sh` and how fast it runs: the final pass, the verify cache, lint and test scope, the Mac test offload and the copy guard. It also touches `commands/showrunner/produce.md` (one clause in the Mac run rule), `commands/unit/direct.md` (the verify rows), `config/README.md` and `pyrightconfig.json` (one entry each).
-- **queue-unit** — the build queue: the Builds page and `/build:bump`, the queue service, the memory gate's wait loop, and gate copies (`copies.py`).
-- **aws-unit** — the AWS build box: `deploy.py`, the box steps and their build log rows.
-- **natest-unit** — ~/.claude test speed: the test-time history tools, and test changes in shared test files by berth.
+- **resources** — what a build may use and when it starts: memory admission, build holds, build targets and their slots, the cargo wrapper, and the sweeps that keep `/tmp` and the disk under their limits. Its `/etc/nixos` changes (steve slots, `builds.slice`, `modules/linux/disk-floor.nix`, the buildlog timers) go through the natedev session. Memory admission moves to queue as resources' in-flight admission phases land.
+- **report** — what the build log records and what its reports show: `/build:report`, `/build:mac_report` and the `/build:status` table. In `scripts/buildlog/`, verify owns `port_lint.py`, `mac_idle.py` and their tests, and natedev's screenshot-unit owns the one `buildlog hourly` call site.
+- **verify** — `verify.sh` and how fast it runs: the final pass, the verify cache, lint and test scope, the Mac test offload and the copy guard. It also touches `commands/showrunner/produce.md` (one clause in the Mac run rule), `commands/unit/direct.md` (the verify rows), `config/README.md` and `pyrightconfig.json` (one entry each).
+- **queue** — the build queue: the Builds page and `/build:bump`, the queue service, the memory gate's wait loop, and gate copies (`copies.py`).
+- **aws** — the AWS build box: `deploy.py`, the box steps and their build log rows.
+- **natest** — ~/.claude test speed: the test-time history tools, and test changes in shared test files by berth.
+- **testcut** — test cost cuts: slow and hanging tests, test run cleanup, and the Hana CI runner caches.
+- **chana** — Hana verify steps on AWS: the GPU size trial, its box start and end, and AWS machine sizes for tests.
 
 ## Hub files
 
 | File | Owner unit | Other units that touch it |
 | --- | --- | --- |
-| `scripts/direct/verify.sh` | verify-unit | resources-unit (memory kill retry, hold wait, cargo token); report-unit (the build log record calls) |
-| `scripts/lint/invoke.sh` | verify-unit | resources-unit (the memory gate calls) |
-| `config/lint.conf` | verify-unit | resources-unit (the `[sweep]` section) |
-| `scripts/lint/memory_admit.py` | resources-unit | report-unit (the queue view that `build_queue.py` reads) |
-| `scripts/build_targets/build_targets.py` | resources-unit | report-unit (the `status` table) |
-| `scripts/buildlog/record.py` | report-unit | verify-unit, resources-unit (the rows each one writes) |
+| `scripts/direct/verify.sh` | verify | resources (memory kill retry, hold wait, cargo token); report (the build log record calls) |
+| `scripts/lint/invoke.sh` | verify | resources (the memory gate calls) |
+| `config/lint.conf` | verify | resources (the `[sweep]` section) |
+| `scripts/lint/memory_admit.py` | resources | report (the queue view that `build_queue.py` reads) |
+| `scripts/build_targets/build_targets.py` | resources | report (the `status` table) |
+| `scripts/buildlog/record.py` | report | verify, resources (the rows each one writes) |
 
 `commands/showrunner/produce.md`, `settings.json` (hook entries) and `pyrightconfig.json` are hub files in natedev. An edit to one of them goes through cargo-berth's normal flow, and the checkpoint notice names the natedev owner.
 
@@ -48,7 +50,7 @@ Scope of each unit:
 ## Production rules
 
 - **A child of natedev** (the user, 2026-10-29). builds reports to natedev in the showrunner tree: `~/.claude/scripts/lib/py ~/.claude/scripts/production/showrunners.py parent builds` prints natedev. The promotion attaches it. If it does not, attach it with `/showrunner:attach`. natedev never merges `builds`; each merged phase goes to main, as below.
-- **Launch order** (natedev, 2026-10-29). builds-unit commits this doc on `natedev-builds`, ends its `/unit:direct` run, and natedev merges the doc. Then natedev runs `/showrunner:promote_showrunner builds-unit docs/plans/builds-production.md`. The builds showrunner then creates `builds` from `origin/natedev-builds`, switches its checkout to it and pushes it. Then it starts resources-unit and report-unit with `/showrunner:add_unit <name> --brief "<goal>"`, which writes each stub plan at the path in its `.unit.toml`. Then it asks natedev to transfer verify-unit.
+- **Launch order** (natedev, 2026-10-29). builds-unit commits this doc on `natedev-builds`, ends its `/unit:direct` run, and natedev merges the doc. Then natedev runs `/showrunner:promote_showrunner builds-unit docs/plans/builds-production.md`. The builds showrunner then creates `builds` from `origin/natedev-builds`, switches its checkout to it and pushes it. Then it starts resources and report with `/showrunner:add_unit <name> --brief "<goal>"`, which writes each stub plan at the path in its `.unit.toml`. Then it asks natedev to transfer verify.
 - **Not builds work** (the user, 2026-10-29). Production rename and worker identity belong to the shutdown unit under sdlc. A finding there goes to the sdlc showrunner, not to a builds unit.
 - **Build speed is a top priority** (the user, 2026-10-07: understanding builds deeply and speeding them up ranks among the most important work).
 - **Owners in natedev** (2026-10-21, after the sdlc showrunner sent back a checkpoint whose notice named only its own hub owners). A checkpoint that changes a file a natedev unit owns (the unit's `.unit.toml` and the Hub files section) names each owner in its notice: `also touches <paths> (owner <unit>), tested against <owner origin tip>, clean`, after `git merge-tree --write-tree HEAD origin/<owner branch>`. Also trial-merge against `origin/natedev`.
