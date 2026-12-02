@@ -1554,7 +1554,7 @@ The replacement sends `READY=1`, then hashes the Python sources under `scripts` 
 The hash includes sources that load only after startup.
 A failed start of the new code exits, and `Restart=always` starts the service again.
 A service started without `LISTEN_FDS` stops on a source change and does not run `execv`.
-`down-alert` waits `silence_seconds` and claims `build-admission`.
+If no reply arrives within `silence_seconds`, `down-alert` claims `build-admission`.
 It sends the outage message to the `builds` session first.
 The message names the journal command and the restart command.
 If the result is not `sent`, it sends an `alert.blocked` phone push.
@@ -2733,6 +2733,15 @@ Direct test instances can supply a fixed reader.
 Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.
 `query_timeout_seconds` stays 0.5.
+
+View, Explain, Mine and `placement-status --launch-only` report busy if no reply starts before the deadline.
+A full socket backlog also reports busy.
+A missing socket, refused connection or invalid reply still reports an error.
+Each outage check waits up to `silence_seconds` for a reply.
+Each probe uses the time that remains in that check.
+Any valid reply, including a refusal, ends the check without an alert.
+The systemd watchdog restarts a service whose loop stops sending heartbeats.
+
 `QueueExplanation.decided_from` keeps the inputs for release calculations. Those calculations admit nothing and write nothing.
 `apply_queue_priority` supplies the priority order. The generic codec stores domain records for replies and service state.
 

@@ -2314,7 +2314,7 @@ print("placement image", flush=True)
                 return subprocess.CompletedProcess(command, 0, "SENT: to builds\n", "")
 
             with mock.patch.object(client, "CLOCK", fixture.clock), \
-                    mock.patch.object(client, "view", side_effect=wire.AdmissionUnavailable("no socket")), \
+                    mock.patch.object(client, "_connect", side_effect=FileNotFoundError("no socket")), \
                     mock.patch.object(subprocess, "run", side_effect=deliver) as sender:
                 with redirect_stdout(io.StringIO()) as sent_output:
                     self.assertEqual(client.down_alert(), 0)
@@ -2341,6 +2341,33 @@ print("placement image", flush=True)
                 + "systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service")
             self.assertEqual(commands[1], commands[0])
 
+    def test_down_alert_does_not_alert_for_a_busy_status_read(self) -> None:
+        with QueueFixture() as queue:
+            full_reply = reply_bytes(wire.ViewReply(queue.read()))
+        refused = reply_bytes(wire.Refused("fixture refused the request"))
+        cases = (
+            ("silent", [Exchange(TimeoutError())], 2, 1),
+            ("late reply", [Exchange(TimedChunk(1.5, full_reply))], 1.5, 0),
+            ("refused", [Exchange(refused) for _ in range(3)], 0, 0),
+            ("short busy", [Exchange(connect_error=BlockingIOError(errno.EAGAIN, "backlog full")),
+                            Exchange(full_reply)], 1, 0),
+            ("full reply", [Exchange(full_reply)], 0, 0),
+        )
+        for scenario, exchanges, elapsed, alerts in cases:
+            with self.subTest(scenario=scenario), AdmissionFixture() as fixture:
+                fixture.configure(silence_seconds=2, reconnect_seconds=1, query_timeout_seconds=0.5)
+                transport = self.use_transport(fixture, *exchanges)
+                try:
+                    with mock.patch.object(subprocess, "run",
+                            return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as sender:
+                        self.assertEqual(client.down_alert(), 0)
+                    self.assertEqual(sender.call_count, alerts)
+                    self.assertAlmostEqual(fixture.clock.monotonic(), elapsed)
+                    if scenario == "late reply":
+                        self.assertEqual(transport.timeouts[2], 2)
+                finally:
+                    self.doCleanups()
+
     def test_down_alert_retains_sent_or_waiting_messages_and_retries_only_empty_deliveries(self) -> None:
         cases: tuple[tuple[send_result.Outcome, send_result.Outcome, bool], ...] = (
             ("queued", "sent", True), ("held", "failed", True), ("pending", "failed", True),
@@ -2354,7 +2381,7 @@ print("placement image", flush=True)
                 replies = [subprocess.CompletedProcess([], send_result.EXIT[outcome],
                     f"{outcome.upper()}: stub delivery\n", "") for outcome in (session, phone)]
                 with mock.patch.object(client, "CLOCK", fixture.clock), \
-                        mock.patch.object(client, "view", side_effect=wire.AdmissionUnavailable("no socket")), \
+                        mock.patch.object(client, "_connect", side_effect=FileNotFoundError("no socket")), \
                         mock.patch.object(subprocess, "run", side_effect=replies * 2) as sender:
                     self.assertEqual(client.down_alert(), 0 if retained else 1)
                     self.assertEqual(sender.call_count, 2)
@@ -3156,6 +3183,21 @@ print("placement image", flush=True)
                     self.assertEqual(client.main(), 2)
                 self.assertIn("admission service unavailable: no socket", output.getvalue())
                 self.doCleanups()
+
+    def test_status_cli_reports_busy_on_a_late_reply_or_full_backlog(self) -> None:
+        for argv, event in (
+                (["placement-status", "--launch-only", "--episode", "episode-a", "--attempt", "attempt-a"],
+                 Exchange(TimeoutError())),
+                (["view"], Exchange(connect_error=BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))))):
+            with self.subTest(argv=argv), AdmissionFixture() as fixture:
+                try:
+                    transport = self.use_transport(fixture, event)
+                    with redirect_stderr(io.StringIO()) as output:
+                        self.assertEqual(client.main(argv), 2)
+                    self.assertEqual(output.getvalue(), "admission service busy\n")
+                    self.assertEqual(len(transport.attempts), 1)
+                finally:
+                    self.doCleanups()
 
     def test_placement_status_waits_for_slow_answers_and_refuses_dead_services(self) -> None:
         # The Mac gate reads this on each cargo call; a busy service must not refuse the step.

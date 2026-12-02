@@ -22,7 +22,7 @@ import shlex
 import subprocess
 import sys
 from types import TracebackType
-from typing import TYPE_CHECKING, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Callable, Protocol, cast, override
 import uuid
 
 
@@ -107,6 +107,14 @@ CLOCK: ClientClock = SystemClock()
 
 class TransportUnavailable(ConnectionError):
     pass
+
+
+class AdmissionServiceBusy(wire.AdmissionUnavailable):
+    """The status request waited for a reply or found a full socket backlog."""
+
+    @override
+    def __str__(self) -> str:
+        return "admission service busy"
 
 
 class CheckerFailure(ValueError):
@@ -442,12 +450,26 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
     request = replace(request, code_version=LOADED_ADMISSION_CODE_VERSION)
     timeout = records.read_memory_config().query_timeout_seconds
     deadline = CLOCK.monotonic() + timeout
+    status_read = isinstance(request, (protocol.ViewRequest, protocol.ExplainRequest, protocol.MineRequest,
+                                       status_wire.PlacementStatusRequest))
     try:
-        with _connect(_remaining_seconds(deadline)) as connection:
+        try:
+            connection = _connect(_remaining_seconds(deadline))
+        except BlockingIOError as error:
+            if status_read and error.errno == errno.EAGAIN:
+                raise AdmissionServiceBusy("socket backlog full") from error
+            raise
+        with connection:
             outgoing = protocol.encode_request(request).encode()
             connection.settimeout(_remaining_seconds(deadline))
             connection.sendall(outgoing)
-            line = _line(connection, bytearray(), deadline)
+            pending = bytearray()
+            try:
+                line = _line(connection, pending, deadline)
+            except TimeoutError as error:
+                if status_read and not pending:
+                    raise AdmissionServiceBusy(f"no answer in {timeout:g} s") from error
+                raise
             reply = protocol.parse_reply(line, request)
             if isinstance(reply, protocol.Refused):
                 raise protocol.AdmissionUnavailable(reply.reason)
@@ -2158,23 +2180,39 @@ def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, el
 DOWN_ALERT = 15
 
 
+def _admission_answers_before(deadline: float, reconnect_seconds: float) -> bool:
+    """Check whether the service returns a complete reply before the deadline."""
+    from scripts.build_queue import admission_protocol as protocol
+
+    request = protocol.ViewRequest(code_version=LOADED_ADMISSION_CODE_VERSION)
+    outgoing = protocol.encode_request(request).encode()
+    while CLOCK.monotonic() < deadline:
+        try:
+            with _connect(_remaining_seconds(deadline)) as connection:
+                connection.settimeout(_remaining_seconds(deadline))
+                connection.sendall(outgoing)
+                _ = protocol.parse_reply(_line(connection, bytearray(), deadline), request)
+            return True
+        except (OSError, ValueError):
+            remaining = deadline - CLOCK.monotonic()
+            if remaining <= 0:
+                break
+            CLOCK.sleep(min(reconnect_seconds, remaining))
+    return False
+
+
 def down_alert() -> int:
     """Tell builds, then the phone, that the queue service does not answer. A switched-off alert sends nothing."""
+    started = CLOCK.monotonic()
     from scripts.accounts import outage_alerts
     from scripts.alerts import switch
     from scripts.build_queue import admission_records as records
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
+
     configuration = records.read_memory_config()
-    started = CLOCK.monotonic()
-    while True:
-        try:
-            _ = view()
-            return 0
-        except wire.AdmissionUnavailable:
-            if CLOCK.monotonic() - started >= configuration.silence_seconds:
-                break
-            CLOCK.sleep(configuration.reconnect_seconds)
+    if _admission_answers_before(started + configuration.silence_seconds, configuration.reconnect_seconds):
+        return 0
     if not switch.allowed(DOWN_ALERT):
         return 0
     settings = conf.read("lint")
@@ -2654,6 +2692,8 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(error, NamedMachinesRefused) and not args.pinned_refusals:
                 # The refusal handler already printed this line.
                 return 2
+        elif isinstance(error, AdmissionServiceBusy):
+            reason = str(error)
         elif isinstance(error, wire.AdmissionUnavailable):
             reason = f"admission service unavailable: {error.reason}"
             if args.command == "place-step" and not args.pinned_refusals:

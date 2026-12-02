@@ -21,10 +21,11 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from scripts.alerts import switch
 from scripts.buildlog import store
+from scripts.lib import operation_deadline
 from scripts.lib.display_text import display_field
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -95,8 +96,8 @@ def write_record(path: Path, value: object) -> None:
     os.replace(temporary, path)
 
 
-def call_path(paths: MacIdlePaths, call_id: str) -> Path:
-    return paths.state / "calls" / (hashlib.sha256(call_id.encode()).hexdigest() + ".json")
+def call_path(state: Path, call_id: str) -> Path:
+    return state / "calls" / (hashlib.sha256(call_id.encode()).hexdigest() + ".json")
 
 
 def read_process(entry: Path) -> LiveProcess:
@@ -143,11 +144,18 @@ class AdmissionQueryFailed:
     reason: str
 
 
-def admission_waiters() -> AdmissionWaiters | AdmissionQueryFailed:
+@dataclass(frozen=True)
+class AdmissionBusy:
+    """The service has not reached the status request."""
+
+
+def admission_waiters() -> AdmissionWaiters | AdmissionQueryFailed | AdmissionBusy:
     from scripts.build_queue import admission_client, admission_protocol
 
     try:
         return AdmissionWaiters([row for _, row in admission_client.view().ordered])
+    except admission_client.AdmissionServiceBusy:
+        return AdmissionBusy()
     except admission_protocol.AdmissionUnavailable as error:
         return AdmissionQueryFailed(str(error))
 
@@ -220,8 +228,11 @@ def outage_key(saved: mac_idle_alert.SavedAlert) -> str:
     return f"mac-idle-showrunner-{int(saved['since'])}-{int(saved['changed'])}"
 
 
+@dataclass(frozen=True)
 class RepairMessage:
-    """A per-call repair notice rather than an outage notification."""
+    """One repair message for the waiting calls."""
+
+    key: str = ""
 
 
 REPAIR_MESSAGE = RepairMessage()
@@ -233,19 +244,13 @@ def outage_repeat_minutes(since: float, now: float, settings: mac_idle_alert.Mac
 
 
 def notify_showrunner(text: str, *, identity: OutageMessage | RepairMessage = REPAIR_MESSAGE) -> bool:
-    if TYPE_CHECKING:
-        from scripts.message import send_budget, session_send
-        from scripts.notify import push_texts
-        from scripts.lib.process_failure import failure_detail
-    else:
-        from scripts.message import send_budget
-        from scripts.message import session_send
-        from scripts.notify import push_texts
-        from scripts.lib.process_failure import failure_detail
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import send_budget, send_result, session_send
 
     try:
         result = subprocess.run([str(SCRIPTS / "lib/py"), str(SCRIPTS / "production/showrunners.py"), "address", "builds"],
-                                capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
+                                capture_output=True, text=True,
+                                timeout=operation_deadline.remaining(send_budget.seconds()), check=False)
         address = result.stdout.strip()
         if result.returncode != 0 or not address:
             raise ValueError("builds showrunner has no address")
@@ -254,10 +259,22 @@ def notify_showrunner(text: str, *, identity: OutageMessage | RepairMessage = RE
             window = outage_repeat_minutes(identity.since, identity.now, mac_idle_alert.read_idle_config())
             command.extend(["--key", identity.key, "--repeat-minutes", str(window),
                             "--recipient-key", "showrunner:builds"])
-        sent = subprocess.run(command, capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
-        if sent.returncode != push_texts.SEND_RETRY_EXIT and sent.returncode in (0, 1):
+        elif identity.key:
+            command.extend(["--key", identity.key, "--once-per-key", "--recipient-key", "showrunner:builds"])
+        sent = subprocess.run(command, capture_output=True, text=True,
+                              timeout=operation_deadline.remaining(send_budget.seconds()), check=False)
+        if isinstance(identity, OutageMessage) and sent.returncode in (0, 1):
             return True
+        confirmation = send_result.send_outcome(sent.returncode, sent.stdout)
+        if isinstance(confirmation, send_result.ConfirmedSendOutcome):
+            outcome = confirmation.header.outcome
+            if outcome in ("sent", "queued", "kept") or (
+                    isinstance(identity, RepairMessage) and identity.key and outcome == "skipped"
+                    and confirmation.header.detail == "the earlier copy has durable acceptance"):
+                return True
         reason = failure_detail(sent)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        reason = "send time limit reached"
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         reason = str(error)
     print(f"Mac idle watch: showrunner message failed: {display_field(reason)}", file=sys.stderr)
@@ -266,11 +283,7 @@ def notify_showrunner(text: str, *, identity: OutageMessage | RepairMessage = RE
 
 # The Mac idle row on the Alerts page (scripts/alerts/registry.py).
 MAC_IDLE_ALERT = 3
-
-
-def notify_repair(call: VerifyCall, cause: str) -> bool:
-    """Send builds the repair message of one waiting call. A switched-off alert counts as sent."""
-    return not switch.allowed(MAC_IDLE_ALERT) or notify_showrunner(repair_message(call, cause))
+REPAIR_CAUSE = "idle_with_waiter"
 
 
 def repair_message(call: VerifyCall, cause: str) -> str:
@@ -377,19 +390,66 @@ def view_alert_line(now: float, zone: ZoneInfo,
                                      live_agrees=lambda saved: live_state_agrees(saved, now))
 
 
-def notify_outage(paths: MacIdlePaths, saved: mac_idle_alert.SavedAlert, now: float,
-                  calls: tuple[VerifyCall, ...], live: dict[int, LiveProcess],
-                  admission: AdmissionWaiters | AdmissionQueryFailed) -> bool:
+class WaitingNotice(TypedDict):
+    call_id: str
+    pid: int
+    start: str
+    repo: str
+    package: str
+    kind: str
+    wait: str
+    repair: bool
+
+
+class NoticePass(TypedDict):
+    written: float
+    deadline: float
+    calls: list[WaitingNotice]
+
+
+class RepairAttempt(TypedDict):
+    key: str
+    written: float
+    calls: list[str]
+    accepted: bool
+
+
+class NoticeResult(TypedDict):
+    outage: NotRequired[str]
+    repair: NotRequired[RepairAttempt]
+    accepted_calls: NotRequired[list[str]]
+
+
+def _notice_result(state: Path) -> NoticeResult:
+    return cast(NoticeResult, cast(object, read_record(state / "notice-result.json")))
+
+
+def _notice_identity(call: WaitingNotice) -> str:
+    return json.dumps([call["call_id"], call["pid"], call["start"]])
+
+
+def _repair_key(calls: Iterable[str]) -> str:
+    return "mac-idle-repair-" + hashlib.sha256(json.dumps(sorted(calls)).encode()).hexdigest()
+
+
+def _accepted_repairs(result: NoticeResult) -> set[str]:
+    accepted = set(result.get("accepted_calls", []))
+    repair = result.get("repair")
+    if repair is not None and repair["accepted"]:
+        accepted.update(repair["calls"])
+    return accepted
+
+
+def notify_outage(saved: mac_idle_alert.SavedAlert, calls: list[WaitingNotice]) -> bool:
     from scripts.lib.user_zone import user_zone
 
     if not switch.allowed(MAC_IDLE_ALERT):
         return True
-    line = mac_idle_alert.alert_line(paths.state / "alert.json", now, user_zone())
-    waiters = admission.waiters if isinstance(admission, AdmissionWaiters) else []
+    now = saved["written"]
+    line = mac_idle_alert.saved_alert_line(saved, now, user_zone())
     text = (line or "") + "".join(
-        f"\nRepo {display_field(call.repo)}; {call.kind} "
-        + f"{display_field(call.package)}; pid {call.pid}; "
-        + f"wait {call.local_reason or _waiting_evidence(call, live, waiters)}" for call in calls)
+        f"\nRepo {display_field(call['repo'])}; {call['kind']} "
+        + f"{display_field(call['package'])}; pid {call['pid']}; wait {call['wait']}" for call in calls)
     return notify_showrunner(text, identity=OutageMessage(int(saved["since"]), now, outage_key(saved)))
 
 
@@ -426,10 +486,16 @@ def push_retired(saved: mac_idle_alert.SavedAlert, off: bool) -> bool:
     return off or saved["state"] != "unreachable" or saved["waiting"] == 0
 
 
-def record_case(call: VerifyCall, cause: str, action: str, wait: str, now: float) -> None:
+def record_case(call: VerifyCall, cause: str, action: str, wait: str, now: float,
+                *, delivery_key: str = "") -> None:
+    from scripts.buildlog.record import append_row_once
+
     host = store.host_name()
-    identity = hashlib.sha256(f"{host}:{call.call_id}:{cause}".encode()).hexdigest()
-    store.append_line(store.host_file(host, now), {"kind": "mac_idle", "id": identity, "host": host,
+    fields = f"{host}:{call.call_id}:{cause}"
+    if delivery_key:
+        fields += f":{delivery_key}"
+    identity = hashlib.sha256(fields.encode()).hexdigest()
+    _ = append_row_once(store.host_file(host, now), {"kind": "mac_idle", "id": identity, "host": host,
         "at": store.utc_iso(now), "call_id": call.call_id, "pid": call.pid, "proc_start": call.start,
         "repo": call.repo, "package": call.package, "wait": wait, "cause": cause, "action": action})
 
@@ -462,8 +528,151 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
     return tuple(ready)
 
 
+def start_notifications(state: Path, timeout: float) -> None:
+    """Start a service that can continue after the sample ends."""
+    overrides = [f"--setenv={name}={os.environ[name]}" for name in ("CONF_DIR", "PATH", "VERIFY_STEPS_DIR", "VERIFY_PROC_ROOT")
+                 if name in os.environ]
+    try:
+        result = subprocess.run(
+            ["systemd-run", "--user", "--no-block", "--collect", "--quiet", *overrides,
+             str(SCRIPTS / "lib/py"), str(SCRIPTS / "buildlog/mac_idle.py"), "notify", str(state.absolute())],
+            capture_output=True, text=True, timeout=min(timeout, 1.0), check=False)
+        if result.returncode:
+            print(f"Mac idle watch: cannot start the sender: {display_field(result.stderr)}", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Mac idle watch: cannot start the sender: {display_field(str(error))}", file=sys.stderr)
+
+
+def _notice_still_waits(call: WaitingNotice) -> bool:
+    record = step_record.read(call["call_id"])
+    if not isinstance(record, step_record.StepRecord) or (record.pid, record.proc_start) != (call["pid"], call["start"]):
+        return False
+    disk = bool(record.mac_disk_exclusions) or (
+        isinstance(record.runs_on, step_record.NatedevOnly) and record.runs_on.reason == "disk")
+    waiting = record.state in (step_record.StepState.WAITING_HOLD, step_record.StepState.WAITING_MAC)
+    if call["wait"] == "disk":
+        return disk and (waiting or record.state == step_record.StepState.ON_NATEDEV)
+    return waiting and not disk and step_record.mac_eligible(record)
+
+
+def _repair_receipt(key: str) -> bool:
+    from scripts.message import send_budget, send_result, session_send
+
+    try:
+        reply = subprocess.run(session_send.send_argv("once-receipt", key), capture_output=True, text=True,
+                               timeout=operation_deadline.remaining(send_budget.seconds()), check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    outcome = send_result.send_outcome(reply.returncode, reply.stdout)
+    return (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "skipped"
+            and outcome.header.detail == "the earlier copy has durable acceptance")
+
+
+def _send_repairs(batch: NoticePass, result: NoticeResult, result_file: Path) -> None:
+    previous = result.get("repair")
+    if previous is not None and previous["written"] == batch["written"]:
+        return
+    current = {_notice_identity(call): call for call in batch["calls"]}
+    accepted = _accepted_repairs(result)
+    candidates = {name: call for name, call in current.items()
+                  if name not in accepted and call["repair"] and _notice_still_waits(call)}
+    if not candidates:
+        return
+
+    key = _repair_key(candidates)
+    if previous is not None and not previous["accepted"] and set(previous["calls"]) & candidates.keys():
+        if set(previous["calls"]) == candidates.keys():
+            key = previous["key"]
+        elif _repair_receipt(previous["key"]):
+            accepted.update(previous["calls"])
+            candidates = {name: call for name, call in candidates.items() if name not in accepted}
+            if not candidates:
+                previous["accepted"] = True
+                write_record(result_file, result)
+                return
+            key = _repair_key(candidates)
+    attempt = RepairAttempt(key=key, written=batch["written"], calls=list(candidates), accepted=False)
+    result["repair"] = attempt
+    result["accepted_calls"] = sorted(accepted.intersection(current))
+    write_record(result_file, result)
+    calls = [VerifyCall(row["call_id"], row["pid"], row["start"], row["repo"], row["package"], kind=row["kind"])
+             for row in candidates.values()]
+    if not switch.allowed(MAC_IDLE_ALERT) or notify_showrunner(
+            "\n".join(repair_message(call, REPAIR_CAUSE) for call in calls), identity=RepairMessage(key)):
+        attempt["accepted"] = True
+        write_record(result_file, result)
+
+
+def deliver_notifications(state: Path) -> None:
+    """Send the notices and save the results for the next sample."""
+    alert_file = state / "alert.json"
+    result_file = state / "notice-result.json"
+    with (state / "notices.lock").open("a+") as sender:
+        try:
+            fcntl.flock(sender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        batch = cast(NoticePass, cast(object, read_record(state / "notices.json")))
+        saved = mac_idle_alert.read_alert(alert_file)
+        if not isinstance(saved, dict) or saved["written"] != batch.get("written"):
+            return
+        result = _notice_result(state)
+        key = outage_key(saved)
+        with operation_deadline.within(batch["deadline"]):
+            if not saved["messaged"] and result.get("outage") != key and time.monotonic() < batch["deadline"]:
+                waiting = [call for call in batch["calls"] if _notice_still_waits(call)]
+                if waiting and notify_outage({**saved, "waiting": len(waiting)}, waiting):
+                    result["outage"] = key
+                    write_record(result_file, result)
+            current = mac_idle_alert.read_alert(alert_file)
+            if (isinstance(current, dict) and outage_key(current) == key and current["cause"] == "free"
+                    and current["waiting"] > 0 and not current.get("admission_busy")
+                    and time.monotonic() < batch["deadline"]):
+                _send_repairs(batch, result, result_file)
+
+
+@dataclass(frozen=True)
+class IdleCase:
+    call: VerifyCall
+    wait: str
+    cause: Literal["missing_leave_hook", "idle_with_waiter"]
+    action: Literal["recorded", "message_pending", "message_showrunner"]
+    delivery_key: str = ""
+
+
+def _save_cases(state: Path, cases: list[IdleCase], now: float) -> None:
+    if not cases:
+        return
+    with (state / "audit.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for case in cases:
+            path = call_path(state, case.call.call_id).with_suffix(".cases")
+            saved = read_record(path)
+            existing = saved.get(case.cause)
+            if not existing or (case.cause == REPAIR_CAUSE and saved.get("repair_unlogged", False)):
+                # Preserve the event time and key if the sample stops after the append.
+                at_field = f"{case.cause}_at"
+                at = saved.get(at_field)
+                key = saved.get("repair_delivery_key")
+                delivery_key = key if isinstance(key, str) else case.delivery_key
+                if not isinstance(at, (float, int)):
+                    at = now
+                    saved[at_field] = at
+                    if case.delivery_key:
+                        saved["repair_delivery_key"] = case.delivery_key
+                    write_record(path, saved)
+                record_case(case.call, case.cause, case.action, case.wait, at,
+                            delivery_key=delivery_key if case.delivery_key else "")
+                if case.cause == REPAIR_CAUSE:
+                    _ = saved.pop("repair_unlogged", None)
+            elif existing != "message_pending" or case.action != "message_showrunner":
+                continue
+            saved[case.cause] = case.action
+            write_record(path, saved)
+
+
 def watch_once(paths: MacIdlePaths, now: float) -> None:
-    """Save the one idle reading, notify its outage and repair free-Mac waits."""
+    """Save the idle reading and schedule its messages."""
     from scripts.mac_test import mac_test
 
     paths.state.mkdir(parents=True, exist_ok=True)
@@ -536,6 +745,9 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                                 if (kept["cause"], kept["holder"]) == (saved["cause"], saved["holder"]) else now)
             if outage_key(kept) == outage_key(saved):
                 saved["messaged"] = kept["messaged"]
+        result = _notice_result(paths.state)
+        if result.get("outage") == outage_key(saved):
+            saved["messaged"] = True
         write_record(paths.state / "alert.json", saved)
         if (not isinstance(reading, IdleMac | MacUnreachable)
                 or now - saved["since"] < settings.alert_seconds or not calls):
@@ -548,39 +760,53 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             print(f"Mac idle watch: admission query failed: {display_field(admission.reason)}",
                   file=sys.stderr)
             write_record(paths.state / "alert.json", saved)
-        if not saved["messaged"]:
-            # The sender owns delivery deduplication. Retry unconfirmed attempts.
-            saved["messaged"] = notify_outage(paths, saved, now, calls, live, admission)
+        elif isinstance(admission, AdmissionBusy):
+            saved["admission_busy"] = True
+            print(f"Mac idle watch: {mac_idle_alert.ADMISSION_BUSY_TEXT}", file=sys.stderr)
             write_record(paths.state / "alert.json", saved)
-        if not isinstance(reading, FreeMac):
-            return
         waiters = admission.waiters if isinstance(admission, AdmissionWaiters) else []
+        notices: list[WaitingNotice] = []
+        missing_hooks: list[IdleCase] = []
+        repair_cases: list[tuple[VerifyCall, str, str]] = []
+        accepted = _accepted_repairs(result)
         for call in calls:
-            if call.local_reason == "disk":
-                continue
-            case_file = call_path(paths, call.call_id).with_suffix(".cases")
-            cases = read_record(case_file)
-            wait = _waiting_evidence(call, live, waiters)
-            children = [child for child in live.values() if belongs_to(child, call, live)]
-            no_hook = any(
-                "wait-local" in child.argv and "--leave-hook" not in child.argv for child in children)
-            if wait == "memory":
-                no_hook = no_hook or any(not child.environment.get("LINT_QUEUE_LEAVE_HOOK")
-                    and any(row["pid"] == child.pid and row["start_time"] == child.start
-                            for row in waiters) for child in children)
-            cause, action = ("missing_leave_hook", "recorded") if no_hook else ("idle_with_waiter", "message_showrunner")
-            if cases.get(cause) == "message_pending":
-                if notify_repair(call, cause):
-                    cases[cause] = "message_showrunner"
-                    write_record(case_file, cases)
-                continue
-            if cause in cases:
-                continue
-            if action == "message_showrunner" and not notify_repair(call, cause):
-                action = "message_pending"
-            record_case(call, cause, action, wait, now)
-            cases[cause] = action
-            write_record(case_file, cases)
+            wait = call.local_reason or _waiting_evidence(call, live, waiters)
+            notice = WaitingNotice(call_id=call.call_id, pid=call.pid, start=call.start, repo=call.repo,
+                                   package=call.package, kind=call.kind, wait=wait, repair=False)
+            if isinstance(reading, FreeMac) and call.local_reason != "disk" and not isinstance(admission, AdmissionBusy):
+                case_file = call_path(paths.state, call.call_id).with_suffix(".cases")
+                cases = read_record(case_file)
+                children = [child for child in live.values() if belongs_to(child, call, live)]
+                no_hook = any("wait-local" in child.argv and "--leave-hook" not in child.argv for child in children)
+                if wait == "memory":
+                    no_hook = no_hook or any(not child.environment.get("LINT_QUEUE_LEAVE_HOOK")
+                        and any(row["pid"] == child.pid and row["start_time"] == child.start
+                                for row in waiters) for child in children)
+                if no_hook:
+                    if "missing_leave_hook" not in cases:
+                        missing_hooks.append(IdleCase(call, wait, "missing_leave_hook", "recorded"))
+                else:
+                    identity = _notice_identity(notice)
+                    repair_cases.append((call, wait, identity))
+                    notice["repair"] = cases.get(REPAIR_CAUSE, "message_pending") == "message_pending" and identity not in accepted
+            notices.append(notice)
+        if not saved["messaged"] or any(row["repair"] for row in notices):
+            batch = NoticePass(written=now, deadline=time.monotonic() + settings.send_timeout_s, calls=notices)
+            write_record(paths.state / "notices.json", batch)
+            start_notifications(paths.state, settings.send_timeout_s)
+            result = _notice_result(paths.state)
+            if not saved["messaged"] and result.get("outage") == outage_key(saved):
+                saved["messaged"] = True
+                write_record(paths.state / "alert.json", saved)
+    accepted.update(_accepted_repairs(result))
+    delivery_key = _repair_key(_notice_identity(notice) for notice in notices if notice["repair"])
+    attempt = result.get("repair")
+    _save_cases(paths.state, missing_hooks + [
+        IdleCase(call, wait, REPAIR_CAUSE, "message_showrunner" if identity in accepted else "message_pending",
+                 attempt["key"] if attempt is not None and identity in attempt["calls"] else delivery_key)
+        for call, wait, identity in repair_cases
+    ], now)
+
 
 def main(args: list[str]) -> int:
     paths = watch_paths()
@@ -603,6 +829,8 @@ def main(args: list[str]) -> int:
         return int(int(saved["since"]) == int(since) and not push_retired(saved, off))
     elif args == ["watch"]:
         watch_once(paths, time.time())
+    elif len(args) == 2 and args[0] == "notify":
+        deliver_notifications(Path(args[1]))
     else:
         return 2
     return 0

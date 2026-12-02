@@ -456,12 +456,23 @@ The watch reads each waiting call from its step record; `verify.sh` registers no
 A wait with no leave hook gets one `missing_leave_hook` row with action `recorded` and no message.
 The watch writes no marker file and repairs no temporary folder.
 The watch starts no build step.
-Other repair notices go to the builds showrunner.
+One message to the builds showrunner lists every pending repair in a sample.
+The outage message keeps its own key and repeat window.
+A separate service sends both messages within one `send_timeout_s` deadline.
+The sample saves its reading before it starts the sender.
+
+The idle watch still saves a reading when the admission service is busy.
+The alert says `admission service busy; waiters not read this pass`.
+The sample defers repair decisions until it can read the waiters.
 
 Buildlog schema 21 keeps one `mac_idle` row per cause per call.
-The `.cases` record prevents duplicate rows.
-Failed repair messages remain pending.
-An `idle_with_waiter` row records the action `message_showrunner`.
+The sample releases the watch lock before it appends a row.
+The `.cases` record keeps the row time and delivery key across an interrupted append.
+The case stays `message_pending` until the sender accepts a message that names the call.
+The sample records the case even if the sender fails to start.
+The sender checks that each call still waits and counts the calls it lists.
+A retry checks earlier acceptance and includes new calls that need repair.
+The next sample uses the sender result to mark the named cases.
 `MAC_IDLE_STATE_DIR` selects a private test root.
 
 2026-11-11: Dailies and their Mac block footer were retired.

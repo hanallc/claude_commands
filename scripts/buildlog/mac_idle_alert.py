@@ -15,6 +15,8 @@ from scripts.buildlog import store
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
 
+ADMISSION_BUSY_TEXT = "admission service busy; waiters not read this pass"
+
 if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
 
@@ -68,6 +70,7 @@ class SavedAlert(TypedDict):
     until: float
     messaged: bool
     admission_error: NotRequired[str]
+    admission_busy: NotRequired[Literal[True]]
     kept_claims: NotRequired[int]
 
 
@@ -112,6 +115,8 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
             return UnreadableAlert(f"invalid {field}")
     if "admission_error" in row and not isinstance(row["admission_error"], str):
         return UnreadableAlert("invalid admission_error")
+    if "admission_busy" in row and row["admission_busy"] is not True:
+        return UnreadableAlert("invalid admission_busy")
     if type(row.get("messaged")) is not bool:
         return UnreadableAlert("invalid messaged")
     return cast(SavedAlert, cast(object, row))
@@ -155,6 +160,12 @@ def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = Blo
         return None
     if isinstance(saved, UnreadableAlert):
         return f"MAC IDLE WATCH: Mac state unreadable: {display_field(saved.reason)}."
+    return saved_alert_line(saved, now, zone, block=block, live_agrees=live_agrees)
+
+
+def saved_alert_line(saved: SavedAlert, now: float, zone: ZoneInfo, *,
+                     block: BlockText = BlockText.SHOWN,
+                     live_agrees: Callable[[SavedAlert], bool] | None = None) -> str | None:
     try:
         settings = read_idle_config()
     except MacIdleConfigError as error:
@@ -165,6 +176,9 @@ def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = Blo
         return f"MAC IDLE WATCH: Mac state unreadable: {display_field(saved['detail'])}."
     admission_error = saved.get("admission_error", "")
     query_reason = f"admission query failed: {display_field(admission_error)}" if admission_error else ""
+    admission_busy = saved.get("admission_busy", False)
+    if admission_busy:
+        query_reason = ADMISSION_BUSY_TEXT
     quiet = f"MAC IDLE WATCH: {query_reason}." if query_reason else None
     if saved["state"] == "busy" or saved["waiting"] == 0:
         return quiet
@@ -172,9 +186,10 @@ def alert_line(path: Path, now: float, zone: ZoneInfo, *, block: BlockText = Blo
     if saved["state"] == "unreachable":
         if live_agrees is not None and not live_agrees(saved):
             return quiet
+        suffix = f"; {query_reason}" if admission_busy else ""
         if saved["until"] > now:
-            return f"MAC UNREACHABLE until {clock_text(saved['until'], zone)}: {waiting_steps_text(waiting)} for the Mac."
-        return f"MAC UNREACHABLE: the last probe failed: {waiting_steps_text(waiting)} for the Mac."
+            return f"MAC UNREACHABLE until {clock_text(saved['until'], zone)}: {waiting_steps_text(waiting)} for the Mac{suffix}."
+        return f"MAC UNREACHABLE: the last probe failed: {waiting_steps_text(waiting)} for the Mac{suffix}."
     elapsed = now - saved["since"]
     if elapsed < settings.alert_seconds or (saved["cause"] == "blocked" and block is BlockText.OMITTED):
         return quiet
