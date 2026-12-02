@@ -445,9 +445,26 @@ class PageVerifyCall(TypedDict):
     step: str
 
 
+class PageCommandList(TypedDict):
+    """The values of one option that names many items, such as each --filter."""
+    flag: str
+    values: list[str]
+
+
+class PageCommand(TypedDict):
+    """The command of a step, in parts for the Step tooltip (nate, 12-01, List 1093)."""
+    program: str
+    verb: str
+    packages: list[str]
+    # Each other option with its value; the value is empty for a flag alone, and the flag is empty for a bare word.
+    options: list[tuple[str, str]]
+    lists: list[PageCommandList]
+
+
 class CallNotes(TypedDict, total=False):
     verify: PageVerifyCall
     call: str
+    command: PageCommand
 
 
 CALL_VALUE_OPTIONS = parse.CARGO_VALUE_OPTIONS | frozenset({
@@ -458,6 +475,9 @@ CALL_VALUE_OPTIONS = parse.CARGO_VALUE_OPTIONS | frozenset({
     "--unit", "--unit-branch",
 })
 CALL_ID_OPTIONS = frozenset({"--run-id"})
+# These options name many items; the Step tooltip shows their values as a list, also for one value.
+CALL_LIST_OPTIONS = frozenset({"--filter", "--module", "--skip"})
+CALL_PACKAGE_OPTIONS = frozenset({"-p", "--package"})
 CALL_FLAG = re.compile(r"-{1,2}[a-zA-Z][\w-]*")
 CALL_ID_FLAG = re.compile(r"(?:^|-)(?:ids?|uuids?|hash(?:es)?|sha(?:1|256)?)(?:-|$)")
 CALL_ID_VALUE = re.compile(
@@ -520,31 +540,88 @@ def short_call_arguments(words: Sequence[str]) -> str:
     return " · ".join(part for part in (base, *counts.values()) if part)
 
 
-def build_command_call(argv: Sequence[str]) -> str:
-    """Format the first Cargo or gate call in the recorded command."""
+def command_parts(words: Sequence[str]) -> PageCommand:
+    """Split a call into its program, verb, packages, options and lists of items."""
+    program = Path(words[0]).name if words else ""
+    rest = list(words[1:])
+    verb = rest.pop(0) if rest and not rest[0].startswith("-") else ""
+    value_options = verify_value_options() if program == "verify" else CALL_VALUE_OPTIONS
+    pairs: list[tuple[str, str]] = []
+    arguments = iter(rest)
+    for word in arguments:
+        if word == "--":
+            # After "--" the list options still make lists; the other words stay together as one value.
+            tail: list[str] = []
+            for after in arguments:
+                if after in CALL_LIST_OPTIONS:
+                    pairs.append((after, next(arguments, "")))
+                else:
+                    tail.append(after)
+            if tail:
+                pairs.append(("--", shlex.join(tail)))
+            break
+        flag, equals, value = word.partition("=")
+        if CALL_FLAG.fullmatch(flag):
+            takes_value = flag in value_options or flag in CALL_ID_OPTIONS
+            pairs.append((flag, value if equals else next(arguments, "") if takes_value else ""))
+        else:
+            pairs.append(("", word))
+    counts = Counter(flag for flag, _ in pairs if flag)
+    packages: list[str] = []
+    options: list[tuple[str, str]] = []
+    lists: dict[str, list[str]] = {}
+    for flag, value in pairs:
+        if flag in CALL_PACKAGE_OPTIONS or not flag and program == "verify":
+            packages.append(value)
+        elif flag in CALL_LIST_OPTIONS or counts[flag] > 1 and value:
+            lists.setdefault(flag, []).append(value)
+        elif counts[flag] > 1:
+            # A repeated flag with no value shows once with its count.
+            if (repeated := (f"{flag} ×{counts[flag]}", "")) not in options:
+                options.append(repeated)
+        else:
+            options.append((flag, value))
+    return {"program": program, "verb": verb, "packages": packages, "options": options,
+            "lists": [{"flag": flag, "values": values} for flag, values in lists.items()]}
+
+
+def build_command_words(argv: Sequence[str]) -> Sequence[str]:
+    """Read the first Cargo or gate call in the recorded command."""
     copies = copies_run_command(argv)
     command = copies.arguments if isinstance(copies, CopiesRunCommand) else argv
     try:
         for program in command_programs(command):
             if arguments := build_call_arguments(program):
-                return short_call_arguments(arguments)
+                return arguments
     except (ValueError, RecursionError):
         pass
-    return ""
+    return ()
 
 
-def recorded_process_call(pid: int, start: str) -> str:
+def build_command_call(argv: Sequence[str]) -> str:
+    """Format the first Cargo or gate call in the recorded command."""
+    return short_call_arguments(words) if (words := build_command_words(argv)) else ""
+
+
+def recorded_process_words(pid: int, start: str) -> Sequence[str]:
     """Read the call only from the recorded process lifetime."""
     argv = live_process_arguments(PROC / str(pid), start)
-    return build_command_call(argv) if isinstance(argv, list) else ""
+    return build_command_words(argv) if isinstance(argv, list) else ()
 
 
-def call_notes(verify: admission_records.VerifyStep, step: str, call: str = "") -> CallNotes:
+def call_notes(verify: admission_records.VerifyStep, step: str, words: Sequence[str] = ()) -> CallNotes:
     """Use the recorded Verify call when it exists."""
     if isinstance(verify, admission_records.VerifyCall):
-        return {"verify": {"verb": verify.verb, "call": short_call(verify.call), "position": verify.position,
-                           "total": verify.total, "step": step}}
-    return {"call": call} if call else {}
+        notes: CallNotes = {"verify": {"verb": verify.verb, "call": short_call(verify.call),
+                                       "position": verify.position, "total": verify.total, "step": step}}
+        # The Step cell tooltip is the one place that shows the call, so a call that shlex cannot split splits at spaces.
+        try:
+            words = shlex.split(verify.call)
+        except ValueError:
+            words = verify.call.split()
+        notes["command"] = command_parts(words)
+        return notes
+    return {"call": short_call_arguments(words), "command": command_parts(words)} if words else {}
 
 
 class ConfirmedGuestRun(TypedDict):
@@ -951,6 +1028,12 @@ class CpuUse(TypedDict):
     seconds: float
 
 
+class CpuShare(TypedDict):
+    """The percent of its whole machine's CPU that a running row uses now, and the mean over the run when known."""
+    now: float
+    average: NotRequired[float]
+
+
 class MachineRun(TypedDict):
     """One AWS machine of a run: when it started and ended (0 for the current machine or an unknown end)."""
     started_at: float
@@ -963,6 +1046,7 @@ class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
     cpu: NotRequired[CpuUse]
+    cpu_share: NotRequired[CpuShare]
     read_at: NotRequired[float]
     machine: NotRequired[str]
     vcpus: NotRequired[int | queue_view.UnknownCpuCount]
@@ -1885,15 +1969,15 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
     parts.extend(staff_names.text_parts(" · " + shown_gate if shown_gate else ""))
     verify = placed_step.verify if placed_step is not None else admission_records.NotVerifyCall()
     placement_notes = gate_placement_notes(placed_step) if placed_step is not None else None
-    call = ""
+    words: Sequence[str] = ()
     if not isinstance(verify, admission_records.VerifyCall):
         try:
-            call = build_command_call(shlex.split(build.command))
+            words = build_command_words(shlex.split(build.command))
         except ValueError:
             pass
     row: MacBuildRow = {"kind": "mac-build", "row_owner": QueueRowName.owner_only(who), "row_step": row_step,
             **queue_row_labels(title_step, display_name, unit=unit, ci_label=label, caller=caller),
-            **call_notes(verify, placed_step.step if placed_step is not None else verb, call),
+            **call_notes(verify, placed_step.step if placed_step is not None else verb, words),
             **job_notes(NotGateStep(), names, step=verb, verify=verify, ci=ci),
             "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
             **page_owner_labels(identity, ci_label=label, unit=unit, caller=caller), "gate_label": gate, "repository": build.repository,
@@ -2940,6 +3024,24 @@ class OutsideCpuReadings:
         self.sampled_at = now
 
 
+class StepCpuReadings:
+    """Keep one CPU sample per running local step, so its row shows its share of the machine since the last read."""
+
+    def __init__(self, cpu_count: int | None = None) -> None:
+        self.cpu_count: int = cpu_count or os.cpu_count() or 1
+        self.samples: dict[str, tuple[float, float]] = {}
+
+    def update(self, seconds: Mapping[str, float], now: float) -> dict[str, float]:
+        """Store each step's CPU seconds and return the percent of the machine since its last sample."""
+        shares: dict[str, float] = {}
+        for key, used in seconds.items():
+            previous = self.samples.get(key)
+            if previous is not None and now > previous[1]:
+                shares[key] = max(0.0, (used - previous[0]) * 100 / (now - previous[1]) / self.cpu_count)
+        self.samples = {key: (used, now) for key, used in seconds.items()}
+        return shares
+
+
 def is_codex_agent(command: Sequence[str]) -> bool:
     return bool(command) and (is_codex_process(command) or Path(command[0]).name == "codex-real")
 
@@ -3798,6 +3900,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             ci_history: CIRunnerHistory | None = None,
             outside_cpu: OutsideCpuReadings | None = None,
             outside_sampled_at: float | None = None,
+            step_cpu: StepCpuReadings | None = None,
             limit_source: Callable[[admission_records.QueueRead], limits_view.Background] | None = None,
             mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None) -> MemoryPage:
     started = time.perf_counter()
@@ -3890,17 +3993,17 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return call_notes(step.verify, step.step)
         if not isinstance(step.pid, int) or not (start := process_starts.get(step.pid)):
             return {}
-        call = recorded_process_call(step.pid, start)
+        words = recorded_process_words(step.pid, start)
         verb = step.step.partition(" ")[0]
-        if not call and (verb in parse.CARGO_BUILD_VERBS or verb in ("cargo", "cargo-nextest", "fmt")):
+        if not words and (verb in parse.CARGO_BUILD_VERBS or verb in ("cargo", "cargo-nextest", "fmt")):
             if processes is None:
                 processes = gate.process_table(PROC)
             children = gate.process_tree({step.pid: start}, processes) - {step.pid}
             for pid in sorted(children):
-                call = recorded_process_call(pid, processes[pid].start)
-                if call:
+                words = recorded_process_words(pid, processes[pid].start)
+                if words:
                     break
-        return call_notes(step.verify, step.step, call)
+        return call_notes(step.verify, step.step, words)
 
     builds = gate.builds_slice_cgroup()
     leftovers: list[LeftoverScope] = []
@@ -3947,6 +4050,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                      key=lambda slot: (slot.expires_at, slot.reservation))}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
+    step_seconds: dict[str, float] = {}
+    step_rows: dict[str, RunRow] = {}
     for hold in captured.runs:
         running = by_owner.get(hold.memory.owner)
         if running is None:
@@ -4009,6 +4114,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         if (cpu_records is not None and step is not None and step_host == machine
                 and (cpu := step_cpu_use(step, cpu_records)) is not None):
             walk[-1]["cpu"] = cpu
+            cpu_key = f"{hold.memory.owner}@{step.started_at}"
+            step_seconds[cpu_key] = cpu["seconds"]
+            step_rows[cpu_key] = walk[-1]
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
             if (isinstance(stop_candidate, kill_action.KillCandidate)
@@ -4028,6 +4136,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     if program_memory is not None:
         for index, view in program_memory.views(trace_rows, trace_reservations, explanation.now, host_name()):
             walk[index]["program_memory"] = view
+    if step_cpu is not None:
+        for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
+            step_rows[key]["cpu_share"] = {"now": share}
     groups: dict[str, list[RunRow]] = {}
     # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
     run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
@@ -4116,6 +4227,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["scaler_run"] = scaler
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
                     remote_row["read_at"] = step.remote_use.at
+                if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
+                                                                                  remote_use.BoxCpu):
+                    remote_row["cpu_share"] = {"now": box_cpu.now, "average": box_cpu.average}
                 if placed is None:
                     scaler_only = RunsOn((scaler["target"],))
                     remote_row["runs_on"] = scaler_only.text()
@@ -4376,8 +4490,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                 **page_owner_labels(identity, unit=unit, caller=caller), "pid": cloud.owner.pid,
                 **call_notes(cloud.identity.verify, cloud.identity.step,
-                             "" if isinstance(cloud.identity.verify, admission_records.VerifyCall)
-                             or not isinstance(owner_arguments, list) else build_command_call(owner_arguments)),
+                             () if isinstance(cloud.identity.verify, admission_records.VerifyCall)
+                             or not isinstance(owner_arguments, list) else build_command_words(owner_arguments)),
                 "detail": identity.unit, "machine": "" if isinstance(cloud.wait, wire.CloudSlotWait) else "aws",
                 "vcpus": information.vcpus,
                 "state": information.state, "status": status, "chart_status": chart_status,
@@ -4570,6 +4684,7 @@ def main(argv: Sequence[str]) -> int:
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
     outside_cpu = OutsideCpuReadings()
+    step_cpu = StepCpuReadings()
     publish_page(configuration)
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
@@ -4622,6 +4737,7 @@ def main(argv: Sequence[str]) -> int:
                 next_tokens_at = time.monotonic() + configuration.token_dump_seconds
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 program_memory=program_memory, ci_history=ci_history, outside_cpu=outside_cpu, outside_sampled_at=now,
+                step_cpu=step_cpu,
                 limit_source=limit_source, mac_source=mac_source)
             last_good = payload
         except (OSError, ValueError, KeyError, RuntimeError) as error:

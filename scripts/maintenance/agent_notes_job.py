@@ -41,10 +41,23 @@ class PartResult:
     output: str = ""
 
 
+def _record_stop(part: Part, cadence: Schedule, deadline: float, started: float, work: str) -> None:
+    """Name the limit that bounded the part: its own limit, or the job limit when that ends first."""
+    from scripts.lib import limit_stops
+
+    if cadence.timeout_seconds <= deadline - started:
+        limit_stops.record(limit_stops.ConfigLimit("agent_notes", f"parts.{part.value}.timeout_seconds"),
+                           cadence.timeout_seconds, work)
+    else:
+        limit_stops.record(limit_stops.ConfigLimit("agent_notes", "job.timeout_seconds"),
+                           settings().job.timeout_seconds, work)
+
+
 def run_part(part: Part, cadence: Schedule, deadline: float) -> PartResult:
     started = time.monotonic()
     remaining = min(cadence.timeout_seconds, deadline - started)
     if remaining <= 0:
+        _record_stop(part, cadence, deadline, started, f"agent-notes part {part.value} not started")
         return PartResult(part, Outcome.TIMED_OUT, 0, 124)
     command = [str(ROOT / "scripts/lib/py"), str(Path(__file__).resolve()), "--part", part.value]
     try:
@@ -58,6 +71,7 @@ def run_part(part: Part, cadence: Schedule, deadline: float) -> PartResult:
                 except ProcessLookupError:
                     pass
                 output, _ = child.communicate()
+                _record_stop(part, cadence, deadline, started, f"agent-notes part {part.value} ended")
                 return PartResult(part, Outcome.TIMED_OUT, time.monotonic() - started, 124, output)
             return PartResult(part, Outcome.SUCCESS if child.returncode == 0 else Outcome.FAILED,
                               time.monotonic() - started, child.returncode, output)
