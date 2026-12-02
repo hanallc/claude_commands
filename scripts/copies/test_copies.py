@@ -259,6 +259,33 @@ class CopyRemoverTests(unittest.TestCase):
                 with self.subTest(caller=caller.name, fields=fields):
                     self.assertEqual(remover.may_remove(fields), allowed)
 
+    def test_unit_removes_a_copy_after_parent_rename_and_output_without_a_lease(self) -> None:
+        output_folder, _ = self.finished_output()
+        environment: dict[str, str] = {}
+        _ = self.enterContext(isolated_staff_file(Path(os.environ["HOME"]) / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        parent = fixture_member("showrunner", name="previous")
+        unit = fixture_member("unit", name="queue", parent=parent.id)
+        copy = output_folder / "test-runs/run"
+        copy.mkdir(parents=True)
+        copy.with_suffix(".lock").touch()
+        ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True, timeout=5)
+        lease = build_folders.lease_path(copy)
+        _ = lease.write_text(json.dumps({"pid": int(ended.stdout), "unit": unit.name, "showrunner": parent.name}))
+        _ = staff.rename(parent.id, "current")
+        self.assertFalse(build_folders.lease_path(output_folder).exists())
+
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": unit.current_session, "CODEX_THREAD_ID": ""}):
+            for path, reason in ((copy, "test run folder of an ended process"),
+                                 (output_folder, "finished worktree output")):
+                with (self.subTest(path=path), redirect_stdout(io.StringIO()) as printed,
+                      redirect_stderr(io.StringIO()) as errors):
+                    status = copies.main(["remove", "--copy", str(path)])
+                    self.assertEqual((status, errors.getvalue()), (0, ""), printed.getvalue() + errors.getvalue())
+                    self.assertIn(f"removed {path}: {reason}", printed.getvalue())
+                    self.assertFalse(path.exists())
+        self.assertFalse(lease.exists())
+
     def test_former_copy_unit_name_uses_the_current_owner(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         environment: dict[str, str] = {}
@@ -314,6 +341,41 @@ class CopyRemoverTests(unittest.TestCase):
                   mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session, "CODEX_THREAD_ID": ""})):
                 lease_unit = "aws-old" if allowed else "AWS-OLD"
                 self.assertEqual(copies.caller_copy_owner().may_remove({"unit": lease_unit}), allowed)
+
+    def test_only_an_unshared_former_unit_name_grants_copy_removal(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        configuration = private_copy_config(root)
+        _ = write_config_fixture(configuration.settings, "removal.mode=report\n")
+        environment = dict(configuration.environment)
+        _ = self.enterContext(isolated_staff_file(root / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        first_parent = fixture_member("showrunner", name="first")
+        second_parent = fixture_member("showrunner", name="second")
+        first_unit = fixture_member("unit", name="catalog", parent=first_parent.id)
+        _ = staff.rename(first_unit.id, "models")
+        second_unit = fixture_member("unit", name="models", parent=second_parent.id)
+        first_unit = staff.rename(first_unit.id, "frontend")
+        second_unit = staff.rename(second_unit.id, "backend")
+
+        build = build_folders.build_root() / "claude"
+        ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True, timeout=5)
+        shared, unique = (build / name / "topic/test-runs/run" for name in ("models", "catalog"))
+        for name, path in (("models", shared), ("catalog", unique)):
+            path.mkdir(parents=True)
+            path.with_suffix(".lock").touch()
+            fields = {"pid": int(ended.stdout), "unit": name, "showrunner": first_parent.name}
+            _ = build_folders.lease_path(path).write_text(json.dumps(fields))
+
+        for caller, path, allowed in ((first_unit, shared, False), (second_unit, shared, False),
+                                      (first_unit, unique, True)):
+            with (self.subTest(caller=caller.name, path=path),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session, "CODEX_THREAD_ID": ""}),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                status = copies.main(["remove", "--copy", str(path)])
+                self.assertEqual(status == 0, allowed, errors.getvalue())
+                self.assertEqual(path.exists(), not allowed)
+                if not allowed:
+                    self.assertIn("the copy belongs to unit 'models', not to the caller", errors.getvalue())
 
     def test_remove_copy_accepts_only_an_owned_empty_test_run_parent_of_a_removed_copy(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

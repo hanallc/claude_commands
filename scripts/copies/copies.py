@@ -2039,7 +2039,7 @@ class CopyRemover:
     def may_remove(self, fields: Mapping[str, object]) -> bool:
         """Use the lease unit's current or former name and the recorded showrunner."""
         unit = fields.get("unit")
-        # The lease keeps the showrunner name from the day the copy was made; a unit can move to another showrunner.
+        # The lease keeps the showrunner name it had when the copy was made.
         if self.name in (unit, fields.get("showrunner")) or unit in self.units:
             return True
         name = unit if isinstance(unit, str) else ""
@@ -2087,22 +2087,25 @@ def caller_copy_owner() -> CopyRemover:
     if caller is None or member is None:
         raise CopyError("calling session has no staff row or unit owner")
     active_rows = tuple(row for row in rows.rows if _holds_active_copy_names(row))
-    current_owners: dict[str, set[staff.StaffId]] = {}
+    active_owners: dict[str, set[staff.StaffId]] = {}
     for row in active_rows:
-        current_owners.setdefault(row.name.casefold(), set()).add(row.id)
+        for name in row.current_and_former_names:
+            active_owners.setdefault(name.casefold(), set()).add(row.id)
     held: frozenset[str] | NotShowrunner = NotShowrunner.CALLER
     if member.kind == "showrunner":
-        active_names = frozenset(name.casefold() for row in active_rows for name in row.current_and_former_names)
         retired_names = (row.name.casefold() for row in rows.rows if row.kind == "unit"
                          and isinstance(row.worktree, staff.RemovedWorktree)
-                         and row.name.casefold() not in active_names
+                         and row.name.casefold() not in active_owners
                          and gone_unit_refusal(rows.rows, member, row.name))
-        held = active_names.union(retired_names)
+        held = frozenset(active_owners).union(retired_names)
+    former_names = frozenset(name for row in active_rows
+                             if row.id == member.id or (member.kind != "unit" and row.id == caller.id)
+                             or (member.kind == "showrunner" and row.reports_to(member.id))
+                             for name in row.former_names
+                             if active_owners[name.casefold()] == {row.id})
+    if member.kind == "unit":
+        return CopyRemover(member.name, former_names, NotShowrunner.CALLER)
     units = frozenset(row.name for row in rows.rows if row.kind == "unit" and row.reports_to(member.id))
-    former_names = (name for row in active_rows
-                    if row.id in (member.id, caller.id) or (member.kind == "showrunner" and row.reports_to(member.id))
-                    for name in row.former_names
-                    if all(owner == row.id for owner in current_owners.get(name.casefold(), ())))
     return CopyRemover(member.name, units.union(former_names), held)
 
 

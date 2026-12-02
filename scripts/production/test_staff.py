@@ -1981,6 +1981,8 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), value)
                 changed = staff.rename(row.id, "changed-" + state)
                 expected = {**value, "name": changed.name}
+                if row.kind == "unit":
+                    expected["former_names"] = [row.name]
                 stored = cast(list[dict[str, object]], json.loads(self.staff_file.read_text())["rows"])
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), expected)
                 self.assertEqual(errors.getvalue(), "")
@@ -2598,10 +2600,32 @@ class StaffTests(StaffCommandTestCase):
         _ = staff.rename(unit.id, "registry")
         runner = fixture_member("showrunner", name="natedev")
         other = fixture_member("unit", name="other", parent=runner.id)
-        for name in (unit.name.upper(), "REGISTRY"):
-            with self.subTest(name=name):
-                self.assert_refused(lambda: fixture_member("unit", name=name, parent=runner.id))
-                self.assert_refused(lambda: staff.rename(other.id, name))
+        self.assert_refused(lambda: fixture_member("unit", name=unit.name.upper(), parent=runner.id))
+        self.assert_refused(lambda: staff.rename(other.id, unit.name.upper()))
+        same_name = fixture_member("unit", name="registry", parent=runner.id)
+        self.assertEqual(same_name.name, "registry")
+        self.assertEqual(staff.rename(other.id, "catalog").name, "catalog")
+        self.assertEqual(staff.rename(unit.id, "catalog").name, "catalog")
+
+    def test_promote_unit_refuses_a_reserved_former_name(self) -> None:
+        runner, unit, _ = self.tree()
+        _ = staff.rename(unit.id, "registry")
+        candidate = fixture_member("unit", name="tools", parent=runner.id)
+        name = unit.name.upper()
+        before = self.staff_state()
+        result = self.cli("promote-unit", candidate.id, "--parent", runner.id, "--machine", "natedev",
+                          "--path", str(self.root / "tools-production.md"), "--name", name, code=2)
+        self.assertEqual(result.stderr, f"StaffRefused: {name}: another staff row has this name\n")
+        self.assertEqual(self.staff_state(), before)
+
+    def test_same_name_producer_rename_refuses_a_reserved_former_name(self) -> None:
+        _, unit, _ = self.tree()
+        producer = fixture_member("producer", name=unit.name)
+        _ = staff.rename(unit.id, "registry")
+        before = self.staff_state()
+        with self.assertRaisesRegex(staff.StaffRefused, f"{producer.name}: another staff row has this name"):
+            _ = staff.rename(producer.id, producer.name)
+        self.assertEqual(self.staff_state(), before)
 
     def test_backfill_former_name_records_once_and_refuses_conflicts(self) -> None:
         showrunner, unit, _ = self.tree()
@@ -2649,12 +2673,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertNotEqual(first.id, second.id)
         self.assert_refused(lambda: staff.rename(other.id, unit.name))
         another_showrunner = fixture_member("showrunner", name="natedev")
-        conflict = fixture_member("unit", name="legacy", parent=another_showrunner.id)
-        # Read an older record with the same name in two productions.
-        document = cast(dict[str, object], json.loads(self.staff_file.read_text()))
-        fields = next(row for row in cast(list[dict[str, object]], document["rows"]) if row["id"] == conflict.id)
-        fields["name"] = unit.name
-        self.write_json(self.staff_file, document)
+        conflict = fixture_member("unit", name=unit.name, parent=another_showrunner.id)
         self.assert_refused(lambda: staff.move(conflict.id, staff.ReportsTo(showrunner.id)))
         self.assert_refused(lambda: staff.rename(another_showrunner.id, showrunner.name))
         # Promotion needs both kinds to coexist briefly under the same short name.

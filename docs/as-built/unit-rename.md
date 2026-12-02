@@ -12,11 +12,11 @@ A finished rename prints `unchanged`.
 
 The staff row keeps former unit names in order from oldest to newest.
 Older rows without a saved history start with an empty history.
-Admission and rename refuse a new unit name that matches another row's current or former name.
+Admission and rename refuse a new unit name that matches another row's former name.
 This comparison ignores case.
 The staff row records the previous name even if another row still uses it.
 
-Use `staff.py add-former-name <unit staff id> --name=<former name>` for a rename that predates this record.
+For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <unit staff id> --name=<former name>`.
 The staff owner writes the name under the staff lock.
 The command refuses names that another row holds and leaves a repeat request unchanged.
 For multiple backfills, enter the newest former name first.

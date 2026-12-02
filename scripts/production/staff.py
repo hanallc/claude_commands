@@ -1802,9 +1802,15 @@ def validate_unit_name_for_write(name: str) -> None:
 
 
 def require_available_name(name: str, other_rows: Iterable[StaffRow]) -> None:
-    """Refuse a new name that another row holds now or held before."""
+    """Refuse a name that another row held before."""
     folded = name.casefold()
-    if any(held.casefold() == folded for row in other_rows for held in row.current_and_former_names):
+    if any(held.casefold() == folded for row in other_rows for held in row.former_names):
+        raise StaffRefused(f"{name}: another staff row has this name")
+
+
+def _require_available_current_name(name: str, other_rows: Iterable[StaffRow]) -> None:
+    folded = name.casefold()
+    if any(row.name.casefold() == folded for row in other_rows):
         raise StaffRefused(f"{name}: another staff row has this name")
 
 
@@ -3068,7 +3074,7 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -
             return row
         if row.kind != source:
             raise StaffRefused(f"{identity}: role change requires a {source}")
-        if not promoting:
+        if not promoting or destination.name != row.name:
             require_available_name(destination.name, (other for other in rows if other.id != row.id))
         _require_document_change(row, doc)
         rows[rows.index(row)] = changed
@@ -3132,21 +3138,18 @@ def rename(staff_id: StaffId, new_name: str, *,
                 raise StaffRefused(f"{row.kind} cannot hold showrunner_log")
             others = tuple(other for other in rows if other.id != row.id)
             former_names = row.former_names
+            if new_name != row.name and row.kind != "producer":
+                require_available_name(new_name, others)
             if row.kind == "unit":
                 validate_unit_name_for_write(new_name)
-                if new_name != row.name:
-                    require_available_name(new_name, others)
-                    if row.name not in former_names:
-                        former_names = (*former_names, row.name)
+                if new_name != row.name and row.name not in former_names:
+                    former_names = (*former_names, row.name)
             elif row.kind == "producer":
                 validate_name(row.kind, new_name)
                 if row.name.casefold() == "morty" or row.awaits_legacy_removal:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
+                _require_available_current_name(new_name, others)
                 require_available_name(new_name, others)
-            elif new_name != row.name:
-                folded = new_name.casefold()
-                if any(name.casefold() == folded for other in others for name in other.former_names):
-                    raise StaffRefused(f"{new_name}: another staff row has this name")
             renamed = replace(row, name=new_name, former_names=former_names, showrunner_log=showrunner_log
                               if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
             rows[rows.index(row)] = renamed
@@ -3177,7 +3180,9 @@ def _add_former_name(staff_id: StaffId, name: str) -> StaffRow:
         row = _required(rows, staff_id)
         if row.kind != "unit":
             raise StaffRefused(f"{row.name}: adding a former name requires a unit")
-        require_available_name(name, (other for other in rows if other.id != row.id))
+        others = tuple(other for other in rows if other.id != row.id)
+        _require_available_current_name(name, others)
+        require_available_name(name, others)
         if name in row.current_and_former_names:
             return row
         changed = replace(row, former_names=(name, *row.former_names))
