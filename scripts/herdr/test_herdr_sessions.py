@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from scripts.lib import autocompact, models_registry
 from scripts.lib.script_envelope import script_prompt
@@ -1148,6 +1149,53 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(start,
             ["--model", "native-model", "--autocompact", "300000", "--resume",
              unit.current_session, "-n", "resume-window"])
+
+    def test_resume_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
+        from scripts.agents import code_mode
+
+        account = self.numbered_account()
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        row = fixture_member("showrunner", name="runner", doc=staff.LiveDoc("natedev", document))
+        _ = staff.set_home(row.id, staff.SessionHome(account))
+        run = self.root / "director-run"
+        _ = staff.set_run(row.id, staff.OpenRun(run))
+        marked = staff.set_code_mode(row.id)
+        old = marked.current_session
+        fresh = staff.native_id(fixture_runtime_id("code-mode-takeover-session"))
+        transcript = account / "projects" / "fixture" / f"{old}.jsonl"
+        original = '{"type":"user","message":{"role":"user","content":"Previous work"}}\n'
+        transcript.parent.mkdir(parents=True)
+        write_text_atomic(transcript, original)
+        self.destination()
+
+        def launch(session: str, destination: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
+                   kind: str, agent_arguments: list[str], opening: herdr.OpeningPrompt, timeout_ms: int, *,
+                   agent: str, agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+            del timeout_ms
+            self.assertEqual((session, destination.title, kind, agent, agent_name),
+                             ("agents", marked.name, "claude", old, marked.name))
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            self.assertNotIn("--resume", agent_arguments)
+            self.assertNotIn("--remote-control", agent_arguments)
+            self.assertEqual(agent_arguments[agent_arguments.index("-n") + 1], marked.name)
+            self.assertIn(f"/showrunner:produce {document} resume", opening.text)
+            self.assertIn(f"Take over session {old}.", opening.text)
+            self.assertIn(str(transcript), opening.text)
+            self.assertIn(str(run), opening.text)
+            self.assertEqual(staff.by_id(marked.id), marked)
+            _ = opening.before_prompt(herdr.SessionTranscript(account, fresh))
+            self.assertEqual(staff.authority_snapshot().by_id(row.id), replace(marked, current_session=fresh))
+            return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
+
+        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started):
+            result = self.call("resume", marked.name, "--session-id", old, "--cwd", str(self.root),
+                               "--config-dir", str(account), "--", "--remote-control", "old name")
+            self.assertEqual(result, (0, ""))
+        started.assert_called_once()
+        self.assertEqual(transcript.read_text(), original)
 
     def test_resume_uses_the_same_snapshot_for_the_window_and_model(self) -> None:
         unit = unit_membership("sdlc", "resume-window")

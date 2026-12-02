@@ -158,19 +158,25 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertNotIn("unit_type", decoded.unknown_fields)
                 self.assertEqual(staff.unit_command(decoded), f"/unit:{unit_type}")
 
-    def test_set_code_mode_marks_only_a_unit_and_round_trips(self) -> None:
+    def test_set_code_mode_marks_directors_and_round_trips(self) -> None:
         runner, unit, worker = self.tree()
-        self.assertNotIn("code_mode", unit.to_json())
-        marked = staff.set_code_mode(unit.id)
-        self.assertEqual(marked.code_mode, staff.CodeMode())
-        self.assertIs(marked.to_json()["code_mode"], True)
-        self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
-        self.assertEqual(staff.by_id(unit.id), marked)
-        self.assertEqual(staff.set_code_mode(unit.id), marked)
-        for row in (runner, worker):
-            with self.subTest(kind=row.kind), self.assertRaisesRegex(staff.StaffRefused, "requires a unit"):
-                _ = staff.set_code_mode(row.id)
-        for row, value in ((unit, False), (unit, "yes"), (runner, True)):
+        producer = fixture_member("producer", name="code-mode-producer")
+        for row in (unit, runner):
+            with self.subTest(kind=row.kind):
+                self.assertNotIn("code_mode", row.to_json())
+                marked = staff.set_code_mode(row.id)
+                self.assertEqual(marked.code_mode, staff.CodeMode())
+                self.assertIs(marked.to_json()["code_mode"], True)
+                self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
+                self.assertEqual(staff.authority_snapshot().by_id(row.id), marked)
+                self.assertEqual(staff.set_code_mode(row.id), marked)
+        for row in (producer, worker):
+            with self.subTest(kind=row.kind):
+                with self.assertRaises(staff.StaffRefused):
+                    _ = staff.set_code_mode(row.id)
+                with self.assertRaisesRegex(staff.StaffRefused, "cannot hold code_mode"):
+                    _ = replace(row, code_mode=staff.CodeMode()).to_json()
+        for row, value in ((unit, False), (unit, "yes"), (runner, False), (producer, True), (worker, True)):
             with (self.subTest(kind=row.kind, value=value),
                   self.assertRaisesRegex(staff.StaffUnreadable, "invalid code_mode")):
                 _ = staff.StaffRow.from_json({**row.to_json(), "code_mode": value})
