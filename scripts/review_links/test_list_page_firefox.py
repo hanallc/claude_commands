@@ -22,9 +22,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import change_review, change_routing, delivery_state, investigation, staff, the_list
-from scripts.review_links import console, go_ledger, list_page, page_frame, serve, studio_page
+from scripts.review_links import console, list_page, page_frame, serve, studio_page
 from scripts.review_links import change_page, new_item_dialog
-from scripts.review_links import review_items, review_link, review_page, search_fold
+from scripts.review_links import review_items, review_page, search_fold
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.browser_test_support import newer_script_reload_results
@@ -2617,15 +2617,15 @@ const settle=async (done,message)=>{
    'The Go button has the small text through aria-describedby.');
   button.focus();
   check(doc.activeElement===button,'The Go button takes the keyboard focus.');
-  button.click();
-  await settle(()=>box.isConnected && !button.disabled &&
-   win.recordDetails(row).querySelector('[data-send-status]')?.textContent.includes("Could not check natedev's addresses."),
-   'The row shows the address error and the ask stays open.');
   const words=win.recordDetails(row).querySelector('[data-feedback-form] textarea[name=words]');
   words.value='Check the merge result.';
   words.dispatchEvent(new win.Event('input',{bubbles:true}));
   button.click();
   await settle(()=>!box.isConnected && row.hidden,'A Go closes the box and the item leaves Needs me.');
+  // List 1059: the Go box becomes the line that says where the Go went.
+  check(win.recordDetails(row).querySelector('.list-go-sent')?.textContent===
+   'Go sent to sdlc. This log shows when sdlc starts and when it is done.',
+   'The Go box changes to the Go sent line.');
   doc.getElementById('filter-show-all').click();
   await settle(()=>!row.hidden,'All shows the saved item.');
   row.querySelector('.list-toggle').click();
@@ -2675,13 +2675,8 @@ const settle=async (done,message)=>{
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(review_link, "tailscale_ip",
-                           side_effect=["192.0.2.1", ValueError("No IPv6 address."),
-                                        "192.0.2.1", "2001:db8::1", "192.0.2.1", "2001:db8::1",
-                                        "192.0.2.1", "2001:db8::1"]),
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(change_page, "send_to_staff", side_effect=send_to_target) as delivery,
-              patch.object(go_ledger, "natedev_address", return_value=False),
               serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
@@ -2828,8 +2823,6 @@ const park=preset=>card=>{
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(review_link, "tailscale_ip", side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__),
-              patch.object(go_ledger, "natedev_address", return_value=False),
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(change_page, "send_to_staff", side_effect=send) as sender,
               started_review_server(("127.0.0.1", 0), root) as server):

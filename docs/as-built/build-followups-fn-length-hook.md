@@ -293,8 +293,8 @@ Run files keep staff references instead of copied native identities.
 
 - `settings.json` order: the `Edit|MultiEdit|Write` group keeps basedpyright first with the fn-length hook after it. An edit to either group keeps every entry.
 
-- `load_settings` reads `showrunners.conf` from the live configuration folder.
-  Set `SHOWRUNNERS_CONFIG` to select a different file.
+- `load_settings` reads `showrunners.conf` through `conf.read`.
+  `CONF_DIR` selects a test folder.
 
 - Stalled detection belongs to the stall watcher, not `unit_status.sh`. Idleness rests on the pane hash plus transcript and `subagents/` mtimes, never on status-file text.
 

@@ -172,7 +172,7 @@ Loop/verbose only:
    Use one dark mode screenshot at desktop width, or `change_review.py image --output <text file>` for a terminal change.
    Register a screenshot with `change_review.py image --image <png>`.
    Add ` | image <id>` last, after ` | after <step>` when present.
-   Use a change image id or an Images page id. A pair supplies its after image.
+   Use a change image id or a Mockups page id. A pair supplies its after image.
    The commit hook refuses a visible line without an image.
    The integrate job requires the image for commits dated at or after 2026-11-16 00:00 EST. It uses the Git committer time.
    Example: `Change-Review: The service shows review links | Open the review page | The links appear | after restart | image <id>`.

@@ -1065,9 +1065,14 @@ elif name == 'runuser':
             meminfo = Path(folder) / 'meminfo'
             _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
             used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+            pressure = Path(folder) / 'io'
+            _ = pressure.write_text('some avg10=41.27 avg60=12.00 avg300=3.00 total=900\nfull avg10=30.00 avg60=9.00 avg300=2.00 total=700\n')
+            waited = subprocess.run(['awk', gate_box.IO_WAIT_AWK, str(pressure)], capture_output=True, text=True, check=True)
+        self.assertEqual(waited.stdout, '41.27\n')
         self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
         loop = gate_box.log_push_loop({}, 5)
-        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn('io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)"', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
