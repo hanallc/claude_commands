@@ -666,6 +666,29 @@ def fetch_account_charges(api: AwsCli, start: int, end: int, now: int,
     return (*readings[:-1], replace(readings[-1], query_usd=read_usd * pages))
 
 
+class MissingPrivateProfile(AwsUnavailable):
+    """The private credential file has no section for the requested profile."""
+
+
+def private_profile_api(profile: str, region: str, timeout_s: float, execute: AwsExecutor) -> AwsCli:
+    """Use one profile from the private credential file."""
+    from scripts.aws_target import admin_secrets
+
+    path = admin_secrets.credentials_file()
+    environment = {key: value for key, value in os.environ.items() if not key.startswith('AWS_')}
+    environment.update(AWS_SHARED_CREDENTIALS_FILE=str(path), AWS_CONFIG_FILE=os.devnull,
+                       AWS_EC2_METADATA_DISABLED='true')
+
+    def run(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+            check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        _ = env
+        if not admin_secrets.read_profiles(path).has_section(profile):
+            raise MissingPrivateProfile(f'The private credential file has no profile {profile}.')
+        return execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=environment)
+
+    return AwsCli(profile, region, timeout_s, run)
+
+
 def price_read_due(directory: Path, configuration: conf.ConfigRead, now: int) -> bool:
     """Say if no Spot quota row is current and no scheduled price read started in the refresh interval.
 
@@ -709,8 +732,8 @@ class AccountRefresh:
         configuration = conf.read(self.settings_path)
         if price_read_due(self.directory, configuration, now):
             (start_price_read if self.start_read is None else self.start_read)(self.settings_path, self.directory)
-        api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
-                     configuration.number('aws_timeout_s'), self.execute)
+        api = private_profile_api(configuration.text('cost_reader_profile'), configuration.text('region'),
+                                  configuration.number('aws_timeout_s'), self.execute)
         _ = self.refresh_charges(api, now)
 
     def refresh_charges(self, api: AwsCli, now: int) -> measurement.ChargeRead | measurement.MeasurementUnavailable:
@@ -767,7 +790,9 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
         try:
             _ = step()
         except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
-            detail = f'{type(error).__name__}: {error}' if name == 'Hana lifecycle' else type(error).__name__
+            detail = type(error).__name__
+            if name == 'Hana lifecycle' or isinstance(error, MissingPrivateProfile):
+                detail = f'{detail}: {error}'
             print(f'aws_target: {name} unavailable: {detail}', file=sys.stderr)
             code = refused_key_code(error)
             if code:

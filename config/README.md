@@ -471,6 +471,7 @@ Cloud gates use `cloud_gate.conf` and `gate-deployment.json`; they do not depend
 `host=aws-build` names the Tailscale SSH host. `region` selects the AWS region.
 The controller reads the instance ID from `deployment.json`.
 `credentials_profile=build-scaler` names the user's AWS CLI profile. This file contains no credential.
+`cost_reader_profile=build-cost-reader` names the profile for Cost Explorer reads.
 An empty `ci_repo` disables GitHub calls.
 
 `monthly_limit_usd` and `daily_limit_usd` are the user's spending limits. `aws_target.conf` holds each value on one line.
@@ -494,7 +495,7 @@ The installed account file supplies these settings:
 - Other estimates: `gp3_iops_usd_per_month`, `gp3_throughput_usd_per_month`, `instance_type`, `spot_max_usd_per_hour`, and `box_minimum_seconds`.
 - Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, and `paid_calls.cost_explorer.daily_limit`.
 - Notices: `notification_recipient`, `notification_timeout_s`, and `notification_retry_s`.
-- AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
+- AWS access and tags: `credentials_profile`, `cost_reader_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
 These include `instance_types`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
@@ -598,6 +599,7 @@ Zero-permitted settings retain `# range: 0..`. Whole-number settings retain thei
 Deployment settings require the account inputs before preparation.
 `deployment_profile` names the legacy administrator section for migration.
 `credentials_profile` names the unattended scaler profile.
+`cost_reader_profile` names the unattended Cost Explorer profile.
 `admin_secret_file=~/.config/aws-build/admin.gpg` holds symmetric AES256 encrypted administrator credentials.
 Run `deploy.py secrets` in a terminal to create or update it.
 The command removes imported plain administrator credentials after encryption succeeds.
@@ -612,18 +614,20 @@ The `budget_notice_*_percent` keys set the notice thresholds.
 `budget_stop_percent` sets the stop threshold. The live spending guard remains the primary limit.
 `instance_type` and `spot_max_usd_per_hour` price the recorded builder hours in the cost history.
 The saved `deployment.json` record identifies the stack, the Budget and the scaler user.
-`prepare` and `apply --approve-resources` create or update the Budget foundation stack and the scaler key.
+`prepare` and `apply --approve-resources` create or update the Budget foundation stack and set up both keys.
 Run `scripts/lib/py scripts/aws_target/deploy.py up --approve-resources` to add the gate resources to the stack and deploy the gate stack in each gate region.
 The builder is removed. Its compute resources are no longer in the template, and the `remove-builder` command is removed.
 `down --approve-destroy` removes the whole stack, including the gate resources, then deletes the retained volume and Budget.
 No removal command changes a tracked configuration value.
 `preflight_max_age_s` limits preparation age. A completed foundation wait renews preparation for unchanged inputs.
 The guard runs before each resource request. `deployment_timeout_s` bounds each deployment command.
-`scaler_user_name` names the IAM user.
-`scaler_key_check_attempts=12` bounds the identity checks after key creation.
+`scaler_user_name` names the scaler IAM user.
+`cost_reader_user_name` names the cost reader IAM user.
+`scaler_key_check_attempts=12` bounds the identity checks after each key creation.
 `scaler_key_check_delay_s=5` allows IAM time to publish the key between checks.
-The scaler stage keeps other credential profiles and writes the private file with mode `0600`.
-It verifies the new key before deleting old keys. It deletes a new key that fails verification.
+Key setup keeps other credential profiles and writes the private file with mode `0600`.
+It confirms each new key with STS before it deletes old keys for that user.
+It deletes a new key that fails verification.
 Cloud gates boot the official NixOS image that `ami_id` names, and fetch their tools at boot.
 A saved gate image was measured and taken out of use: gates were no faster with it, and its snapshot cost 1.60 USD each month.
 To inspect the saved image removal, run `scripts/lib/py scripts/aws_target/deploy.py remove-images`.

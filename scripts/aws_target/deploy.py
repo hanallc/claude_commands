@@ -29,14 +29,14 @@ import sys
 import tempfile
 import threading
 import time
-from typing import ClassVar, cast, final
+from typing import ClassVar, Literal, cast, final
 from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
 from scripts.aws_target.aws_cli import aws_error_code
-from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
+from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, private_profile_api, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
 from scripts.aws_target.config import AwsOn, BudgetNotificationAddress, DeploymentSettings, aws_switch, money, read_budget_notification_address, deployment_record, gate_deployment, gate_regions, read_deployment_settings, read_settings
 from scripts.lib import conf, process_stop
@@ -95,6 +95,8 @@ class ScalerProbeFailure:
 
     def next_step(self) -> str:
         if self.code in PROBE_DENIED_CODES or self.code in ('AuthFailure', 'TerminationGrantDenied'):
+            if self.operation == 'get-cost-and-usage':
+                return 'Check the cost reader permissions and repeat approved setup.'
             return 'Check the gate scaler permissions and repeat approved setup.'
         if ((self.operation, self.code) == ('get-cost-and-usage', 'LimitExceededException')
                 or self.code.startswith(('Throttl', 'TooManyRequests', 'RequestTimeout'))
@@ -564,16 +566,34 @@ def _hana_wait_status(registration: dict[str, object], lock_busy: bool) -> str:
     return status + (', controller lock busy' if lock_busy else '')
 
 
+@dataclass(frozen=True)
+class CostReaderSettings:
+    user: str
+    profile: str
+
+    @classmethod
+    def read(cls, configuration: conf.ConfigRead, settings: DeploymentSettings) -> CostReaderSettings:
+        user = configuration.text('cost_reader_user_name', recover_invalid=False)
+        profile = configuration.text('cost_reader_profile', recover_invalid=False)
+        if user == settings.scaler_user_name:
+            raise DeploymentRefused('The cost reader and scaler need different IAM user names.')
+        if profile in (configuration.text('credentials_profile'), settings.profile, 'build-admin'):
+            raise DeploymentRefused('The cost reader needs its own credential profile.')
+        return cls(user, profile)
+
+
 def deployment_parameters(path: Path, settings: DeploymentSettings,
                           notification: BudgetNotificationAddress, deployment_id: str) -> dict[str, str]:
-    spending = read_settings(path)
+    configuration = conf.read(path)
+    spending = read_settings(configuration)
+    reader = CostReaderSettings.read(configuration, settings)
     return {
         'VpcId': settings.vpc_id, 'NotificationEmail': notification.value, 'RootDeviceName': settings.root_device_name,
         'MonthlyLimitUsd': str(spending.monthly_limit_usd),
         'NoticeLowPercent': str(settings.notice_low), 'NoticeHighPercent': str(settings.notice_high),
         'StopPercent': str(settings.stop_percent), 'CostTagKey': spending.cost_explorer_tag_key,
         'CostTagValue': spending.cost_explorer_tag_value, 'ScalerUserName': settings.scaler_user_name,
-        'DeploymentId': deployment_id,
+        'CostReaderUserName': reader.user, 'DeploymentId': deployment_id,
     }
 
 
@@ -644,7 +664,8 @@ class Deployment:
         if stacks and saved.get('stack_id') and saved.get('stack_id') == stacks[0].get('StackId'):
             return
         if saved.get('stack') != settings.stack_name:
-            for key in ('scaler_user', 'stack_id', 'budget_name', 'replacement_deployment_id', 'preserve_budget_name'):
+            for key in ('scaler_user', 'cost_reader_user', 'stack_id', 'budget_name',
+                        'replacement_deployment_id', 'preserve_budget_name'):
                 _ = saved.pop(key, None)
         saved.update(account_id=account, region=settings.region, stack=settings.stack_name,
                      deployment_id=parameters['DeploymentId'])
@@ -692,17 +713,25 @@ class Deployment:
             raise AwsUnavailable(str(failure) + leftover) from None
 
     def _save_scaler_identity(self, settings: DeploymentSettings) -> None:
+        _ = self._save_stack_user_identity(settings, 'ScalerUser', 'scaler_user', settings.scaler_user_name)
+
+    def _save_stack_user_identity(self, settings: DeploymentSettings, logical_id: str, record_key: str,
+                                  expected_name: str) -> str:
         saved = deployment_record(self.directory)
         api = self._api(settings)
         resource = ledger.mapping(api.call('describe-stack-resource', '--stack-name', ledger.text(saved, 'stack_id'),
-                                           '--logical-resource-id', 'ScalerUser', service='cloudformation').get('StackResourceDetail'))
+                                           '--logical-resource-id', logical_id, service='cloudformation').get('StackResourceDetail'))
         name = ledger.text(resource, 'PhysicalResourceId')
+        if name != expected_name:
+            raise DeploymentRefused(f'The stack {logical_id} differs from the configured user.')
         user = ledger.mapping(api.call('get-user', '--user-name', name, service='iam').get('User'))
         identity = {'name': name, 'arn': ledger.text(user, 'Arn'), 'user_id': ledger.text(user, 'UserId')}
-        if saved.get('scaler_user', identity) != identity:
-            raise DeploymentRefused('the scaler IAM identity differs from the deployment record')
-        saved['scaler_user'] = identity
+        if saved.get(record_key, identity) != identity:
+            label = record_key.removesuffix('_user').replace('_', ' ')
+            raise DeploymentRefused(f'the {label} IAM identity differs from the deployment record')
+        saved[record_key] = identity
         write_text_atomic(self.directory / 'deployment.json', json.dumps(saved, sort_keys=True) + '\n')
+        return identity['arn']
 
     def _guard(self) -> ledger.SpendingAllowed:
         decision = ledger.spending_guard(self.settings_path, self.directory, 'deployment',
@@ -2330,6 +2359,7 @@ class Deployment:
         self._authorize(approve_resources)
         with self._require_account_stack('apply'), self._require_hana_control('apply'):
             settings, parameters = self._load(read_budget_notification_address(self.settings_path))
+            reader = CostReaderSettings.read(conf.read(self.settings_path), settings)
             stack = self._stack(settings)
             previous_path = self.directory / 'deployment.json'
             if previous_path.exists() and ledger.mapping(remote.read_record(previous_path).get('outputs', {})):
@@ -2354,13 +2384,14 @@ class Deployment:
             saved['fingerprint'] = fingerprint(settings, parameters, TEMPLATE.read_bytes())
             write_text_atomic(self.directory / 'deployment.json', json.dumps(saved, sort_keys=True) + '\n')
             self.scaler_key()
+            self._ensure_cost_reader_key(settings, reader, outputs)
             return outputs
 
 
     def _scaler_api(self) -> AwsCli:
         settings = read_deployment_settings(self.settings_path)
         profile = conf.read(self.settings_path).text('credentials_profile')
-        return AwsCli(profile, settings.region, settings.timeout_s, self.execute)
+        return private_profile_api(profile, settings.region, settings.timeout_s, self.execute)
 
     def _scaler_present(self) -> bool:
         try:
@@ -2373,25 +2404,46 @@ class Deployment:
 
     def scaler_key(self) -> None:
         settings = read_deployment_settings(self.settings_path)
+        profile = conf.read(self.settings_path).text('credentials_profile')
+        self._setup_user_key(settings, settings.scaler_user_name, profile, 'scaler', self._scaler_present)
+
+    def _ensure_cost_reader_key(self, settings: DeploymentSettings, reader: CostReaderSettings,
+                                outputs: dict[str, str]) -> None:
+        if outputs.get('CostReaderUserName') != reader.user:
+            raise DeploymentRefused('The stack output does not name the configured cost reader.')
+        arn = self._save_stack_user_identity(settings, 'CostReaderUser', 'cost_reader_user', reader.user)
+        client = private_profile_api(reader.profile, settings.region, settings.timeout_s, self.execute)
+
+        def confirmed() -> bool:
+            try:
+                return client.call('get-caller-identity', service='sts').get('Arn') == arn
+            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError):
+                return False
+
+        if (self.directory / 'cost-reader-key.json').exists() or not confirmed():
+            self._setup_user_key(settings, reader.user, reader.profile, 'cost-reader', confirmed)
+
+    def _setup_user_key(self, settings: DeploymentSettings, user: str, profile: str,
+                        role: Literal['scaler', 'cost-reader'], confirmed: Callable[[], bool]) -> None:
         api = self._api(settings)
         credential_file = admin_secrets.credentials_file()
         previous = credential_file.read_bytes()
         key_id = ''
-        checkpoint = self.directory / 'scaler-key.json'
+        checkpoint = self.directory / f'{role}-key.json'
+        label = role.replace('-', ' ')
         credentials = ConfigParser(interpolation=None)
         _ = credentials.read_string(previous.decode())
-        profile = conf.read(self.settings_path).text('credentials_profile')
         if checkpoint.exists():
             saved_key = ledger.text(remote.read_record(checkpoint), 'access_key_id')
-            if credentials.get(profile, 'aws_access_key_id', fallback='') == saved_key and self._scaler_present():
-                self._remove_old_scaler_keys(api, settings.scaler_user_name, saved_key)
+            if credentials.get(profile, 'aws_access_key_id', fallback='') == saved_key and confirmed():
+                self._remove_old_user_keys(api, user, saved_key, label)
                 checkpoint.unlink()
                 return
-            _ = api.call('delete-access-key', '--user-name', settings.scaler_user_name,
+            _ = api.call('delete-access-key', '--user-name', user,
                          '--access-key-id', saved_key, service='iam')
             checkpoint.unlink()
         try:
-            reply = api.call('create-access-key', '--user-name', settings.scaler_user_name, service='iam')
+            reply = api.call('create-access-key', '--user-name', user, service='iam')
             key = ledger.mapping(reply.get('AccessKey'))
             key_id = ledger.text(key, 'AccessKeyId')
             secret = ledger.text(key, 'SecretAccessKey')
@@ -2405,27 +2457,27 @@ class Deployment:
             write_bytes_atomic(credential_file, content.getvalue().encode(), mode=0o600)
             attempts = conf.read(self.settings_path).whole('scaler_key_check_attempts')
             for attempt in range(attempts):
-                if self._scaler_present():
+                if confirmed():
                     break
                 if attempt + 1 < attempts:
                     time.sleep(conf.read(self.settings_path).number('scaler_key_check_delay_s'))
             else:
-                raise DeploymentRefused('the new scaler key did not confirm its IAM user')
+                raise DeploymentRefused(f'The new {label} key did not confirm its IAM user.')
         except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError):
             try:
                 if key_id:
-                    _ = api.call('delete-access-key', '--user-name', settings.scaler_user_name,
+                    _ = api.call('delete-access-key', '--user-name', user,
                                  '--access-key-id', key_id, service='iam')
             except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError):
-                raise DeploymentRefused('scaler key setup failed; remove the unconfirmed key through IAM') from None
+                raise DeploymentRefused(f'{label} key setup failed; remove the unconfirmed key through IAM') from None
             finally:
                 write_bytes_atomic(credential_file, previous, mode=0o600)
             checkpoint.unlink(missing_ok=True)
-            raise DeploymentRefused('scaler key setup failed; the new key was removed') from None
-        self._remove_old_scaler_keys(api, settings.scaler_user_name, key_id)
+            raise DeploymentRefused(f'{label} key setup failed; the new key was removed') from None
+        self._remove_old_user_keys(api, user, key_id, label)
         checkpoint.unlink()
 
-    def _remove_old_scaler_keys(self, api: AwsCli, user: str, key_id: str) -> None:
+    def _remove_old_user_keys(self, api: AwsCli, user: str, key_id: str, label: str) -> None:
         try:
             reply = api.call('list-access-keys', '--user-name', user, service='iam')
             for old in ledger.rows(reply, 'AccessKeyMetadata'):
@@ -2434,7 +2486,7 @@ class Deployment:
                     _ = api.call('delete-access-key', '--user-name', user,
                                  '--access-key-id', old_id, service='iam')
         except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError):
-            raise DeploymentRefused('the scaler key works; IAM could not remove every old key') from None
+            raise DeploymentRefused(f'the {label} key works; IAM could not remove every old key') from None
 
 
     def remove_images(self, *, approve_destroy: bool = False) -> bool:
@@ -2885,6 +2937,8 @@ class Deployment:
         try:
             parameters = gate_parameters(settings, values, owner.partition, owner.account,
                                          [networks[region] for region in regions[1:] if region in networks], gpu_types)
+            reader = CostReaderSettings.read(conf.read(self.settings_path), settings)
+            parameters['CostReaderUserName'] = reader.user
             proposed = live_parameters | parameters
             regional_template = region_gate_template()
             regional_source = json.dumps(regional_template, sort_keys=True).encode()
@@ -2988,6 +3042,7 @@ class Deployment:
         with self._require_account_stack('up --workload merge-gates'):
             gate_probe.invalidate_record(self.directory)
             settings = read_deployment_settings(self.settings_path)
+            reader = CostReaderSettings.read(conf.read(self.settings_path), settings)
             regions = gate_regions(settings.region)
             api = self._api(settings)
             saved = deployment_record(self.directory)
@@ -3013,6 +3068,7 @@ class Deployment:
             gpu_types = sorted(comparison_caps.keys() | set(values.words('hana_gpu_instance_types')))
             gpu_caps = comparison_caps | gpu_size_trial.price_caps(values.text('hana_gpu_spot_max_usd_per_hour'))
             parameters = gate_parameters(settings, values, partition, account, networks, gpu_types)
+            parameters['CostReaderUserName'] = reader.user
             book = ledger.CostLedger(self.directory)
             inventory = book.read_snapshot().inventories
             resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
@@ -3028,6 +3084,10 @@ class Deployment:
                 with step('up', 'updating the stack', self.settings_path, hint='can take several minutes'):
                     self._gate_change(api, stack_id, template, changes)
             outputs = self._stack(settings)
+            if (self.directory / 'scaler-key.json').exists() or not self._scaler_present():
+                self._save_scaler_identity(settings)
+                self.scaler_key()
+            self._ensure_cost_reader_key(settings, reader, outputs)
             deployment_id = ledger.text(saved, 'deployment_id')
             home: dict[str, object] = {'region': settings.region, 'image': settings.ami_id, 'subnets': subnets,
                 'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
@@ -3075,6 +3135,8 @@ class Deployment:
         from scripts.aws_target import gpu_size_trial
 
         api = self._gate_scaler_api(settings, values.number('api_timeout_s'))
+        reader = CostReaderSettings.read(conf.read(self.settings_path), settings)
+        cost_api = private_profile_api(reader.profile, settings.region, values.number('api_timeout_s'), self.execute)
         regions = ledger.rows(manifest, 'regions')
         home = regions[0]
         candidates = set(values.words('spot_candidate_regions'))
@@ -3202,7 +3264,7 @@ class Deployment:
                 '--instance-types', *types, '--product-descriptions', 'Linux/UNIX', '--start-time', started))
             yield ScalerProbe(regional(name.SPOT_QUOTA, api.region), lambda api: spot_quota(api, 'L-3819A6DF'))
             yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES),
-                lambda api: fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd))
+                lambda _api: fetch_account_charges(cost_api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd))
             deadline = time.monotonic() + values.whole('gpu_setup_dry_run_retry_timeout_s')
             for size in types:
                 yield ScalerProbe(gate_probe.GpuLaunchCheck(api.region, size),

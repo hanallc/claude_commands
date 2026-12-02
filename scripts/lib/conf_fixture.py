@@ -93,6 +93,7 @@ TEST_CONFIG_DEFAULTS = {
         "notification_recipient=builds\n"
         "region=us-east-2\n"
         "credentials_profile=build-scaler\n"
+        "cost_reader_profile=build-cost-reader\n"
         "deployment_profile=build-admin\n"
         "stack_name=aws-build\n"
         "ami_id=ami-07bfb1e3c271e2e69\n"
@@ -102,6 +103,7 @@ TEST_CONFIG_DEFAULTS = {
         "notification_email_file=~/.config/aws-build/notification-email\n"
         "root_device_name=/dev/xvda\n"
         "scaler_user_name=build-scaler\n"
+        "cost_reader_user_name=build-cost-reader\n"
         "admin_secret_file=~/.config/aws-build/admin.gpg\n"
     ),
     "behavior_check.conf": "enabled=true\n",

@@ -1215,7 +1215,7 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(role['Condition'], {'StringEquals': {'iam:PassedToService': 'ec2.amazonaws.com'}})
         for row in statements:
             if row['Resource'] == '*':
-                self.assertIn(row['Action'], (['ec2:DescribeInstances'], ['ce:GetCostAndUsage']))
+                self.assertEqual(row['Action'], ['ec2:DescribeInstances'])
         launches = [row for row in statements if row['Action'] == ['ec2:RunInstances']]
         self.assertEqual(len(launches), 6)
         tagged = next(row for row in launches if 'security-group/*' in json.dumps(row['Resource']))
@@ -1233,6 +1233,18 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(ledger.rows(by_action[str(['s3:GetObject'])], 'Resource'), (
             {'Fn::Sub': '${GateBucket.Arn}/artifacts/*'}, {'Fn::Sub': '${GateBucket.Arn}/source/*'},
             {'Fn::Sub': '${GateBucket.Arn}/requests/*'}))
+
+    def test_cost_reader_can_only_read_account_charges(self) -> None:
+        reader = ledger.mapping(self.resources()['CostReaderUser'])
+        self.assertEqual(reader['Type'], 'AWS::IAM::User')
+        properties = ledger.mapping(reader['Properties'])
+        self.assertNotIn('ManagedPolicyArns', properties)
+        self.assertNotIn('Groups', properties)
+        policies = ledger.rows(properties, 'Policies')
+        self.assertEqual(len(policies), 1)
+        document = ledger.mapping(policies[0]['PolicyDocument'])
+        self.assertEqual(ledger.rows(document, 'Statement'), (
+            {'Effect': 'Allow', 'Action': 'ce:GetCostAndUsage', 'Resource': '*'},))
 
     def test_guest_role_has_no_object_permissions(self) -> None:
         role = ledger.mapping(ledger.mapping(self.resources()['GateRole'])['Properties'])

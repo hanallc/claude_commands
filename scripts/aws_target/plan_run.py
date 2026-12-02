@@ -462,7 +462,7 @@ class PlanRun:
 
         if home:
             for action in ('ec2:DescribeInstances', 'ec2:DescribeInstanceTypeOfferings', 'ec2:DescribeSpotPriceHistory',
-                           'servicequotas:GetServiceQuota', 'ce:GetCostAndUsage'):
+                           'servicequotas:GetServiceQuota'):
                 simulate(action)
         simulate('ec2:GetSpotPlacementScores', context={'ec2:Region': api.region})
         instance = ec2('instance/i-00000000000000000')

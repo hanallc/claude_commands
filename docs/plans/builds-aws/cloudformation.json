@@ -33,6 +33,9 @@
     "ScalerUserName": {
       "Type": "String"
     },
+    "CostReaderUserName": {
+      "Type": "String"
+    },
     "DeploymentId": {
       "Type": "String",
       "AllowedPattern": "[a-f0-9]{32}"
@@ -181,6 +184,39 @@
             },
             "Value": {
               "Ref": "CostTagValue"
+            }
+          }
+        ]
+      }
+    },
+    "CostReaderUser": {
+      "Type": "AWS::IAM::User",
+      "Properties": {
+        "UserName": {
+          "Ref": "CostReaderUserName"
+        },
+        "Tags": [
+          {
+            "Key": {
+              "Ref": "CostTagKey"
+            },
+            "Value": {
+              "Ref": "CostTagValue"
+            }
+          }
+        ],
+        "Policies": [
+          {
+            "PolicyName": "ReadAccountCharges",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "ce:GetCostAndUsage",
+                  "Resource": "*"
+                }
+              ]
             }
           }
         ]
@@ -918,13 +954,6 @@
             {
               "Effect": "Allow",
               "Action": [
-                "ce:GetCostAndUsage"
-              ],
-              "Resource": "*"
-            },
-            {
-              "Effect": "Allow",
-              "Action": [
                 "s3:PutObject"
               ],
               "Resource": [
@@ -1274,6 +1303,11 @@
     "ScalerUserName": {
       "Value": {
         "Ref": "ScalerUser"
+      }
+    },
+    "CostReaderUserName": {
+      "Value": {
+        "Ref": "CostReaderUser"
       }
     },
     "GateBucket": {

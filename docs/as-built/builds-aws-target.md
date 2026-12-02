@@ -50,6 +50,10 @@ It uses a nonempty `AWS_SHARED_CREDENTIALS_FILE` override before `credential_fil
 It expands `~` in either path.
 Deployment uses encrypted administrator credentials for resource changes.
 Gate services use the private scaler profile.
+The account refresh and the approved setup probe use the private `cost_reader_profile` for Cost Explorer.
+The home stack gives `ce:GetCostAndUsage` to the user named by `cost_reader_user_name`.
+Approved setup confirms each new key before it removes old keys for that user.
+Target removal deletes both users' keys and removes their local profiles.
 Boxes receive signed URLs and no scaler credential file.
 
 ## AWS off
@@ -1810,7 +1814,8 @@ The CPU gate statement remains unchanged.
 After deployment, `deploy.py up --workload merge-gates --approve-resources` checks GPU access with the trial scaler profile.
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
-It uses the trial's Cost Explorer reader and probes local credential export.
+It reads one day of charges with the cost reader profile.
+It probes local credential export with the scaler profile.
 It sends a tagged `RunInstances` DryRun with the trial launch template when a saved subnet offers the type.
 If no saved subnet offers a type, setup reports the launch as unverified for that type.
 Setup reports each wait before it retries a denied launch DryRun.

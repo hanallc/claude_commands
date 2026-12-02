@@ -43,12 +43,13 @@ python3 scripts/aws_target/deploy.py secrets
 The default encrypted path is `~/.config/aws-build/admin.gpg`.
 The helper reads hidden terminal input and uses symmetric AES256 encryption.
 It removes a plain administrator profile after encryption succeeds.
-It preserves the scaler profile and unrelated profiles.
+It preserves the scaler profile, the cost reader profile, and unrelated profiles.
 Enter retains a stored value during replacement.
 A process without a terminal cannot decrypt through this helper.
 
 Deployment uses the encrypted administrator key for resource changes and quota requests.
 Gate services use the private scaler profile from `credentials_profile` in `aws_target.conf`.
+The hourly bill refresh and the approved gate setup bill check use `cost_reader_profile`.
 `credential_file` in `cloud_gate.conf` supplies the default private file path.
 A nonempty `AWS_SHARED_CREDENTIALS_FILE` overrides that path.
 Deployment commands and transient services use the same resolved path.
@@ -242,10 +243,11 @@ For a home-only change, regional time goes to network and image preparation and 
 ## Foundation maintenance
 
 `prepare` validates the retained deployment inputs and records the foundation plan.
-`apply --approve-resources` creates or updates the Budget and scaler foundation.
-It also confirms the scaler credential file.
+`apply --approve-resources` creates or updates the Budget, scaler user, and cost reader user.
+It also confirms the scaler and cost reader keys in the private credential file.
 These commands do not create a permanent builder.
 Gate deployment requires the saved foundation ownership record.
+Run `apply --approve-resources` before the first gate update that uses the cost reader.
 The removed `price`, `bootstrap`, and `setup-start` commands are unavailable.
 The removed builder service commands `start` and `stop` are unavailable.
 Use `aws_target.py tick` for Hana lifecycle recovery and account bill refresh.
@@ -336,8 +338,8 @@ It checks saved ownership and live claims before deletion.
 
 1. It terminates regional boxes, then deletes the regional gate stacks, copied images, and snapshots.
 2. It deletes the tagged Tailscale device and keeps the `tag:build-aws` policy rules.
-3. It deletes all scaler access keys and removes only the scaler profile from the plain credentials file.
-4. It deletes the home foundation stack, which holds the scaler user and its policies.
+3. It deletes the scaler and cost reader access keys and removes their profiles from the private credential file.
+4. It deletes the home foundation stack, which holds both IAM users and their policies.
 5. It deletes the retained Budget.
 6. It removes `deployment.json`, `up.json`, the setup proofs, and the prepared bundle.
 

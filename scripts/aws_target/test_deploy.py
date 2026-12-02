@@ -74,8 +74,12 @@ override = root / (operation + '.json')
 if override.exists():
     reply(json.loads(override.read_text()))
     sys.exit(0)
-keys_path = root / 'fake-keys.json'
-keys = json.loads(keys_path.read_text()) if keys_path.exists() else ['FIXTUREOLDKEY0000000']
+user = args[args.index('--user-name') + 1] if '--user-name' in args else ''
+reader = user == 'build-cost-reader'
+keys_path = root / ('fake-reader-keys.json' if reader else 'fake-keys.json')
+new_key = 'FIXTUREREADERKEY00000' if reader else 'FIXTURENEWKEY0000000'
+old_key = 'FIXTUREOLDREADER00000' if reader else 'FIXTUREOLDKEY0000000'
+keys = json.loads(keys_path.read_text()) if keys_path.exists() else [old_key]
 if service == 'sts' and operation == 'get-caller-identity':
     if '--profile' not in args:
         reply({'Account': '123456789012'})
@@ -84,19 +88,23 @@ if service == 'sts' and operation == 'get-caller-identity':
     credentials = configparser.ConfigParser()
     credentials.read(os.environ['AWS_SHARED_CREDENTIALS_FILE'])
     profile = args[args.index('--profile') + 1]
-    valid = credentials.get(profile, 'aws_access_key_id', fallback='') == 'FIXTURENEWKEY0000000'
-    if not valid or (root / 'fail-scaler').exists():
+    principal = {'build-scaler': 'FIXTURENEWKEY0000000', 'build-cost-reader': 'FIXTUREREADERKEY00000'}
+    valid = credentials.get(profile, 'aws_access_key_id', fallback='') == principal.get(profile)
+    if not valid or (root / ('fail-cost-reader' if profile == 'build-cost-reader' else 'fail-scaler')).exists():
         print('The profile is not ready', file=sys.stderr)
         sys.exit(1)
-    reply({'Arn': 'arn:aws:iam::123456789012:user/build-scaler'})
+    reply({'Arn': 'arn:aws:iam::123456789012:user/' + profile})
 elif service == 'iam' and operation == 'get-user':
-    if (root / 'deleted-stack').exists() or (root / 'deleted-scaler').exists():
+    if (root / 'deleted-stack').exists() or (root / ('deleted-reader' if reader else 'deleted-scaler')).exists():
         print('NoSuchEntity', file=sys.stderr); sys.exit(1)
-    user = args[args.index('--user-name') + 1]
-    reply({'User': {'Arn': 'arn:aws:iam::123456789012:user/' + user, 'UserId': 'user-fixture'}})
+    reply({'User': {'Arn': 'arn:aws:iam::123456789012:user/' + user,
+                    'UserId': 'reader-fixture' if reader else 'user-fixture'}})
 elif service == 'cloudformation' and operation == 'describe-stack-resource':
     logical = args[args.index('--logical-resource-id') + 1]
-    reply({'StackResourceDetail': {'PhysicalResourceId': state['outputs']['InstanceId'] if logical == 'Instance' else 'build-scaler'}})
+    names = {'Instance': state['outputs'].get('InstanceId'), 'ScalerUser': 'build-scaler',
+             'CostReaderUser': state['outputs'].get('CostReaderUserName')}
+    status = 'DELETE_COMPLETE' if (root / 'deleted-scaler-resource').exists() and logical == 'ScalerUser' else 'CREATE_COMPLETE'
+    reply({'StackResourceDetail': {'PhysicalResourceId': names[logical], 'ResourceStatus': status}})
 elif service == 'cloudformation' and operation == 'wait':
     if (root / ('fail-wait-' + args[service_index + 2])).exists():
         print('fixture wait failed', file=sys.stderr); sys.exit(1)
@@ -139,9 +147,9 @@ elif service == 'cloudformation' and operation == 'create-change-set':
         print('lost CREATE response', file=sys.stderr); sys.exit(1)
     reply({'StackId': stack_id})
 elif service == 'iam' and operation == 'create-access-key':
-    keys.append('FIXTURENEWKEY0000000')
+    keys.append(new_key)
     keys_path.write_text(json.dumps(keys))
-    reply({'AccessKey': {'AccessKeyId': 'FIXTURENEWKEY0000000', 'SecretAccessKey': 'fixture-secret-only-in-credentials'}})
+    reply({'AccessKey': {'AccessKeyId': new_key, 'SecretAccessKey': 'fixture-secret-only-in-credentials'}})
 elif service == 'iam' and operation == 'list-access-keys':
     if (root / 'deleted-stack').exists():
         print('NoSuchEntity', file=sys.stderr); sys.exit(1)
@@ -171,7 +179,8 @@ elif service == 'cloudformation' and operation in ('deploy', 'execute-change-set
         start = args.index('--parameter-overrides') + 1
         params = dict(word.split('=', 1) for word in args[start:] if '=' in word)
     owner = json.loads((root / 'state/deployment.json').read_text())
-    outputs = {'BudgetName': params['BudgetName'] or owner['stack'] + '-monthly-' + params['DeploymentId']}
+    outputs = {'BudgetName': params['BudgetName'] or owner['stack'] + '-monthly-' + params['DeploymentId'],
+               'CostReaderUserName': params['CostReaderUserName']}
     outputs.update({key: value for key, value in state.get('outputs', {}).items() if key.startswith('Gate')})
     if operation == 'execute-change-set':
         (root / 'live-template.json').write_text(json.dumps(change['Template']))
@@ -2605,6 +2614,7 @@ sys.exit(7)
                      regional_stacks: dict[str, dict[str, str]] | None = None
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
+        execute_fixture = subject.execute
         self.set_clock(self.now + 1)
         self.configure_gate('instance_types=m7a.8xlarge m7a.4xlarge\n'
             + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
@@ -2616,7 +2626,9 @@ sys.exit(7)
         commands: list[list[str]] = []
         outputs = {'GateBucket': 'fixture-bucket', 'GateLaunchTemplate': 'fixture-template',
                    'GateLaunchVersion': '1', 'GateSecurityGroup': 'fixture-group', 'GateRoleId': 'fixture-role',
-                   'GateProfileArn': 'fixture-profile', 'ScalerUserName': 'fixture-scaler'}
+                   'GateProfileArn': 'fixture-profile', 'ScalerUserName': 'fixture-scaler',
+                   'CostReaderUserName': 'build-cost-reader'}
+        saved_reader = ledger.mapping(remote.read_record(self.state / 'deployment.json')['cost_reader_user'])
         faults = probe_faults or {}
         fault_attempts: dict[str, int] = {}
         probe_bodies: dict[str, bytes] = {}
@@ -2658,6 +2670,15 @@ sys.exit(7)
                                     for zone in ('a', 'b')]}
             elif operation == 'get-caller-identity':
                 reply = {'Account': 'fixture-account'}
+            elif operation == 'describe-stack-resource':
+                self.assertEqual(args[args.index('--logical-resource-id') + 1], 'CostReaderUser')
+                reply = {'StackResourceDetail': {'PhysicalResourceId': outputs['CostReaderUserName']}}
+            elif operation == 'get-user':
+                self.assertEqual(args[args.index('--user-name') + 1], outputs['CostReaderUserName'])
+                reply = {'User': {'Arn': saved_reader['arn'], 'UserId': saved_reader['user_id']}}
+            elif operation in ('create-access-key', 'list-access-keys', 'delete-access-key'):
+                self.assertEqual(args[args.index('--user-name') + 1], outputs['CostReaderUserName'])
+                return execute_fixture(args, capture_output=True, text=True, timeout=1, check=False)
             elif operation == 'describe-change-set':
                 reply = {'Status': 'CREATE_COMPLETE', 'Changes': [{'ResourceChange': {'LogicalResourceId': change}}]}
             elif operation == 'simulate-principal-policy':
@@ -2704,12 +2725,20 @@ sys.exit(7)
                    **_options: object) -> subprocess.CompletedProcess[str]:
             args = list(arguments)
             commands.append(args)
-            profile = conf.read(self.settings).text('credentials_profile')
-            self.assertEqual(args[:5], ['aws', '--profile', profile, '--region', 'us-east-2'])
-            self.assertEqual({key: value for key, value in (env or {}).items() if key.startswith('AWS_')}, {
-                'AWS_SHARED_CREDENTIALS_FILE': str(self.credentials), 'AWS_EC2_METADATA_DISABLED': 'true'})
-            saved = remote.read_record(self.state / 'gate-deployment.json')
             service, operation = args[5:7]
+            settings = conf.read(self.settings)
+            environment = {key: value for key, value in (env or {}).items() if key.startswith('AWS_')}
+            private_profile = 'AWS_CONFIG_FILE' in environment
+            reader = operation == 'get-cost-and-usage' or (operation == 'get-caller-identity'
+                     and args[2] == settings.text('cost_reader_profile'))
+            profile = settings.text('cost_reader_profile' if reader else 'credentials_profile')
+            self.assertEqual(args[:5], ['aws', '--profile', profile, '--region', 'us-east-2'])
+            expected = {'AWS_SHARED_CREDENTIALS_FILE': str(self.credentials), 'AWS_EC2_METADATA_DISABLED': 'true'}
+            if private_profile:
+                expected['AWS_CONFIG_FILE'] = os.devnull
+            self.assertEqual(environment, expected)
+            if reader:
+                self.assertTrue(private_profile)
             dry_run = operation in ('run-instances', 'terminate-instances')
             self.assertEqual('--dry-run' in args, dry_run)
             reply: dict[str, object] = {}
@@ -2717,10 +2746,16 @@ sys.exit(7)
             if operation == 'get-caller-identity':
                 self.assertEqual(service, 'sts')
                 self.assertEqual(args[7:], ['--output', 'json'])
-                reply = {'Arn': scaler_arn}
+                if reader:
+                    return execute_fixture(args, capture_output=True, text=True, timeout=1, check=False, env=env)
+                elif private_profile:
+                    reply = {'Arn': 'arn:aws:iam::fixture-account:user/build-scaler'}
+                else:
+                    reply = {'Arn': scaler_arn}
             elif operation == 'describe-instances':
                 self.assertEqual(service, 'ec2')
                 self.assertIn('Name=instance-lifecycle,Values=spot', args)
+                saved = remote.read_record(self.state / 'gate-deployment.json')
                 tags = [{'Key': 'Workload', 'Value': 'cloud-claude-gate'}, {'Key': 'GpuSizeTrial', 'Value': 'fixture-trial'}]
                 instances: list[dict[str, object]] = [{'InstanceId': 'fixture-foreign-box',
                     'Tags': [*tags, {'Key': 'GateDeployment', 'Value': 'another-deployment'}]}]
@@ -2804,6 +2839,40 @@ sys.exit(7)
         # A gate deploy reads prices at its end; the fixture keeps that read local.
         _ = self.enterContext(mock.patch.object(deploy, 'read_price_snapshot', return_value=0))
         return subject, commands
+
+    def test_gate_up_removes_an_unconfirmed_reader_key_and_retries(self) -> None:
+        subject, commands = self.gate_fixture()
+        profiles = admin_secrets.read_profiles(self.credentials)
+        self.assertTrue(profiles.remove_section('build-cost-reader'))
+        profiles.add_section('unrelated')
+        profiles.set('unrelated', 'aws_access_key_id', 'fixture-other-key')
+        with self.credentials.open('w') as handle:
+            profiles.write(handle)
+        previous = self.credentials.read_bytes()
+        self.replace('scaler_key_check_attempts', '1')
+        reader_keys = self.root / 'fake-reader-keys.json'
+        previous_keys = ['FIXTUREOLDREADER00000']
+        write_text_atomic(reader_keys, json.dumps(previous_keys))
+        failure = self.root / 'fail-cost-reader'
+        failure.touch()
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'cost reader key setup failed'):
+            _ = subject.gate_up(approve_resources=True)
+        self.assertEqual(self.credentials.read_bytes(), previous)
+        self.assertEqual(self.credentials.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(reader_keys.read_text()), previous_keys)
+        self.assertFalse(any('get-cost-and-usage' in call for call in commands))
+
+        failure.unlink()
+        with redirect_stdout(StringIO()):
+            self.assertTrue(subject.gate_up(approve_resources=True))
+        confirmed = admin_secrets.read_profiles(self.credentials)
+        new_key = confirmed.get('build-cost-reader', 'aws_access_key_id')
+        self.assertEqual(json.loads(reader_keys.read_text()), [new_key])
+        for profile in ('build-scaler', 'unrelated'):
+            self.assertEqual(dict(confirmed[profile]), dict(profiles[profile]))
+        self.assertEqual(self.credentials.stat().st_mode & 0o777, 0o600)
+        reads = [call for call in commands if 'get-cost-and-usage' in call]
+        self.assertEqual([call[2] for call in reads], ['build-cost-reader'])
 
     def test_gate_up_reads_prices_at_once_after_the_stack_update(self) -> None:
         subject, _commands = self.gate_fixture()
@@ -4531,7 +4600,8 @@ sys.exit(7)
         self.assertIn('gate-setup probe: get-object: pass (OK)', output)
 
     def test_gate_setup_fails_on_cost_explorer_denial(self) -> None:
-        output = self.failed_gpu_probe_output('get-cost-and-usage', 'AccessDeniedException')
+        output = self.failed_gpu_probe_output('get-cost-and-usage', 'AccessDeniedException',
+                                              advice='Check the cost reader permissions and repeat approved setup.')
         self.assertIn('gate-setup probe: get-object inputs: pass (OK)', output)
 
     def test_gate_setup_fails_on_input_get_denial(self) -> None:
@@ -4617,8 +4687,9 @@ sys.exit(7)
             'gate-setup probe: get-object inputs: fail (AccessDenied)',
         ])
         self.assertEqual([line for line in lines if line.startswith('gate-setup:')], [
-            'gate-setup: Check the gate scaler permissions and repeat approved setup.',
+            'gate-setup: Check the cost reader permissions and repeat approved setup.',
             'gate-setup: Run approved setup again.',
+            'gate-setup: Check the gate scaler permissions and repeat approved setup.',
         ])
 
     def test_gate_setup_rejects_a_scaler_profile_for_another_principal(self) -> None:
@@ -4699,7 +4770,8 @@ sys.exit(7)
         with (mock.patch.object(subject, 'regional_network', side_effect=network),
               mock.patch.object(subject, 'regional_gate_stack', side_effect=stack), redirect_stdout(StringIO()) as output):
             self.assertFalse(subject.gate_up(approve_resources=True))
-        identity = next(i for i, args in enumerate(commands) if args[6] == 'get-caller-identity' and args[2] != 'build-admin')
+        identity = max(i for i, args in enumerate(commands)
+                       if args[6] == 'get-caller-identity' and args[2] == 'build-scaler')
         simulations = [(i, args[args.index('--resource-arns') + 1].split(':')[3])
                        for i, args in enumerate(commands) if 'simulate-principal-policy' in args]
         self.assertEqual([region for _, region in simulations], ['us-east-2', 'us-west-2'])
@@ -5298,6 +5370,8 @@ else: raise AssertionError(args)
         self.assertEqual([target.name for target in target_config.read_targets()], ['mac', 'natedev'])
         original = self.settings.read_bytes()
         before = ledger.CostLedger(self.state).read_snapshot()
+        reader_key = admin_secrets.read_profiles(self.credentials).get('build-cost-reader', 'aws_access_key_id')
+        prior_deletes = len(self.commands('delete-access-key'))
         with self.credentials.open('a') as handle:
             _ = handle.write('\n[unrelated]\naws_access_key_id=other-id\naws_secret_access_key=other-value\n')
         (self.root / 'admin.gpg').touch()
@@ -5313,6 +5387,9 @@ else: raise AssertionError(args)
         self.assertIn('retained Budget', output)
         self.assertEqual([row['hostname'] for row in ledger.rows(devices, 'devices')], ['other'])
         self.assertEqual(admin_secrets.read_profiles(self.credentials).sections(), ['unrelated'])
+        deleted = [cast(list[str], row['args']) for row in self.commands('delete-access-key')[prior_deletes:]]
+        reader_deletes = [args[args.index('--access-key-id') + 1] for args in deleted if 'build-cost-reader' in args]
+        self.assertEqual(reader_deletes, [reader_key])
         self.assertEqual(self.credentials.stat().st_mode & 0o777, 0o600)
         self.assertEqual(charges.read_text(), 'retained charge evidence')
         self.assertEqual(self.settings.read_bytes(), original)
@@ -5384,9 +5461,7 @@ else: raise AssertionError(args)
         self.assertIn('scaler-keys: refused: NoSuchEntity', output)
         self.assertEqual(self.commands('delete-stack'), [])
 
-        write_text_atomic(self.root / 'describe-stack-resource.json', json.dumps({'StackResourceDetail': {
-            'PhysicalResourceId': 'build-scaler', 'ResourceStatus': 'DELETE_COMPLETE',
-        }}))
+        (self.root / 'deleted-scaler-resource').touch()
         write_text_atomic(self.root / 'get-bucket-tagging.json',
                           json.dumps({'TagSet': [{'Key': 'GateDeployment', 'Value': saved['deployment_id']}]}))
         write_text_atomic(self.root / 'list-objects-v2.json', '{}')
@@ -5395,7 +5470,8 @@ else: raise AssertionError(args)
         success, output = self.down_output()
 
         self.assertTrue(success, output)
-        self.assertEqual(len(self.commands('list-access-keys')), before)
+        calls = [cast(list[str], row['args']) for row in self.commands('list-access-keys')[before:]]
+        self.assertEqual([args[args.index('--user-name') + 1] for args in calls], ['build-cost-reader'])
         self.assertEqual(len(self.commands('delete-stack')), 1)
         args = cast(list[str], self.commands('list-objects-v2')[-1]['args'])
         self.assertEqual(args[args.index('--bucket') + 1], bucket)
@@ -5518,8 +5594,8 @@ else: raise AssertionError(args)
         override.unlink()
         success, output = self.down_output()
         self.assertTrue(success, output)
-        args = cast(list[str], self.commands('delete-access-key')[-1]['args'])
-        self.assertEqual(args[args.index('--user-name') + 1], 'build-scaler')
+        calls = [cast(list[str], row['args']) for row in self.commands('delete-access-key')[before:]]
+        self.assertEqual([args[args.index('--user-name') + 1] for args in calls], ['build-scaler', 'build-cost-reader'])
 
     def test_down_refuses_stale_journals_and_foreign_retained_volume_tags(self) -> None:
         devices = self.removal_fixture()

@@ -1007,7 +1007,7 @@ shared_usd_per_month=1
         regional = [('ec2', 'describe-vpcs'), ('ec2', 'describe-route-tables'), ('ec2', 'describe-subnets'),
                     ('ec2', 'describe-images'), ('cloudformation', 'describe-stacks')]
         reads = [('iam', action) for action in ('ec2:DescribeInstances', 'ec2:DescribeInstanceTypeOfferings',
-                 'ec2:DescribeSpotPriceHistory', 'servicequotas:GetServiceQuota', 'ce:GetCostAndUsage')]
+                 'ec2:DescribeSpotPriceHistory', 'servicequotas:GetServiceQuota')]
         scores = [('iam', 'ec2:GetSpotPlacementScores')]
         launch = [('iam', action) for action in (
             *(['ec2:RunInstances'] * 6), 'ec2:CreateTags', 'ec2:RunInstances', 'ec2:CreateTags')]
@@ -1143,6 +1143,11 @@ shared_usd_per_month=1
         directory = self.root / 'approved' / command
         directory.mkdir(parents=True)
         _ = (directory / 'deployment.json').write_bytes((self.state / 'deployment.json').read_bytes())
+        reader_name = 'build-cost-reader'
+        reader_arn = OWNER.iam('user/' + reader_name)
+        if command == 'gate-up':
+            with self.credentials_path.open('a') as handle:
+                _ = handle.write(f'\n[{reader_name}]\naws_access_key_id = fixture-reader-key\n')
         images = test_deploy.GateImageAws()
         images.manifest = directory / 'gate-deployment.json'
         if command == 'remove-images':
@@ -1157,7 +1162,20 @@ shared_usd_per_month=1
                 observe(operation + ' ' + arguments[arguments.index('--snapshot-id') + 1]
                         if operation == 'delete-snapshot' else operation)
                 if operation == 'get-caller-identity':
-                    return subprocess.CompletedProcess(arguments, 0, json.dumps({'Account': OWNER.account}), '')
+                    reply = {'Account': OWNER.account}
+                    if '--profile' in arguments:
+                        profile = arguments[arguments.index('--profile') + 1]
+                        self.assertIn(profile, ('build-scaler', reader_name))
+                        reply['Arn'] = GATE_USER if profile == 'build-scaler' else reader_arn
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+                if operation == 'describe-stack-resource':
+                    self.assertEqual(arguments[arguments.index('--logical-resource-id') + 1], 'CostReaderUser')
+                    resource = {'StackResourceDetail': {'PhysicalResourceId': reader_name}}
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(resource), '')
+                if operation == 'get-user':
+                    self.assertEqual(arguments[arguments.index('--user-name') + 1], reader_name)
+                    user = {'User': {'Arn': reader_arn, 'UserId': 'fixture-reader'}}
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(user), '')
                 reply = images(arguments)
                 if operation == 'describe-stacks':
                     body = ledger.mapping(cast(object, json.loads(reply.stdout)))
@@ -1165,7 +1183,8 @@ shared_usd_per_month=1
                     stack['StackId'] = self.stack_id(GATE_HOME)
                     outputs = {'GateBucket': GATE_BUCKET, 'GateLaunchTemplate': 'lt-fixture',
                                'GateLaunchVersion': str(images.version), 'GateSecurityGroup': 'sg-fixture',
-                               'GateRoleId': 'fixture-role', 'ScalerUserName': 'fixture-scaler'}
+                               'GateRoleId': 'fixture-role', 'ScalerUserName': 'fixture-scaler',
+                               'CostReaderUserName': reader_name}
                     stack['Outputs'] = [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()]
                     reply.stdout = json.dumps(body)
                 return reply

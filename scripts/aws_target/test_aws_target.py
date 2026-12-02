@@ -458,6 +458,26 @@ class AccountChargeReadTests(unittest.TestCase):
         self.assertEqual((str(raised.exception), raised.exception.query_usd), ('Cost Explorer requires USD', Decimal('0.01')))
 
 
+class AccountRefreshTests(CostFixture):
+    def test_missing_reader_profile_refuses_the_scheduled_charge_read(self) -> None:
+        self.configure_gate('enabled=on')
+        credentials = self.root / 'credentials'
+        _ = credentials.write_text('[build-scaler]\naws_access_key_id=fixture-scaler-key\n')
+        credentials.chmod(0o600)
+        execute = mock.Mock(side_effect=AssertionError('The charge read must require the reader profile.'))
+        now = instant('2026-01-15T12:00:00Z')
+        refresh = aws_target.AccountRefresh(self.settings, self.state, execute=execute, clock=lambda: float(now),
+                                            start_read=lambda _settings, _directory: None)
+        reason = 'The private credential file has no profile build-cost-reader.'
+        with (mock.patch.dict(os.environ, {'AWS_SHARED_CREDENTIALS_FILE': str(credentials)}),
+              self.assertRaises(aws_target.MissingPrivateProfile) as error):
+            refresh.tick()
+        self.assertEqual(str(error.exception), reason)
+        execute.assert_not_called()
+        self.assertEqual(ledger.CostLedger(self.state).read_snapshot().charge_read_failures,
+                         [ledger.ChargeReadFailure(now, reason, Decimal(0))])
+
+
 class TurnOnPriceReadTests(CostFixture):
     """L959: the hourly read skips while AWS is off, so the tick reads Spot quotas once when none is current."""
     now: int = 1768478400

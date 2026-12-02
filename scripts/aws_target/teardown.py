@@ -27,7 +27,7 @@ GATE_BUCKET_DELETE_RETRIES = 3
 DRY_RUN = '''down would disable AWS routing and aws-target.service.
 down refuses while an AWS job still runs. Kept claims do not delay down.
 down would delete the aws-build Tailscale device and keep tag:build-aws policy rules.
-down would delete all scaler access keys and remove only the scaler credential profile.
+down would delete the scaler and cost reader keys and remove their credential profiles.
 down would remove regional gate stacks and copied images before the home foundation stack.
 down would delete the contents of the home gate bucket.
 down would remove the foundation stack and retained Budget.
@@ -145,19 +145,20 @@ class TargetRemoval:
         self.tailnet.delete_device(ledger.text(device, 'id'))
         return True
 
-    def _scaler_user(self) -> str:
-        identity = ledger.mapping(self.saved.get('scaler_user', {}))
+    def _stack_user(self, record_key: str, logical_id: str) -> str:
+        identity = ledger.mapping(self.saved.get(record_key, {}))
+        label = record_key.removesuffix('_user').replace('_', ' ')
         if not identity and self._stack().get('StackStatus') == 'REVIEW_IN_PROGRESS':
             return ''
         if not identity:
-            raise ValueError('missing saved scaler identity; run deploy.py up once to record it')
+            raise ValueError(f'missing saved {label} identity; run deploy.py up once to record it')
         name = ledger.text(identity, 'name')
         resource: dict[str, object] = {}
         if self._stack():
             resource = ledger.mapping(self.api.call('describe-stack-resource', '--stack-name', self.identity.stack_id,
-                                                   '--logical-resource-id', 'ScalerUser', service='cloudformation').get('StackResourceDetail'))
+                                                   '--logical-resource-id', logical_id, service='cloudformation').get('StackResourceDetail'))
             if resource.get('PhysicalResourceId') != name:
-                raise ValueError('the stack scaler resource differs from its saved identity')
+                raise ValueError(f'the stack {label} resource differs from its saved identity')
         try:
             user = ledger.mapping(self.api.call('get-user', '--user-name', name, service='iam').get('User'))
         except AwsUnavailable as error:
@@ -167,31 +168,36 @@ class TargetRemoval:
                 return ''
             raise
         if user.get('Arn') != identity.get('arn') or user.get('UserId') != identity.get('user_id'):
-            raise ValueError('the scaler ARN or UserId differs from its saved identity')
+            raise ValueError(f'the {label} ARN or UserId differs from its saved identity')
         return name
 
     def scaler(self) -> bool:
-        user = self._scaler_user()
-        reply: dict[str, object]
-        changed = False
-        try:
-            reply = self.api.call('list-access-keys', '--user-name', user, service='iam') if user else {'AccessKeyMetadata': []}
-        except AwsUnavailable as error:
-            if 'NoSuchEntity' not in str(error):
-                raise
-            reply = {'AccessKeyMetadata': []}
-        for key in ledger.rows(reply, 'AccessKeyMetadata'):
-            _ = self.api.call('delete-access-key', '--user-name', user,
-                              '--access-key-id', ledger.text(key, 'AccessKeyId'), service='iam')
-            changed = True
+        configuration = conf.read(self.settings)
+        users = [(self._stack_user('scaler_user', 'ScalerUser'), configuration.text('credentials_profile'))]
+        if 'cost_reader_user' in self.saved:
+            users.append((self._stack_user('cost_reader_user', 'CostReaderUser'), configuration.text('cost_reader_profile')))
         path = admin_secrets.credentials_file()
         profiles = admin_secrets.read_profiles(path)
-        if profiles.remove_section(conf.read(self.settings).text('credentials_profile')):
+        changed = False
+        profiles_changed = False
+        for user, profile in users:
+            if user:
+                try:
+                    reply = self.api.call('list-access-keys', '--user-name', user, service='iam')
+                except AwsUnavailable as error:
+                    if 'NoSuchEntity' not in str(error):
+                        raise
+                else:
+                    for key in ledger.rows(reply, 'AccessKeyMetadata'):
+                        _ = self.api.call('delete-access-key', '--user-name', user,
+                                          '--access-key-id', ledger.text(key, 'AccessKeyId'), service='iam')
+                        changed = True
+            profiles_changed = profiles.remove_section(profile) or profiles_changed
+        if profiles_changed:
             content = StringIO()
             profiles.write(content)
             write_bytes_atomic(path, content.getvalue().encode(), mode=0o600)
-            changed = True
-        return changed
+        return changed or profiles_changed
 
     def _stack(self) -> dict[str, object]:
         try:
@@ -383,6 +389,7 @@ class TargetRemoval:
         # Explicit names preserve charges, claims, and every ledger record.
         for path in (self.directory / 'up.json', self.directory / 'box-tools.json',
                      self.directory / 'box-shell.json', self.directory / 'scaler-key.json',
+                     self.directory / 'cost-reader-key.json',
                      *(self.output / name for name in ('preflight.json', 'parameters.json', 'template.json', 'bootstrap.sh', 'remote.conf'))):
             if path.exists():
                 path.unlink()
