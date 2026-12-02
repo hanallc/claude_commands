@@ -3933,14 +3933,22 @@ def counts_strip() -> str:
             + '</span></aside>')
 
 
+def staff_label(members: staff.StaffSnapshot, identity: the_list.ItemOwner) -> str:
+    return re.sub(r"(?:-unit)+\Z", "", owner_name(members, identity)) or str(identity)
+
+
+def staff_order(members: staff.StaffSnapshot, identity: the_list.ItemOwner) -> tuple[str, str]:
+    """Order the producer tabs and the org chart columns by the shown name (List 1103)."""
+    return staff_label(members, identity).casefold(), str(identity)
+
+
 def staff_chips(members: staff.StaffSnapshot, identities: Iterable[the_list.ItemOwner],
                 counts: Counter[str]) -> list[record_table.Chip]:
     """Build a counted chip for each staff ID, in name order."""
-    choices = [(re.sub(r"(?:-unit)+\Z", "", owner_name(members, identity)) or str(identity), f"staff:{identity}")
-               for identity in identities]
-    choices.sort(key=lambda choice: (choice[0].casefold(), choice[1]))
+    ordered = sorted(identities, key=lambda identity: staff_order(members, identity))
     return [record_table.Chip("all", "All", counts["all"]),
-            *(record_table.Chip(value, html.escape(label), counts[value]) for label, value in choices)]
+            *(record_table.Chip(f"staff:{identity}", html.escape(staff_label(members, identity)), counts[f"staff:{identity}"])
+              for identity in ordered)]
 
 
 def read_tag_query(value: str) -> frozenset[str]:
@@ -4386,7 +4394,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-closed-version="{closed_version(closed_rows, today)}"'
                + (f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"' if version_item is None else '')
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
-               + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls)
+               + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
+                                  status_companion=studio_page.view_switch() if version_item is None else '')
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, tag_totals, tag_all_count, selection.tags,
                              tag_selected_count)
@@ -4407,7 +4416,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
                + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
-               + counts + '</div>' + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
+               + counts + '</div>' + (studio_page.ORG_VIEW if version_item is None else '')
+               + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
 
 
@@ -9381,6 +9391,6 @@ document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 void loadListCounts();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
-})();''')
+''' + studio_page.ORG_SCRIPT + '''})();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

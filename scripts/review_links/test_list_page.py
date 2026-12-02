@@ -4268,7 +4268,8 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  const item=row(10),summary=item.querySelector('.list-row');
  await until(()=>summary.querySelector('a[data-list-review-card]'));
- scrollBy({top:summary.getBoundingClientRect().top-180,behavior:'instant'});
+ // The row starts below the frozen top, so Close keeps it in place without a reveal scroll.
+ scrollBy({top:summary.getBoundingClientRect().top-document.querySelector('.page-top').getBoundingClientRect().bottom-40,behavior:'instant'});
  const card=await open(summary.querySelector('a[data-list-review-card]'));
  check(!!card.querySelector('.review-box'),'The linked card is open.');
  window.reviewClosePosition={top:summary.getBoundingClientRect().top,scroll:scrollY};

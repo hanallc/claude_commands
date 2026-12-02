@@ -50,7 +50,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import version_notice
+from scripts.review_links import org_chart, version_notice
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -3197,6 +3197,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if "item-state" in fields:
             self.list_action_state(fields)
             return
+        if path == studio_page.PAGE_PATH and studio_page.CHART_QUERY in fields:
+            self.org_chart_document(fields)
+            return
         if path == list_page.PAGE_PATH:
             self.redirect(studio_page.PAGE_PATH + (f"?{query}" if query else ""))
             return
@@ -3222,6 +3225,43 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
         self.html_response(200, content, delivery_pending=delivery, prepared=prepared, cache_gzip=bool(prepared))
+
+    def org_chart_document(self, fields: dict[str, list[str]]) -> None:
+        """Serve the org chart of the Studio and the queue of the open person (List 1103)."""
+        if self.tailscale_refusal() or not self.same_origin():
+            self.send_error(403)
+            return
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            with server.list_store_access(), server.staff_read_scope():
+                body = org_chart.fragment(server.root, fields.get(studio_page.PERSON_QUERY, [""])[0])
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The org chart cannot be read. Try again.", error)
+            return
+        self.html_response(200, body.encode())
+
+    def save_queue_action(self, server: ReviewLinksServer, body: str) -> None:
+        """Save a queue action of the org chart view. A fixture saves to its own copy and sends nothing."""
+        try:
+            with server.list_store_access():
+                delivery = org_chart.save(server.root, body)
+        except ValueError as error:
+            self.browser_failure(400, str(error), error)
+            return
+        except OSError as error:
+            self.browser_failure(503, "The queue could not be saved. Try again.", error)
+            return
+        if server.mode is ServerMode.LIST_FIXTURE or isinstance(delivery, change_page.NoMessageDelivery):
+            self.json_response(200, {"state": "saved", "delivery_pending": False})
+            return
+        with server.item_delivery(True) as check:
+            try:
+                self.json_response(200, {"state": "saved", "delivery_pending": True, "delivery": check})
+            finally:
+                try:
+                    list_page.deliver(delivery)
+                except OSError as error:
+                    print(f"review-links queue start message: {error}", file=sys.stderr)
 
     def version_list_document(self, query: str, key: str, delivery: bool, *, detail_only: bool) -> None:
         """Serve one List item or its detail."""
@@ -4191,6 +4231,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         fixture = server.mode is ServerMode.LIST_FIXTURE
         action = fields.get("action", [""])[0]
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
+        if action in org_chart.QUEUE_ACTIONS:
+            self.save_queue_action(server, body)
+            return
         try:
             if not fixture and fields.get("action") == ["retry-words"]:
                 self.list_words_result(server, fields, retry=True)
