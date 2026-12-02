@@ -21,10 +21,11 @@ import tempfile
 from threading import Thread
 import time
 import unittest
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import fields, replace
 import io
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, final, override
 from unittest import mock
 from scripts.build_queue import execution_identity
@@ -1439,6 +1440,59 @@ class FixedFolderRouteTests(unittest.TestCase):
         self.environment["PATH"] = str(selectors) + os.pathsep + self.environment["PATH"]
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         self.checkout = home / "build/hana/mac"
+
+    def test_launch_refusal_requires_a_complete_held_reply_and_holder_exit(self) -> None:
+        config = eligibility.read_config(self.root / "mac_test.conf")
+        request = offload.OffloadRequest(self.root, "hana", "refusal", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        repository = eligibility.KnownRepository("hana")
+        initial = ("build_folder=" + json.dumps(str(self.checkout)) + "\nbuild_folder_confirmed\n").encode()
+        held = b'build_folder_held="an outside process holds the folder"\n'
+        timeout = subprocess.TimeoutExpired("ssh", config.leftover_timeout_s)
+        for reply, status, eligible in (
+            (held, 0, True),
+            (held, os.EX_TEMPFAIL, True),
+            (b"", 0, False),
+            (held.rstrip(b"\n"), 0, False),
+            (b'build_folder_held="invalid\n', 0, False),
+            (b"build_folder_held={}\n", 0, False),
+            (b'build_folder_held=""\n', 0, False),
+            (b'build_folder_held="  "\n', 0, False),
+            (b"", 143, False),
+            (b"", 137, False),
+            (held, 1, False),
+            (held, 143, False),
+            (held, -signal.SIGKILL, False),
+            (held, 255, False),
+            (held, timeout, False),
+        ):
+            with self.subTest(reply=reply, status=status):
+                controller = offload.ProcessController()
+                controller.claim_identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+                read_descriptor, write_descriptor = os.pipe()
+                with os.fdopen(read_descriptor, "rb") as output:
+                    with os.fdopen(write_descriptor, "wb") as writer:
+                        _ = writer.write(initial + reply)
+                    wait = mock.Mock(side_effect=[status, 0] if status is timeout else [status])
+                    kill = mock.Mock()
+                    holder = SimpleNamespace(stdin=io.BytesIO(), stdout=output, wait=wait, kill=kill)
+                    with (mock.patch.object(subprocess, "Popen", return_value=nullcontext(holder)),
+                          mock.patch.object(copies, "record_remote_holder"),
+                          mock.patch.object(copies, "unregister_remote"),
+                          offload.remote_fixed_folder(controller, config, request, repository)):
+                        controller.fixed_clearance = offload.FixedOffloadClearance.LAUNCH_REFUSED
+                if eligible:
+                    self.assertIs(controller.fixed_clearance,
+                                  offload.FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL)
+                    self.assertIsInstance(controller.pending, offload.SettledDispatchOperations)
+                else:
+                    self.assertIs(controller.fixed_clearance, offload.FixedOffloadClearance.LAUNCH_REFUSED)
+                    self.assertIsInstance(controller.pending, offload.PendingStartOperation)
+                    self.assertEqual(controller.attempt_evidence.cleanup, "unconfirmed")
+                if status is timeout:
+                    kill.assert_called_once_with()
+                else:
+                    kill.assert_not_called()
 
     def test_lost_offload_recovers_the_recorded_folder_without_allocating(self) -> None:
         state = Path("state/claim.folder")

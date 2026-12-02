@@ -2242,6 +2242,18 @@ def fixed_folder_record(identity: claim_state.ClaimIdentity, target: str, scope_
     return SavedOffloadFolder(start_fence_relative(identity, target, scope_key=scope_key).with_suffix(".folder"))
 
 
+def reports_held_build_folder(line: bytes) -> bool:
+    """Check for a complete refusal from the folder holder."""
+    prefix = b"build_folder_held="
+    if not line.startswith(prefix) or not line.endswith(b"\n"):
+        return False
+    try:
+        reason = cast(object, json.loads(line.removeprefix(prefix)))
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(reason, str) and bool(reason.strip())
+
+
 @contextmanager
 def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
                         repository: KnownRepository) -> Generator[copies.RemoteFixedFolder]:
@@ -2264,17 +2276,14 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         deadline = time.monotonic() + config.probe_timeout_s
         armed = False
         cleared = False
+        reply = b""
         try:
             with closing(bounded_output_lines(holder.stdout, lambda: deadline - time.monotonic())) as replies:
                 _, line = next(replies, (RunStream.RUNNER, b""))
                 if line.startswith(b"build_folder_held="):
                     if not line.endswith(b"\n"):
                         raise ValueError("the remote host sent an incomplete build folder refusal")
-                    try:
-                        reason = cast(object, json.loads(line.removeprefix(b"build_folder_held=")))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        raise ValueError("the remote host sent an invalid build folder refusal") from None
-                    if not isinstance(reason, str) or not reason.strip():
+                    if not reports_held_build_folder(line):
                         raise ValueError("the remote host sent an invalid build folder refusal")
                     raise BlockingIOError("the fixed build folder is held")
                 if not line.startswith(b"build_folder="):
@@ -2312,20 +2321,21 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                             _, reply = next(replies, (RunStream.RUNNER, b""))
                             cleared = reply == b"build_folder_cleared\n"
         finally:
-            holder_exited = False
+            holder_reported_held = False
             try:
                 with suppress(BrokenPipeError):
                     holder.stdin.close()
                 try:
                     holder_status = holder.wait(timeout=config.leftover_timeout_s)
-                    holder_exited = 0 <= holder_status < 255
+                    holder_reported_held = (holder_status in (0, os.EX_TEMPFAIL)
+                                            and reports_held_build_folder(reply))
                 except subprocess.TimeoutExpired:
                     holder.kill()
                     _ = holder.wait()
             finally:
                 if cleared:
                     controller.fixed_clearance = FixedOffloadClearance.CONFIRMED
-                elif holder_exited and controller.fixed_clearance is FixedOffloadClearance.LAUNCH_REFUSED:
+                elif holder_reported_held and controller.fixed_clearance is FixedOffloadClearance.LAUNCH_REFUSED:
                     # Claim release still has to settle the exact dispatch fence.
                     controller.fixed_clearance = FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL
                 elif armed:
