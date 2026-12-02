@@ -210,10 +210,11 @@ class ProducerActivityTests(StaffTestCase):
         self.session = fixture_member("producer", name="morty-fixture").current_session
         self.spawned = []
 
-        def spawn(command: list[str], **_options: object) -> None:
+        def spawn(_path: str, command: list[str], _environment: object, **_options: object) -> int:
             self.spawned.append(command)
+            return 0
 
-        _ = self.enterContext(cast(AbstractContextManager[object], patch("subprocess.Popen", new=spawn)))
+        _ = self.enterContext(cast(AbstractContextManager[object], patch("os.posix_spawnp", new=spawn)))
 
     def activity(self, prompt: str) -> list[list[str]]:
         self.spawned.clear()

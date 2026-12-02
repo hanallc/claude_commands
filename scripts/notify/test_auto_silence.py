@@ -298,11 +298,12 @@ class AutoSilenceTests(unittest.TestCase):
         record = cast(Callable[[str, str, str, staff.StaffSnapshot], None], getattr(HOOK, "_record_activity"))
         spawned: list[list[str]] = []
 
-        def spawn(command: list[str], **_options: object) -> None:
+        def spawn(_path: str, command: list[str], _environment: object, **_options: object) -> int:
             spawned.append(command)
+            return 0
 
         with (mock.patch.dict(os.environ, {"AUTO_SILENCE_COMMAND": "auto-silence-fixture"}),
-              mock.patch("subprocess.Popen", new=spawn)):
+              mock.patch("os.posix_spawnp", new=spawn)):
             record("morty-session", "UserTypedPrompt", "fix it", staff.StaffSnapshot(()))
         [argv] = spawned
         self.assertEqual(argv[:2], ["auto-silence-fixture", "active"])

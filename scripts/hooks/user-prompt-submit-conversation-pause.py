@@ -10,7 +10,6 @@ except FileNotFoundError:
 import hashlib
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
@@ -83,6 +82,19 @@ def _record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
         print(f"conversation-pause: prompt record: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
+def _spawn_detached(command: list[str]) -> None:
+    """Start a command in its own session that outlives the hook.
+
+    No process object holds it, so a normal hook exit gives no ResourceWarning for a child still running.
+    """
+    devnull = os.open(os.devnull, os.O_RDWR)
+    try:
+        _ = os.posix_spawnp(command[0], command, os.environ,
+                            file_actions=[(os.POSIX_SPAWN_DUP2, devnull, stream) for stream in (0, 1, 2)], setsid=True)
+    finally:
+        os.close(devnull)
+
+
 def _record_activity(session_id: str, source: str, prompt: str, record: staff.StaffSnapshot) -> None:
     """Send the session activity without blocking the prompt hook.
 
@@ -98,9 +110,8 @@ def _record_activity(session_id: str, source: str, prompt: str, record: staff.St
         script = Path(__file__).resolve().parent.parent / "notify" / "auto_silence.py"
         command = [override] if override else [sys.executable, str(script)]
         digest = hashlib.sha256(prompt.encode()).hexdigest()
-        _ = subprocess.Popen([*command, "active", "--source", source, "--session-id", session_id,
-                              "--pane-id", os.environ.get("HERDR_PANE_ID", ""), "--prompt-hash", digest], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+        _spawn_detached([*command, "active", "--source", source, "--session-id", session_id,
+                         "--pane-id", os.environ.get("HERDR_PANE_ID", ""), "--prompt-hash", digest])
     except Exception as error:
         lines = str(error).splitlines()
         detail = lines[0] if lines else ""
