@@ -374,7 +374,7 @@ Constraints from efficiency (23:56 EST):
 - A group or timer delivery to a paused producer goes into the pause hold, under `pause_lock`, through the same gate.
 - An urgent message to a paused producer waits in the pause hold.
 
-### Phase 33 — Cheaper starts for send, worktrees, scratch_guard and worker_panes (costprobe, List 779)  · status: sent to linus (tip 9a9cf39bac)
+### Phase 33 — Cheaper starts for send, worktrees, scratch_guard and worker_panes (costprobe, List 779)  · status: main merged 88d4ba0f10 (worktrees and rename_owner parts now on main or dropped); gate after the 921c run
 
 linus 05:33 EST Nov 30 (List 779): judge the 10 postmaster-costprobe commits and send one tip joined with origin/linus. The work started Nov 29 01:49 EST as test-time work with no plan phase; this heading records it.
 
@@ -400,3 +400,11 @@ linus 17:20 EST Nov 30: own the move fix, first priority. linus 17:22: name the 
 
 1. Tip A e46ed6dc58 (branch postmaster-movedoc): the folder move checks workers against the current staff record; the merge batch reads the parent production doc again when its path moved.
 2. Tip B a4d652c5f4 (same branch): the move names each background task it ends and tells the restarted session; the move and each Claude restart put the session's conversation file in the project folder of its launch folder.
+
+### Phase 921c — An account move resume puts the conversation file in the launch folder's project (List 921 fault)  · status: fix a30993327e + test fix e2a920c61f (branch postmaster-movefix), --affected green, tip sent to linus
+
+linus 14:02 EST Dec 1: in real use, hana and spacetime resumed after the 11:02 EST showrunner account move in their new worktree folders, but their conversation files stayed in the old project folders.
+
+Cause: `stop_resume._resume_once` starts a row with a saved pane entry by its own launch path. That path moves the launch folder (`worktrees.moved_launch_folder`) but never calls the conversation move. Tip B put the conversation move only in `restart.start_row`, which `_resume_once` calls only for a row without a saved entry or an enrolled showrunner worker.
+
+Fix: one placement function in `worktree_links`, called by both launch paths before a Claude resume. Test: the saved-entry resume in a moved folder moves the conversation file.
