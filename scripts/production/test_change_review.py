@@ -5032,6 +5032,78 @@ class CommitTest(unittest.TestCase):
         """The newest commit's subject and the files it changes."""
         return self.git("log", "-1", "--format=%s"), self.git("show", "--name-only", "--format=", "HEAD").splitlines()
 
+    def test_producer_move_previews_saves_and_retries_across_lists(self) -> None:
+        old = fixture_runtime_id("removed review unit")
+        owner = fixture_member("showrunner", name="review-target")
+        other = fixture_member("unit", name="review-peer", parent=owner.id)
+        second = self.path.with_name("change-review - peer.md")
+        title = "A long title " + "a" * 80
+        source = ("---\r\ndate_modified: unchanged\r\n---\r\n"
+                  "## To review\r\n"
+                  "| # | Change | Producer | How to check |\r\n"
+                  "| --- | --- | --- | --- |\r\n"
+                  f"| C1 | {title} |  {old}\t | Keep {old} \\| here |\r\n"
+                  f"| C2 | Keep {old} | {other.id} | Check it |\r\n"
+                  "## Reviewed\r\n"
+                  "| # | Producer | Change | Verdict |\r\n"
+                  "| --- | --- | --- | --- |\r\n"
+                  f"| C3 | {old} | Reviewed<br>title | works |")
+        peer_source = ("## To review\n"
+                       "| # | Change | Producer |\n"
+                       "| --- | --- | --- |\n"
+                       f"| C1 | Peer list | {old} |\n"
+                       "## Questions: later\n"
+                       f"| C2 | Keep this row | {old} |\n")
+        self.path.parent.mkdir()
+        _ = self.path.write_bytes(source.encode())
+        _ = second.write_bytes(peer_source.encode())
+        paths = (self.path, second)
+        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+        head = self.git("rev-parse", "HEAD")
+        expected = (f"{self.path.name}  C1  {title[:80]}  {old} -> {owner.id}\n"
+                    f"{self.path.name}  C3  Reviewed title  {old} -> {owner.id}\n"
+                    f"{second.name}  C1  Peer list  {old} -> {owner.id}\n")
+        with mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent)}):
+            self.assertEqual(run("producer-move", "--from", old, "--to", owner.name), (0, expected, ""))
+            self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
+            self.assertEqual(self.git("rev-parse", "HEAD"), head)
+            self.assertEqual(run("producer-move", "--from", old, "--to", owner.id, "--write"), (0, expected, ""))
+            changed = source.replace(f"|  {old}\t |", f"|  {owner.id}\t |").replace(
+                f"| C3 | {old} |", f"| C3 | {owner.id} |")
+            self.assertEqual(self.path.read_bytes(), changed.encode())
+            self.assertEqual(second.read_bytes(), peer_source.replace(
+                f"| C1 | Peer list | {old} |", f"| C1 | Peer list | {owner.id} |").encode())
+            self.assertEqual(self.last(), (f"change-review: move Producer {old} to {owner.id}",
+                                           [str(path.relative_to(self.repo)) for path in paths]))
+            saved = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+            head = self.git("rev-parse", "HEAD")
+            self.assertEqual(run("producer-move", "--from", old, "--to", owner.name, "--write"), (0, "", ""))
+            self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], saved)
+            self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_producer_move_refuses_live_sources_and_inactive_targets(self) -> None:
+        old = fixture_runtime_id("removed review unit")
+        owner = fixture_member("showrunner", name="review-target")
+        wrapped = fixture_member("showrunner", name="review-wrapped",
+                                 doc=staff.WrappedDoc(remote.local_machine(), self.repo / "wrapped.md"))
+        unit = fixture_member("unit", name="review-peer", parent=owner.id)
+        self.path.parent.mkdir()
+        source = ("## To review\n| # | Change | Producer |\n| --- | --- | --- |\n"
+                  f"| C1 | Removed owner | {old} |\n| C2 | Live owner | {unit.id} |\n")
+        _ = self.path.write_text(source)
+        before = self.path.read_bytes(), self.path.stat().st_mtime_ns
+        with mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent)}):
+            for source, target, reason in ((unit.id, owner.name, "--from needs a removed staff id"),
+                                           (old, unit.id, "--to needs a live showrunner"),
+                                           (old, wrapped.name, "--to needs a live showrunner"),
+                                           (old, "absent", "--to needs a live showrunner"),
+                                           ("", owner.name, "--from needs one line of words")):
+                with self.subTest(source=source, target=target):
+                    status, output, error = run("producer-move", "--from", source, "--to", target, "--write")
+                    self.assertEqual((status, output), (1, ""))
+                    self.assertIn(reason, error)
+                    self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
+
     def test_add_commits_a_new_list_and_then_the_existing_one(self) -> None:
         tools = self.repo.parent / "lease-git"
         tools.mkdir()
