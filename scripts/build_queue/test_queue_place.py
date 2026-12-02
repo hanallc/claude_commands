@@ -1298,6 +1298,11 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     os.close(fixture.lifeline_write)
                     _ = signal.alarm(TEST_HANG_GUARD_SECS)
                     os.close(read_fd)
+                    # The SIGINT handler runs only at a signal check. A SIGINT just before a blocking read() starts
+                    # never interrupts it, so the holder waits in select, and the wakeup pipe makes select see that SIGINT.
+                    wake_read, wake_write = os.pipe()
+                    os.set_blocking(wake_write, False)
+                    _ = signal.set_wakeup_fd(wake_write)
                     status = 99
                     try:
                         fixture.supply_process(os.getpid(), 0, parent=1)
@@ -1305,7 +1310,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                             _ = fixture.start_blocked(place)
                             place.observe(GIB, GIB)
                             _ = os.write(write_fd, b"ready")
-                            _ = os.read(fixture.lifeline_read, 1)
+                            while fixture.lifeline_read not in select.select([fixture.lifeline_read, wake_read], [], [])[0]:
+                                _ = os.read(wake_read, 64)
                     except SystemExit as error:
                         status = cast(int, error.code)
                     except KeyboardInterrupt:
