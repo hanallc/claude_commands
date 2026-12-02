@@ -1157,6 +1157,10 @@ def adopt(source: Path, task: str, word: str = "", now: float | None = None, *,
         raise ScratchError(f"{source} is no folder")
     if protected_build_path(source) or os.path.lexists(source / ".git"):
         raise ScratchError(f"{source}: use worktrees.py make <repo> <unit> <short-name> for editable work")
+    try:
+        build_folders.require_build_tree_move_allowed(source)
+    except (OSError, ValueError) as error:
+        raise ScratchError(str(error)) from error
     moment = time.time() if now is None else now
     task = task_or_default(task, moment, scratch_settings=scratch_settings)
     path = target(task, word, scratch_settings=scratch_settings)
@@ -2568,15 +2572,6 @@ class WorktreeRemoval:
         return {"git_dir": str(self.git_dir), "device": self.device, "inode": self.inode,
                 "run_cleanup": self.run_cleanup}
 
-    def exists(self) -> bool:
-        try:
-            current = self.git_dir.lstat()
-        except FileNotFoundError:
-            return False
-        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (self.device, self.inode):
-            raise ScratchError(f"{self.git_dir}: the saved Git registration changed")
-        return True
-
     def check_held(self, entry: build_folders.AuthorizedRemovalParent) -> None:
         status = os.fstat(entry.directory)
         if (status.st_dev, status.st_ino) != (self.device, self.inode):
@@ -2604,6 +2599,8 @@ class WorktreeRemoval:
         if not build_folders.remove_build_folder(self.git_dir, parent=parent, expected=status, wait=False,
                                                  transient_lock=True, prepare=still_registered):
             raise ScratchError(f"{path}: the Git registration could not be removed")
+        if os.fstat(entry.directory).st_nlink != 0:
+            raise ScratchError(f"{self.git_dir}: cannot prove the saved Git registration was removed")
 
     def remove_held(self, path: Path, source: build_folders.AuthorizedRemovalParent,
                     entry: build_folders.AuthorizedRemovalParent) -> None:
@@ -2618,14 +2615,11 @@ class WorktreeRemoval:
                 status = parent.check_entry(self.git_dir.name)
                 with parent.open_child(self.git_dir.name, status) as entry:
                     self._remove_checked(path, source, parent, entry)
-        except FileNotFoundError:
-            if self.exists():
-                raise
+        except FileNotFoundError as error:
+            raise ScratchError(f"{self.git_dir}: cannot prove the saved Git registration was removed") from error
 
 
 def finish_worktree_removal(path: Path, registration: WorktreeRemoval, *, source_replaced: bool) -> None:
-    if not registration.exists():
-        return
     if source_replaced:
         raise ScratchError(f"{path}: previous copy needs Git registration cleanup before path reuse")
     held = _held_removal_lock(path)
@@ -2641,6 +2635,14 @@ def finish_worktree_removal(path: Path, registration: WorktreeRemoval, *, source
                 or not isinstance(lease.reservation, HeldFolderRemovalLease)):
             raise ScratchError(f"{path}: the source lease is unavailable for Git registration cleanup")
         registration.remove(path, lease.authorized)
+
+
+def record_registration_removed(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                                fields: Mapping[str, object], registration: WorktreeRemoval) -> None:
+    """Save proof of removal for the original registration."""
+    build_folders.write_checked_removal_text(parent, removal_mark(path).name, json.dumps({
+        **fields, "registration_removed": registration.fields(),
+    }) + "\n")
 
 
 def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: bool = False) -> None:
@@ -2661,8 +2663,12 @@ def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: 
         if stage is not None and not stage.recover(path, parent=parent):
             raise ScratchError(f"{path}: the staged source could not be removed")
         registration = WorktreeRemoval.read(pending.fields)
-        if registration is not None:
+        if registration is not None and pending.fields.get("registration_removed") != registration.fields():
             finish_worktree_removal(path, registration, source_replaced=source_replaced)
+            with ExitStack() as opened:
+                authority = parent if parent is not None else opened.enter_context(
+                    build_folders.authorized_removal_parent(path))
+                record_registration_removed(path, authority, pending.fields, registration)
     if source_replaced:
         if cargo_mark.exists() if parent is None else parent.contains(cargo_mark.name):
             raise ScratchError(f"{path}: previous copy needs Cargo recovery before path reuse")
@@ -2992,6 +2998,8 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 if registration is not None:
                     saved, entry = registration
                     saved.remove_held(path, staged.authority, entry)
+                    stage = build_folders.StagedRemoval.from_tree(staged)
+                    record_registration_removed(path, staged.authority, {**fields, **stage.fields()}, saved)
 
             expected = source_status()
             if removal_guard.identity(expected) != source:

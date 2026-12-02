@@ -460,9 +460,11 @@ class AdmissionAlertSend:
         self.launch_gate: offload.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
 
-    def send(self, recipient: str, message: str) -> bool:
+    def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
+            if once_key:
+                return send_admission_alert(recipient, message, once_key=once_key)
             return send_admission_alert(recipient, message)
         finally:
             _ALERT_SEND.reset(token)
@@ -502,6 +504,11 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
 READING_ALERT = 55
 PLACEMENT_ALERT = 58
 SOURCE_ALERT = 59
+# The Head with no client row on the Alerts page: the owner hears once that its run's queue client stopped (List 1188).
+NO_CLIENT_ALERT = 67
+# A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
+# has stopped (List 1188). The factor is a rule of this code, not a value to tune.
+NO_CLIENT_REFRESH_TIMES = 2
 
 
 def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
@@ -2836,7 +2843,11 @@ class ServiceEstimatedAdmission(wire.AdmitRequest):
 
 def wait_line_name(waiting: WaitingAdmission) -> str:
     """Name a queued build from its recorded owner and step."""
-    row = waiting.row
+    return row_line_name(waiting.row)
+
+
+def row_line_name(row: records.Waiter) -> str:
+    """Name a queued build from its waiter row."""
     what = codec.row_what(row.get("what", ""), row.get("step", ""))
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
@@ -2930,6 +2941,9 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.placement_request_digests: dict[str, bytes] = {}
+        # When each waiting placement's client last asked; a request loaded at start counts from the start.
+        self.placement_heard_at: dict[str, float] = {}
+        self.heard_from_start: float = self.clock.now()
         self.input_event_count: int = 0
         self.pending_coordinators: dict[placement.SubmittingOwner, PendingCoordinatorEvidence] = {}
         self.assignments: dict[str, records.SavedPlacementAssignment] = {}
@@ -2985,6 +2999,9 @@ class AdmissionServer:
         self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
+        self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
         self.outage_alert_needs_clear: bool = True
         self.listener_started_at: float = float("inf")
@@ -3971,6 +3988,7 @@ class AdmissionServer:
                 key = self._placement_replacement_key(episode, submitted.owner)
                 self.placement_replacements[key] = ReplayEntry(refused, self.clock.now())
                 _ = self.placement_request_digests.pop(episode, None)
+                _ = self.placement_heard_at.pop(episode, None)
                 self._end_placement_rank(submitted)
             waiting = self.waiters.get(episode)
             if waiting is not None:
@@ -4379,7 +4397,8 @@ class AdmissionServer:
             and gate.queue_unit(row.get("unit", ""), session, labels) == limits.exempt_unit)
         inputs = gate.build_queue_inputs(local_rows, memories, readings, now, self.priority, unowned)
         inputs = replace(inputs, pending_remote_starts=pending_remote_starts & local_owners, local_waits=local_waits,
-                         local_machine=self.host, run_limit_exempt_owners=exempt)
+                         local_machine=self.host, run_limit_exempt_owners=exempt,
+                         stopped_clients=frozenset(self._stopped_clients(now, config.policy)) & local_owners)
         represented = {(step.run.pid, step.run.start_time) for step in inputs.running
                        if isinstance(step.run, LiveBuildRun)}
         between = tuple(step for step in evidence.between
@@ -4594,6 +4613,42 @@ class AdmissionServer:
         except (OSError, ValueError, RuntimeError) as error:
             print(f"memory admission: cannot start reading alert: {error}", file=sys.stderr)
 
+    def _stopped_clients(self, now: float, policy: records.AdmissionPolicy) -> dict[str, tuple[records.Waiter, float]]:
+        """Name each waiting placement whose client stopped asking, with the time it last asked (List 1188)."""
+        limit = NO_CLIENT_REFRESH_TIMES * policy.timing.estimate_refresh_seconds
+        stopped: dict[str, tuple[records.Waiter, float]] = {}
+        for episode, waiting in self.waiters.items():
+            if episode not in self.placement_requests:
+                continue
+            heard_at = self.placement_heard_at.get(episode, self.heard_from_start)
+            if now - heard_at >= limit:
+                stopped[records.waiter_owner(waiting.row)] = (waiting.row, heard_at)
+        return stopped
+
+    def _check_no_client(self, inputs: records.QueueInputs, policy: records.AdmissionPolicy) -> None:
+        """Tell the owner session once when a waiting run's queue client stops (List 1188)."""
+        stopped = {f"queue-no-client:{owner}:{heard_at:.0f}": (row, heard_at)
+                   for owner, (row, heard_at) in self._stopped_clients(inputs.now, policy).items()
+                   if owner in inputs.stopped_clients}
+        self.no_client_notices &= stopped.keys()
+        for key, (row, heard_at) in stopped.items():
+            if key in self.no_client_notices:
+                continue
+            self.no_client_notices.add(key)
+            session = row.get("session_id", "")
+            if not session or not switch.allowed(NO_CLIENT_ALERT):
+                continue
+            since = datetime.fromtimestamp(heard_at, user_zone()).strftime("%H:%M %Z")
+            message = (f"Build queue: your run {row_line_name(row)} has not asked the queue since {since}.\n"
+                       "Its queue client stopped, so the run cannot start. The run keeps its place, "
+                       "and the runs behind it start.\nCheck the run. If it hangs, end it.")
+            try:
+                thread = threading.Thread(target=self.no_client_alert_send.send, args=(f"session:{session}", message),
+                                          kwargs={"once_key": key}, name="admission-no-client-alert", daemon=True)
+                thread.start()
+            except RuntimeError as error:
+                print(f"memory admission: cannot send the no-client notice: {error}", file=sys.stderr)
+
     def _pass_allowed_at(self) -> float:
         """Passes start at least min_pass_gap_seconds apart, so a burst of requests shares one pass."""
         config = self.last_usable_configuration
@@ -4707,6 +4762,7 @@ class AdmissionServer:
         for reservation in result.policy.returned_claims:
             del self.slots[reservation]
         self._check_reading_alert(inputs, result, config)
+        self._check_no_client(inputs, policy)
         self.last_inputs, self.last_result, self.last_policy = inputs, result, policy
         cloud_waiters, cloud_groups = self._cloud_waiters()
         cloud_started = self._cloud_pass(inputs, self.configuration, cloud_waiters, cloud_groups)
@@ -5768,6 +5824,10 @@ class AdmissionServer:
         configuration = self.last_usable_configuration
         return configuration.waiting_pass_seconds if isinstance(configuration, records.MemoryConfig) else 0.0
 
+    def _decline_wait_seconds(self) -> float:
+        configuration = self.last_usable_configuration
+        return configuration.remote_decline_wait_seconds if isinstance(configuration, records.MemoryConfig) else 0.0
+
     def _request_host_evidence(self, request: wire.PlacementRequest,
                                destination: placement.PlacementDestination, keys: PlacementEvidenceKeys | None = None
                                ) -> placement.HostEvidence | placement.EvidenceNeeded:
@@ -6451,6 +6511,7 @@ done
                 self._end_placement_rank(request)
             _ = self.placement_requests.pop(episode, None)
             _ = self.placement_request_digests.pop(episode, None)
+            _ = self.placement_heard_at.pop(episode, None)
             _ = self.prerequisites.pop(episode, None)
             _ = self.placement_eligibility.pop(episode, None)
             self._remove_waiter(self.waiters.get(episode))
@@ -6786,6 +6847,7 @@ done
         self._end_placement_rank(request)
         del self.placement_requests[request.episode]
         _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.placement_heard_at.pop(request.episode, None)
         _ = self.prerequisites.pop(request.episode, None)
         _ = self.placement_eligibility.pop(request.episode, None)
         self._remove_waiter(self.waiters.get(request.episode), claim_disposition=WaiterClaimDisposition.RETURN)
@@ -6853,6 +6915,9 @@ done
                 and (destination.provider == "scaler" or is_mac_linux_guest(destination))
                 and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.PrelaunchRefused)):
+            # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
+            if retry.deadline > self.clock.now():
+                return retry
             return RetryAfterAvailability(report.received_at, report.outcome.reason)
         if (isinstance(retry, placement.DoNotRetry) and retry.reason in placement.SETTINGS_REFUSAL_REASONS
                 and saved.state == placement.ClosedAssignment(retry.reason)):
@@ -7340,6 +7405,11 @@ done
                 mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
         if saved is not None:
+            report = saved.terminal_report
+            if (saved.aws_refusal != "none"
+                    and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.AttemptCancelled)):
+                return self._placement_status(saved.assignment, report.outcome.reason, check_lifetime=False)
             state = self._assignment_state(saved, keys)
             if isinstance(state, placement.ClosedAssignment) and saved.assignment.destination.provider == "local":
                 return self._placement_status(saved.assignment, state.reason)
@@ -7393,7 +7463,8 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                    and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now()),
+                    and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
+                                                            self._decline_wait_seconds()),
                         placement.DoNotRetry) for candidate in selected):
                 reason = "; ".join(candidate.eligibility.reason for candidate in selected
                     if isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion)))
@@ -8149,8 +8220,36 @@ done
         except (OSError, ValueError):
             return False
         settlement = journal.settle(binding.claim, holder)
+        if not isinstance(settlement, placement.DispatchPathPending):
+            # Settlement fences the workers. Read the final list of worker folders.
+            try:
+                record = journal.read()
+            except (OSError, ValueError):
+                return False
+            if (record.binding, record.holder, record.state) != (binding, holder, settlement):
+                return False
+        refusal: placement.AttemptCancelled | placement.PrelaunchRefused | gate_dispatch.NoWorkerRefusal = (
+            gate_dispatch.NoWorkerRefusal())
+        if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.outcome, placement.AttemptCancelled)):
+            refusal = report.outcome
+        elif record.folders and (isinstance(report, placement.NoTerminalReport)
+                                 or not isinstance(report.outcome, placement.AttemptCompleted)):
+            refusal = gate_dispatch.worker_refusal(record.folders[-1])
+        key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+        if (isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none"
+                or isinstance(refusal, placement.PrelaunchRefused)
+                and (isinstance(report, placement.NoTerminalReport)
+                     or isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
+                     and report.outcome != refusal)):
+            # The worker runs main code, so its final refusal takes precedence over an old caller's retryable decline.
+            report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
+                      else placement.TerminalAttemptReport(refusal,
+                          placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
+            saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason),
+                            aws_refusal="worker" if isinstance(refusal, placement.AttemptCancelled) else saved.aws_refusal)
+            self.assignments[key] = saved
         if isinstance(settlement, placement.DispatchPathPending):
-            key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
             settled_holder = holder
 
             def read_dispatch() -> placement.DispatchPathState:
@@ -8168,8 +8267,10 @@ done
             return False
         path = placement.DispatchPathSettled()
         if (isinstance(report, placement.TerminalAttemptReport)
-                and (isinstance(report.outcome, placement.AttemptCompleted)
-                     or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused))):
+                and (isinstance(refusal, placement.AttemptCancelled) or isinstance(report.outcome, placement.AttemptCompleted)
+                     or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
+                     or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
+                     and isinstance(report.path, placement.DispatchPathSettled))):
             terminal = replace(report, path=path)
         elif (settlement == "no launch" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptDeclined)):
@@ -8206,8 +8307,8 @@ done
             return wire.Refused("the attempt is not current")
         outcome = SCALER_SETTLEMENT_REQUESTED if scaler else GUEST_SETTLEMENT_REQUESTED
         saved = self._record_settlement_request(key, saved, outcome, guest_requested_by_coordinator=not scaler)
-        if scaler:
-            _ = self._settle_aws_dispatch(saved)
+        if scaler and not self._settle_aws_dispatch(saved):
+            self.persist()
         self._schedule_pass()
         return wire.Ok()
 
@@ -8372,13 +8473,17 @@ done
                                   persist_change=persist_change)
         elif isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
             self._close_placement(saved, outcome.reason,
-                placement.retry_decision(saved.assignment.destination, outcome, report.received_at),
+                placement.retry_decision(saved.assignment.destination, outcome, report.received_at,
+                                         self._decline_wait_seconds()),
                 persist_change=persist_change)
         elif (isinstance(outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
                 and not self._settle_hana_prelaunch(saved, report)):
+            # The queue asked for this settlement; AWS did not decline, so the run takes the next placement at once.
+            wait = 0.0 if outcome.reason == SCALER_SETTLEMENT_REQUESTED.reason else self._decline_wait_seconds()
             self._close_placement(saved, outcome.reason,
                 saved.retry if isinstance(saved.retry, placement.RetryAt) else
-                placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at),
+                placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at,
+                    wait, outcome.decline_kind if isinstance(outcome, placement.PrelaunchRefused) else "temporary"),
                 persist_change=persist_change)
 
     def _report_lost_attempt(self, request: wire.ExecutionReport, outcome: placement.AttemptLost) -> wire.DispatchStatus:
@@ -8462,8 +8567,8 @@ done
                 if isinstance(connection, Connection):
                     self._record_caller_version(request, connection, persist_change=False)
                 saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
-                if saved is not None and (isinstance(saved.permission, placement.PermissionAvailable)
-                        or saved.assignment.destination.provider == "local"):
+                if saved is not None and (saved.assignment.destination.provider == "local"
+                        or isinstance(saved.permission, placement.PermissionAvailable) and saved.aws_refusal == "none"):
                     if saved.assignment.destination.provider == "local" and request.episode in self.reservations:
                         try:
                             self._end(request.episode, LocalGrantReturned())
@@ -8489,6 +8594,8 @@ done
             self.persist()
             return [wire.Ok()]
         if isinstance(request, wire.PlacementRequest):
+            if request.episode in self.placement_requests:
+                self.placement_heard_at[request.episode] = self.clock.now()
             digest = connection.placement_request_digest if isinstance(connection, Connection) else None
             if digest is None:
                 digest = hashlib.sha256(wire.encode_request(request).encode().removesuffix(b"\n")).digest()
@@ -8549,6 +8656,7 @@ done
             self._schedule_pass()
             self.placement_requests[request.episode] = request
             self.placement_request_digests[request.episode] = digest
+            self.placement_heard_at[request.episode] = self.clock.now()
             if previous is None:
                 self.prerequisites[request.episode] = request.prerequisite
             if self._placement_waiting(request):
@@ -8626,7 +8734,8 @@ done
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
                 if guest or not self._settle_hana_prelaunch(refused, terminal):
-                    retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at)
+                    retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at,
+                                                     self._decline_wait_seconds())
                     if assignment.destination.provider == "scaler":
                         refused = replace(refused, retry=retry)
                         self.assignments[key] = refused
@@ -8688,11 +8797,18 @@ done
                                    and previous.outcome == GUEST_SETTLEMENT_REQUESTED else self.clock.now())
                     terminal = placement.TerminalAttemptReport(outcome, path, received_at)
                     retry = saved.retry
+                    aws_refusal = saved.aws_refusal
                     if isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
                         retry = placement.DoNotRetry(outcome.reason)
+                    elif (assignment.destination.provider == "scaler" and isinstance(outcome, placement.AttemptCancelled)
+                          and request.aws_run_word_refused):
+                        retry = placement.DoNotRetry(outcome.reason)
+                        aws_refusal = "caller"
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
-                        retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at)
-                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim, retry=retry)
+                        retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at,
+                                                         self._decline_wait_seconds(), outcome.decline_kind)
+                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
+                                                    retry=retry, aws_refusal=aws_refusal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
                         if isinstance(path, placement.DispatchPathSettled) else previous)
@@ -10042,6 +10158,7 @@ done
         self.reading_alert_send.finish()
         self.settlement_alert_send.finish()
         self.source_alert_send.finish()
+        self.no_client_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
         os.close(self.priority_events)

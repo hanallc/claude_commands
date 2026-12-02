@@ -90,6 +90,11 @@ class RemoteEntryTests(unittest.TestCase):
         _ = ImmutableGitSeed.create(cls.case_root, "main", "Copy Tests", "copy@example.invalid",
                                     {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
         cls.case_environment = private_copy_config(cls.case_root).environment
+        # These tests cover the per-unit Mac mirrors, so the Mac keeps the per-unit build folder form.
+        settings = Path(cls.case_environment["CONF_DIR"]) / "build_folders.conf"
+        text = settings.read_text()
+        assert text.count("\nforms.build.mac=per-repository\n") == 1, text
+        _ = settings.write_text(text.replace("\nforms.build.mac=per-repository\n", "\nforms.build.mac=per-unit\n"))
         _ = cls.case_root.rename(cls.case_seed)
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -619,32 +624,39 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
         if key in self.interruption_seeds:
             _ = self.restore_interrupted_mirror(original, key)
             return
-        authority = tree.parent / ("." + tree.name + ".copy-removing.json")
+        authority = floor_claims.removal_authority_path(tree)
         receive = mirror_arguments(replace(original, owner="beta", session="beta-session"), "mirror-receive")
-        clear = copies.clear_mirror_content
-        unlink = Path.unlink
+        parent_info = tree.parent.stat()
+        mkdir = os.mkdir
+        write_checked = build_folders.write_checked_removal_text
+        unlink = build_folders.AuthorizedRemovalParent.unlink
 
-        def clear_content(path: Path, pending: dict[str, object]) -> None:
-            clear(path, pending)
-            if stage == "clear":
+        def make_empty_mirror(path: str | Path, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            mkdir(path, mode, dir_fd=dir_fd)
+            if (stage == "clear" and path == tree.name and dir_fd is not None
+                    and os.path.samestat(os.fstat(dir_fd), parent_info)):
                 raise InterruptedError("receive stopped")
 
-        def write_metadata(path: Path, content: str) -> None:
-            write_text_atomic(path, content)
-            if (stage == "record" and path == tree / ".copy-record.json"
-                    or stage == "marker" and path == tree / ".mac-test-mirror"):
+        def write_metadata(parent: build_folders.AuthorizedRemovalParent, name: str, content: str) -> None:
+            write_checked(parent, name, content)
+            if parent.path == tree and (stage, name) in (
+                    ("record", floor_claims.MIRROR_RECORD), ("marker", floor_claims.MIRROR_MARK)):
                 raise InterruptedError("receive stopped")
 
-        def unlink_authority(path: Path, missing_ok: bool = False) -> None:
-            if stage == "authority" and path == authority:
+        def unlink_authority(parent: build_folders.AuthorizedRemovalParent, name: str) -> None:
+            if stage == "authority" and parent.path == authority.parent and name == authority.name:
                 raise InterruptedError("receive stopped")
-            unlink(path, missing_ok=missing_ok)
+            unlink(parent, name)
 
-        with (mock.patch.object(copies, "clear_mirror_content", side_effect=clear_content),
-              mock.patch.object(copies, "write_text_atomic", side_effect=write_metadata),
-              mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink_authority),
+        with (mock.patch.object(os, "mkdir", side_effect=make_empty_mirror),
+              mock.patch.object(build_folders, "write_checked_removal_text", side_effect=write_metadata),
+              mock.patch.object(build_folders.AuthorizedRemovalParent, "unlink", new=unlink_authority),
               self.assertRaisesRegex(InterruptedError, "receive stopped")):
             _ = copies.mirror_run(receive)
+        self.assertFalse((tree / "leftover").exists())
+        self.assertEqual((tree / floor_claims.MIRROR_RECORD).exists(), stage != "clear")
+        self.assertEqual((tree / floor_claims.MIRROR_MARK).exists(), stage in ("marker", "authority"))
+        self.assertTrue(authority.is_file())
         self.save_interrupted_mirror(original, key)
 
     def test_registered_owner_removes_after_each_receive_recovery_interruption(self) -> None:

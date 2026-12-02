@@ -3,7 +3,8 @@
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
-A Blocked item that waits only on After links goes to Working when those items are done.
+An After link sets the Blocked mark and keeps the state.
+When only completed After links hold the item, the List clears Blocked and starts the item.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
 The scheduled run does the next step of the item, and the message names the start time.
@@ -77,7 +78,8 @@ If an unreadable item names any joined row in its review links, the join stops b
 The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
-When standalone Review files a report on a **Needs me** or **Delivered** item, the item moves to **Working**.
+When standalone Review files a report, it clears the **Needs me** mark.
+A **Delivered** item moves to **Working**.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
 The item with the report shows its reply regardless of the review link location.
@@ -144,11 +146,25 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.
   The read leaves out Question items. A question has no work.
-  Needs me, Blocked and Paused items show under Working, with their state word as the mark.
+  A marked item keeps its state and place. The read shows the first mark in this order: Needs me, New answer, Blocked, Paused.
   Queued items not in the order file come after the ordered ones, by number.
   The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
+
+### Marks
+
+Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
+Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
+Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
+Blocked requires `--blocked-by`.
+A question to nate marks a work item Needs me. An unread reply to nate marks it New answer until Mark read.
+The record and its log save the `marks` field. Answered is a state of Question items.
+
+`the_list.py mark-move` prints the changes. Add `--write` to save them under the List lock.
+The reader and the move restore the work state from before the wait. Both use Working if the log has no prior work state.
+An old Answered work item gets New answer if the answer is unread.
+A second write prints `unchanged`.
 
 ### Owner move
 

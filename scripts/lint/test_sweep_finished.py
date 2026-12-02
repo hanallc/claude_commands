@@ -12,13 +12,15 @@ import tempfile
 import time
 import unittest
 from collections.abc import Mapping
-from contextlib import redirect_stdout
+from contextlib import AbstractContextManager, redirect_stdout
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_folders, conf, removal_guard
+from scripts.lib import build_copies, build_folders, conf, finished_output, removal_guard
+from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -66,7 +68,7 @@ class FinishedFolderTests(unittest.TestCase):
         text = io.StringIO()
         read = (mock.patch.object(removal_guard, "read", side_effect=guard) if isinstance(guard, Exception)
                 else mock.patch.object(removal_guard, "read", return_value=guard))
-        with read, mock.patch.object(sweep, "assess_whole_folder", self.assess), redirect_stdout(text):
+        with read, mock.patch.object(finished_output, "assess_whole_folder", self.assess), redirect_stdout(text):
             self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint")), 0)
         return text.getvalue()
 
@@ -78,7 +80,7 @@ class FinishedFolderTests(unittest.TestCase):
             _ = output(self.build, name, repo=repo, unit=unit)
         (self.build / "proof" / "unit" / "link").symlink_to(gone)
         _ = self.sweep()
-        self.assertEqual(self.assessed, [(gone, sweep.FINISHED_REASON)])
+        self.assertEqual(self.assessed, [(gone, finished_output.FINISHED_REASON)])
 
     def test_a_repository_without_a_worktree_folder_assesses_nothing(self) -> None:
         _ = output(self.build, "gone")
@@ -201,6 +203,198 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertTrue((units / "landed/.git").exists())
 
 
+class FinishedNumberedCopyTests(unittest.TestCase):
+    root: Path = Path()
+    source: Path = Path()
+    settings: Path = Path()
+    commit: str = ""
+    now: float = 0
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-copies-"))).resolve()
+        configuration = private_copy_config(self.root)
+        self.settings = configuration.settings
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **configuration.environment,
+            "HOME": str(self.root),
+            "STAFF_FILE": str(self.root / "staff.json"),
+            "BUILDLOG_DIR": str(self.root / "buildlog"),
+        })))
+        self.source = self.root / "proof"
+        self.source.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(self.source)], check=True, timeout=30)
+        _ = subprocess.run(["git", "-C", str(self.source), "remote", "add", "origin",
+                            "git@example.invalid:group/proof.git"], check=True, timeout=30)
+        _ = (self.source / "source.txt").write_text(CANARY)
+        self.commit = commit_repository(self.source, "Create the fixture")
+        self.now = time.time()
+
+    def idle_copy(self, number: int) -> Path:
+        with build_copies.take_copy(self.source, self.commit, showrunner="proof", unit="unit",
+                                    work="sweep", purpose="test",
+                                    selection=build_copies.ExactCopyRequest(number)) as copy:
+            path = copy.path
+        old = self.now - 10 * sweep.DAY_SECONDS
+        os.utime(path / build_folders.COPY_USE_STAMP, (old, old))
+        return path
+
+    def run_sweep(self, mode: str, *, dry_run: bool = False) -> tuple[int, str]:
+        _ = write_config_fixture(self.settings, f"removal.mode={mode}\n")
+        with redirect_stdout(io.StringIO()) as output:
+            status = sweep.sweep_unused_folders(dry_run, now=self.now, lint_settings=conf.read("lint"))
+        return status, output.getvalue()
+
+    def records(self) -> str:
+        return "".join(path.read_text() for path in (self.root / "buildlog").rglob("*.jsonl"))
+
+    def test_report_lists_an_idle_numbered_copy_without_removing_it(self) -> None:
+        path = self.idle_copy(1)
+        with mock.patch.object(build_copies, "remove_numbered_copy") as remove:
+            status, printed = self.run_sweep("report")
+            self.assertEqual(status, 0, printed)
+            self.assertIn(f"kept for a manual removal list: {path} (sweep, expired build folder)", printed)
+            lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+            self.assertEqual(len(lists), 1)
+            row = removal_guard.ListedEntry.parse(lists[0].read_text().strip())
+            self.assertEqual((row.path, row.reason, row.fingerprint), (path, "expired build folder", ""))
+
+            status, printed = self.run_sweep("remove", dry_run=True)
+            self.assertEqual(status, 0, printed)
+            self.assertIn(f"kept for a manual removal list: {path} (sweep, expired build folder)", printed)
+            self.assertFalse(any(line.startswith("removal list: ") for line in printed.splitlines()))
+        remove.assert_not_called()
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
+        path = self.idle_copy(1)
+        with mock.patch.object(build_copies, "remove_numbered_copy", wraps=build_copies.remove_numbered_copy) as remove:
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        unused_days = conf.read_or_repository("build_folders").whole("folders.unused_days")
+        remove.assert_called_once_with(path, unused_before=self.now - unused_days * sweep.DAY_SECONDS)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        for removed in (path, path.with_suffix(".lock"), build_folders.lease_path(path)):
+            self.assertFalse(os.path.lexists(removed), removed)
+        records = self.records()
+        self.assertIn('"copy release"', records)
+        self.assertIn(str(path), records)
+
+    def test_remove_mode_keeps_a_copy_refused_by_the_claim_and_continues(self) -> None:
+        busy = self.idle_copy(1)
+        free = self.idle_copy(2)
+        claim = build_copies.claim_unused_build_folder
+
+        def claim_copy(path: Path) -> AbstractContextManager[None]:
+            if path == busy:
+                raise build_copies.BuildFolderInUse("copy started after listing")
+            return claim(path)
+
+        with mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=claim_copy) as claim_again:
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 1, printed)
+        self.assertEqual(claim_again.call_args_list, [mock.call(busy), mock.call(free)])
+        self.assertIn(f"kept {str(busy)!r}: copy started after listing\n", printed)
+        self.assertIn(f"removed numbered copy {str(free)!r}\n", printed)
+        self.assertTrue(busy.is_dir())
+        self.assertFalse(free.exists())
+        records = self.records()
+        self.assertIn(str(free), records)
+        self.assertNotIn(str(busy), records)
+
+    def test_remove_mode_keeps_a_copy_used_after_listing(self) -> None:
+        path = self.idle_copy(1)
+        claim = build_copies.claim_unused_build_folder
+
+        def claim_after_use(candidate: Path) -> AbstractContextManager[None]:
+            os.utime(candidate / build_folders.COPY_USE_STAMP, (self.now, self.now))
+            return claim(candidate)
+
+        with mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=claim_after_use) as claim_again:
+            status, printed = self.run_sweep("remove")
+        claim_again.assert_called_once_with(path)
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(path)!r}:", printed)
+        self.assertIn("expiry cutoff", printed)
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_records_a_copy_when_git_prune_fails(self) -> None:
+        failures = (build_copies.CopyGitFailure("git worktree prune timed out"), FileNotFoundError("git is missing"))
+        for number, failure in enumerate(failures, 1):
+            with self.subTest(failure=type(failure).__name__):
+                path = self.idle_copy(number)
+                record = build_folders.numbered_copy_record(path)
+                assert isinstance(record, build_folders.NumberedCopySource)
+
+                with mock.patch.object(build_copies, "_git", side_effect=failure) as git:
+                    status, printed = self.run_sweep("remove")
+                git.assert_called_once_with(self.source, "worktree", "prune")
+                self.assertEqual(status, 1, printed)
+                self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+                kept, = (line for line in printed.splitlines() if line.startswith(f"kept Git entry for {str(path)!r}: "))
+                self.assertIn(str(failure), kept)
+                self.assertFalse(path.exists())
+                self.assertTrue(record.git_directory.is_dir())
+                records = self.records()
+                self.assertIn('"copy release"', records)
+                self.assertIn(str(path), records)
+
+    def test_remove_mode_keeps_a_copy_when_folder_removal_fails(self) -> None:
+        path = self.idle_copy(1)
+        failure = OSError("cannot remove the checkout")
+        with mock.patch.object(build_folders, "remove_build_folder", side_effect=failure):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 1, printed)
+        self.assertIn(f"kept {str(path)!r}: {failure}\n", printed)
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_finishes_a_saved_removal_with_a_recent_use_stamp(self) -> None:
+        path = self.idle_copy(1)
+        os.utime(path / build_folders.COPY_USE_STAMP, (self.now, self.now))
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"{path} (sweep, saved numbered copy removal)", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        for entry in (path, record.git_directory, build_folders.lease_path(path), path.with_suffix(".lock")):
+            self.assertFalse(os.path.lexists(entry), entry)
+        records = self.records()
+        self.assertIn('"copy release"', records)
+        self.assertIn(str(path), records)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+    def test_remove_mode_removes_an_idle_numbered_copy_in_bubblewrap(self) -> None:
+        sandbox = RemovalSandbox(self.root / "sandbox")
+        sandbox.configure()
+        outside = sandbox.outside.read_bytes()
+        git = shutil.which("git")
+        assert git is not None
+        result = sandbox.python(
+            "-c", """
+import os
+import sys
+import unittest
+
+sys.path.insert(0, sys.argv.pop(1))
+os.environ["PATH"] = sys.argv.pop(1) + os.pathsep + os.environ["PATH"]
+unittest.main(module=None)
+""",
+            str(LINUX_CHECKOUT), str(Path(git).resolve().parent),
+            "scripts.lint.test_sweep_finished.FinishedNumberedCopyTests."
+            + "test_remove_mode_removes_an_idle_numbered_copy_and_records_it",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Ran 1 test", result.stderr)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+
+
 PROOF = """
 from pathlib import Path
 import subprocess
@@ -275,7 +469,7 @@ class FinishedFolderProofTests(unittest.TestCase):
         lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         self.assertEqual(len(lists), 1, printed)
         rows = [removal_guard.ListedEntry.parse(line) for line in lists[0].read_text().splitlines()]
-        self.assertEqual([(row.path, row.reason) for row in rows], [(PRIVATE / "gone", sweep.FINISHED_REASON)])
+        self.assertEqual([(row.path, row.reason) for row in rows], [(PRIVATE / "gone", finished_output.FINISHED_REASON)])
         self.assertTrue(rows[0].fingerprint)
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)

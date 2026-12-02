@@ -660,7 +660,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     content = (STYLE + page_frame.title("Mockups", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
-               + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
+               + '<div data-image-layout><nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' data-handled-answers="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'

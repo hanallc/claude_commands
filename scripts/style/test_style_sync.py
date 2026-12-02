@@ -1227,6 +1227,34 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertFalse(directory.exists())
         self.assertFalse(registration.exists())
 
+    def test_lint_cleanup_keeps_the_intent_when_only_gitdir_is_deleted(self) -> None:
+        directory = self.stale_dir("partial-registration", ended_pid(), registered=True)
+        checkout = directory / "checkout"
+        registration = git_files.at(checkout).git_dir
+        self.assertTrue((registration / "gitdir").is_file())
+        remove = build_folders.CheckedRemovalTree.remove
+
+        def refuse_registration(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+            if tree.authority.path == registration.parent:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                child = os.open(tree.path.name, flags, dir_fd=tree.authority.directory)
+                try:
+                    os.unlink("gitdir", dir_fd=child)
+                finally:
+                    os.close(child)
+                raise OSError("stop after deleting gitdir")
+            remove(tree, repair_access=repair_access)
+
+        with mock.patch.object(build_folders.CheckedRemovalTree, "remove", refuse_registration):
+            self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertTrue(checkout.is_dir())
+        self.assertTrue(scratch.removal_mark(checkout).is_file())
+        self.assertFalse((registration / "gitdir").exists())
+        self.assertTrue((registration / "HEAD").is_file())
+        self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertFalse(directory.exists())
+        self.assertFalse(registration.exists())
+
     @unittest.skipUnless(sys.platform == "linux", "Linux identifies same-device mounts by mount ID.")
     def test_lint_cleanup_checks_a_mounted_sibling_before_removing_the_checkout(self) -> None:
         directory = self.stale_dir("mounted-sibling", ended_pid(), registered=True)

@@ -42,7 +42,7 @@ from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
 from scripts.message import send_budget, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
-from scripts.lib import atomic_file, build_folders, conf, copy_record, removal_guard
+from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, removal_guard
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
@@ -1201,13 +1201,13 @@ class ProcessUseTests(SweepCase):
         for argv, folder in cases:
             with self.subTest(argv=argv):
                 fake_process(self.proc, 10, exe="/usr/bin/cargo", cwd=str(self.workspace), argv=tuple(argv))
-                with mock.patch.object(sweep, "cargo_folder_settings", wraps=cargo_target_config.cargo_folder_settings) as reader:
+                with mock.patch.object(finished_output, "cargo_folder_settings", wraps=cargo_target_config.cargo_folder_settings) as reader:
                     self.assertEqual(self.uses(), {str(folder): f"runs cargo-nextest in {self.workspace}"})
                     self.assertEqual(reader.call_count, 1)
                 shutil.rmtree(self.proc)
         _ = legacy.write_text('[build\n')
         fake_process(self.proc, 10, exe="/usr/bin/cargo", cwd=str(self.workspace), argv=("cargo", "nextest", "run"))
-        with mock.patch.object(sweep, "cargo_folder_settings", wraps=cargo_target_config.cargo_folder_settings) as reader:
+        with mock.patch.object(finished_output, "cargo_folder_settings", wraps=cargo_target_config.cargo_folder_settings) as reader:
             self.assertEqual(self.uses(), {str(self.hana): f"runs cargo-nextest in {self.workspace}"})
             self.assertEqual(reader.call_count, 1)
 
@@ -8366,6 +8366,18 @@ class MacCullTests(SweepCase):
         self.assertFalse(older.exists())
         self.assertTrue(newer.is_file())
         self.assertEqual(marker.read_text(), "keep")
+
+    def test_post_run_trim_refuses_a_checkout_outside_both_roots(self) -> None:
+        tree, payload = cargo_target(self.build_home / "unmanaged", "sample", APP, time.time())
+        checkout = tree.parents[1]
+        (checkout / floor_claims.MIRROR_MARK).touch()
+        with (build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.SHARED,
+                                            root=checkout.parent) as descriptor,
+              mock.patch.dict(os.environ, {sweep.BUDGET_ENV: "0",
+                                           floor_claims.MIRROR_LEASE_FDS: str(descriptor)})):
+            self.assertEqual(sweep.sweep_workspace(str(tree.parent), conf.read("lint"), False, 60,
+                                                   mac_trim=sweep.MacRunTrim.LEASED_MIRROR), 2)
+        self.assertTrue(payload.is_file())
 
 
 FLOOR_FIXTURE_IMPORTS = """

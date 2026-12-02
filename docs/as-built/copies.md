@@ -157,7 +157,8 @@ Each copy is checked under its claim lock with `build_copies.claim_unused_build_
 A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
 A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
 The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
-Each release prints `removed <path>` and writes one `sweep_trim` build log row with the `copy release` cause and the `whole` extent.
+Each release prints `removed <path>`.
+Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
@@ -197,18 +198,41 @@ Participating writers must honor the removal locks through deletion. A transient
 Native macOS verification must cover these operations.
 
 - Linked Git review and rescue
+- Cargo directory identity checks
 - Path lookup after a mirror moves
 - Mount table change detection
 - Permission repair and restoration through a directory descriptor
 - Staging with `renameatx_np`
 
-The copies command syncs a removal intent row before it deletes a folder or releases a remaining lock and lease pair.
+The command syncs a removal intent before it deletes a numbered copy or an ended test run.
+It also syncs a removal intent before it releases a remaining lock and lease pair.
 A prune intent reports zero freed bytes. If the prune fails, the command syncs a failure row.
 Cargo paths outside the checkout identify retained output for the removal report.
 
+The command removes finished worktree output at `/build/<repo>/<unit>/<short>` in either sweep mode.
+The command and the sweep share the checks in `scripts/lib/finished_output.py`.
+Removal checks that the worktree is absent and holds the move lock, output claim, and output lease.
+The command records finished output removal in the build log.
+In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
+The numbered copy check and removal use the same held parent and checkout identity.
+The command releases the remaining lock and lease through the mount-checked walk.
+The second prune uses the unit identity from the first prune.
+
+The retired unit's showrunner can remove its claim locks and allocation lock.
+Any showrunner can remove the locks if the staff record has no row for the unit.
+The command requires every existing lock to be free.
+It checks the lock tree for links and mounts before removal.
+It holds both coordination locks and all existing child locks during the check.
+It syncs each existing lock's path and the caller's name before unlinking the checked inode.
+It removes the allocation lock last.
+The command removes temporary coordination locks without a build log row.
+
+A lint retry uses the saved registration identity and file list when `gitdir` is absent.
+A scratch retry keeps the intent if it cannot prove that the recorded Git registration was removed.
+
 Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
-The two-day sweep lists idle numbered copies with expired use stamps for manual review.
+In report mode, the two-day sweep lists idle numbered copies with expired use stamps.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.
 
 `RemoteMirror` records the owner, repository, host, mirror path, and holder session.

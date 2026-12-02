@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stdout, redirect_stderr
 from pathlib import Path
@@ -884,6 +884,30 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         self.assertIsInstance(result, scratch.KeptFolder)
         self.assertTrue(path.is_dir())
         self.assertTrue(scratch.removal_mark(path).is_file())
+        self.assertTrue((moved / registration.relative_to(source) / "HEAD").is_file())
+
+    def test_retry_keeps_the_intent_if_the_common_parent_moves_after_source_deletion(self) -> None:
+        source, _ = self.copy_with_published_head("linked-source")
+        path = self.base / "linked"
+        self.git(source, "worktree", "add", "--detach", "-q", str(path))
+        registration = git_files.at(path).git_dir
+        moved = source.with_name("moved-source")
+        remove = build_folders.CheckedRemovalTree.remove
+
+        def move_common(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False,
+                        metadata_last: Collection[str] = ()) -> None:
+            remove(tree, repair_access=repair_access, metadata_last=metadata_last)
+            if tree.authority.path == path.parent:
+                _ = source.rename(moved)
+
+        with mock.patch.object(build_folders.CheckedRemovalTree, "remove", move_common):
+            self.assertIsInstance(scratch.remove_folder(path), scratch.KeptFolder)
+        self.assertFalse(path.exists())
+        intent = scratch.removal_mark(path)
+        self.assertTrue(intent.is_file())
+        with self.assertRaisesRegex(scratch.ScratchError, "cannot prove"):
+            scratch.remove_marked(path)
+        self.assertTrue(intent.is_file())
         self.assertTrue((moved / registration.relative_to(source) / "HEAD").is_file())
 
     def test_retry_clears_the_git_registration_left_by_sigkill_after_staging(self) -> None:
@@ -3694,6 +3718,23 @@ print(scratch.target('gate:proof', 'tree'))
         self.assertIsInstance(record, copy_record.Registered)
         assert isinstance(record, copy_record.Registered)
         self.assertEqual(record.task, ROW)
+
+    def test_adopt_refuses_build_roots_and_former_fixed_folders(self) -> None:
+        root = build_folders.build_root()
+        with (self.subTest(source="configured build root ancestor"),
+              mock.patch.object(shutil, "move", side_effect=AssertionError("Adopt tried to move the build root")),
+              self.assertRaisesRegex(scratch.ScratchError, "configured build root")):
+            _ = scratch.adopt(self.base, ROW)
+
+        with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="demo") as folder:
+            _ = (folder / "output").write_text("Keep this output\n")
+        former = self.base / "former-build"
+        _ = root.rename(former)
+        with (self.subTest(source="former fixed folder ancestor"),
+              mock.patch.object(shutil, "move", side_effect=AssertionError("Adopt tried to move a fixed folder")),
+              self.assertRaisesRegex(scratch.ScratchError, "fixed build folder")):
+            _ = scratch.adopt(former, ROW)
+        self.assertEqual((former / folder.relative_to(root) / "output").read_text(), "Keep this output\n")
 
     def test_renew_moves_the_records_time(self) -> None:
         path = scratch.new(RUN)

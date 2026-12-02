@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.lib import build_folders, process_group
+from scripts.lib import build_folders, copy_record, process_group
 from types import MappingProxyType
 from typing import Literal, cast
 
@@ -407,8 +407,9 @@ def _review_lint_checkout(tree: build_folders.AuthorizedRemovalParent) -> LintCh
 
 
 def _find_lint_registration(checkout: Path, worktrees: build_folders.AuthorizedRemovalParent,
-                            common: build_folders.AuthorizedRemovalParent, opened: ExitStack) -> LintRegistration | None:
-    """Hold the one Git registration that names this checkout."""
+                            common: build_folders.AuthorizedRemovalParent, opened: ExitStack,
+                            saved_identity: object) -> LintRegistration | None:
+    """Hold the Git registration that names this checkout or matches its saved identity."""
     registration = None
     for name in os.listdir(worktrees.directory):
         with ExitStack() as candidate:
@@ -417,7 +418,14 @@ def _find_lint_registration(checkout: Path, worktrees: build_folders.AuthorizedR
                 if not stat.S_ISDIR(info.st_mode):
                     continue
                 entry = candidate.enter_context(worktrees.open_child(name, info))
-                if not _registration_names_checkout(entry, checkout):
+                saved = saved_identity == [info.st_dev, info.st_ino]
+                try:
+                    names_checkout = _registration_names_checkout(entry, checkout)
+                except FileNotFoundError:
+                    names_checkout = saved
+                if not names_checkout:
+                    if saved:
+                        raise Refusal(f"{checkout}: the saved Git registration names a different checkout")
                     continue
             except FileNotFoundError:
                 continue
@@ -434,15 +442,22 @@ def _registration_names_checkout(entry: build_folders.AuthorizedRemovalParent, c
 
 
 def _remove_lint_registration(checkout: Path, worktrees: build_folders.AuthorizedRemovalParent,
-                              registration: LintRegistration) -> None:
+                              registration: LintRegistration, *, saved_identity: object) -> None:
     """Remove the checked Git registration without opening the checkout path."""
     name, info = registration.name, registration.identity
     try:
         entry = registration.entry
+
+        def still_registered() -> bool:
+            try:
+                return _registration_names_checkout(entry, checkout)
+            except FileNotFoundError:
+                return saved_identity == [info.st_dev, info.st_ino]
+
         with _hold_lint_busy_mark(entry):
             if not build_folders.remove_build_folder(worktrees.path / name, parent=worktrees, expected=info,
                                                      wait=False, transient_lock=True,
-                                                     prepare=lambda: _registration_names_checkout(entry, checkout)):
+                                                     prepare=still_registered):
                 raise Refusal(f"{checkout}: Git registration could not be removed")
     except FileNotFoundError:
         try:
@@ -547,6 +562,11 @@ def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | N
                 return False
             parent = opened.enter_context(authority.open_child(directory.name, status))
             checkout = parent.path / "checkout"
+            pending = scratch.read_checked_task_record(parent, scratch.removal_mark(checkout).name)
+            if isinstance(pending, copy_record.UnreadableRecord):
+                raise Refusal(pending.reason)
+            saved_identity = (pending.fields.get("registration_identity")
+                              if isinstance(pending, copy_record.Registered) else None)
             common_path = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
             worktrees = None
             registration = None
@@ -556,7 +576,10 @@ def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | N
                 common = opened.enter_context(common_parent.open_child(
                     common_path.name, common_parent.check_entry(common_path.name)))
                 worktrees = opened.enter_context(common.open_child("worktrees", common.check_entry("worktrees")))
-                registration = _find_lint_registration(checkout, worktrees, common, opened)
+                registration = _find_lint_registration(checkout, worktrees, common, opened, saved_identity)
+            if registration is not None and saved_identity not in (None, []):
+                if saved_identity != [registration.identity.st_dev, registration.identity.st_ino]:
+                    raise Refusal(f"{checkout}: the Git registration changed after removal began")
             before = _lint_checkout_info(parent)
             cargo: tuple[scratch.SavedCargoOutput, ...] = ()
             reviewed = None
@@ -592,7 +615,7 @@ def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | N
 
                 def clear_registration() -> None:
                     if worktrees is not None and registration is not None:
-                        _remove_lint_registration(checkout, worktrees, registration)
+                        _remove_lint_registration(checkout, worktrees, registration, saved_identity=saved_identity)
 
                 def delete(staged: build_folders.CheckedRemovalTree) -> None:
                     mark = scratch.removal_mark(checkout).name

@@ -43,7 +43,7 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
-from scripts.lib import atomic_file, conf, scratch, session_folder
+from scripts.lib import atomic_file, conf, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
@@ -1677,7 +1677,7 @@ def accepts_gzip(header: str) -> bool:
 def builds_operator(peer: tuple[str, int]) -> bool:
     """Authenticate the TCP peer through Tailscale."""
     def read(timeout: float, *args: str) -> dict[str, object]:
-        result = subprocess.run(["tailscale", *args], capture_output=True, text=True,
+        result = subprocess.run(tailscale.argv(*args), capture_output=True, text=True,
                                 timeout=timeout, check=True)
         return cast(dict[str, object], json.loads(result.stdout))
 
@@ -2129,6 +2129,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             themed = settings_page.with_theme(content, settings_page.theme(cast(ReviewLinksServer, self.server).store_folder))
             if themed is not content:
                 content, prepared = themed, b""
+        self.send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+
+    def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                              headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
         headers.update(self.gzip_headers())
         if "Content-Encoding" in headers:
             compress = _cached_gzip_content if cache_gzip else gzip_content
@@ -3278,16 +3282,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.version_list_document(query, fields.get("item", [""])[0], delivery,
                                                    detail_only=detail_only)
                         return
-                if server.mode is ServerMode.LIVE:
-                    page = server.studio_cache.read(query)
-                    content, prepared = page.body, page.gzip_body
-                else:
-                    content, prepared = server.studio_document(query), b""
+                page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
+                        else server.studio_document(query))
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
-        self.html_response(200, content, delivery_pending=delivery, prepared=prepared, cache_gzip=bool(prepared))
+        if isinstance(page, studio_cache.StudioPage):
+            self.studio_response(page, delivery, conditional="delivery" not in fields)
+        else:
+            self.html_response(200, page, delivery_pending=delivery)
+
+    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+        """Send the current Studio page, its changes, or an empty confirmation."""
+        headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
+        if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
+            self.send_response(304)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Vary", "Accept-Encoding")
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            return
+        if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
+                and isinstance(page.previous, studio_cache.PreviousStudioRender)
+                and self.headers.get("If-None-Match") == page.previous.etag
+                and isinstance(delta := page.delta, studio_cache.StudioDelta)):
+            self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
+            return
+        self.send_encoded_response(200, page.body, "text/html; charset=utf-8", headers, page.gzip_body)
 
     def org_chart_document(self, fields: dict[str, list[str]]) -> None:
         """Serve the org chart of the Studio and the queue of the open person (List 1103)."""
@@ -5229,7 +5252,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
-            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_version())
+            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_version(),
+                                             settings_page.theme(self.store_folder))
 
     def list_review_version(self) -> str:
         """Name the Review records that a Studio render reads; empty while it reads them from disk."""

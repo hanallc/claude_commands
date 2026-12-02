@@ -63,7 +63,20 @@ from scripts.test_times import gate_record
 
 @dataclass(frozen=True)
 class CloudDeclined:
+    """AWS took no run; the decline kind says what the decline closes."""
     reason: str
+    decline_kind: placement.DeclineKind = 'temporary'
+
+
+class GateRequestRefused(GateRefused):
+    """The request or the tested tree is at fault, so the run ends."""
+
+
+def worker_declined(declined: CloudDeclined) -> dict[str, object]:
+    """Save the worker decline so the queue reads its kind even when an old tree relays only the reason."""
+    status = {'temporary': 'fallback', 'aws_closed': gate_dispatch.AWS_CLOSED,
+              'run_ends': gate_dispatch.RUN_WORD_REFUSED}[declined.decline_kind]
+    return {'status': status, 'reason': declined.reason}
 
 
 @dataclass(frozen=True)
@@ -1163,7 +1176,7 @@ class GateWorker:
             return AwsOn()
         switch = aws_switch(settings())
         if not isinstance(switch, AwsOn):
-            return CloudDeclined(cloud_gate_off_reason(switch))
+            return CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')
         if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord):
             from scripts.build_targets.gate_targets import configured_scaler_gate
 
@@ -1173,7 +1186,8 @@ class GateWorker:
             except conf.Unusable as error:
                 return CloudDeclined(str(error))
             if not isinstance(candidate.eligibility, placement.AllowedHost):
-                return CloudDeclined(f'The AWS scaler is {candidate.eligibility.reason}')
+                # A target switched off in the registry closes AWS for the run, as the main switch does.
+                return CloudDeclined(f'The AWS scaler is {candidate.eligibility.reason}', 'aws_closed')
         return switch
 
     def _launch_access(self, request: dict[str, object], deployment: dict[str, object]) -> AbstractContextManager[None]:
@@ -1204,6 +1218,7 @@ class GateWorker:
 
     def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> str | CloudDeclined:
         attempt = ledger.text(request, 'attempt')
+        mode = ledger.text(request, 'mode')
         self.book.require_gate_launchable(attempt)
         path = folder / 'launch.json'
         resuming = path.exists()
@@ -1228,12 +1243,12 @@ class GateWorker:
                       flush=True)
             if len(deployed.unsupported_types) == len(sizes) and not resuming:
                 self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
-                return CloudDeclined('The stack allows no configured gate type; run deploy.py up')
+                return CloudDeclined('The stack allows no configured gate type; run deploy.py up', 'aws_closed')
         pin = saved_pin(request)
         variants: Sequence[GateLaunchVariant] = tuple(variant for variant in deployed.variants if pin.admits(variant))
         if not variants and not resuming:
             self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
-            return CloudDeclined(f'No deployed gate subnet matches {pin.words()}')
+            return CloudDeclined(f'No deployed gate subnet matches {pin.words()}', 'aws_closed')
         expires = ledger.instant(request, 'expires')
         if not resuming:
             if 'retry_launch' in request:
@@ -1241,7 +1256,7 @@ class GateWorker:
             else:
                 readings = self.live_spot_prices(variants)
                 live_prices = [price for reading in readings if reading.used for price in reading.prices]
-                variants = self.rank_variants(variants, ledger.text(request, 'mode'), live_prices,
+                variants = self.rank_variants(variants, mode, live_prices,
                                               outside_daily_limit=OUTSIDE_DAILY_LIMIT in request,
                                               request_expiry=expires)
                 if not variants:
@@ -1278,7 +1293,7 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('paired trial')
             if request.get('named_modules') is True:
                 return gate_record.NoGateTimeLimit('named modules')
-            targeted = gate.SuiteMode(str(request['mode'])) is gate.SuiteMode.TARGETED and not request.get('full', False)
+            targeted = mode == gate.SuiteMode.TARGETED.value and not request.get('full', False)
             return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
 
         skipped_for_time = False
@@ -1453,7 +1468,7 @@ class GateWorker:
                 if not definite_refusal(str(error)):
                     raise
                 self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
-                return CloudDeclined(f'{size} in {zone}: {launch_error_code(str(error))}')
+                return CloudDeclined(f'{size} in {zone}: {launch_error_code(str(error))}', 'aws_closed')
             else:
                 # The time check stopped the send. Clear the launch marker before the next variant.
                 skipped_for_time = True
@@ -1537,7 +1552,7 @@ class GateWorker:
                 with step('launch_switch'):
                     switch = self.launch_switch(request)
                 if isinstance(switch, CloudDeclined):
-                    return {'status': 'fallback', 'reason': switch.reason}
+                    return worker_declined(switch)
             # Read the wait before any launch, so a bad value costs no box.
             unreachable_wait_s = target_config.unreachable_wait_seconds(conf.read_or_repository('build_targets'))
             with step('reconcile'):
@@ -1582,7 +1597,7 @@ class GateWorker:
                     return {'status': 'fallback', 'reason': reason}
             launched = self._start(folder, request, deployment, new_launch=new_launch)
             if isinstance(launched, CloudDeclined):
-                return {'status': 'fallback', 'reason': launched.reason}
+                return worker_declined(launched)
             instance = launched
             prefix = 'artifacts/' + attempt + '/'
             log_key = prefix + 'gate.log'
@@ -1984,12 +1999,12 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
         if entry.kind != 'blob' or not is_test_module(name) or '__pycache__' in path.parts[:-1]:
             continue
         if len(path.parts) < 3:
-            raise GateRefused(f'test module must be in a suite folder under scripts/: {path.name}')
+            raise GateRequestRefused(f'test module must be in a suite folder under scripts/: {path.name}')
         modules.append(name)
     if isinstance(selected, gate.TreeSelection):
         paths = set(selected.paths)
         if not paths <= set(modules):
-            raise GateRefused('selected modules are absent from the tested tree')
+            raise GateRequestRefused('selected modules are absent from the tested tree')
         modules = [name for name in modules if name in paths]
     return sorted(modules, key=lambda name: Path(name).parts)
 
@@ -2120,7 +2135,7 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
     origin = gate.checked_git(repo, 'remote', 'get-url', 'origin')
     from urllib.parse import urlsplit
     if urlsplit(origin).password or urlsplit(origin).query or ('://' in origin and urlsplit(origin).username):
-        raise GateRefused('The origin URL must contain no credential')
+        raise GateRequestRefused('The origin URL must contain no credential')
     folder.mkdir(parents=True, exist_ok=True)
     request: dict[str, object] = {'attempt': folder.name, 'commit': commit, 'head': head, 'tree': tree, 'dirty_paths': sorted(dirty), 'origin': origin,
         'origin_main': origin_main, 'clone_url': settings().text('clone_url'),
@@ -2397,10 +2412,10 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
             detail = ' '.join(str(error).split())
             print(f'Warning: AWS gate result handling failed. {detail}', file=sys.stderr, flush=True)
             return dispatch.outcome
-        outcome = CloudDeclined(str(error))
+        outcome = CloudDeclined(str(error), 'run_ends' if isinstance(error, GateRequestRefused) else 'temporary')
     if isinstance(outcome, CloudDeclined):
         if attempt.interruptions:
-            outcome = CloudDeclined(f'Spot interruption on {attempt.interruptions} attempts; ' + outcome.reason)
+            outcome = replace(outcome, reason=f'Spot interruption on {attempt.interruptions} attempts; ' + outcome.reason)
         try:
             append_launch(attempt.directory, {'time': time.time(), 'attempt': attempt.identifier,
                 'instance_type': '', 'vcpus': 0, 'result': 'fallback', 'mode': attempt.mode.value, 'region': '',
@@ -2476,9 +2491,9 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
         end_open_gates(attempt.directory, service)
-        return CloudDeclined(reason)
+        return CloudDeclined(reason, 'aws_closed')
     if isinstance(key_refusal.read(attempt.directory), key_refusal.KeyRefused):
-        return CloudDeclined(key_refusal.REFUSED_REASON)
+        return CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed')
     directory = attempt.directory
     command_job = attempt.gate_job
     dispatch = attempt.dispatch
@@ -2488,7 +2503,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
     with control_lock(root):
         current = root / 'current.json'
         if not deployment_path.exists() and (isinstance(dispatch, AssignedCloudGate) or not current.exists()):
-            return CloudDeclined('image or stack is absent')
+            return CloudDeclined('image or stack is absent', 'aws_closed')
         tree, _dirty = working_tree(repo)
         require_selected_tree(repo, tree, selected)
         identity: dict[str, object] = {'tree': tree, 'commit': gate.checked_git(repo, 'rev-parse', 'HEAD'),
@@ -2543,15 +2558,16 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     reservation.status = int(isinstance(outcome, CloudCompleted) and not outcome.run.passed)
                     return outcome
         if not deployment_path.exists():
-            return CloudDeclined('image or stack is absent')
+            return CloudDeclined('image or stack is absent', 'aws_closed')
         account = dispatch.binding.account_settings if isinstance(dispatch, AssignedCloudGate) else account_settings_path()
         home = conf.read(account).text('region')
         _ = gate_regions(home)
         deployment = gate_deployment(deployment_path, home)
         regional = ledger.rows(deployment, 'regions')[0]
         if not regional.get('image') or not regional.get('template'):
-            return CloudDeclined('image or stack is absent')
-        retrying = same_request and saved_result.get('status') not in ('complete', 'fallback') and (
+            return CloudDeclined('image or stack is absent', 'aws_closed')
+        retrying = same_request and saved_result.get('status') not in (
+            'complete', 'fallback', gate_dispatch.AWS_CLOSED, gate_dispatch.RUN_WORD_REFUSED) and (
             bool(previous.get('retry_launch')) or retryable_cloud_failure(saved_result) is not RetryableCloudFailure.NONE)
         if not retrying and (ended or result_path.exists() and saved_result.get('status') != 'pending'):
             folder = root / uuid4().hex
@@ -2591,15 +2607,15 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     if not (folder / 'launch.json').exists():
                         if attempt.interruptions > retry_limit:
                             reservation.status = 0
-                            return CloudDeclined('The Spot interruption retry limit is reached')
+                            return CloudDeclined('The Spot interruption retry limit is reached', 'aws_closed')
                         if box_failures > box_retry_limit:
                             reservation.status = 0
-                            return CloudDeclined(f'The box failure retry limit is reached: {last_box_failure}')
+                            return CloudDeclined(f'The box failure retry limit is reached: {last_box_failure}', 'aws_closed')
                         # A retry launches a new box, so it reads the switch again.
                         switch = aws_switch(settings())
                         if not isinstance(switch, AwsOn):
                             reservation.status = 0
-                            return CloudDeclined(cloud_gate_off_reason(switch))
+                            return CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')
                     stop_timeout = controller_stop_timeout(values)
                     command = gate_attempt_command('--worker', folder, directory, reservation.sidecar,
                                                    dispatch=dispatch, stop_timeout=stop_timeout)
@@ -2615,7 +2631,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         raise GateRefused('The checkout changed between cloud attempts')
                     if not accepts_suite_mode(repo, ledger.text(request, 'commit'), mode):
                         reservation.status = 0
-                        return CloudDeclined(old_candidate_reason(mode))
+                        return CloudDeclined(old_candidate_reason(mode), 'run_ends')
                     if _saved_gate_job(request) != attempt.gate_job:
                         request['gate_job'] = state['gate_job']
                     request['mode'] = mode.value
@@ -2677,9 +2693,9 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                                'box_failures': box_failures, 'counted_box_failure': counted_box_failure,
                                'last_box_failure': last_box_failure, LOST_BOXES: lost_boxes})
                 if attempt.interruptions > retry_limit:
-                    return CloudDeclined('The Spot interruption retry limit is reached')
+                    return CloudDeclined('The Spot interruption retry limit is reached', 'aws_closed')
                 if box_failures > box_retry_limit:
-                    return CloudDeclined(f'The box failure retry limit is reached: {last_box_failure}')
+                    return CloudDeclined(f'The box failure retry limit is reached: {last_box_failure}', 'aws_closed')
                 if next_variant >= len(ledger.rows(launch, 'variants')):
                     if failure is RetryableCloudFailure.BOX:
                         return CloudDeclined(f'Box failure: {last_box_failure}. No cloud capacity choice remains')
@@ -2790,6 +2806,10 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
     if not result.exists():
         return CloudDeclined(NO_SCALER_RESULT)
     outcome = read(result)
+    if outcome.get('status') == gate_dispatch.RUN_WORD_REFUSED:
+        return CloudDeclined(ledger.text(outcome, 'reason'), 'run_ends')
+    if outcome.get('status') == gate_dispatch.AWS_CLOSED:
+        return CloudDeclined(ledger.text(outcome, 'reason'), 'aws_closed')
     if outcome.get('status') != 'complete':
         return CloudDeclined(ledger.text(outcome, 'reason'))
     try:
@@ -2879,6 +2899,14 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
     if (folder / 'outcome.json').exists() and read(folder / 'outcome.json').get('status') != 'pending':
         return 0
     request = read(folder / 'request.json')
+    word = request.get('mode', '')
+    try:
+        _ = gate.SuiteMode(word)
+    except ValueError:
+        reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
+        save(folder / 'outcome.json', {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+        print(reason, file=sys.stderr, flush=True)
+        return 0
     outcome: dict[str, object]
     if (request.get('source_form') == gate_source.SOURCE_FORM and not (folder / 'launch.json').exists()
             and not (folder / gate_source.SOURCE_ARCHIVE).is_file()):
@@ -2964,6 +2992,8 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
     if isinstance(outcome, CloudCompleted):
         return outcome.run
     if settlement == 'no launch':
+        if outcome.decline_kind == 'run_ends':
+            raise GateRequestRefused(outcome.reason)
         raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
     raise gate.AwsGateLaunchPending(f'The AWS gate result is unknown. {outcome.reason}')
 
@@ -2977,17 +3007,22 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
     path = settled if isinstance(settled, placement.DispatchPathPending) else placement.DispatchPathSettled()
     evidence = (execution_identity.ExecutionNotStarted() if settled == 'no launch'
                 else execution_identity.ExecutionEvidenceUnavailable('AWS gate dispatch', time.time()))
+    run_ends = isinstance(outcome, CloudDeclined) and outcome.decline_kind == 'run_ends'
     if isinstance(outcome, CloudCompleted):
         disposition = placement.AttemptCompleted(int(not outcome.run.passed))
+    elif run_ends:
+        disposition = placement.AttemptCancelled(outcome.reason)
     elif settled == 'no launch':
-        disposition = placement.PrelaunchRefused(f'AWS gate took no run. {outcome.reason}')
+        kind = outcome.decline_kind if isinstance(outcome, CloudDeclined) else 'temporary'
+        disposition = placement.PrelaunchRefused(f'AWS gate took no run. {outcome.reason}', kind)
     elif isinstance(settled, placement.DispatchPathPending):
         disposition = placement.AttemptDeclined(outcome.reason)
     else:
         disposition = placement.AttemptCancelled(outcome.reason)
     try:
         _ = admission_client.report_execution(wire.ExecutionReport(
-            admission_client.request_id(), assignment, claim, evidence, disposition, path))
+            admission_client.request_id(), assignment, claim, evidence, disposition, path,
+            aws_run_word_refused=run_ends))
     except (OSError, wire.AdmissionUnavailable) as error:
         print(f'Cannot report the AWS gate result to the queue. {error}', file=sys.stderr, flush=True)
     return settled

@@ -14,7 +14,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from scripts.production import staff
-from scripts.review_links import studio_cache
+from scripts.review_links import settings_page, studio_cache
 
 ZONE = ZoneInfo("America/New_York")
 
@@ -28,7 +28,7 @@ class Inputs:
         self.reviews: str = "first version"
 
     def read(self) -> studio_cache.StudioInputs:
-        return studio_cache.StudioInputs(self.members, self.zone, self.reviews)
+        return studio_cache.StudioInputs(self.members, self.zone, self.reviews, settings_page.SystemTheme())
 
 
 class Renderer:
@@ -97,6 +97,7 @@ class StudioPageCacheTests(unittest.TestCase):
             first = case.cache.read("")
             second = case.cache.read("")
         self.assertIs(second, first)
+        self.assertEqual(second.etag, first.etag)
         self.assertEqual(case.renderer.renders, 1)
         self.assertTrue(first.gzip_body.startswith(b"\x1f\x8b"))
 
@@ -110,11 +111,15 @@ class StudioPageCacheTests(unittest.TestCase):
     def test_a_list_write_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
         with periods(60):
-            _ = case.cache.read("")
+            first = case.cache.read("")
             write(case.record, "second")
             page = case.cache.read("")
             case.cache.close()
         self.assertEqual(page.body, b":second:2")
+        self.assertIs(first.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
+        self.assertIs(first.delta, first.previous)
+        self.assertEqual(page.previous, studio_cache.PreviousStudioRender(first.etag, first.body))
+        self.assertIs(page.delta, studio_cache.NoStudioDelta.ROWS_UNAVAILABLE)
 
     def test_a_new_file_in_a_read_folder_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
@@ -194,7 +199,9 @@ class StudioPageCacheTests(unittest.TestCase):
             case.renderer.go.set()
             self.assertTrue(case.renderer.rendered.wait(10))
             case.cache.close()
+            renewed = case.cache.read("show=answered")
         self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
+        self.assertNotEqual(renewed.etag, kept.etag)
 
     def test_a_failed_render_keeps_no_page_and_the_next_read_tries_again(self) -> None:
         case = self.fixture()
@@ -233,8 +240,9 @@ class StudioPageCacheTests(unittest.TestCase):
             _ = case.cache.read("")
             _ = case.cache.read("")
             _ = case.cache.read("show=answered")
-            case.cache.start()
+            # Write before the worker starts, so that its first pass finds both queries changed.
             write(case.record, "second")
+            case.cache.start()
             self.assertTrue(changed.wait(10))
             case.cache.close()
         shown = [re.sub(r"\d+\.\d\d s", "N s", line) for line in lines[:3]]

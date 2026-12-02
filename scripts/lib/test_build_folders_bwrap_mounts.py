@@ -53,6 +53,31 @@ assert not candidate.with_suffix(".lock").exists()
 """
 
 
+RUN_LEFTOVER_PAIR_BIND = """
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.copies import copies
+from scripts.lib import build_folders
+
+build, path, source = map(Path, sys.argv[2:])
+assert os.path.samestat(path.parent.stat(), source.stat())
+assert build.stat().st_dev == source.stat().st_dev
+copies.caller_copy_owner = lambda: copies.CopyRemover("unit", frozenset())
+with build_folders.use_build_root(build):
+    try:
+        copies.remove_numbered_copy(path)
+    except copies.CopyError as error:
+        assert "crosses a mount" in str(error), str(error)
+    else:
+        raise AssertionError("removal accepted a bind over the unit")
+assert path.with_suffix(".lock").is_file()
+assert build_folders.lease_path(path).is_file()
+"""
+
+
 RUN_GUEST_BIND = """
 import os
 from pathlib import Path
@@ -570,6 +595,22 @@ class ToolFolderMountRemovalTests(ToolFolderRemovalFixture):
             result = sandbox.python("-c", RUN_ANCESTOR_BIND, str(LINUX_CHECKOUT),
                                     str(sandbox.build), str(candidate), "/tmp/bind-source")
         self.assert_child_ok(result)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mount IDs")
+    def test_leftover_pair_refuses_a_bind_over_its_unit(self) -> None:
+        sandbox = replace(self.sandbox(), mount=BuildMount.BIND_UNIT)
+        path = self.candidate(sandbox).with_name("topic")
+        source = sandbox.host_path(Path("/tmp/bind-source"))
+        source.mkdir()
+        (source / "topic.lock").touch()
+        lease = source / "topic.lease.json"
+        _ = lease.write_text(json.dumps({"unit": "unit"}))
+        with mock.patch.object(RemovalSandbox, "bind_source", source):
+            result = sandbox.python("-c", RUN_LEFTOVER_PAIR_BIND, str(LINUX_CHECKOUT),
+                                    str(sandbox.build), str(path), "/tmp/bind-source")
+        self.assert_child_ok(result)
+        self.assertTrue(lease.is_file())
+        self.assertTrue((source / "topic.lock").is_file())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux mount IDs")
     def test_guest_bind_removes_a_suite_but_keeps_a_nested_mount(self) -> None:

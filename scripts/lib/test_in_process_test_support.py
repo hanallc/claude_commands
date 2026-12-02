@@ -23,6 +23,7 @@ TOOL = """
 import os, signal, subprocess, sys, threading
 
 stop = threading.Event()
+worker = threading.Thread(target=stop.wait, name="fixture-tool-thread")
 
 
 def main():
@@ -40,7 +41,7 @@ def main():
         signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         os.chdir("/")
     if case == "thread":
-        threading.Thread(target=stop.wait).start()
+        worker.start()
     if case == "text exit":
         raise SystemExit("a text exit")
     if case == "error":
@@ -61,7 +62,16 @@ class ToolFixture:
     path: Path
     main: Callable[[], object]
     stop: threading.Event
+    worker: threading.Thread
     environment: dict[str, str]
+
+    def stop_worker(self) -> None:
+        self.stop.set()
+        if self.worker.ident is None:
+            return
+        self.worker.join(TEST_HANG_GUARD_SECS)
+        if self.worker.is_alive():
+            raise AssertionError(f"Thread {self.worker.name} did not stop within {TEST_HANG_GUARD_SECS} seconds")
 
     def call(self, case: str, *, input: str | None = None) -> subprocess.CompletedProcess[str]:
         return call_main(self.main, [self.path, case, "second argument"], env=self.environment,
@@ -83,6 +93,7 @@ def tool_fixture(root: Path) -> ToolFixture:
     spec.loader.exec_module(module)
     return ToolFixture(path, cast(Callable[[], object], getattr(module, "main")),
                        cast(threading.Event, getattr(module, "stop")),
+                       cast(threading.Thread, getattr(module, "worker")),
                        {"PATH": os.environ["PATH"], "FIXTURE": "fixture value"})
 
 
@@ -139,7 +150,7 @@ class CallMainTests(unittest.TestCase):
 
     def test_a_tool_that_leaves_a_thread_running_fails_the_call(self) -> None:
         tool = self.fixture()
-        self.addCleanup(tool.stop.set)
+        self.addCleanup(tool.stop_worker)
         with self.assertRaisesRegex(CallRefused, "left a thread running"):
             _ = tool.call("thread")
 
