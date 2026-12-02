@@ -339,9 +339,12 @@ try:
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
             recording = gate_request.get('record_used_reads') is True
+            from scripts.test_times.module_run import RECORD_USED_READS
+            # The request alone decides. A box test inside a recording gate inherits RECORD_USED_READS=1.
             if recording:
-                from scripts.test_times.module_run import RECORD_USED_READS
                 os.environ[RECORD_USED_READS] = '1'
+            else:
+                _ = os.environ.pop(RECORD_USED_READS, None)
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
