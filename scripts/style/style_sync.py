@@ -327,11 +327,12 @@ def _remove_lint_registration(repo: Path, directory: Path) -> bool:
             if snapshot.is_symlink():
                 snapshot.unlink()
             if snapshot.is_dir():
-                scratch.remove_with_cargo_output(snapshot, prepare_staged=clear_registration)
+                prepare = None if (snapshot / ".git").is_file() else clear_registration
+                scratch.remove_with_cargo_output(snapshot, prepare_staged=prepare)
             else:
-                clear_registration()
                 if scratch.removal_mark(snapshot).exists() or scratch.cargo_removal_mark(snapshot).exists():
-                    scratch.remove_with_cargo_output(snapshot)
+                    scratch.remove_with_cargo_output(snapshot, prepare_staged=clear_registration)
+                clear_registration()
     except (Refusal, OSError, scratch.ScratchError) as error:
         print(f"style_sync: kept {directory} for the next lint run; worktree registration: "
               + " ".join(str(error).splitlines()))
