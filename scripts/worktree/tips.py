@@ -17,7 +17,6 @@ import subprocess
 import sys
 from typing import cast
 from urllib.parse import unquote
-from uuid import uuid4
 
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
@@ -225,13 +224,7 @@ def protection(repository: Path, branch: str, ref: str) -> str:
 
 def create_tip(repository: Path, tip: Tip, ref: str, origin: Origin, *, recover: bool) -> None:
     """Create the ref or recover an unrecorded push at the same commit."""
-    remote = f"branch-tips-origin-{uuid4().hex}"
-    result = git(
-        repository, "-c", f"remote.{remote}.url={origin.push_url}", "-c", f"remote.{remote}.pushurl={origin.push_url}",
-        "-c", f"remote.{remote}.mirror=false",
-        "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:",
-        remote, f"{tip.commit}:{ref}",
-    )
+    result = origin_deletion.create_branch(partial(git, repository), origin.push_url, ref, tip.commit)
     output = good(result)
     target = f"{tip.commit}:{ref}"
     for line in output.splitlines():
