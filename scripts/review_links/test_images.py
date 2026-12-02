@@ -397,7 +397,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn('data-card-fade-out-ms="365" data-card-fade-in-ms="725"', source)
         self.assertIn("prefers-reduced-motion: reduce", source)
         self.assertLess(source.index(older["id"]), source.index(newer["id"]))
-        self.assertIn('<nav data-image-groups aria-label="Image groups"></nav>', source)
+        self.assertIn('<nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>', source)
         self.assertIn("last.owner === card.dataset.owner", source)
         self.assertIn("link.href = '#' + row.card.id;", source)
         self.assertIn("document.getElementById('image-' + start.get('image'))", source)
