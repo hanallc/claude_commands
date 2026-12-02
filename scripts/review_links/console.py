@@ -92,7 +92,7 @@ class ConsolePage:
 
 
 def read_pages() -> tuple[ConsolePage, ...]:
-    """Resolve configured pages in file order without hiding unavailable entries."""
+    """Resolve all configured pages and sort them by label."""
     values = conf.read("console").values()
     identities = dict.fromkeys(key.split(".")[1] for key in values
                                if re.fullmatch(r"page\.[a-z][a-z0-9_-]*\.(label|icon|title|url|items)", key))
@@ -106,7 +106,7 @@ def read_pages() -> tuple[ConsolePage, ...]:
                                  resolve_items(prefix + "items", items) if items else None))
     if not pages:
         raise ValueError("console.conf has no page entries")
-    return tuple(pages)
+    return tuple(sorted(pages, key=lambda page: page.label.casefold()))
 
 
 def place_query(identity: str, place: str) -> str:

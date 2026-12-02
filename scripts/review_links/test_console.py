@@ -351,8 +351,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertTrue((folder / change_page.BROWSER_MANIFEST).is_file())
         markup = ConsoleMarkup()
         markup.feed(source)
-        self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
-                                        "review", "placement_disk", "settings"])
+        self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
+                                        "placement_disk", "review", "studio", "settings"])
         self.assertEqual(markup.sources, [])
         # Settings has an icon. Each other page has an icon and a new mark.
         self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 30)
@@ -530,26 +530,36 @@ addEventListener('load', async () => {
         _ = page.write_text("<!doctype html><title>Builds</title><h1>Builds</h1>")
         _ = (self.configuration / "memory_feed.conf").write_text(f"output_folder={folder}\n")
         pages = console.read_pages()
-        self.assertEqual(pages[3].destination, console.AvailablePage("/builds/memory_live.html"))
+        self.assertEqual(pages[4].destination, console.AvailablePage("/builds/memory_live.html"))
         self.assertIn('data-url="/builds/memory_live.html" data-title="Builds"', console.render(pages, console.UnavailablePage()).decode())
         self.assertEqual(page.read_text(), "<!doctype html><title>Builds</title><h1>Builds</h1>")
 
-    def test_config_order_and_unavailable_pages_remain_visible(self) -> None:
-        source = (self.configuration / "console.conf").read_text()
-        blocks = source.split("\n\n")
-        _ = (self.configuration / "console.conf").write_text("\n\n".join(reversed(blocks)))
+    def test_navigation_sorts_labels_and_keeps_unavailable_pages_visible(self) -> None:
+        configuration = self.configuration / "console.conf"
+        config_text = configuration.read_text()
+        with self.subTest(config_order="Disks, Alerts, Accounts"):
+            lines = config_text.splitlines()
+            _ = configuration.write_text("\n".join(
+                line for identity in ("disks", "alerts", "accounts")
+                for line in lines if line.startswith(f"page.{identity}.")
+            ) + "\n")
+            markup = ConsoleMarkup()
+            markup.feed(console.render(console.read_pages(), console.UnavailablePage()).decode())
+            self.assertEqual(markup.pages, ["accounts", "alerts", "disks", "settings"])
+
+        _ = configuration.write_text("\n\n".join(reversed(config_text.split("\n\n"))))
         with patch.object(memory_feed, "page_url", side_effect=FileNotFoundError("fixture page absent"), create=True):
             pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["placement_disk", "review", "studio", "images", "alerts",
-                                                             "disks", "builds", "aws_machines", "aws", "accounts"])
-        self.assertIsInstance(pages[3].destination, console.AvailablePage)
-        self.assertIsInstance(pages[6].destination, console.UnavailablePage)
+        self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "aws_machines", "builds",
+                                                             "disks", "images", "placement_disk", "review", "studio"])
+        self.assertIsInstance(pages[6].destination, console.AvailablePage)
+        self.assertIsInstance(pages[4].destination, console.UnavailablePage)
         markup = ConsoleMarkup()
         source = console.render(pages, console.UnavailablePage()).decode()
         self.assertEqual(source.count(page_frame.BUTTON_STATES), 1)
         markup.feed(source)
-        self.assertEqual(markup.pages, ["placement_disk", "review", "studio", "images", "alerts", "disks", "builds",
-                                        "aws_machines", "aws", "accounts", "settings"])
+        self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
+                                        "placement_disk", "review", "studio", "settings"])
         self.assertIn('data-page="rebuilds"\ndata-url="" data-title', source)
         self.assertIn('aria-label="Builds — Not available"', source)
         self.assertNotIn("fixture page absent", source)
@@ -561,9 +571,9 @@ addEventListener('load', async () => {
             "python:scripts.build_queue.memory_feed:fixture_page_url_absent")
         _ = configuration.write_text(source)
         pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
-                                                             "review", "placement_disk"])
-        self.assertIsInstance(pages[3].destination, console.UnavailablePage)
+        self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "aws_machines", "builds",
+                                                             "disks", "images", "placement_disk", "review", "studio"])
+        self.assertIsInstance(pages[4].destination, console.UnavailablePage)
         self.assertIsInstance(pages[-2].destination, console.AvailablePage)
         self.assertIn('aria-label="Builds — Not available"', console.render(pages, console.read_rebuilds()).decode())
 
@@ -574,7 +584,7 @@ addEventListener('load', async () => {
                      "http://127.0.0.1:1/page", f"https://127.0.0.1:{port}/page"):
             with self.subTest(path=path), patch.object(memory_feed, "page_url", return_value=path, create=True):
                 pages = console.read_pages()
-                self.assertIsInstance(pages[3].destination, console.UnavailablePage)
+                self.assertIsInstance(pages[4].destination, console.UnavailablePage)
 
     def news_pages(self, changes: set[str], questions: set[str]) -> tuple[console.ConsolePage, ...]:
         return (console.ConsolePage("changes", "Changes", "list-checks", "Changes", console.AvailablePage("/console/review.html"),
