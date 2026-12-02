@@ -1202,7 +1202,8 @@ def _copy_preparation() -> Generator[None]:
 @contextmanager
 def worktree_objects(tree: Path, worktree: Path) -> Generator[None]:
     """Write working file objects into the copy while it borrows the source objects."""
-    with _build_folder_use(tree), _git_source_use(worktree):
+    with (_build_folder_use(tree), build_folders.linked_source_locks(worktree) as descriptors,
+          _command_locks(descriptors)):
         objects = tree / ".git/objects"
         source_objects = git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip()
         alternates = objects / "info/alternates"

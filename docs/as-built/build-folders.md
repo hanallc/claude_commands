@@ -405,9 +405,22 @@ Code that starts work inside a claimable folder takes the lock in shared mode.
 Folder creation takes shared claim locks from the first folder under the build root to the target folder.
 A nested temporary claim prevents lease creation on a parent with a temporary folder name.
 Git source setup takes the shared lock for the folders that hold the source's object directory, its alternates, or a link to a Git directory.
+Shared clone and worktree creation also hold the busy marks of Git directories that contain those paths.
 The SSH source holds the shared lock through its fetch.
 The claim checks lease locks, lease owners, busy marks, mounts, and current borrowers under the exclusive lock.
 The borrower scan checks Git directories, Git directory links, and alternates for scratch and numbered copies.
+The scan records the absolute path of a missing alternate when it can verify the existing parent folders.
+An object store inside the removal tree keeps the folder even if the store is absent.
+The borrower check verifies that a missing alternate is still absent before it approves removal.
+Numbered-copy removal keeps the missing paths from the claim and checks them again under the deletion locks.
+Each path must still be absent and outside the original removal tree.
+Each existing ancestor must be a real folder.
+Removal records the stage name and checkout identity in the copy lease before it renames the checkout.
+A retry locks and removes the recorded stage before it clears the Git registration and copy lease.
+Normal removal, unit release, and recovery delete only the recorded Git registration.
+Each path scans for borrowers again under the copy claim, copy lease and Git registration busy lock.
+The record stays if the final check keeps the Git registration.
+Broken links and unreadable alternate paths or files still leave the borrow evidence unknown.
 If a scratch checkout has no default object store, the scan keeps any Git objects it could use.
 The scan accepts a missing local store if a removal record identifies the checkout and the checkout is idle.
 One walk checks child leases and busy marks, including marks in external Git directories.

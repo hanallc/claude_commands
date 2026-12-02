@@ -149,6 +149,14 @@ It also checks numbered copy source records before it removes a Git source.
 It skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
 This exception applies only if the folder contains none of `.git`, `HEAD`, `objects`, or `commondir`.
 The check inspects these entries without following symbolic links.
+An object store anywhere inside the source keeps the source, even if the store is absent.
+Before deleting a staged source, removal checks each alternate that the scan found absent.
+Each path must still be absent and outside the original source.
+Each existing ancestor must be a real folder.
+If a path fails a check, removal restores the source.
+A retry takes the source, stage and child locks before it scans for borrowers and checks missing alternates.
+If a borrower uses the source, the retry leaves the stage and removal record in place.
+Style lint keeps a linked checkout's Git registration until scratch deletes the checkout.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
@@ -163,7 +171,8 @@ Each release prints `removed <path>` and writes one `sweep_trim` build log row w
 A showrunner can also remove a copy whose unit name no active staff row holds, an empty unit name included (List 969).
 When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
-When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
+When a saved removal exists, it checks the Git worktree entry again before it clears the copy lease.
+When the copy folder is gone without a saved removal, it removes the lock and lease pair under the free lock.
 The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
 It removes the direct test run only when the lease proves that the owner process has ended.
 The command accepts a named gate parent at `/build/test-runs/<repo>/<unit>/<name>` when the name identifies a worktree output.
