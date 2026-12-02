@@ -234,24 +234,26 @@ def locked_rows_in_order(path: Path, reached: Callable[[dict[str, object]], bool
     yield from _object_rows(contents, may_match)
 
 
-def read_last_whole_row_end(path: Path) -> int:
+def read_last_whole_row_end(path: Path, *, blocking: bool = True) -> int:
     """Capture a recovery boundary under a shared flock; an absent file is 0."""
     try:
         with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH if blocking else fcntl.LOCK_SH | fcntl.LOCK_NB)
             return last_whole_row_end(handle)
     except FileNotFoundError:
         return 0
 
 
-def streamed_rows(path: Path, may_match: Callable[[bytes], bool] = lambda _line: True) -> Iterator[dict[str, object]]:
+def streamed_rows(path: Path, may_match: Callable[[bytes], bool] = lambda _line: True, *,
+                  blocking: bool = True) -> Iterator[dict[str, object]]:
     """Decode complete object rows one line at a time; an absent file has no rows.
 
     A month file can hold many GB, so only one line is in memory at a time. The shared flock covers
     only the capture of the last whole row end, so a long read never holds back an append. Only bytes
     after that end can be cut. A row whose bytes fail `may_match` is skipped before it is decoded.
+    A busy lock raises BlockingIOError when blocking is false.
     """
-    end = read_last_whole_row_end(path)
+    end = read_last_whole_row_end(path, blocking=blocking)
     if not end:
         return
     position = 0
@@ -274,21 +276,30 @@ def streamed_rows(path: Path, may_match: Callable[[bytes], bool] = lambda _line:
 def locked_append(path: Path) -> Generator[BinaryIO]:
     """Keep tail repair, any recovery scan and publication under one file lock."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
-    with os.fdopen(fd, "r+b", buffering=0) as handle:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        end = last_whole_row_end(handle)
-        if end != os.fstat(fd).st_size:
-            os.ftruncate(fd, end)
-        _ = handle.seek(end)
-        # Sync the parent while the log is empty so a failure leaves no row.
-        if end == 0:
-            # The row-id path must not load tempfile or secrets.
-            from scripts.lib.atomic_file import sync_folder
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+        with os.fdopen(fd, "r+b", buffering=0) as handle:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            opened = os.fstat(fd)
+            try:
+                current = path.stat()
+            except FileNotFoundError:
+                continue
+            if not os.path.samestat(opened, current):
+                continue
+            end = last_whole_row_end(handle)
+            if end != opened.st_size:
+                os.ftruncate(fd, end)
+            _ = handle.seek(end)
+            # Sync the parent while the log is empty so a failure leaves no row.
+            if end == 0:
+                # The row-id path must not load tempfile or secrets.
+                from scripts.lib.atomic_file import sync_folder
 
-            sync_folder(path.parent)
-        yield handle
-        os.fsync(handle.fileno())
+                sync_folder(path.parent)
+            yield handle
+            os.fsync(fd)
+            return
 
 
 def append_locked(handle: BinaryIO, record: object) -> None:
