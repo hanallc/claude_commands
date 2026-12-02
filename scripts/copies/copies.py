@@ -2842,14 +2842,22 @@ def mark_mirror(tree: Path, owner: str, repo: str, session: str, *,
             build_folders.write_checked_removal_text(checked_tree, name, contents)
 
 
-def probe_remote_folder(path: str) -> None:
+def probe_remote_folder(path: str, *, deadline: build_folders.MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                        root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
     from scripts.mac_test import floor_claims
 
     tree = floor_claims.mirror_local_path(path)
-    if tree.is_dir():
-        return
-    with local_mirror_lease(tree, "probe"):
-        mark_mirror(tree, "probe", "probe", "probe")
+    with mirror_removal_parent(tree, create=True) as parent:
+        with build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.SHARED, deadline=deadline, root=root,
+                                          removal_parent=parent):
+            if parent.contains(tree.name):
+                with parent.open_child(tree.name, parent.check_entry(tree.name)):
+                    return
+            with checked_mirror_lease(tree, parent, reserve_repository=False):
+                check_mirror_removal(tree, parent)
+                os.mkdir(tree.name, dir_fd=parent.directory)
+                with parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
+                    mark_mirror(tree, "probe", "probe", "probe", checked_tree=child)
 
 
 @dataclass(frozen=True)
@@ -2918,6 +2926,11 @@ def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
     """Lock the mirror before any claim or record operation."""
     from scripts.mac_test import floor_claims
 
+    parent = build_folders.selected_removal_parent(tree)
+    if parent is not None and not create_tree:
+        with checked_mirror_lease(tree, parent, reserve_repository=True):
+            yield
+        return
     if not create and not tree.parent.exists():
         yield
         return
@@ -2998,15 +3011,18 @@ def _checked_mirror_in_use(tree: Path, parent: build_folders.AuthorizedRemovalPa
 
 
 @contextmanager
-def _checked_mirror_removal_lease(tree: Path, parent: build_folders.AuthorizedRemovalParent,
-                                  enclosing: build_folders.AuthorizedRemovalParent, outer_name: str) -> Generator[None]:
-    """Take the mirror locks and check processes inside the held removal parent."""
+def _hold_checked_mirror_lease(tree: Path, parent: build_folders.AuthorizedRemovalParent,
+                                  enclosing: build_folders.AuthorizedRemovalParent, outer_name: str, *,
+                                  reserve_repository: bool = False) -> Generator[None]:
+    """Take the mirror locks and check processes inside the held parent."""
     from scripts.mac_test import floor_claims
 
     location = parent.canonical(tree)
     lock_name = floor_claims.mirror_lock_path(tree).name
     check = "mirror lease"
-    with build_folders.build_folder_creation(location) as claims, ExitStack() as locks:
+    with (build_folders.build_folder_creation(location, reserve_repository=reserve_repository,
+                                              checked_parent=parent) as claims,
+          ExitStack() as locks):
         try:
             outside = locks.enter_context(_open_checked_mirror_lock(enclosing, outer_name))
             fcntl.flock(outside.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3347,6 +3363,53 @@ def mirror_remove(args: CopyArguments) -> int:
         raise CopyError(f"{tree}: busy; {error}") from error
 
 
+def mirror_removal_location(tree: Path) -> tuple[Path, Path | UseConfiguredValue]:
+    """Resolve the configured mirror root within the build boundary."""
+    from scripts.lib import conf
+    from scripts.mac_test.mirror_root import MacMirrorRoot
+
+    root = MacMirrorRoot.read(conf.read_or_repository("mac_test")).local_path().absolute()
+    canonical = root.resolve()
+    path = canonical / tree.relative_to(root) if tree.is_relative_to(root) else tree
+    build_alias = build_folders.build_root().absolute()
+    build = build_alias.resolve()
+    from_build_alias = path != tree and (tree.is_relative_to(build_alias) or tree.is_relative_to(build))
+    from_build_mirror = path.is_relative_to(canonical) and (root.is_relative_to(build_alias) or root.is_relative_to(build))
+    if (from_build_alias or from_build_mirror) and not path.is_relative_to(build):
+        raise build_folders.RemovalTreeChanged(f"{tree}: the mirror alias leaves the build root")
+    boundary = canonical if path.is_relative_to(canonical) else UseConfiguredValue.CURRENT
+    return path, boundary
+
+
+@contextmanager
+def mirror_removal_parent(tree: Path, *, create: bool = False) -> Generator[build_folders.AuthorizedRemovalParent]:
+    path, boundary = mirror_removal_location(tree)
+    with build_folders.authorized_removal_parent(path, root=boundary, create=create) as parent:
+        yield parent
+
+
+@contextmanager
+def _mirror_lease_parent(tree: Path, parent: build_folders.AuthorizedRemovalParent
+                         ) -> Generator[tuple[build_folders.AuthorizedRemovalParent, str]]:
+    location = parent.canonical(tree)
+    digest = hashlib.sha256(os.fsencode(location)).hexdigest()
+    outer_lock = parent.path.parent / (".copy-parent-lease-" + digest)
+    authority = (parent.enclosing_parent() if parent.path != parent.root
+                 else build_folders.authorized_removal_parent(outer_lock, root=outer_lock.parent))
+    with authority as enclosing:
+        parent.check_linked_parent(enclosing)
+        yield enclosing, outer_lock.name
+
+
+@contextmanager
+def checked_mirror_lease(tree: Path, parent: build_folders.AuthorizedRemovalParent, *,
+                         reserve_repository: bool) -> Generator[None]:
+    """Hold the sibling and outer leases through the checked directories."""
+    with _mirror_lease_parent(tree, parent) as (enclosing, name):
+        with _hold_checked_mirror_lease(tree, parent, enclosing, name, reserve_repository=reserve_repository):
+            yield
+
+
 def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
@@ -3354,22 +3417,17 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
     authority = floor_claims.removal_authority_path(tree)
     with ExitStack() as opened:
         try:
-            parent = opened.enter_context(build_folders.authorized_removal_parent(tree))
+            parent = opened.enter_context(mirror_removal_parent(tree))
         except FileNotFoundError:
             return 0
-        location = parent.canonical(tree)
-        digest = hashlib.sha256(str(location).encode()).hexdigest()
-        outer_lock = parent.path.parent / (".copy-parent-lease-" + digest)
-        enclosing = opened.enter_context(build_folders.authorized_removal_parent(outer_lock, root=outer_lock.parent))
-        if not os.path.samestat(os.fstat(parent.directory), enclosing.check_entry(parent.path.name)):
-            raise CopyError(f"{tree}: the mirror parent changed before the lease")
+        enclosing, outer_name = opened.enter_context(_mirror_lease_parent(tree, parent))
         in_scratch = parent.path == copy_record.root().resolve()
         try:
             _ = opened.enter_context(build_folders.mac_mirror_hold(
                 tree, build_folders.MacMirrorHold.EXCLUSIVE, removal_parent=parent))
         except BlockingIOError as error:
             raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
-        with (_checked_mirror_removal_lease(tree, parent, enclosing, outer_lock.name),
+        with (_hold_checked_mirror_lease(tree, parent, enclosing, outer_name),
               mirror_metadata_locks(tree, parent=parent) as claims):
             check_mirror_removal(tree, parent)
             if args.cleanup_token or args.cleanup_machine:
@@ -3976,37 +4034,45 @@ def watch_copy_owner(owner: int, verify: int) -> None:
 
 
 def receive_metadata(tree: Path, args: CopyArguments) -> None:
+    with mirror_removal_parent(tree) as parent:
+        with _receive_metadata(tree, args, parent):
+            pass
+
+
+@contextmanager
+def _receive_metadata(tree: Path, args: CopyArguments, parent: build_folders.AuthorizedRemovalParent
+                      ) -> Generator[build_folders.AuthorizedRemovalParent]:
     """Finish pending removal and publish all metadata before deleting its authority."""
     from scripts.mac_test import floor_claims
 
     authority = floor_claims.removal_authority_path(tree).name
-    with build_folders.authorized_removal_parent(tree) as parent:
-        fixed = build_folders.is_fixed_build_folder(tree, parent=parent)
-        check_mirror_removal(tree, parent, include_root=not fixed)
-        previous: dict[str, object] = {}
-        keep_authority = False
-        with suppress(FileNotFoundError):
-            with parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
-                previous = _read_checked_mirror_record(child, floor_claims.MIRROR_RECORD)
-        if parent.contains(authority):
-            pending = _read_checked_mirror_record(parent, authority)
-            if fixed:
-                keep_authority = "removal_stage" in pending
-            else:
-                recover_mirror_stage(tree, pending, parent)
-                # A different record identifies a complete replacement.
-                if parent.contains(tree.name) and (not previous or previous == pending):
-                    _remove_mirror_tree(tree, pending, parent)
-                if not previous:
-                    previous = pending
-        with suppress(FileExistsError):
-            os.mkdir(tree.name, dir_fd=parent.directory)
+    fixed = build_folders.is_fixed_build_folder(tree, parent=parent)
+    check_mirror_removal(tree, parent, include_root=not fixed)
+    previous: dict[str, object] = {}
+    keep_authority = False
+    with suppress(FileNotFoundError):
         with parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
-            mark_mirror(tree, cast(str, previous.get("owner", args.owner)),
-                        cast(str, previous.get("repo", args.repository)), args.session,
-                        checked_tree=child, last_use=time.time(), process_group=os.getpgrp())
+            previous = _read_checked_mirror_record(child, floor_claims.MIRROR_RECORD)
+    if parent.contains(authority):
+        pending = _read_checked_mirror_record(parent, authority)
+        if fixed:
+            keep_authority = "removal_stage" in pending
+        else:
+            recover_mirror_stage(tree, pending, parent)
+            # A different record identifies a complete replacement.
+            if parent.contains(tree.name) and (not previous or previous == pending):
+                _remove_mirror_tree(tree, pending, parent)
+            if not previous:
+                previous = pending
+    with suppress(FileExistsError):
+        os.mkdir(tree.name, dir_fd=parent.directory)
+    with parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
+        mark_mirror(tree, cast(str, previous.get("owner", args.owner)),
+                    cast(str, previous.get("repo", args.repository)), args.session,
+                    checked_tree=child, last_use=time.time(), process_group=os.getpgrp())
         if not keep_authority:
             parent.unlink(authority)
+        yield child
 
 
 def receiver_channel_closed(channel: int, lifetime: int) -> bool:
@@ -4053,37 +4119,70 @@ def run_mirror_receiver(command: list[str], descriptors: tuple[int, ...], enviro
             return child.wait()
 
 
-def mirror_run(args: CopyArguments) -> int:
+def is_rsync_receiver(command: list[str]) -> bool:
+    return (len(command) > 1 and Path(command[0]).name == "rsync" and command[1] == "--server"
+            and "--sender" not in command)
+
+
+def checked_rsync_receiver(command: list[str], tree: Path, checkout: build_folders.AuthorizedRemovalParent) -> list[str]:
+    """Start rsync in the held checkout and give it a relative destination."""
     from scripts.mac_test import floor_claims
 
-    tree = floor_claims.mirror_local_path(args.path)
-    receiving = args.action == "mirror-receive"
-    if receiving and build_folders.build_root().resolve().is_relative_to(tree.resolve()):
-        raise CopyError(f"{tree}: mirror-receive cannot replace the build root")
-    with ExitStack() as leases:
-        floor = leases.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.SHARED))
-        _ = leases.enter_context(local_mirror_lease(tree, args.session, create_tree=not receiving))
-        with mirror_metadata_locks(tree):
-            if receiving:
-                if isinstance(floor, int) and floor_claims.removal_authority_path(tree).exists():
-                    with build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.UPGRADE, shared=floor):
-                        receive_metadata(tree, args)
-                else:
-                    receive_metadata(tree, args)
-            else:
-                mark_mirror(tree, args.owner, args.repository, args.session,
-                            last_use=time.time(), process_group=os.getpgrp())
-        command = command_tail(args.command)
-        if not command:
-            raise CopyError("remote mirror requires a command")
+    if len(command) < 4 or command[-2] != ".":
+        raise CopyError(f"{tree}: rsync must name one mirror destination")
+    if floor_claims.mirror_local_path(command[-1]) not in (tree, checkout.path):
+        raise CopyError(f"{tree}: rsync names a different mirror destination")
+    launch = "import os, sys; os.fchdir(int(sys.argv[1])); os.close(int(sys.argv[1])); os.execvp(sys.argv[2], sys.argv[2:])"
+    return [sys.executable, "-IB", "-c", launch, str(checkout.directory), *command[:-1], "."]
+
+
+def _receive_mirror(tree: Path, args: CopyArguments, command: list[str]) -> int:
+    from scripts.mac_test import floor_claims
+
+    with (mirror_removal_parent(tree, create=True) as parent,
+          build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.SHARED, removal_parent=parent) as floor,
+          build_folders.use_selected_removal_parent(tree, parent),
+          local_mirror_lease(tree, args.session, create_tree=False),
+          ExitStack() as opened):
+        parent.check_current(tree)
+        fixed = build_folders.is_fixed_build_folder(tree, parent=parent)
+        authority = floor_claims.removal_authority_path(tree).name
+        with mirror_metadata_locks(tree, parent=parent), ExitStack() as upgrade:
+            if isinstance(floor, int) and parent.contains(authority):
+                _ = upgrade.enter_context(build_folders.mac_mirror_hold(
+                    tree, build_folders.MacMirrorHold.UPGRADE, shared=floor, removal_parent=parent))
+            checkout = opened.enter_context(_receive_metadata(tree, args, parent))
         descriptors = COMMAND_LOCKS.get()
-        if not receiving or build_folders.is_fixed_build_folder(tree):
+        if fixed:
             descriptors = tuple(dict.fromkeys((*descriptors, *floor_claims.inherited_mirror_descriptors())))
         if isinstance(floor, int) and floor not in descriptors:
             descriptors = (*descriptors, floor)
         environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
-        if args.action == "mirror-receive":
-            return run_mirror_receiver(command, descriptors, environment)
+        if is_rsync_receiver(command):
+            return run_mirror_receiver(checked_rsync_receiver(command, tree, checkout),
+                                       (*descriptors, checkout.directory), environment)
+        return run_mirror_receiver(command, descriptors, environment)
+
+
+def mirror_run(args: CopyArguments) -> int:
+    from scripts.mac_test import floor_claims
+
+    tree = floor_claims.mirror_local_path(args.path)
+    command = command_tail(args.command)
+    if not command:
+        raise CopyError("remote mirror requires a command")
+    if args.action == "mirror-receive":
+        return _receive_mirror(tree, args, command)
+    with ExitStack() as leases:
+        floor = leases.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.SHARED))
+        _ = leases.enter_context(local_mirror_lease(tree, args.session))
+        with mirror_metadata_locks(tree):
+            mark_mirror(tree, args.owner, args.repository, args.session,
+                        last_use=time.time(), process_group=os.getpgrp())
+        descriptors = tuple(dict.fromkeys((*COMMAND_LOCKS.get(), *floor_claims.inherited_mirror_descriptors())))
+        if isinstance(floor, int) and floor not in descriptors:
+            descriptors = (*descriptors, floor)
+        environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
         return subprocess.run(command, pass_fds=descriptors, env=environment).returncode
 
 

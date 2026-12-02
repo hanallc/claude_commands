@@ -1075,6 +1075,9 @@ class TimedRunner(unittest.TextTestRunner):
 class GateModuleLease:
     root: Path
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "root", self.root.resolve())
+
 
 @dataclass(frozen=True)
 class UnleasedGateJob:
@@ -1115,7 +1118,7 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
     if isinstance(owner, GateModuleLease):
         folder = owner.root / name
         creator = os.getpid()
-        from scripts.lib import build_folders
+        from scripts.lib import build_folders, conf_reads
 
         with build_folders.authorized_removal_parent(folder, root=owner.root) as parent:
             os.mkdir(folder.name, mode=0o700, dir_fd=parent.directory)
@@ -1124,9 +1127,12 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
                 yield folder
             finally:
                 # The supervisor reaps all descendants before it removes the folders.
-                if os.getpid() == creator and not build_folders.remove_build_folder(
-                        folder, parent=parent, expected=allocated, repair_access=True):
-                    print(f"kept {folder}: the gate module folder could not be removed", file=sys.stderr)
+                if os.getpid() == creator:
+                    with conf_reads.without_recording():
+                        removed = build_folders.remove_build_folder(
+                            folder, parent=parent, expected=allocated, repair_access=True)
+                    if not removed:
+                        print(f"kept {folder}: the gate module folder could not be removed", file=sys.stderr)
     elif isinstance(owner, DirectModuleRun):
         from scripts.lib import build_folders
 

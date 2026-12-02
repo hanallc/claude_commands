@@ -1068,7 +1068,8 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         lock_states: list[str] = []
 
         def refuse_remove(_checkout: Path, _worktrees: build_folders.AuthorizedRemovalParent,
-                          _registration: style_sync.LintRegistration) -> None:
+                          _registration: style_sync.LintRegistration, *, saved_identity: object) -> None:
+            del saved_identity
             lock_states.append(build_folders.build_folder_state(snapshot))
             raise Refusal("Git cleanup failed")
 

@@ -2185,6 +2185,95 @@ assert not loaded, sorted(loaded)
                 run.assert_not_called()
                 self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tGit data in the gate root; manual review")
 
+    def test_missing_gate_root_keeps_git_storage_and_cleans_an_unrelated_folder(self) -> None:
+        _, worktree = self.git_fixture()
+        folder = self.candidate("plain")
+        self.write_settings(f"{worktree}, {folder}")
+        configuration = self.configuration.with_name("build_folders.conf")
+        _ = configuration.write_text("\n".join(
+            line for line in configuration.read_text().splitlines() if line != f"roots.{'gate'}={self.gate}"
+        ) + "\n")
+
+        with mock.patch.object(cleanup_old_folders, "cleanup_git", side_effect=AssertionError("cleanup started Git")):
+            status, output, errors = self.command("--host-list")
+            self.assertEqual((status, errors), (0, ""))
+            self.assertIn(f"{str(worktree)!r}\t", output)
+            self.assertIn("cannot verify the legacy gate root; manual review", output)
+            approval = self.list_digest(output)
+            status, output, errors = self.command("--host-list", "--go", approval)
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"removed {str(folder)!r}", output)
+        self.assertFalse(folder.exists())
+        self.assertTrue((worktree / ".git").is_file())
+
+    def test_missing_gate_root_keeps_named_and_nested_recovery_folders(self) -> None:
+        named = self.candidate("gate-recovery-named", home=self.gate)
+        nested = self.candidate("t-nested", home=self.gate)
+        (nested / "recovery").mkdir()
+        record = nested / "recovery/run.json"
+        _ = record.write_text("{}")
+        folder = self.candidate("plain")
+        self.write_settings(f"{named}, {nested}, {folder}")
+        configuration = self.configuration.with_name("build_folders.conf")
+        without_gate = "\n".join(
+            line for line in configuration.read_text().splitlines() if line != f"roots.{'gate'}={self.gate}"
+        ) + "\n"
+        other_gate = self.gate.with_name("other-gate")
+        other_gate.mkdir()
+        _ = configuration.write_text(without_gate + f"roots.{'gate'}={other_gate}\n")
+        machine = cleanup_old_folders.local_machine()
+        approved, _ = cleanup_old_folders.review_local(machine)
+        _ = configuration.write_text(without_gate)
+
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        for path in (named, nested):
+            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tgate recovery record")
+        _, bounds = cleanup_old_folders.review_local(machine)
+        guard = cleanup_old_folders.read_cleanup_guard(frozenset((named, nested)), bounds)
+        for row in approved.rows:
+            if row.path in (named, nested):
+                self.assertIsInstance(row.outcome, cleanup_old_folders.WouldRemove)
+                assert isinstance(row.outcome, cleanup_old_folders.WouldRemove)
+                with self.assertRaisesRegex(removal_guard.ChangedEntry, "gate recovery record"):
+                    cleanup_old_folders.remove_configured_folder(row.path, guard, machine, row.outcome)
+        status, output, errors = self.command("--host-list", "--go", self.list_digest(output))
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"removed {str(folder)!r}", output)
+        self.assertFalse(folder.exists())
+        self.assertTrue((named / "payload").is_file())
+        self.assertEqual(record.read_text(), "{}")
+
+    def test_missing_gate_root_keeps_a_parent_with_a_named_recovery_folder(self) -> None:
+        self.write_settings(str(self.gate))
+        configuration = self.configuration.with_name("build_folders.conf")
+        without_gate = "\n".join(
+            line for line in configuration.read_text().splitlines() if line != f"roots.{'gate'}={self.gate}"
+        ) + "\n"
+        other_gate = self.gate.with_name("other-gate")
+        other_gate.mkdir()
+        machine = cleanup_old_folders.local_machine()
+        for prefix in ("gate-recovery-", "merge-gate-recovery-"):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory(prefix=prefix, dir=self.gate) as folder:
+                recovery = Path(folder)
+                payload = recovery / "payload"
+                _ = payload.write_text("recovery data")
+                _ = configuration.write_text(without_gate + f"roots.{'gate'}={other_gate}\n")
+                approved, _ = cleanup_old_folders.review_local(machine)
+                [row] = approved.rows
+                self.assertEqual(row.path, self.gate)
+                assert isinstance(row.outcome, cleanup_old_folders.WouldRemove)
+                _ = configuration.write_text(without_gate)
+
+                status, output, errors = self.command("--host-list")
+                self.assertEqual((status, errors), (0, ""))
+                self.assertRegex(output, rf"{str(self.gate)!r}\t[0-9]+\tgate recovery record")
+                _, bounds = cleanup_old_folders.review_local(machine)
+                guard = cleanup_old_folders.read_cleanup_guard(frozenset((self.gate,)), bounds)
+                with self.assertRaisesRegex(removal_guard.ChangedEntry, "gate recovery record"):
+                    cleanup_old_folders.remove_configured_folder(self.gate, guard, machine, row.outcome)
+                self.assertEqual(payload.read_text(), "recovery data")
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process paths")
     def test_gate_rows_are_kept_when_a_process_uses_the_device_through_an_alias(self) -> None:
         first, second = (self.candidate(name, home=self.gate) for name in ("t-first", "mg-second"))

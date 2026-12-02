@@ -3920,6 +3920,7 @@ def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
     """Hold the folder leases, busy marks, and all existing output locks."""
     paths = {output.path for output in outputs}
     folders = set(paths)
+    roots = {output.path: output.root for output in outputs}
     build = Path.home().resolve() / "build"
     for output in outputs:
         if output.location in (MacOutputLocation.BUILD, MacOutputLocation.NUMBERED_COPY):
@@ -3928,7 +3929,8 @@ def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
     with ExitStack() as resources:
         for folder in sorted(folders):
             lease = resources.enter_context(build_folders.folder_removal_lease(
-                folder, children=folder in paths, wait=False, authorize_removal=folder in paths))
+                folder, children=folder in paths, wait=False, authorize_removal=folder in paths,
+                root=roots.get(folder)))
             if isinstance(lease, build_folders.RefusedRemovalLease):
                 yield MacOutputRemoval.REPOSITORY_BUSY
                 return
@@ -4335,11 +4337,19 @@ def run_after_mac_floor_group(mirror_path: str, argv: list[str]) -> NoReturn:
     """Wait for the current floor group, then start the mirror command."""
     mirror = floor_claims.mirror_local_path(mirror_path)
     try:
-        with build_folders.mac_mirror_hold(mirror, build_folders.MacMirrorHold.SHARED, root=mirror.parent) as group:
+        with (copies.mirror_removal_parent(mirror, create=True) as parent,
+              build_folders.mac_mirror_hold(mirror, build_folders.MacMirrorHold.SHARED, root=mirror.parent,
+                                            removal_parent=parent) as group):
+            parent.check_current(mirror)
             if isinstance(group, int):
                 os.set_inheritable(group, True)
                 descriptors = tuple(dict.fromkeys((*floor_claims.inherited_mirror_descriptors(), group)))
                 os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(map(str, descriptors))
+            if copies.is_rsync_receiver(argv):
+                with parent.open_child(mirror.name, parent.check_entry(mirror.name)) as checkout:
+                    command = copies.checked_rsync_receiver(argv, mirror, checkout)
+                    os.set_inheritable(checkout.directory, True)
+                    os.execvp(command[0], command)
             os.execvp(argv[0], argv)
     except TimeoutError as error:
         raise SystemExit(str(error)) from None
@@ -4364,9 +4374,11 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
     """Visit the least recently used repositories first while the disk is short."""
     from scripts.lint import tmp_sweep
 
-    aliases = {key.removeprefix("repo_word."): value
-               for key, value in conf.read_or_repository("build_folders").values().items()
-               if key.startswith("repo_word.")}
+    build_settings = conf.read_or_repository("build_folders")
+    prefix = "repo_word."
+    keys = tuple(key for key in build_settings.keys() if key.startswith(prefix))
+    values = build_settings.values(*keys) if keys else {}
+    aliases = {key.removeprefix(prefix): value for key, value in values.items()}
     def collect(outputs: Sequence[MacBuildOutput]) -> dict[str, list[MacBuildOutput]]:
         repositories: dict[str, list[MacBuildOutput]] = {}
         for output in outputs:

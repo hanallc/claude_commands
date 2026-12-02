@@ -2624,8 +2624,7 @@ def prepare_mac_probe_mirrors(root: str, wait_seconds: float, mirrors: Sequence[
         index, _, mirror = request.partition(":")
         path = directory / mirror
         try:
-            with build_folders.mac_mirror_hold(path, build_folders.MacMirrorHold.SHARED, deadline=deadline, root=directory):
-                copies.probe_remote_folder(str(path))
+            copies.probe_remote_folder(str(path), deadline=deadline, root=directory)
         except TimeoutError as error:
             if not timed_out:
                 print(error, file=sys.stderr)

@@ -1874,7 +1874,7 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
         def stop_close(descriptor: int) -> None:
             directory = stat.S_ISDIR(os.fstat(descriptor).st_mode)
             close(descriptor)
-            if directory:
+            if directory and descriptors:
                 raise KeyboardInterrupt()
 
         request = folders.StableOwnerFolder("parent-close", folders.ExplicitBuildParent(self.root))
@@ -2264,8 +2264,8 @@ print('signals')
                 descriptors.append(directory)
             return open_lock(path, directory, create=create)
 
-        with (mock.patch.object(build_folder_lock, "open_folder_parent",
-                                wraps=build_folder_lock.open_folder_parent) as opens,
+        with (mock.patch.object(folders, "authorized_removal_parent",
+                                wraps=folders.authorized_removal_parent) as opens,
               mock.patch.object(build_folder_lock, "open_lock", side_effect=remember_parent)):
             with folders.temporary_build_folder(folders.UniqueBuildFolder("proof-", folders.ExplicitBuildParent(parent))) as path:
                 _ = parent.rename(moved)
@@ -2273,10 +2273,10 @@ print('signals')
                 _ = (parent / "keep").write_text("replacement")
                 self.assertTrue((moved / path.name).is_dir())
                 self.assertFalse(path.exists())
-        opened = [call for call in opens.call_args_list if call.args[1] == parent]
+        opened = [call for call in opens.call_args_list if call.kwargs.get("root") == parent]
         self.assertEqual(len(opened), 1)
-        self.assertEqual(opened[0].args, (path, parent))
-        self.assertEqual(opened[0].kwargs, {"create": False})
+        self.assertEqual(opened[0].args, (path,))
+        self.assertFalse(opened[0].kwargs["create"])
         allocated, removed, stage = descriptors
         self.assertEqual({removed, stage}, {allocated})
         self.assertEqual(list(moved.iterdir()), [])
@@ -3837,12 +3837,12 @@ os._exit(0)
     def test_scratch_can_lock_the_record_during_removal(self) -> None:
         path = self.root / "scratch" / "scratch-source"
         path.mkdir(parents=True)
-        write_record = scratch.atomic_record
+        write_record = folders.write_checked_removal_text
         request = folders.StableOwnerFolder("late", folders.ExplicitBuildParent(path))
 
-        def allocate_before_removal(mark: Path, fields: object) -> None:
-            write_record(mark, fields)
-            if mark == scratch.removal_mark(path):
+        def allocate_before_removal(parent: folders.AuthorizedRemovalParent, name: str, text: str) -> None:
+            write_record(parent, name, text)
+            if parent.path == path.parent and name == scratch.removal_mark(path).name:
                 child = folders.create_build_folder(request)
                 self.addCleanup(_release_folder, child)
 
@@ -3850,7 +3850,7 @@ os._exit(0)
             self.assertTrue(idle)
             with scratch.directory_record_lock(path, wait=False) as record:
                 self.assertTrue(record)
-                with (mock.patch.object(scratch, "atomic_record", side_effect=allocate_before_removal),
+                with (mock.patch.object(folders, "write_checked_removal_text", side_effect=allocate_before_removal),
                       self.assertRaisesRegex(scratch.ScratchError, "busy: a lease")):
                     scratch.remove_with_cargo_output(path)
         self.assertTrue((path / "late").is_dir())

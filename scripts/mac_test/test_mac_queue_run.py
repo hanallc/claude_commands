@@ -329,9 +329,10 @@ class QueueRunTests(unittest.TestCase):
     def test_clear_smoke_bundle_recovers_an_upload_after_sigkill(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
+            uploads = root / "scratch"
             episode = uuid4().hex
-            directory = root / f"upload.{episode}"
-            directory.mkdir()
+            directory = uploads / f"upload.{episode}"
+            directory.mkdir(parents=True)
             bundle = directory / "upload"
             _ = bundle.write_text("bundle")
 
@@ -351,13 +352,13 @@ class QueueRunTests(unittest.TestCase):
                 self.assertFalse(directory.exists())
                 lock = directory.with_name(directory.name + ".lock")
                 self.assertTrue(lock.is_file())
-                [staged] = [path for path in root.glob(".removing-*") if path.is_dir()]
+                [staged] = [path for path in uploads.glob(".removing-*") if path.is_dir()]
                 self.assertEqual((staged / bundle.name).read_text(), "bundle")
                 mac_queue_worker.clear_smoke_bundle(bundle, episode)
             self.assertFalse(staged.exists())
             self.assertFalse(lock.exists())
-            self.assertFalse(any(root.glob(".removing-*")))
-            self.assertFalse(any(root.glob("*.smoke-removal.json")))
+            self.assertFalse(any(uploads.glob(".removing-*")))
+            self.assertFalse(any(uploads.glob("*.smoke-removal.json")))
 
     def test_smoke_status_recovers_a_result_after_sigkill(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

@@ -1254,9 +1254,8 @@ patterns.target={purpose}
 patterns.tool={purpose}{suffix}
 prefixes.admit-sock=admit-sock-
 prefixes.copies-index=copies-index-
-roots.system=/tmp
 roots.temporary=${TMPDIR}/builds
-""" + f"roots.scratch={base / 'scratch'}\n"
+""" + f"roots.system={base}\nroots.scratch={base / 'scratch'}\n"
             + f"roots.scratch.{conf.local_host_key_name()}={base / 'scratch'}\n")
         _ = write_config_fixture(configuration / "scratch.conf", f"""\
 default_life_seconds=86400
@@ -4308,7 +4307,10 @@ with patch.object(subprocess, 'run', pause_clone):
             pass
         with mock.patch.object(record, "sweep_trim") as sweep_trim, redirect_stdout(io.StringIO()) as output:
             copies.release_unit_copies(tree.parent.name, self.source)
-        sweep_trim.assert_called_once_with(str(tree), mock.ANY, "whole", "copy release", mock.ANY)
+        self.assertEqual(sweep_trim.call_args_list, [
+            mock.call(str(tree), 0, "whole", "copy release", mock.ANY, outcome="intent"),
+            mock.call(str(tree), mock.ANY, "whole", "copy release", mock.ANY),
+        ])
         self.assertEqual(output.getvalue(), f"removed {tree}\n")
         self.assertFalse(tree.exists())
 

@@ -121,6 +121,7 @@ class NoGateDetails(Enum):
 
 class GateRootNotSelected(Enum):
     NOT_SELECTED = "this review has no gate root"
+    UNAVAILABLE = "cannot verify the legacy gate root; manual review"
 
 
 class GateDeviceUnavailable(Enum):
@@ -713,10 +714,12 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         stamp = entry_stamp(info)
         newest_ns = max(newest_ns, stamp.modified_ns)
-        if gate:
-            if path.name == "run.json":
-                gate_issue = GATE_RECOVERY
-            elif not gate_issue and stamp.uid != uid:
+        recovery = path.name == "run.json" or (
+            stat.S_ISDIR(stamp.mode) and path.name.startswith(("gate-recovery-", "merge-gate-recovery-")))
+        if recovery and (gate or checked.bounds.gate is GateRootNotSelected.UNAVAILABLE):
+            gate_issue = GATE_RECOVERY
+        elif gate:
+            if not gate_issue and stamp.uid != uid:
                 gate_issue = GATE_OTHER_OWNER
             elif not gate_issue and not (stat.S_ISDIR(stamp.mode) or stat.S_ISREG(stamp.mode)
                                          or (moving and (stat.S_ISLNK(stamp.mode) or stat.S_ISFIFO(stamp.mode)))):
@@ -1297,6 +1300,8 @@ def kept_for_missing_refs(missing: list[str]) -> removal_guard.Kept:
 
 
 def checkout_for_git_status(checked: CheckedCleanup) -> git_files.Checkout:
+    if checked.bounds.gate is GateRootNotSelected.UNAVAILABLE:
+        raise GitCleanupRefused(GateRootNotSelected.UNAVAILABLE.value)
     checked.recheck()
     path = checked.path
     checkout = checked_git_files(path, checked.bounds)
@@ -2485,7 +2490,7 @@ def candidate_order(candidate: Candidate) -> tuple[int, str, Path]:
 
 
 def gate_tree_refusal(kind: str, tree: CleanupTree) -> str:
-    if kind in ("gate-recovery", "merge-gate-recovery") or tree.gate_issue == GATE_RECOVERY:
+    if is_gate_recovery(kind, tree):
         return GATE_RECOVERY
     if tree.gate_issue == GATE_ALTERNATES:
         return GATE_ALTERNATES
@@ -2494,6 +2499,10 @@ def gate_tree_refusal(kind: str, tree: CleanupTree) -> str:
     if tree.gate_issue:
         return tree.gate_issue
     return "unknown gate entry type" if kind == UNKNOWN_GATE_KIND else ""
+
+
+def is_gate_recovery(kind: str, tree: CleanupTree) -> bool:
+    return kind in ("gate-recovery", "merge-gate-recovery") or tree.gate_issue == GATE_RECOVERY
 
 
 def gate_move_target(path: Path, bounds: CleanupBounds) -> Path:
@@ -2797,6 +2806,9 @@ def assess(candidates: Sequence[Candidate], guard: CleanupGuard, machine: Machin
                 else:
                     tree = inspect_cleanup_tree(checked)
                 size = tree.size
+                if guard.bounds.gate is GateRootNotSelected.UNAVAILABLE and is_gate_recovery(gate_kind(path), tree):
+                    rows.append(Row(path, size, removal_guard.Kept(GATE_RECOVERY), place=candidate.place))
+                    continue
                 sidecars = inspect_sidecars(checked.parent, guard, related)
                 names = tuple(sidecars.stamps)
                 size += sidecars.size
@@ -3050,6 +3062,8 @@ def remove_configured_folder(path: Path, guard: CleanupGuard, machine: Machine, 
             require_no_process_use(path, fds, sidecars=related, gate_root=gate_root)
             entries: dict[Path, CleanupEntry] = {}
             tree = inspect_cleanup_tree(checked, entries)
+            if guard.bounds.gate is GateRootNotSelected.UNAVAILABLE and is_gate_recovery(gate_kind(path), tree):
+                raise removal_guard.ChangedEntry(GATE_RECOVERY)
             require_saved_cargo_output(checked, entries)
             require_no_live_leases(path, tree, pid_check)
 
@@ -3749,12 +3763,19 @@ def read_gate_device(root: Path) -> int | GateDeviceUnavailable:
     return info.st_dev if stat.S_ISDIR(info.st_mode) else GateDeviceUnavailable.UNKNOWN
 
 
+def gate_protection_root() -> Path | GateRootNotSelected:
+    """Read the legacy root for Git storage checks and gate review rows."""
+    text = conf.read_or_repository("build_folders").value("roots.gate", str, default="")
+    return Path(text) if text else GateRootNotSelected.UNAVAILABLE
+
+
 def review_local(machine: Machine, *, mode: CleanupMode = CleanupMode.STANDARD) -> tuple[HostList, CleanupBounds]:
-    gate = build_folders.configured_gate_root()
-    if not gate.is_absolute() or ".." in gate.parts or gate == Path("/"):
+    gate = build_folders.configured_gate_root() if mode is CleanupMode.MOVE_GATE_GIT else gate_protection_root()
+    if isinstance(gate, Path) and (not gate.is_absolute() or ".." in gate.parts or gate == Path("/")):
         raise ValueError(f"invalid gate root: {gate}")
+    device = read_gate_device(gate) if isinstance(gate, Path) else GateDeviceUnavailable.UNKNOWN
     bounds = CleanupBounds(Path.home(), build_folders.build_root(), removal_guard.known_names().repositories,
-                           gate, read_gate_device(gate))
+                           gate, device)
     candidates = collect(machine, conf.read("disks"), bounds)
     paths = frozenset(candidate.path for candidate in candidates)
     guard = read_cleanup_guard(paths, bounds)

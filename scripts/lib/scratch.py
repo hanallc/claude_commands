@@ -302,7 +302,10 @@ def git_directory(repo: Path) -> GitDirectoryState:
             if tree is not None:
                 git, common = _checked_git_metadata(tree, opened)
                 if not git.path.is_relative_to(tree.path) or git.contains("HEAD"):
-                    _ = git.read_file("HEAD")
+                    try:
+                        _ = git.read_file("HEAD")
+                    except (OSError, UnicodeError) as error:
+                        raise git_files.UnreadableGitFiles(git.path / "HEAD", str(error)) from error
                 return GitDirectory(git_files.Checkout(tree.path, git.path, common.path,
                                                        os.fstat(git.directory), os.fstat(common.directory)))
         if not stat.S_ISDIR(repo.stat().st_mode):
@@ -605,8 +608,11 @@ def removal_lock(path: Path, *, reserve_name: bool = False,
     A held lease on the folder or on any folder below it is busy, and the busy mark is then
     not created."""
     key = path.absolute()
-    if _held_removal_lock(key) is not None:
-        yield True
+    if build_folders.metadata_folder_name(path.name) != path.name:
+        yield False
+        return
+    if held := _held_removal_lock(key):
+        yield isinstance(held.lease, build_folders.AuthorizedFolderRemovalLease)
         return
     waiting = not (removal_mark(path).is_file() if parent is None else parent.contains(removal_mark(path).name))
     with folder_removal_lease(path, children=True, wait=waiting, create=True,
@@ -1218,7 +1224,7 @@ def pending_removal(path: Path, *,
                 return copy_record.UnreadableRecord(f"{path}: previous copy needs Cargo recovery before path reuse")
             try:
                 finish_removal(path, source_replaced=True)
-            except ScratchError as error:
+            except (OSError, ScratchError) as error:
                 return copy_record.UnreadableRecord(str(error))
         else:
             parent = _held_removal_parent(path)
@@ -1965,7 +1971,7 @@ def save_cargo_outputs(path: Path) -> tuple[SavedCargoOutput, ...]:
     parent = _held_removal_parent(path)
     mark = cargo_removal_mark(path)
     if parent is not None and parent.contains(mark.name):
-        return decode_cargo_removal(path, parent.read_file(mark.name), checked_parent=True)
+        return read_checked_cargo_removal(path, parent)
     if parent is not None and not parent.contains(path.name):
         return ()
     if parent is None and mark.exists():
@@ -1983,6 +1989,15 @@ def save_cargo_outputs(path: Path) -> tuple[SavedCargoOutput, ...]:
         else:
             build_folders.write_checked_removal_text(parent, mark.name, json.dumps(records) + "\n")
     return found
+
+
+def read_checked_cargo_removal(path: Path, parent: build_folders.AuthorizedRemovalParent) -> tuple[SavedCargoOutput, ...]:
+    mark = cargo_removal_mark(path)
+    try:
+        text = parent.read_file(mark.name)
+    except UnicodeError as error:
+        raise OSError(f"{mark}: invalid Cargo removal record: {error}") from error
+    return decode_cargo_removal(path, text, checked_parent=True)
 
 
 def _review_regular_file(folder: Path, name: str) -> bool:
@@ -2619,7 +2634,8 @@ class WorktreeRemoval:
             raise ScratchError(f"{self.git_dir}: cannot prove the saved Git registration was removed") from error
 
 
-def finish_worktree_removal(path: Path, registration: WorktreeRemoval, *, source_replaced: bool) -> None:
+def finish_worktree_removal(path: Path, registration: WorktreeRemoval,
+                            parent: build_folders.AuthorizedRemovalParent, *, source_replaced: bool) -> None:
     if source_replaced:
         raise ScratchError(f"{path}: previous copy needs Git registration cleanup before path reuse")
     held = _held_removal_lock(path)
@@ -2628,13 +2644,13 @@ def finish_worktree_removal(path: Path, registration: WorktreeRemoval, *, source
         if not isinstance(lease, HeldFolderRemovalLease) or not build_folder_lock.lock_current(
                 path, lease.directory, lease.descriptor):
             raise ScratchError(f"{path}: the source lease changed")
-        registration.remove(path, held.lease.authorized)
+        registration.remove(path, parent)
         return
-    with folder_removal_lease(path, wait=False, create=True, transient_lock=True, authorize_removal=True) as lease:
+    with folder_removal_lease(path, wait=False, create=True, transient_lock=True, parent=parent) as lease:
         if (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
                 or not isinstance(lease.reservation, HeldFolderRemovalLease)):
             raise ScratchError(f"{path}: the source lease is unavailable for Git registration cleanup")
-        registration.remove(path, lease.authorized)
+        registration.remove(path, parent)
 
 
 def record_registration_removed(path: Path, parent: build_folders.AuthorizedRemovalParent,
@@ -2647,39 +2663,34 @@ def record_registration_removed(path: Path, parent: build_folders.AuthorizedRemo
 
 def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: bool = False) -> None:
     """Finish staged source, Git and Cargo cleanup before clearing the intent."""
-    parent = _held_removal_parent(path)
     task_mark, cargo_mark = removal_mark(path), cargo_removal_mark(path)
-    exists = os.path.lexists(path) if parent is None else parent.contains(path.name)
-    if not source_replaced and exists:
-        raise ScratchError(f"{path}: source still exists; removal completion refused")
-    pending = copy_record.read_record(task_mark) if parent is None else read_checked_task_record(parent, task_mark.name)
-    if isinstance(pending, copy_record.UnreadableRecord):
-        raise ScratchError(pending.reason)
-    if isinstance(pending, copy_record.Registered):
-        try:
-            stage = build_folders.StagedRemoval.read(pending.fields)
-        except ValueError as error:
-            raise ScratchError(f"{path}: {error}") from error
-        if stage is not None and not stage.recover(path, parent=parent):
-            raise ScratchError(f"{path}: the staged source could not be removed")
-        registration = WorktreeRemoval.read(pending.fields)
-        if registration is not None and pending.fields.get("registration_removed") != registration.fields():
-            finish_worktree_removal(path, registration, source_replaced=source_replaced)
-            with ExitStack() as opened:
-                authority = parent if parent is not None else opened.enter_context(
-                    build_folders.authorized_removal_parent(path))
-                record_registration_removed(path, authority, pending.fields, registration)
-    if source_replaced:
-        if cargo_mark.exists() if parent is None else parent.contains(cargo_mark.name):
+    held = _held_removal_parent(path)
+    with (nullcontext(held) if held is not None else build_folders.authorized_removal_parent(path)) as parent:
+        if not source_replaced and parent.contains(path.name):
+            raise ScratchError(f"{path}: source still exists; removal completion refused")
+        pending = read_checked_task_record(parent, task_mark.name)
+        if isinstance(pending, copy_record.UnreadableRecord):
+            raise ScratchError(pending.reason)
+        if isinstance(pending, copy_record.Registered):
+            try:
+                stage = build_folders.StagedRemoval.read(pending.fields)
+            except ValueError as error:
+                raise ScratchError(f"{path}: {error}") from error
+            if stage is not None and not stage.recover(path, parent=parent):
+                raise ScratchError(f"{path}: the staged source could not be removed")
+            registration = WorktreeRemoval.read(pending.fields)
+            if registration is not None and pending.fields.get("registration_removed") != registration.fields():
+                finish_worktree_removal(path, registration, parent, source_replaced=source_replaced)
+                record_registration_removed(path, parent, pending.fields, registration)
+        cargo_pending = parent.contains(cargo_mark.name)
+        if source_replaced and cargo_pending:
             raise ScratchError(f"{path}: previous copy needs Cargo recovery before path reuse")
-    elif not cargo_cleaned:
-        saved = save_cargo_outputs(path)
-        clean_cargo_outputs(path, saved)
-    for mark in ((task_mark,) if source_replaced else (cargo_mark, task_mark)):
-        if parent is None:
-            mark.unlink(missing_ok=True)
-        else:
-            parent.unlink(mark.name)
+        if not source_replaced:
+            if not cargo_cleaned:
+                saved = read_checked_cargo_removal(path, parent) if cargo_pending else ()
+                clean_cargo_outputs(path, saved)
+            parent.unlink(cargo_mark.name)
+        parent.unlink(task_mark.name)
 
 
 def remove_numbered_folder(path: Path, *, dry_run: bool) -> RemovedCopy | KeptFolder:
@@ -3391,28 +3402,25 @@ def _check_local_remote(repo: Path, locations: tuple[Path, ...], root: Path, dea
 
 
 _CHECKED_GIT_RUNNER = """
-import os, signal, subprocess, sys, time
+import subprocess, sys, time
 
-deadline = float(sys.argv[1])
-descriptors = tuple(map(int, sys.argv[2].split(",")))
-timeout = int(sys.argv[3])
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import process_group
+
+deadline = float(sys.argv[2])
+descriptors = tuple(map(int, sys.argv[3].split(",")))
+timeout = int(sys.argv[4])
 if deadline <= time.monotonic():
     sys.exit(timeout)
-with subprocess.Popen(sys.argv[4:], start_new_session=True, pass_fds=descriptors) as child:
+with subprocess.Popen(sys.argv[5:], start_new_session=True, pass_fds=descriptors) as child:
+    timed_out = False
     try:
-        status = child.wait(timeout=max(0, deadline - time.monotonic()))
+        process_group.wait_for_group_leader_exit(child, max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        status = timeout
-        try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        timed_out = True
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        child.wait()
+        process_group.stop_process_group(child)
+    status = timeout if timed_out else child.returncode
 sys.exit(status if status >= 0 else 128 - status)
 """
 
@@ -3424,7 +3432,8 @@ def _capture_checked_git(held: git_files.HeldGitCheckout, arguments: tuple[str, 
     with paths.checked():
         descriptors = ",".join(map(str, held.descriptors))
         command = ["git", "-C", str(paths.work_tree), *arguments]
-        runner = subprocess.Popen([sys.executable, "-c", _CHECKED_GIT_RUNNER, str(deadline), descriptors,
+        runner = subprocess.Popen([sys.executable, "-c", _CHECKED_GIT_RUNNER,
+                                   str(Path(__file__).resolve().parents[2]), str(deadline), descriptors,
                                    str(time_limit.TIMED_OUT), *command], env={**env, **paths.environment()},
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, errors="replace", start_new_session=True, pass_fds=held.descriptors)
@@ -3807,8 +3816,9 @@ def main(argv: list[str]) -> int:
                 raise ScratchError(f"{path}: the build folder owner handles Cargo output")
             saved = save_cargo_outputs(path)
             if command == "cargo-clean":
-                clean_cargo_outputs(path, saved)
-                cargo_removal_mark(path).unlink(missing_ok=True)
+                with build_folders.authorized_removal_parent(path) as parent:
+                    clean_cargo_outputs(path, saved)
+                    parent.unlink(cargo_removal_mark(path).name)
         elif command == "new":
             if cast(bool, arguments.worker):
                 print(new_worker(cast(str, arguments.name), scratch_settings=scratch_settings))

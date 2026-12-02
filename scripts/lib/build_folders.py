@@ -1129,7 +1129,8 @@ def _parent_lease_lock(path: Path, root: Path, *, publish: bool, create: bool) -
 
 
 @contextmanager
-def build_folder_claim_lock(path: Path, root: Path, *, exclusive: bool, create: bool = True) -> Generator[int | None]:
+def build_folder_claim_lock(path: Path, root: Path, *, exclusive: bool, create: bool = True,
+                            checked_parent: AuthorizedRemovalParent | None = None) -> Generator[int | None]:
     """Lock the name outside the folder so removal cannot release the lock."""
     relative = path.relative_to(root)
     lock = root / _CLAIM_LOCKS / relative
@@ -1139,13 +1140,45 @@ def build_folder_claim_lock(path: Path, root: Path, *, exclusive: bool, create: 
         if len(parts) > 2 and parts[0] != TEST_RUNS_NAME and not excluded_build_root_child(parts[0]):
             unit = root.joinpath(*parts[:2])
             if unit not in _shared_folder_claims.get():
-                _ = locks.enter_context(build_folder_claim_lock(unit, root, exclusive=False, create=create))
+                _ = locks.enter_context(build_folder_claim_lock(unit, root, exclusive=False, create=create,
+                                                               checked_parent=checked_parent))
         if (exclusive and path.parent.parent == root and is_temporary_build_folder(path, require_lease=False)
                 and is_temporary_build_folder(path.parent, require_lease=False)):
             _ = locks.enter_context(_parent_lease_lock(path.parent, root, publish=False, create=create))
-        yield locks.enter_context(build_folder_lock.hold_named_lock(lock, root, mode=mode, create=create,
-            busy=BuildFolderClaimHeld(path, "the build folder claim lock is held"),
-            changed=BuildFolderClaimHeld(path, "the build folder claim lock changed")))
+        if checked_parent is None:
+            yield locks.enter_context(build_folder_lock.hold_named_lock(lock, root, mode=mode, create=create,
+                busy=BuildFolderClaimHeld(path, "the build folder claim lock is held"),
+                changed=BuildFolderClaimHeld(path, "the build folder claim lock changed")))
+        else:
+            yield locks.enter_context(_hold_checked_build_claim(path, lock, checked_parent, mode, create=create))
+
+
+@contextmanager
+def _hold_checked_build_claim(path: Path, lock: Path, authority: AuthorizedRemovalParent, mode: int, *,
+                              create: bool) -> Generator[int | None]:
+    """Open the claim from the held build root."""
+    if authority.root != authority.build_root:
+        raise RemovalTreeChanged(f"{path}: the build claim root is not held")
+    with ExitStack() as opened:
+        parent = replace(authority, path=authority.root, directory=authority.root_descriptor)
+        try:
+            for component in lock.parent.relative_to(parent.path).parts:
+                if create:
+                    with suppress(FileExistsError):
+                        os.mkdir(component, dir_fd=parent.directory)
+                parent = opened.enter_context(parent.open_child(component, parent.check_entry(component)))
+            descriptor = build_folder_lock.open_lock(lock, parent.directory, create=create)
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+        _ = opened.callback(os.close, descriptor)
+        if not build_folder_lock.take_lock(descriptor, mode, build_folder_lock.NO_WAIT):
+            raise BuildFolderClaimHeld(path, "the build folder claim lock is held")
+        if not os.path.samestat(os.fstat(descriptor), parent.check_entry(lock.name + ".lock")):
+            raise BuildFolderClaimHeld(path, "the build folder claim lock changed")
+        yield descriptor
 
 
 def _claim_locations(path: Path, root: Path) -> set[Path]:
@@ -1173,7 +1206,8 @@ def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
 
 
 @contextmanager
-def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]:
+def _shared_claims(folders: set[Path], root: Path, *,
+                   checked_parent: AuthorizedRemovalParent | None = None) -> Generator[tuple[int, ...]]:
     if not folders:
         yield ()
         return
@@ -1182,7 +1216,8 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
         token = _shared_folder_claims.set(claims)
         try:
             for folder in sorted(folders.difference(claims)):
-                descriptor = stack.enter_context(build_folder_claim_lock(folder, root, exclusive=False))
+                descriptor = stack.enter_context(build_folder_claim_lock(folder, root, exclusive=False,
+                                                                         checked_parent=checked_parent))
                 assert descriptor is not None
                 claims[folder] = descriptor
             yield tuple(claims[folder] for folder in sorted(folders))
@@ -1192,21 +1227,29 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
 
 @contextmanager
 def build_folder_creation(path: Path, *, publish_lease: bool = False,
-                          reserve_repository: bool = False) -> Generator[tuple[int, ...]]:
+                          reserve_repository: bool = False,
+                          checked_parent: AuthorizedRemovalParent | None = None) -> Generator[tuple[int, ...]]:
     """Hold claim locks before creation. Reserve a repository during a mirror transfer."""
-    root = _root_for_paths(path)
-    locations = _claim_locations(path, root)
+    locations: set[Path]
+    if checked_parent is None:
+        root = _root_for_paths(path)
+        locations = _claim_locations(path, root)
+        repository = path.resolve()
+    else:
+        root = checked_parent.build_root
+        repository = checked_parent.canonical(path)
+        locations = {repository} if repository.is_relative_to(root) and repository != root else set()
     folders = {folder for location in locations for folder in (location, *location.parents)
                if folder.is_relative_to(root) and folder != root}
     with ExitStack() as locks:
         reserved: tuple[int, ...] = ()
-        repository = path.resolve()
         if reserve_repository and repository.parent == root:
-            descriptor = locks.enter_context(build_folder_claim_lock(repository, root, exclusive=True))
+            descriptor = locks.enter_context(build_folder_claim_lock(repository, root, exclusive=True,
+                                                                     checked_parent=checked_parent))
             assert descriptor is not None
             reserved = (descriptor,)
             folders.remove(repository)
-        claims = locks.enter_context(_shared_claims(folders, root))
+        claims = locks.enter_context(_shared_claims(folders, root, checked_parent=checked_parent))
         if publish_lease:
             for location in sorted(locations):
                 if location.parent == root and is_temporary_build_folder(location, require_lease=False):
@@ -1584,12 +1627,14 @@ class NoInheritedMacFloorLease(Enum):
     MISSING = "no inherited Mac floor lease"
 
 
-def _inherited_mac_floor_lease(mirror: Path) -> int | NoInheritedMacFloorLease:
+def _inherited_mac_floor_lease(mirror: Path, *, parent: AuthorizedRemovalParent | None = None
+                               ) -> int | NoInheritedMacFloorLease:
     """Find the inherited descriptor for this mirror's floor lease."""
     from scripts.mac_test import floor_claims
 
     try:
-        identity = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).lstat()
+        path = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP)
+        identity = path.lstat() if parent is None else parent.check_entry(path.name)
     except FileNotFoundError:
         return NoInheritedMacFloorLease.MISSING
     if stat.S_ISREG(identity.st_mode):
@@ -1615,13 +1660,16 @@ def _mac_floor_removal_lease(mirror: Path, *, parent: AuthorizedRemovalParent | 
 
 
 @contextmanager
-def _upgrade_mac_floor_lease(mirror: Path, descriptor: int) -> Generator[int]:
+def _upgrade_mac_floor_lease(mirror: Path, descriptor: int, *,
+                             parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
     """Hold the run's floor lease exclusive during removal."""
-    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS) as waiters:
+    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS, parent=parent) as waiters:
         fcntl.flock(waiters, fcntl.LOCK_SH)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not os.path.samestat(os.fstat(descriptor), _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).lstat()):
+            path = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP)
+            identity = path.lstat() if parent is None else parent.check_entry(path.name)
+            if not os.path.samestat(os.fstat(descriptor), identity):
                 raise OSError(f"the Mac floor lease changed: {mirror}")
             yield descriptor
         finally:
@@ -1638,11 +1686,12 @@ MAC_FLOOR_WAIT_TIMEOUT = "mac_test: timed out waiting for the Mac floor sweep"
 
 
 @contextmanager
-def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseConfiguredValue) -> Generator[int]:
+def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseConfiguredValue, *,
+                            parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
     """Hold the repository lease shared through the work."""
     from scripts.lib import conf
 
-    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.GROUP) as group:
+    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.GROUP, parent=parent) as group:
         if not build_folder_lock.take_lock(group, fcntl.LOCK_SH, build_folder_lock.NO_WAIT):
             if isinstance(deadline, UseConfiguredValue):
                 deadline = MacFloorWaitDeadline(time.monotonic() + conf.read("mac_test").number("floor_sweep_timeout_s"))
@@ -1651,11 +1700,15 @@ def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseCo
             print("mac_test: waiting for the Mac floor sweep to finish one removal group",
                   file=sys.stderr, flush=True)
             retry = _probe_timing().retry_seconds
-            with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS) as waiters:
+            with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS, parent=parent) as waiters:
                 for descriptor in (waiters, group):
                     timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
                     if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_SH, timing):
                         raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
+        if parent is not None:
+            name = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).name
+            if not os.path.samestat(os.fstat(group), parent.check_entry(name)):
+                raise RemovalTreeChanged(f"{mirror}: the floor lease changed")
         yield group
 
 
@@ -1728,28 +1781,34 @@ def mac_mirror_hold(
         yield mirror
         return
     if removal_parent is not None:
-        if hold is not MacMirrorHold.EXCLUSIVE:
-            raise ValueError("the removal authority requires an exclusive Mac mirror lease")
         with ExitStack() as opened:
             while removal_parent.path != mirror.parent:
                 removal_parent = opened.enter_context(removal_parent.enclosing_parent())
-            group = opened.enter_context(_mac_floor_removal_lease(mirror, parent=removal_parent))
+            yield opened.enter_context(_hold_mac_floor_lease(mirror, hold, deadline, shared, parent=removal_parent))
+        return
+    with _hold_mac_floor_lease(mirror, hold, deadline, shared) as group:
+        yield group
+
+
+@contextmanager
+def _hold_mac_floor_lease(mirror: Path, hold: MacMirrorHold, deadline: MacFloorWaitDeadline | UseConfiguredValue,
+                          shared: int | CallerSharedHold, *, parent: AuthorizedRemovalParent | None = None
+                          ) -> Generator[int]:
+    if hold is MacMirrorHold.EXCLUSIVE:
+        with _mac_floor_removal_lease(mirror, parent=parent) as group:
             yield group
         return
-    inherited = _inherited_mac_floor_lease(mirror)
-    if hold is MacMirrorHold.EXCLUSIVE:
-        with _mac_floor_removal_lease(mirror) as group:
-            yield group
-    elif hold is MacMirrorHold.UPGRADE:
+    inherited = _inherited_mac_floor_lease(mirror, parent=parent)
+    if hold is MacMirrorHold.UPGRADE:
         held = shared if isinstance(shared, int) else inherited
         if isinstance(held, NoInheritedMacFloorLease):
             raise OSError(f"{held.value}: {mirror}")
-        with _upgrade_mac_floor_lease(mirror, held) as group:
+        with _upgrade_mac_floor_lease(mirror, held, parent=parent) as group:
             yield group
     elif isinstance(inherited, int):
         yield inherited
     else:
-        with _mac_floor_shared_lease(mirror, deadline) as group:
+        with _mac_floor_shared_lease(mirror, deadline, parent=parent) as group:
             yield group
 
 
@@ -2671,7 +2730,7 @@ def _recover_copy_cargo(path: Path, fields: Mapping[str, object]) -> None:
             raise ValueError(f"{target}: the numbered copy changed")
         if not stage.recover(target, parent=parent):
             raise FileExistsError(f"{target}: the staged Cargo output could not be removed")
-        released = release_removed_folder(target, parent=parent)
+        released = release_removed_folder(parent.canonical(target), parent=parent)
         if released not in (FolderPairRelease.RELEASED, FolderPairRelease.PAIR_ABSENT, FolderPairRelease.FOLDER_PRESENT):
             raise FileExistsError(f"{target}: the Cargo removal lock could not be released")
 
@@ -3587,6 +3646,17 @@ class AuthorizedRemovalParent:
         if not build_folder_lock.parent_current(self.canonical(path), self.directory):
             raise BuildFolderParentChanged(str(self.path))
 
+    def check_linked_parent(self, enclosing: AuthorizedRemovalParent) -> None:
+        """Check this parent from the directory that holds its outer lease."""
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
+        descriptor = os.open(self.path.name, flags, dir_fd=enclosing.directory)
+        try:
+            if (not os.path.samestat(os.fstat(self.directory), os.fstat(descriptor))
+                    or self.mount != _removal_mount(descriptor)):
+                raise RemovalTreeChanged(f"{self.path}: the mirror parent changed before the lease")
+        finally:
+            os.close(descriptor)
+
     def check_entry(self, name: str, *, probe_regular: bool = True) -> os.stat_result:
         """Read an entry without following links or crossing a mount."""
         _check_name(name)
@@ -3801,9 +3871,10 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
         root = requested.absolute()
         return root, root.resolve(), build
     settings = _settings()
-    roots = (configured_gate_root(), inherited_temporary_parent(), Path.home(),
-             *(Path(settings.text(f"roots.{key}")).expanduser()
-               for key in ("system", "scratch", "copies", "workspace", "session")))
+    configured_roots = (settings.value(f"roots.{key}", str, default="")
+                        for key in ("system", "scratch", "copies", "workspace", "session"))
+    roots = (inherited_temporary_parent(), Path.home(),
+             *(Path(value).expanduser() for value in configured_roots if value))
     for alias in sorted(set(roots), key=lambda root: -len(root.parts)):
         alias = alias.absolute()
         if path.is_relative_to(alias) and path != alias:
@@ -3851,6 +3922,52 @@ class RemovalArea(Enum):
 
 
 @contextmanager
+def _walk_removal_parent(root: Path, parent: Path, *, create: bool,
+                        check: Callable[[int, int], None]) -> Generator[tuple[int, int]]:
+    """Keep the root and the parent open. Check each child before it can open another."""
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+
+    def open_component(location: Path, directory: int) -> int:
+        mode = flags | (os.O_RDONLY if location == parent else search)
+        try:
+            return os.open(location.name, mode, dir_fd=directory)
+        except FileNotFoundError as error:
+            if not create:
+                raise FileNotFoundError(error.errno, error.strerror, str(location)) from error
+        try:
+            os.mkdir(location.name, dir_fd=directory)
+        except FileExistsError:
+            pass
+        return os.open(location.name, mode, dir_fd=directory)
+
+    location = Path(root.anchor)
+    directory = os.open(location, flags | (os.O_RDONLY if location == parent else search))
+    try:
+        for name in root.parts[1:]:
+            location /= name
+            previous = directory
+            directory = open_component(location, previous)
+            os.close(previous)
+        root_descriptor = directory
+        try:
+            check(root_descriptor, root_descriptor)
+            for name in parent.relative_to(root).parts:
+                location /= name
+                previous = directory
+                directory = open_component(location, previous)
+                if previous != root_descriptor:
+                    os.close(previous)
+                check(root_descriptor, directory)
+            yield root_descriptor, directory
+        finally:
+            if directory != root_descriptor:
+                os.close(root_descriptor)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
 def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
                               create: bool = False, area: RemovalArea = RemovalArea.FOLDERS) -> Generator[AuthorizedRemovalParent]:
     """Open the removal root and walk to the parent without following links."""
@@ -3895,7 +4012,7 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
     with ExitStack() as opened:
         protected = tuple(_open_protected_root(root, opened) for root in (build, Path("/build").resolve()))
         base, parent = opened.enter_context(
-            build_folder_lock.walk_removal_parent(real, canonical.parent, create=create, check=check))
+            _walk_removal_parent(real, canonical.parent, create=create, check=check))
         authority = AuthorizedRemovalParent(real, base, canonical.parent, parent, mount, build, protected, snapshot)
         with suppress(FileNotFoundError):
             if authority.protects(authority.check_entry(canonical.name)):
@@ -5125,7 +5242,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, parent: Authoriz
                     return _FolderRemoval.PROTECTED
             lease = _hold_free_lease(path, directory, parents, wait=wait, create=True,
                                      check_parent=False, transient_lock=transient_lock, authorized=parent, layout=layout)
-        except (RemovalTreeChanged, FixedBuildFolderRemovalRefused):
+        except (OSError, ValueError):
             return _FolderRemoval.PROTECTED
         if isinstance(lease, RemovalLockHeld):
             return _FolderRemoval.LOCK_HELD

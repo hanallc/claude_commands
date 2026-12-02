@@ -219,16 +219,16 @@ class ScratchTests(unittest.TestCase):
     def test_copy_removal_rechecks_child_leases_after_writing_its_intent(self) -> None:
         path = self.copy()
         child = path / "late"
-        write_record = scratch.atomic_record
+        write_record = build_folders.write_checked_removal_text
 
-        def allocate_late(destination: Path, fields: object) -> None:
-            write_record(destination, fields)
-            if destination == scratch.removal_mark(path):
+        def allocate_late(parent: build_folders.AuthorizedRemovalParent, name: str, text: str) -> None:
+            write_record(parent, name, text)
+            if parent.path == path.parent and name == scratch.removal_mark(path).name:
                 child.mkdir()
                 lock = self.enterContext((path / "late.lock").open("wb"))
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        with mock.patch.object(scratch, "atomic_record", side_effect=allocate_late):
+        with mock.patch.object(build_folders, "write_checked_removal_text", side_effect=allocate_late):
             result = self.removal_attempt(path, "gate:copy")
         self.assertEqual(result, scratch.KeptFolder(path, scratch.BUSY_REASON))
         self.assertTrue(child.is_dir())
@@ -1035,6 +1035,23 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertFalse(scratch.removal_mark(second).exists())
         self.assertFalse(scratch.cargo_removal_mark(second).exists())
 
+    def test_absent_source_recovery_requires_a_checked_parent(self) -> None:
+        actual = self.base / "actual"
+        actual.mkdir()
+        alias = self.base / "alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        source = alias / "absent"
+        task = scratch.removal_mark(source)
+        cargo = scratch.cargo_removal_mark(source)
+        scratch.atomic_record(task, {"task": "gate:absent"})
+        scratch.atomic_record(cargo, [])
+
+        with self.assertRaises(OSError):
+            scratch.finish_removal(source)
+
+        self.assertTrue(task.is_file())
+        self.assertTrue(cargo.is_file())
+
     def test_absent_sources_finish_cargo_recovery_before_task_evidence(self) -> None:
         for entry in ("task", "selected", "scan"):
             with self.subTest(entry=entry):
@@ -1456,11 +1473,17 @@ open_path = os.open
 descriptors = []
 
 def track(path, flags, *args, **kwargs):
-    if path == record:
+    parent_fd = kwargs.get("dir_fd")
+    record_open = path == record or (
+        path == record.name and parent_fd is not None
+        and os.path.samestat(os.fstat(parent_fd), record.parent.stat())
+    )
+    if record_open:
         assert flags & os.O_NOFOLLOW
-        assert flags & os.O_NONBLOCK
+        if not flags & getattr(os, "O_PATH", 0):
+            assert flags & os.O_NONBLOCK
     descriptor = open_path(path, flags, *args, **kwargs)
-    if path == record:
+    if record_open:
         descriptors.append(descriptor)
     return descriptor
 
@@ -2739,14 +2762,17 @@ print(scratch.target('gate:proof', 'tree'))
         objects = borrower / ".git/objects"
         _ = (objects / "info/alternates").write_text(f"{source / '.git/objects'}\n")
         saved_store = objects.rename(self.base / "saved-objects")
-        busy = scratch.busy_path(borrower)
+        open_file = os.open
+        git_status = objects.parent.stat()
 
-        def restore_store(mark: Path, *, create: bool, exclusive: bool = False) -> int:
-            if mark == busy and saved_store.exists():
+        def restore_store(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int,
+                          mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if (name == scratch.BUSY and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), git_status)
+                    and saved_store.exists()):
                 _ = saved_store.rename(objects)
-            return build_folders.open_busy_mark(mark, create=create, exclusive=exclusive)
+            return open_file(name, flags, mode, dir_fd=dir_fd)
 
-        with mock.patch.object(scratch, "open_busy_mark", side_effect=restore_store):
+        with mock.patch.object(os, "open", side_effect=restore_store):
             result = scratch.remove_task_copy(source, "gate:copy", time.time())
 
         self.assertTrue(objects.is_dir())
@@ -3044,8 +3070,10 @@ print(scratch.target('gate:proof', 'tree'))
                     self.assertFalse(idle)
         residue = self.base / "ended-run.lease.json"
         residue.touch()
-        with scratch.removal_lock(residue) as idle:
+        with scratch.judgment_lock(residue) as idle:
             self.assertTrue(idle)
+        with scratch.removal_lock(residue) as authorized:
+            self.assertFalse(authorized)
 
     def test_removal_finds_a_held_lease_below_the_folder_but_judgment_does_not_walk(self) -> None:
         parent = self.base / "runs"
