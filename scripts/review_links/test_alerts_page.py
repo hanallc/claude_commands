@@ -33,6 +33,9 @@ class AlertsPageTests(unittest.TestCase):
         config.mkdir()
         for name in ("console", "change_review", "review_links"):
             _ = write_config_fixture(config / f"{name}.conf")
+        _ = write_config_fixture(config / "machines.conf",
+            "aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n"
+            + "mac.platform=darwin\nmac.hosts=mac-host\n")
         files = {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats)
                  if isinstance(part, registry.Setting)} | {file for file, _ in alerts_page.OWN_SETTINGS.values()}
         for name in files:
@@ -81,6 +84,12 @@ class AlertsPageTests(unittest.TestCase):
         self.assertEqual(body.count('class="alert-switch" role="switch"'), len(switchable))
         self.assertIn('aria-checked="false"', self.row(body, 4))
         self.assertIn('aria-checked="true"', self.row(body, 5))
+        for number, name in ((6, "UPS"), (7, "GPU stopped"), (8, "Setup check")):
+            with self.subTest(number=number):
+                row = self.row(body, number)
+                self.assertIn(f'role="switch" aria-checked="true" aria-label="{name} on"', row)
+                self.assertIn(f'data-alert-switch="{number}"', row)
+                self.assertNotIn("Locked", row)
         for number in alerts_page.OWN_SETTINGS:
             self.assertIn('aria-checked="true"', self.row(body, number))
         for alert in registry.alerts():
@@ -92,13 +101,26 @@ class AlertsPageTests(unittest.TestCase):
 
     def test_the_switch_saves_only_on_or_off(self) -> None:
         self.assertIsInstance(alerts_page.save_switch("4", "maybe"), console_tune.Refused)
-        self.assertIsInstance(alerts_page.save_switch("6", "off"), console_tune.Refused)
+        self.assertIsInstance(alerts_page.save_switch("9", "off"), console_tune.Refused)
         self.assertIsInstance(alerts_page.save_switch("99", "off"), console_tune.Refused)
         with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
             self.assertIsInstance(alerts_page.save_switch("4", "off"), console_tune.Saved)
             self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "4"))
             self.assertIsInstance(alerts_page.save_switch("1", "off"), console_tune.Saved)
             self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[1], "off"))
+
+        def publish_to_fixture(file: str, key: str, value: str, *, why: str, user_words: str) -> console_tune.Saved:
+            del why, user_words
+            _ = write_config_fixture(self.root / "config" / f"{file}.conf", f"{key}={value}\n")
+            return console_tune.Saved()
+
+        with patch.object(console_tune, "publish_setting", new=publish_to_fixture):
+            for number in (6, 7, 8):
+                with self.subTest(number=number):
+                    self.assertIsInstance(alerts_page.save_switch(str(number), "off"), console_tune.Saved)
+                    self.assertIn('aria-checked="false"', self.row(alerts_page.render().decode(), number))
+                    self.assertIsInstance(alerts_page.save_switch(str(number), "on"), console_tune.Saved)
+                    self.assertIn('aria-checked="true"', self.row(alerts_page.render().decode(), number))
 
     def test_the_navigation_mark_names_the_worst_state(self) -> None:
         self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "warning", "name": f"{len(DEGRADED)} alerts degraded"})

@@ -203,7 +203,14 @@ def _fixed(text: str, source: str = "") -> tuple[Part, ...]:
     return (Fixed(text, source),)
 
 
-NIXOS = "A nixos module sends it; a switch needs a nixos change."
+NIXOS_ALERT_NUMBERS = {
+    "nixos.ups_battery": 6,
+    "nixos.ups_power_back": 6,
+    "nixos.ups_shutdown": 6,
+    "nixos.ups_replace_battery": 6,
+    "nixos.ups_no_contact": 6,
+    "nixos.gpu_stopped": 7,
+}
 LINUX_ALIAS = LinuxAlias()
 
 SECTIONS: tuple[Section, ...] = (
@@ -224,13 +231,11 @@ SECTIONS: tuple[Section, ...] = (
               "Mac unlocked", "scripts/hana_shot/hana_shot.py"),
         Alert(6, "UPS", "On battery, low battery, replace battery, no contact",
               _fixed("30 s · 30 % · 5 min", "ups.nix override.battery.charge.low"), "Phone", _fixed("Per event"),
-              "Power back", "/etc/nixos/modules/linux/ups.nix",
-              switch=Switch.LOCKED, locked=NIXOS),
+              "Power back", "/etc/nixos/modules/linux/ups.nix"),
         Alert(7, "GPU stopped", "Fatal NVIDIA Xid in the journal", NONE, "Phone", _fixed("Once per boot"), "Reboot",
-              "/etc/nixos/modules/linux/gpu-watch.nix", switch=Switch.LOCKED, locked=NIXOS),
+              "/etc/nixos/modules/linux/gpu-watch.nix"),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
-              _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/darwin/setup-check.nix",
-              switch=Switch.LOCKED, locked=NIXOS),
+              _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/darwin/setup-check.nix"),
         Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
               Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),

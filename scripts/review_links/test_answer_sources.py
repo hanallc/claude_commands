@@ -347,7 +347,8 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn(f"  {key} Pick a route -> {KEEPER.id}/L1", applied)
         item, = the_list.records(KEEPER.id)
         self.assertEqual([exchange.exchange_id for exchange in item.filed_exchanges], ["initial"])
-        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
+        self.assertEqual((item.state, item.marks),
+                         (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
         self.assertTrue(review_items.on_list(self.review_card(key)))
         before = self.files()
         self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
@@ -484,7 +485,9 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(exchange.source_key, key)
         self.assertEqual(filed.state, item.state)
         self.assertEqual(filed.parked_until, item.parked_until)
-        self.assertEqual(filed.log, item.log)
+        self.assertEqual(filed.marks, {the_list.ItemMark.NEEDS_ME})
+        self.assertEqual(filed.log[:-1], item.log)
+        self.assertEqual(filed.log[-1].what, the_list.FieldChange("Updated", {"marks": filed.marks}))
 
     def test_failed_list_save_keeps_review_answer_and_retry_uses_the_reserved_number(self) -> None:
         key = self.native("sent", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
@@ -1457,8 +1460,9 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native("answered-after-filing", fields)
         self.assertEqual(self.migrate(apply=True)[0], 0)
         before, = the_list.records(KEEPER.id)
-        self.assertIs(before.state, the_list.ItemState.NEEDS_ME)
-        self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"state": before.state}))
+        self.assertEqual((before.state, before.marks),
+                         (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
+        self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"marks": before.marks}))
         command = ["close", "--id", before.id, "--words", "Used plan A.", "--source", ASKER.name]
         with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(io.StringIO()):
             self.assertEqual(the_list.main(command), 1)
@@ -1467,7 +1471,10 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(self.migrate(apply=True)[0], 0)
         after, = the_list.records(KEEPER.id)
         self.assertIs(after.state, the_list.ItemState.WORKING)
+        self.assertFalse(after.marks)
         self.assertEqual(after.log[len(before.log):][-1].what, the_list.FieldChange("Updated", {"state": after.state}))
+        self.assertIn(the_list.FieldChange("Updated", {"marks": frozenset()}),
+                      [entry.what for entry in after.log[len(before.log):]])
         saved, = after.filed_exchanges
         self.assertEqual((before.id, before.filed_exchanges[0].exchange_id), (after.id, saved.exchange_id))
         self.assertEqual(saved.source_key, key)
@@ -1671,7 +1678,8 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(self.migrate(apply=True)[0], 0)
         items = {item.filed_exchanges[0].source_key: item for item in the_list.records(KEEPER.id, include_closed=True)}
         closed = items[closed_key]
-        self.assertIs(items[open_key].state, the_list.ItemState.NEEDS_ME)
+        self.assertEqual((items[open_key].state, items[open_key].marks),
+                         (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
         self.assertIs(closed.question_kind, the_list.QuestionItemKind.TO_NATE)
         self.assertIs(closed.state, the_list.ItemState.CLOSED)
         self.assertEqual(closed.log[-1].what, the_list.FieldChange(
@@ -1954,7 +1962,8 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIn("staff-question: sources=0 exchanges=0 linked=0 new-rows=0 unchanged=1", output)
         item, = the_list.records(KEEPER.id, include_closed=True)
         self.assertEqual((item.number, item.reviews, item.native_question), (number, (), native))
-        self.assertIs(item.state, the_list.ItemState.NEEDS_ME)
+        self.assertEqual((item.state, item.marks),
+                         (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
 
     def test_move_review_wait_question_report_keeps_its_destination_and_ordinary_workflow(self) -> None:
         request = f"r6-{'3' * 32}-question-{OWNER.id}"
@@ -2139,6 +2148,35 @@ class AnswerSourceTests(unittest.TestCase):
             saved = the_list.load(row.keeper, identity)
             self.assertEqual(saved.native_question, the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE, primary))
             infer.assert_not_called()
+
+    def test_work_item_keeps_its_queue_place_while_a_question_to_nate_is_open(self) -> None:
+        item = the_list.add(KEEPER.id, "Choose the plan", owner=ASKER.id, source="nate",
+                            changes={"item_type": the_list.ItemType.TASK})
+        _ = the_list.queue_item(KEEPER.id, item.id, top=False, source="nate")
+        key = "question/staff/plan.md"
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which plan?", START, ASKER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        destination = investigation.ListDestination(KEEPER.id, item.number)
+
+        def file(exchange: list_exchange.Exchange) -> the_list.ListItem:
+            with the_list.lock_exchange_source(key) as source:
+                self.assertEqual(the_list.file_exchanges(source, (exchange,), item.title, linked=destination,
+                                                        owner=ASKER.id, members=MEMBERS), destination)
+            return the_list.load(KEEPER.id, item.id)
+
+        waiting = file(prompt)
+        self.assertEqual((waiting.state, waiting.marks),
+                         (the_list.ItemState.QUEUED, {the_list.ItemMark.NEEDS_ME}))
+        row, = the_list.owner_queue(ASKER.id, (waiting,), MEMBERS)
+        self.assertEqual((row.place, row.mark), (1, "Needs me"))
+
+        reply = list_exchange.ExchangeAnswer("Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED)
+        answered = file(replace(prompt, answer=reply))
+        self.assertEqual((answered.state, answered.marks), (waiting.state, set()))
+        self.assertEqual(answered.filed_exchanges[0].answer, reply)
+        row, = the_list.owner_queue(ASKER.id, (answered,), MEMBERS)
+        self.assertEqual((row.place, row.mark), (1, None))
 
     def test_studio_followup_reply_moves_the_question_to_answers(self) -> None:
         key = "question/staff/asked.md"
