@@ -6696,10 +6696,10 @@ class WorkerCommandTests(unittest.TestCase):
                     def target(*arguments: object, **options: object) -> bool:
                         return False if refused and options.get("action") == "keys" else check(*arguments, **options)
                     opens_pane = incomplete or refused
-                    step = (worker.UnsubmittedAssignment("TEST-pass", ("assign.sh",)) if opens_pane else
-                            worker.DispatchEvidenceUnknown("TEST resume read failed"))
+                    receipt = (worker.DispatchNotSubmitted() if opens_pane else
+                               worker.DispatchEvidenceUnknown("TEST resume read failed"))
                     with (patch.object(worker_panes, "start_or_resume", side_effect=launch) as start_worker,
-                          patch.object(worker, "resume_step", return_value=step),
+                          patch.object(worker, "resume_receipt", return_value=receipt),
                           patch.object(herdr, "check_target", side_effect=target),
                           patch.object(case.fixture.world, "tab_sessions", return_value=[director]),
                           redirect_stderr(io.StringIO()) as errors):
