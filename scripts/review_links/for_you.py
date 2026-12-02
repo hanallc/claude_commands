@@ -15,7 +15,7 @@ from typing import Literal, cast
 
 from scripts.for_you.action import ActionStore, UserAction
 from scripts.direct import recorder_state
-from scripts.lib import conf
+from scripts.lib import conf, tailscale
 from scripts.production import staff
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -531,7 +531,7 @@ def console_address() -> ConsoleAddress:
     if not host:
         peer = conf.read_or_repository("console").text("for_you.host")
         address = subprocess.check_output(
-            ["tailscale", "ip", "-4", peer], text=True, stderr=subprocess.DEVNULL, timeout=2)
+            tailscale.argv("ip", "-4", peer), text=True, stderr=subprocess.DEVNULL, timeout=2)
         host = str(IPv4Address(address.strip()))
     return ConsoleAddress(host, conf.read_or_repository("review_links").whole("server_port"))
 
