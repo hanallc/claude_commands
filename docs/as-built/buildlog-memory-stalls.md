@@ -422,3 +422,10 @@ Missing records remain unknown.
 - **The power profile comes from the daemon's state file (ruled out: `powerprofilesctl`, D-Bus, `platform_profile`).** Forking `powerprofilesctl` or opening D-Bus every 60 s costs a process or a connection per sample. `/sys/firmware/acpi/platform_profile` is not driven by this daemon (`PlatformDriver=placeholder`), so it does not show a switch. NixOS sets no profile, so the state file survives a reboot.
 - **The file's mtime records the switch time.** The first sample after a switch carries the moment of the switch, so the samples alone hold every change and no hand-kept marker exists.
 - **The timer lives in `/etc/nixos`.** Machine jobs on natedev are `nate.jobs` entries in the system config. `~/.claude` holds the command, not when it runs.
+
+
+### Landing passes
+
+The queue records a `landing_pass` event when a landing test passes the head.
+The stall watch starts a new quiet period for that head.
+The event must match the head's PID, start time, and original arrival.

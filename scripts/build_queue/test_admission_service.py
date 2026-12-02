@@ -38,7 +38,7 @@ import time
 import types
 import subprocess
 import unittest
-from typing import TYPE_CHECKING, TextIO, cast, override
+from typing import ClassVar, TYPE_CHECKING, TextIO, cast, override
 from unittest import mock
 
 if TYPE_CHECKING:
@@ -2486,6 +2486,245 @@ class ProbeBeforeRegistrationWorker(service.HostEvidenceWorker):
     def _read(self) -> None:
         _ = self._probe_mac_cycle(self.key)
         self.first_probe_finished.set()
+
+
+class LandingWaitTests(unittest.TestCase):
+    ALL_TESTS: ClassVar[StepJob] = StepJob("test-all")
+    LANDING_TEST: ClassVar[StepJob] = StepJob("test-landing")
+
+    def configure_wait(self, fixture: AdmissionFixture, *, enabled: bool = True) -> None:
+        fixture.server.host = "natedev"
+        value = "on" if enabled else "off"
+        _ = write_config_fixture(fixture.root / "build_admission.conf",
+            f"# one of: on, off\n{gate.LANDING_WAIT_KEY}={value}\nwaiting_pass_seconds=1\n")
+
+    def gate_request(self, fixture: AdmissionFixture, job: StepJob | GateJobNotRecorded = ALL_TESTS,
+                     *, step: str = "gate", repository: str = "claude_commands") -> wire.AdmitRequest:
+        request = fixture.request(need=GIB, step=step)
+        assert isinstance(request.profile, records.StepProfile)
+        if job == self.LANDING_TEST:
+            original = service.landing_test
+
+            def verify(submitted: wire.AdmitRequest | wire.LaunchRequest, proc: Path,
+                       peer: service.Connection | service.NoConnection, *, placed: bool = False
+                       ) -> service.LandingTest | service.OrdinaryTest:
+                if submitted.owner == request.owner:
+                    return service.LandingTest(request.owner)
+                return original(submitted, proc, peer, placed=placed)
+
+            _ = fixture.enter_context(mock.patch.object(service, "landing_test", side_effect=verify))
+        return replace(request, identity=replace(request.identity, job=job), profile=replace(request.profile, repo=repository))
+
+    def test_landing_test_checks_the_land_session_and_the_socket_peer_owner(self) -> None:
+        merge_member = staff.StaffRow(gate.NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
+                                      current_session=staff.StaffId("merge-session"))
+        worker = staff.StaffRow(staff.StaffId("land-worker"), "worker", "land", staff.ReportsTo(merge_member.id),
+                                current_session=staff.StaffId("land-session"))
+        with AdmissionFixture() as fixture, mock.patch.object(staff, "local_snapshot",
+                return_value=staff.StaffSnapshot((merge_member, worker))), mock.patch.dict(os.environ, {
+                "GATE_STATE_DIR": str(fixture.root / "merge-state")}):
+            proc = fixture.proc.path
+            land = wire.Owner(10, "10")
+            owner = wire.Owner(101, "20")
+            write_process(proc, land.pid, start=land.start_time)
+            write_process(proc, owner.pid, start=owner.start_time, parent=land.pid)
+            write_process(proc, os.getpid(), start="30", parent=owner.pid)
+            directory = fixture.root / "merge-state" / "lands"
+            directory.mkdir(parents=True)
+            _ = (directory / "10.json").write_text(json.dumps({"pid": land.pid, "start": land.start_time, "commits": ["abc"]}))
+            environ = proc / str(land.pid) / "environ"
+            request = self.gate_request(fixture)
+            request = replace(request, owner=owner)
+            client_socket, service_socket = socket.socketpair()
+            with client_socket, service_socket:
+                connection = service.Connection(service_socket)
+                _ = environ.write_bytes(b"CODEX_THREAD_ID=land-session\0")
+                request = replace(request, identity=replace(request.identity, session_id=""))
+                self.assertEqual(service.landing_test(request, proc, connection), service.LandingTest(land))
+                wrong_owner = replace(request, owner=replace(owner, start_time="19"))
+                self.assertEqual(service.landing_test(wrong_owner, proc, connection), service.OrdinaryTest())
+                _ = environ.write_bytes(b"CODEX_THREAD_ID=trial-session\0")
+                request = replace(request, identity=replace(request.identity, session_id="merge-session"))
+                self.assertEqual(service.landing_test(request, proc, connection), service.OrdinaryTest())
+
+    def test_local_merge_test_holds_ordinary_steps_and_publishes_the_reason(self) -> None:
+        for step, job in (("gate", StepJob("test-all")), ("gate", StepJob("test-modules")),
+                          ("test-affected", StepJob("test-affected")), ("gate", StepJob("test-nightly")),
+                          ("gate", StepJob("promote")), ("nextest", GateJobNotRecorded())):
+            with self.subTest(job=job), AdmissionFixture() as fixture:
+                self.configure_wait(fixture)
+                _ = only_admitted(fixture.server.handle_request(self.gate_request(fixture, self.LANDING_TEST)))
+                fixture.allow_next_start()
+                request = self.gate_request(fixture, job, step=step)
+                reply, = fixture.server.handle_request(request)
+                self.assertIsInstance(reply, wire.Wait)
+                assert isinstance(reply, wire.Wait)
+                self.assertEqual(reply.text, "waits for natemerge's landing test")
+                self.assertEqual(wire.parse_reply(wire.encode_reply(reply)), reply)
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                    client.WaitOutput()(reply)
+                self.assertIn(reply.text, errors.getvalue())
+                view, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(view, wire.ViewReply)
+                waiting, = view.reading.view.waiting
+                self.assertEqual(records.reason_phrase(waiting.reason, (waiting,)), reply.text)
+                self.assertNotIn(request.episode, fixture.server.reservations)
+
+    def test_gate_program_uses_the_repository_of_its_checkout(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure_wait(fixture)
+            _ = only_admitted(fixture.server.handle_request(self.gate_request(fixture, self.LANDING_TEST)))
+            fixture.allow_next_start()
+            checkout = fixture.root / "private-copy"
+            checkout.mkdir()
+            _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                            "https://example.test/claude_commands.git"], check=True)
+            request = self.gate_request(fixture, GateJobNotRecorded())
+            profile = records.ProgramProfile("gate", str(fixture.root / ".claude"), str(checkout),
+                records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now()))
+            request = replace(request, profile=profile)
+            cmdline = fixture.proc.path / str(request.owner.pid) / "cmdline"
+            _ = cmdline.write_bytes(b"python3\0gate.py\0--tests-only\0")
+            reply, = fixture.server.handle_request(request)
+            self.assertIsInstance(reply, wire.Wait)
+            row = fixture.server.waiters[request.episode].row
+            self.assertEqual(row.get("job"), StepJob("test-all"))
+            self.assertEqual(row.get("repository_name"), "claude_commands")
+
+    def test_aws_merge_test_waiting_or_running_holds_no_local_step(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure_wait(fixture)
+            _ = write_config_fixture(fixture.root / "build_admission.conf", "cloud_gate_slots=1\n")
+            blocker = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
+            first = only_admitted(fixture.server.handle_request(blocker))
+            merge = replace(self.gate_request(fixture, self.LANDING_TEST), place=wire.CloudPlace("aws"))
+            self.assertIsInstance(fixture.server.handle_request(merge)[0], wire.Wait)
+            _ = only_admitted(fixture.server.handle_request(self.gate_request(fixture)))
+            fixture.release(first)
+            _ = fixture.run_pass()
+            self.assertIn(merge.episode, fixture.server.reservations)
+            fixture.allow_next_start()
+            _ = only_admitted(fixture.server.handle_request(self.gate_request(fixture)))
+
+    def test_fallback_holds_local_steps_from_queue_entry_until_reservation_release(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure_wait(fixture)
+            remote = replace(self.gate_request(fixture, self.LANDING_TEST), place=wire.CloudPlace("aws"))
+            cloud_grant = only_admitted(fixture.server.handle_request(remote))
+            fixture.release(cloud_grant)
+            fixture.free(0)
+            fixture.hold_starts()
+            ordinary = self.gate_request(fixture)
+            before, = fixture.server.handle_request(ordinary)
+            assert isinstance(before, wire.Wait)
+            self.assertNotEqual(before.text, records.LANDING_WAIT_TEXT)
+            local = self.gate_request(fixture, self.LANDING_TEST)
+            self.assertIsInstance(fixture.server.handle_request(local)[0], wire.Wait)
+            held = fixture.server.waiters[ordinary.episode].last_reply
+            assert isinstance(held, wire.Wait)
+            self.assertEqual(held.text, records.LANDING_WAIT_TEXT)
+
+            fixture.free(60 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            running = fixture.server.reservations[local.episode]
+            self.assertEqual(running.place, wire.LocalPlace())
+            self.assertIn(ordinary.episode, fixture.server.waiters)
+            fixture.allow_next_start()
+            hana = self.gate_request(fixture, GateJobNotRecorded(), step="nextest", repository="hana")
+            _ = only_admitted(fixture.server.handle_request(hana))
+            cloud = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
+            _ = only_admitted(fixture.server.handle_request(cloud))
+            self.assertIn(ordinary.episode, fixture.server.waiters)
+
+            self.assertEqual(fixture.server.handle_request(
+                wire.ReleaseRequest("merge-test-ended", running.reservation_id, 0)), [wire.Ok()])
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(ordinary.episode, fixture.server.reservations)
+
+    def test_turning_the_merge_test_hold_off_releases_the_waiter(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure_wait(fixture)
+            merge = self.gate_request(fixture, self.LANDING_TEST)
+            _ = only_admitted(fixture.server.handle_request(merge))
+            fixture.allow_next_start()
+            request = self.gate_request(fixture)
+            self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            self.configure_wait(fixture, enabled=False)
+            fixture.clock.advance(1)
+            _ = fixture.run_pass()
+            self.assertIn(request.episode, fixture.server.reservations)
+            self.assertIn(merge.episode, fixture.server.reservations)
+
+    def test_aws_placement_can_start_when_the_local_candidate_waits(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, aws_gate_request, local_candidate, read_aws_gate_evidence,
+        )
+        from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET
+
+        with PlacementFixture() as fixture:
+            self.configure_wait(fixture)
+            _ = only_admitted(fixture.server.handle_request(self.gate_request(fixture, self.LANDING_TEST)))
+            fixture.allow_next_start()
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+                request = aws_gate_request(fixture)
+                assert isinstance(request.profile, records.StepProfile)
+                aws, = request.constraints.candidates
+                local = local_candidate(fixture)
+                request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                    identity=replace(request.identity, step="gate", job=StepJob("test-all")),
+                    profile=replace(request.profile, repo="claude_commands", step="gate"),
+                    constraints=replace(request.constraints, candidates=(local, aws)))
+                evidence_request = replace(request, constraints=replace(request.constraints, candidates=(aws,)))
+                _ = read_aws_gate_evidence(fixture, evidence_request)
+                with mock.patch.object(fixture.server, "_aws_gate_spending", return_value=placement.AllowedHost()):
+                    reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.Assignment), reply
+                self.assertEqual(reply.assignment.destination, aws.destination)
+
+    def test_route_refresh_keeps_the_same_wait_and_does_not_recheck_an_assigned_gate(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+
+        with PlacementFixture() as fixture, fixture.loop_turn():
+            server = fixture.server
+            server.host = "natedev"
+            original = placement_request(fixture)
+            local = local_candidate(fixture)
+            available = replace(local, destination=replace(local.destination, provider="ssh", target="mac-linux"))
+            remote = placement.CandidateEligibility(available.destination, placement.TemporaryExclusion("busy"))
+            assert isinstance(original.profile, records.StepProfile)
+            request = replace(original, profile=replace(original.profile, step="gate"),
+                              constraints=replace(original.constraints, candidates=(local, available)))
+            admission = self.gate_request(fixture)
+            waiter = server._row(admission, records.NoWaiter())  # pyright: ignore[reportPrivateUsage]
+            pending = service.WaitingAdmission(admission, waiter, service.NO_CONNECTION)
+            key = mock.Mock(spec=placement.HostEvidenceKey)
+            expedite = mock.Mock()
+            worker = mock.Mock(spec=service.HostEvidenceWorker, expedite=expedite)
+            reader = mock.Mock(spec=service.HostEvidenceReader, key=key, worker=worker)
+            with (mock.patch.dict(server.placement_requests, {request.episode: request}),
+                  mock.patch.dict(server.waiters, {request.episode: pending}),
+                  mock.patch.dict(server.placement_eligibility, {request.episode: (placement.CandidateEligibility(local.destination, local.eligibility), remote)}),
+                  mock.patch.dict(server.placement_host_keys, {(request.episode, remote.destination): key}),
+                  mock.patch.dict(server.host_readers, {key: reader})):
+                start = fixture.clock.monotonic()
+                self.assertEqual(server._refresh_waiting_gate_routes(5), start + 5)  # pyright: ignore[reportPrivateUsage]
+                expedite.assert_not_called()
+                fixture.clock.advance(5)
+                self.assertEqual(server._refresh_waiting_gate_routes(5), start + 10)  # pyright: ignore[reportPrivateUsage]
+                expedite.assert_called_once_with(key)
+                self.assertIs(server.waiters[request.episode], pending)
+                self.assertIs(server.placement_requests[request.episode], request)
+                server.current_assignments[request.episode] = "assigned"
+                try:
+                    fixture.clock.advance(5)
+                    self.assertEqual(server._refresh_waiting_gate_routes(5), float("inf"))  # pyright: ignore[reportPrivateUsage]
+                    expedite.assert_called_once_with(key)
+                finally:
+                    del server.current_assignments[request.episode]
+
 
 
 class LocalHoldPlacementTests(unittest.TestCase):

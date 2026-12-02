@@ -130,7 +130,11 @@ def default_paths() -> StallPaths:
     return StallPaths(store.root() / "admission", store.root() / "head_stall.json")
 
 
-def last_admission(times: Path, settings: conf.ConfigRead) -> float:
+NO_STALL_HEAD = records.NoWaiter()
+
+
+def last_admission(times: Path, settings: conf.ConfigRead, *,
+                   head: records.Waiter | records.NoWaiter = NO_STALL_HEAD) -> float:
     """The newest admitted time of a step with memory need in the tail of queue_times.jsonl; 0 when none.
 
     The service admits gate jobs with zero need. These admissions free no memory for the head.
@@ -142,19 +146,27 @@ def last_admission(times: Path, settings: conf.ConfigRead) -> float:
             lines = stream.read().decode(errors="replace").splitlines()
     except OSError:
         return 0.0
+    newest_pass = 0.0
     for line in reversed(lines):
-        if '"kind":"admitted"' not in line:
+        if '"kind":"admitted"' not in line and '"kind":"landing_pass"' not in line:
             continue
         try:
             row = cast(object, json.loads(line))
         except ValueError:
             continue
-        if isinstance(row, dict):
-            fields = cast(dict[str, object], row)
+        if not isinstance(row, dict):
+            continue
+        fields = cast(dict[str, object], row)
+        if fields.get("kind") == "admitted":
             value, need = fields.get("admitted_at"), fields.get("need")
             if isinstance(value, (int, float)) and isinstance(need, int) and need > 0:
-                return float(value)
-    return 0.0
+                return max(newest_pass, float(value))
+        elif (not isinstance(head, records.NoWaiter) and fields.get("pid") == head["pid"]
+                and fields.get("start_time") == head["start_time"] and fields.get("since") == head["since"]):
+            passed_at = fields.get("passed_at")
+            if isinstance(passed_at, (int, float)):
+                newest_pass = max(newest_pass, float(passed_at))
+    return newest_pass
 
 
 def _compiler_scan(running: tuple[records.RunningStep, ...]) -> CompilerScan:
@@ -241,7 +253,10 @@ def fresh_snapshot(paths: StallPaths, now: float, settings: conf.ConfigRead) -> 
 def stall_in(paths: StallPaths, snapshot: QueueSnapshot | None, now: float, settings: conf.ConfigRead) -> HeadStall | NoStall:
     if snapshot is None:
         return NoStall()
-    admitted = last_admission(paths.admission / "queue_times.jsonl", settings)
+    head = gate.first_queued_waiter((row for _, row in snapshot.inputs.ordered),
+                                    snapshot.inputs.pending_remote_starts)
+    admitted = last_admission(paths.admission / "queue_times.jsonl", settings,
+                              head=head.waiter if isinstance(head, gate.QueuedWaiter) else records.NoWaiter())
     return find_stall(snapshot, admitted, now, settings.number("head_stall_alert_minutes") * 60)
 
 

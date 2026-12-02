@@ -14,6 +14,7 @@ import json
 import math
 import mmap
 import os
+from statistics import median
 import subprocess
 import sys
 import uuid
@@ -21,6 +22,7 @@ from collections import Counter, deque
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from enum import Enum
 from pathlib import Path
 
 from typing import BinaryIO, Literal, NotRequired, Protocol, TypedDict, cast
@@ -52,6 +54,7 @@ from scripts.lib.test_phase import (
 )
 
 from scripts.buildlog import record, store
+from scripts.production import staff
 
 
 from scripts.build_queue.admission_records import (
@@ -575,7 +578,7 @@ class HeadStillHeld:
 
 
 HeadRelease = HeadAdmitsAfterEnd | HeadStartsAt
-HeadAfterEnd = HeadRelease | HeadStillHeld | EstimateExpired | TokenWaitersOnly | NoWaiter | ReadingUnavailable
+HeadAfterEnd = HeadRelease | HeadStillHeld | EstimateExpired | TokenWaitersOnly | NoWaiter | ReadingUnavailable | records.LandingWait
 
 
 @dataclass(frozen=True)
@@ -632,11 +635,16 @@ class UsableAdmissionConfiguration:
     peak_history_share_percent: int
     progress_profile_sweep_seconds: float
     remote_start_hold_seconds: int
+    hold_for_landing_test: bool = False
+    natedev_reroute_seconds: float = float("inf")
 
 
 @dataclass(frozen=True)
 class UnusableAdmissionConfiguration:
     reason: str
+
+
+LANDING_WAIT_KEY = "claude_commands_natedev_waits_for_landing"
 
 
 def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdmissionConfiguration:
@@ -650,11 +658,13 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
             peak_history_share_percent = settings.whole("peak_history_share_percent")
             progress_profile_sweep_seconds = settings.number("progress_profile_sweep_seconds")
             remote_start_hold_seconds = settings.whole("remote_start_hold_seconds")
+            hold_for_landing_test = settings.value(LANDING_WAIT_KEY, conf.on_off, default=False)
+            reroute_seconds = settings.value("natedev_reroute_seconds", float, default=float("inf"))
         config = records.read_memory_config(report=False)
         return UsableAdmissionConfiguration(replace(config,
             diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages))),
             cloud_gate_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
-            progress_profile_sweep_seconds, remote_start_hold_seconds)
+            progress_profile_sweep_seconds, remote_start_hold_seconds, hold_for_landing_test, reroute_seconds)
     except conf.Unusable as error:
         return UnusableAdmissionConfiguration(str(error))
 
@@ -1551,6 +1561,11 @@ class NotHeldByRunLimit:
     """The run limit does not hold the row: it starts, or another cause holds it."""
 
 
+def move_waiter(rows: list[tuple[Path, Waiter]], source: int, destination: int) -> None:
+    """Move one waiter within the queue."""
+    rows.insert(destination, rows.pop(source))
+
+
 @dataclass(frozen=True)
 class WaiterAdmission:
     waiter: Waiter
@@ -1686,6 +1701,9 @@ class MemoryWaitIncomplete:
     """A later admission has no recorded token return time."""
 
 
+LandingHistoryMark = Literal["landing", "ordinary", "unmarked"]
+
+
 @dataclass(frozen=True)
 class QueueStepLifetime:
     pid: int
@@ -1697,6 +1715,9 @@ class QueueStepLifetime:
     token_gaps: tuple[QueueTokenGap, ...]
     end: ReservationEnded | LeftQueue | StepStillOpen
     memory_wait_s: float | MemoryWaitIncomplete
+    session_id: str = ""
+    unit: str = ""
+    landing_merge: LandingHistoryMark = "unmarked"
 
 
 def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
@@ -1707,6 +1728,8 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
         return ()
     grouped: dict[tuple[int, str, float], list[dict[str, object]]] = {}
     for event in events:
+        if event.get("kind") == "landing_pass":
+            continue
         pid, start, since = event.get("pid"), event.get("start_time"), event.get("since")
         if type(pid) is not int or not isinstance(start, str) or type(since) not in (int, float):
             continue
@@ -1719,13 +1742,23 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
         intervals: dict[str, ReservationInterval] = {}
         gaps: list[QueueTokenGap] = []
         end: ReservationEnded | LeftQueue | StepStillOpen = StepStillOpen()
-        step, repo = "", ""
+        step, repo, session, unit = "", "", "", ""
+        landing_merge: LandingHistoryMark = "unmarked"
+        # Use the first admission or departure to classify the original queue wait.
+        for row in rows:
+            if row.get("kind") in ("admitted", "left"):
+                mark = row.get("landing_merge")
+                if isinstance(mark, bool):
+                    landing_merge = "landing" if mark else "ordinary"
+                break
         # The append path preserves event order, including equal timestamps.
         for row in rows:
             try:
                 kind = row.get("kind")
                 step = str(row.get("step", step))
                 repo = str(row.get("repo", repo))
+                session = str(row.get("session_id") or session)
+                unit = str(row.get("unit") or unit)
                 if kind == "admitted":
                     admitted = cast(AdmittedEvent, codec.parse_snapshot_value(row, AdmittedEvent))
                     reservation = admitted["reservation_id"]
@@ -1766,7 +1799,8 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
             wait = max(0.0, end.ended_at - since)
         else:
             wait = MemoryWaitIncomplete()
-        steps.append(QueueStepLifetime(pid, start, since, step, repo, ordered, tuple(gaps), end, wait))
+        steps.append(QueueStepLifetime(pid, start, since, step, repo, ordered, tuple(gaps), end, wait,
+                                       session, unit, landing_merge))
     return tuple(sorted(steps, key=lambda step: (step.since, step.pid, step.start_time)))
 
 
@@ -2165,7 +2199,16 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
     return memory_room(inputs.host, run_memories(inputs), policy, ci_use=ci_use)
 
 
-def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
+class ContinuationClaimPolicy(Enum):
+    """Control whether the pass can release a claim for an earlier waiter."""
+
+    RELEASE_FOR_EARLIER_WAITER = "release_for_earlier_waiter"
+    KEEP_FOR_OWNER = "keep_for_owner"
+
+
+def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt, *,
+                claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER
+                ) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
     candidate = first_queued_waiter((row for _, row in ordered if records.waiter_owner(row) not in inputs.stopped_clients),
                                     inputs.pending_remote_starts)
@@ -2175,8 +2218,9 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
     while True:
         room = inputs_room(inputs, policy)
         kept, used = (room.kept, room.used) if isinstance(room, MemoryRoom) else (0, 0)
-        admissions = admission_walk(inputs, ordered, room, now, policy, kept, used, safety, next_start)
-        if not inputs.slots:
+        admissions = admission_walk(inputs, ordered, room, now, policy, kept, used, safety, next_start,
+                                    claim_policy=claim_policy)
+        if claim_policy is ContinuationClaimPolicy.KEEP_FOR_OWNER or not inputs.slots:
             break
         held_owners = {records.waiter_owner(entry.waiter) for entry in admissions
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
@@ -2238,10 +2282,17 @@ def can_use_natedev(row: Waiter) -> bool:
     return not isinstance(route, MacOnly) and (not isinstance(route, PinnedTarget) or route.target == "natedev")
 
 
+def waits_for_landing(inputs: QueueInputs, row: Waiter) -> bool:
+    owner = records.waiter_owner(row)
+    return owner in inputs.landing_waiters and owner not in inputs.pending_remote_starts
+
+
 def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]],
                    room: MemoryRoom | ReadingUnavailable,
                    now: float, policy: AdmissionPolicy, kept: int, used: int, safety: int,
-                   next_start: NextStartAt) -> list[WaiterAdmission]:
+                   next_start: NextStartAt, *,
+                   claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER
+                   ) -> list[WaiterAdmission]:
     """Admit local steps in order and name the first local step that waits."""
     if isinstance(room, MemoryRoom):
         remaining, readable = room.signed_room, True
@@ -2265,9 +2316,14 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
     first_held_by_run_limit: dict[str, RankedWaiter] = {}
     first_for_folder: dict[placement.CargoFolder, Waiter] = {}
     folder_slot_bytes: dict[placement.CargoFolder, int] = {}
+    folder_claim_counts: dict[placement.CargoFolder, int] = {}
     for owner, claim in claims.items():
         folder = inputs.cargo_folders.get(owner)
-        if folder is not None:
+        if folder is None:
+            continue
+        if claim_policy is ContinuationClaimPolicy.KEEP_FOR_OWNER:
+            folder_claim_counts[folder] = folder_claim_counts.get(folder, 0) + 1
+        else:
             folder_slot_bytes[folder] = folder_slot_bytes.get(folder, 0) + claim.slot.bytes
     first_folder_wait: Waiter | NoWaiter = NoWaiter()
     first_held: RankedWaiter | NoWaiter = NoWaiter()
@@ -2285,7 +2341,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         within = reused and need <= held and not row.get("memory_kill_retry", False)
         remote_start_pending = owner in inputs.pending_remote_starts
         state = QueuedWaiter(row) if remote_start_pending else waiter_state(row)
-        local_route = can_use_natedev(row)
+        landing_wait = waits_for_landing(inputs, row)
+        local_route = can_use_natedev(row) and not landing_wait
         local = local_route and isinstance(state, QueuedWaiter)
         wait = inputs.local_waits.get(owner)
         # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
@@ -2319,7 +2376,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                 and runs is not None and run_owner not in runs and len(runs) >= limit.maximum):
             run_wait = records.RunLimitWait(len(runs), limit.maximum, repository, inputs.local_machine)
         folder = inputs.cargo_folders.get(owner) if local_route else None
-        folder_busy = folder in inputs.occupied_cargo_folders
+        folder_busy = (folder in inputs.occupied_cargo_folders
+                       or (folder is not None and folder_claim_counts.get(folder, 0) > int(reused)))
         earlier = first_for_folder.get(folder, NoWaiter()) if folder is not None else NoWaiter()
         if not isinstance(earlier, NoWaiter):
             earlier_limit = run_limit_waiters.get(records.waiter_owner(earlier))
@@ -2327,7 +2385,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                 earlier = NoWaiter()
         # A grant returns the other continuation claims for this folder.
         released = (folder_slot_bytes.get(folder, 0) - held
-                    if folder is not None and not folder_busy and isinstance(earlier, NoWaiter) else 0)
+                    if claim_policy is ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER
+                    and folder is not None and not folder_busy and isinstance(earlier, NoWaiter) else 0)
         checked_room = remaining + released
         alone = local and not memory_head_seen and not inputs.reservations and all(
             isinstance(slot, ContinuationSlot) and slot.owner == owner for slot in active_slots)
@@ -2360,7 +2419,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                      and isinstance(order_hold, NoOrderHold))
         decision = AdmissionDecision("admit" if can_start else "hold",
             extra + kept + safety, kept, safety, used,
-            NO_PRESSURE_HOLD if within else inputs.pressure,
+            NO_PRESSURE_HOLD if within or landing_wait else inputs.pressure,
             used + kept,
             room_passes, order_hold, 0.0 if reused else spacing,
             reused_slot=reused, room=RoomCheck(extra, checked_room, room_passes, basis=basis),
@@ -2471,9 +2530,11 @@ def admission_wait_holder(decision: AdmissionDecision, reason: WaitReason,
     return wait_holder_identity(session_id, session_name, unit)
 
 
-def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> PassResult:
+def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy, *,
+                   claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER
+                   ) -> PassResult:
     next_start = start_spacing_after(now, policy)
-    resolved = head_policy(inputs, now, policy, next_start)
+    resolved = head_policy(inputs, now, policy, next_start, claim_policy=claim_policy)
     candidate = resolved.queued_head
     head_owner = records.waiter_owner(candidate.waiter) if isinstance(candidate, QueuedHead) else ""
     available = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
@@ -2488,8 +2549,13 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         within = isinstance(decision.room.basis, WithinSlot)
         remote_start_pending = owner in inputs.pending_remote_starts
         local_wait = inputs.local_waits.get(owner)
-        if isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
-            reason: WaitReason = entry.state
+        landing_held = waits_for_landing(inputs, row)
+        if landing_held:
+            landing_wait = records.LandingWait()
+            reason: WaitReason = (HeadAdmissionStatus(decision, row["need"], available, cause=landing_wait)
+                                  if first else landing_wait)
+        elif isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
+            reason = entry.state
         else:
             holds_place = "gpu_claim" in row
             expired = not holds_place and estimate_expired(row, now, policy)
@@ -2543,9 +2609,11 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
             rank += 1
             proposal = ProposedAdmission(rank, spacing)
         blocker: BlockingIndex | NoSingleBlocker | BlockerNotRequested = BlockerNotRequested()
-        if owner in inputs.blockers_for and decision.state == "hold" and isinstance(entry.state, QueuedWaiter):
+        if (owner in inputs.blockers_for and decision.state == "hold" and isinstance(entry.state, QueuedWaiter)
+                and not landing_held):
             if not endings:
-                endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy), now, policy)
+                endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy),
+                                    now, policy, claim_policy=claim_policy)
                                 for ended in range(len(inputs.running)))
             blocker = blocking_index(owner, endings)
         rows.append(PassRow(owner, decision, reason, blocker, proposal,
@@ -2656,7 +2724,9 @@ def queue_read_from(inputs: QueueInputs, policy: AdmissionPolicy) -> QueueRead:
 
 def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                          result: PassResult) -> QueueRead:
-    ordered = ranked_queue_waiters(inputs)
+    paths = {records.waiter_owner(row): path for path, row in inputs.ordered}
+    ordered = [(paths[owner], rank_waiter(entry.waiter, inputs.waiter_orders[owner]))
+               for entry in result.policy.walk if (owner := records.waiter_owner(entry.waiter)) in paths]
     candidate = result.policy.queued_head
     identities = RecordedQueueIdentities()
     available = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
@@ -2720,7 +2790,7 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
         WaitingLine(tuple(line), len(line), sum(item.fits_now for item in line),
                     min((item.waiter.need for item in line), default=0), max((item.waiter.need for item in line), default=0),
                     min((item.waiter.since for item in line), default=inputs.now)),
-        inputs, tuple(row for _, row in ordered), inputs.reservations,
+        replace(inputs, ordered=ordered), tuple(row for _, row in ordered), inputs.reservations,
         inputs.spacing, inputs.priority, room=result.policy.room, policy=policy)
     return QueueRead(view, explanation, ordered)
 
@@ -2777,7 +2847,7 @@ def head_after_steps_end(explanation: QueueExplanation, ended: tuple[int, ...]) 
     owner = records.waiter_owner(candidate.waiter)
     row = next(row for row in result.rows if row.owner == owner)
     cause = cast(HeadAdmissionStatus, row.reason).cause
-    if isinstance(cause, (EstimateExpired, ReadingUnavailable)):
+    if isinstance(cause, (EstimateExpired, ReadingUnavailable, records.LandingWait)):
         return cause
     decision = row.decision
     freed = released_resident_bytes(explanation.decided_from.running, indices)
@@ -2884,7 +2954,7 @@ class FinalizationIntents(Protocol):
 def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, now: datetime,
                          status: int | OutcomeNotRecorded = OUTCOME_NOT_RECORDED, *,
                          intents: FinalizationIntents,
-                         end_kind: StepEnd | TokenReturn | HandOff) -> HistoryRecorded | NoHistoryRecorded:
+                         end_kind: StepEnd | TokenReturn | HandOff, landing_merge: bool = False) -> HistoryRecorded | NoHistoryRecorded:
     """Save the peak before removing evidence; the service owns reservation state."""
     maximum = path.with_suffix(".max")
     history_path = path.parent / "anon_peaks.jsonl"
@@ -2967,7 +3037,8 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
                          else HandOff() if intent.get("end_kind") == "handoff" else StepEnd()),
             "peak": PeakSampled(intent["peak"]) if intent["peak"] > 0 else NoPositiveSample(),
         }
-        append_queue_time(path.parent, cast(dict[str, object], codec.snapshot_value(event)), ended_at)
+        append_queue_time(path.parent, {**cast(dict[str, object], codec.snapshot_value(event)),
+                                       "landing_merge": landing_merge}, ended_at)
     maximum.unlink(missing_ok=True)
     path.with_suffix(".wave").unlink(missing_ok=True)
     if row["sidecar"]:
@@ -2982,10 +3053,82 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     return result
 
 
+def queue_staff_chain(members: staff.StaffSnapshot, session: str) -> Iterator[staff.StaffRow]:
+    """Find the session and its staff parents."""
+    if not session:
+        return
+    member = members.by_current_session(session)
+    seen: set[staff.StaffId] = set()
+    while member is not None and member.id not in seen:
+        seen.add(member.id)
+        yield member
+        member = members.parent_of(member)
+
+
+NATEMERGE_STAFF_ID = staff.StaffId("506b6872-03cb-4a1a-9465-fbd9cf88975e")
+
+
+def is_natemerge(member: staff.StaffRow) -> bool:
+    return member.id == NATEMERGE_STAFF_ID
+
+
+def landing_wait_report(directory: Path, since: float) -> str:
+    """Summarize completed memory waits for the selected queue arrivals."""
+    try:
+        members = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        members = staff.StaffSnapshot(())
+    landing: list[float] = []
+    before: list[float] = []
+    unit: list[float] = []
+    for step in read_queue_lifetimes(directory):
+        wait = step.memory_wait_s
+        if step.since < since or isinstance(wait, MemoryWaitIncomplete):
+            continue
+        if step.landing_merge == "landing":
+            landing.append(wait)
+            continue
+        chain = tuple(queue_staff_chain(members, step.session_id))
+        if step.landing_merge == "unmarked" and step.step == "gate" and any(map(is_natemerge, chain)):
+            before.append(wait)
+        elif step.unit or any(member.kind == "unit" for member in chain):
+            unit.append(wait)
+    lines = ["Group\tCount\tMedian (s)\tMax (s)"]
+    for group, waits in (("Landing tests", landing), ("Landing tests before (by session)", before), ("Unit steps", unit)):
+        stats = f"{median(waits):.1f}\t{max(waits):.1f}" if waits else "-\t-"
+        lines.append(f"{group}\t{len(waits)}\t{stats}")
+    lines.append("The report excludes older sessions for unmarked landing tests.")
+    return "\n".join(lines)
+
+
+def landing_wait_since(value: str) -> float:
+    try:
+        since = float(value)
+    except ValueError:
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is None:
+            raise ValueError("a date requires a UTC offset")
+        since = parsed.timestamp()
+    if not math.isfinite(since):
+        raise ValueError("the time must be finite")
+    return since
+
+
 def main() -> None:
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "tripwire":
             check_memory_reading(Path(sys.argv[2]))
+        elif sys.argv[1:2] == ["landing-waits"]:
+            import argparse
+
+            class Arguments(argparse.Namespace):
+                since: float = 0.0
+
+            parser = argparse.ArgumentParser(prog="memory_admit.py landing-waits")
+            _ = parser.add_argument("--since", type=landing_wait_since, required=True,
+                                    help="Unix seconds or an ISO 8601 time with a UTC offset")
+            arguments = parser.parse_args(sys.argv[2:], namespace=Arguments())
+            print(landing_wait_report(admission_dir(store.root()), arguments.since))
         else:
             raise ValueError("admission actions use queue_place.py")
     except LiveMemoryReading as error:

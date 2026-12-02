@@ -1090,7 +1090,7 @@ def step_job(step: str, pid: int | admission_records.PidNotRecorded, proc: Path 
         return NotGateStep()
     if not isinstance(pid, int):
         return pid
-    return gate_job_from_process(step, proc / str(pid), start_time=start_time)
+    return gate_job_from_process(step, proc / str(pid), start_time=start_time, include_landing=True)
 
 
 def job_step(job: StepJobReading, step: str) -> str:
@@ -2074,6 +2074,8 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return "memory"
         case admission_records.HomeHeld():
             return "build hold"
+        case admission_records.LandingWait():
+            return "natemerge's landing test"
         case admission_records.ReadingUnavailable() | admission_records.PressureUnavailable():
             return "memory"
         case admission_records.ReadyForAdmission():

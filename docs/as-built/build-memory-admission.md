@@ -914,6 +914,8 @@ At 8 MiB, it retains the newest events from the last 14 days in less than 6 MiB.
 1. `admitted` records the original arrival, admission time, wait seconds, need, need source, `is_head`, and `passed`.
 2. `left` records a cancelled waiter or a waiter whose owner is gone.
 3. `ended` records the reservation's end time, outcome, end kind, and sampled peak state.
+4. `token_gap` records when the step left for tokens and when it returned to the queue.
+5. `landing_pass` records when a landing test passed the head.
 
 `is_head` is true when the step was the first queued row in queue order.
 A token-waiting row is not a queued row.
@@ -945,7 +947,7 @@ A first-step handoff ends its grant with `HandOff` and outcome `handed_off`. It 
 A normal end uses `StepEnd`. An exit before a positive sample records `NoPositiveSample`.
 The saved finalization intent retains the facts for the end event across retries.
 The event identity prevents a retry from publishing the same end twice.
-The service saves pending admission and cancellation facts with each durable state transition.
+The service saves pending admissions, cancellations, and head passes with each durable state transition.
 One lifecycle outbox publishes these facts after the state write and during restart.
 Reservation removal and removal of its non-token place use the same state write.
 
@@ -2749,7 +2751,7 @@ The drain check requires matching entry content and a matching recorded version;
 The service owns the durable admission state and the socket.
 `RankedWaiter` adds `PriorityUnit` or `NormalOrder` to a resolved row through `rank_waiter`.
 A durable waiter has no `priority_rank` or resolved `order` field.
-The order is priority, the step's original order time, then pid.
+The normal order uses unit priority, the step's original order time, and PID.
 Token waiters keep their clocks and places but cannot protect room as the head.
 `TokenWaitersOnly` distinguishes a token-only queue from an empty queue.
 
@@ -2764,6 +2766,54 @@ Retries retain the transition id and read only the saved log tail.
 The service imports old files once.
 A failed cleanup logs its path and retains its record.
 Each later finalization attempt uses the same guard, so other admissions continue.
+
+#### Landing test priority
+
+For a direct admission request, the service reads the PID from the socket credentials.
+For a placement request, it uses the verified coordinator process.
+The peer must be the request owner or one of its descendants.
+An ancestor of the peer must match a live land record by PID and process start time.
+The shared check reads the land process's session and checks its staff chain for the fixed staff ID of `natemerge`.
+A unit trial without a matching land record keeps its normal place.
+The service repeats the shared check for that land before it changes the order.
+
+The first eligible test from each land can move ahead in the natedev memory queue.
+It must fit within the normal memory limits with all current claims in place.
+Promotion cannot return another waiter's continuation claim.
+A promoted test cannot start through `StartsAlone`.
+The service saves the land's PID and start time when it admits this test.
+A later request from the same land keeps its normal place.
+A landing test waits behind any waiter that reached the pass limit.
+Admission counts one pass for each waiter that the landing test moved ahead of.
+The count uses the waiter's PID, process start time, and original queue arrival.
+The count stays with that wait through a reconnect.
+The service removes the count when the owner exits.
+
+Each landing order reads two keys from `config/build_admission.conf`.
+
+- `landing_merge_first` starts at `on`. Set it to `off` to use the normal order.
+- `landing_merge_max_passes` starts at `2` and accepts whole numbers from zero. Zero prevents passes.
+
+Run `scripts/lib/py -m scripts.lint.memory_admit landing-waits --since <time>` for the memory wait report.
+Use Unix seconds or an ISO 8601 time with a UTC offset.
+The report counts steps that arrived at or after that time and have a complete memory wait.
+It prints count, median, and maximum in seconds for verified landing tests and unit steps.
+For an unmarked `gate`, the report uses the staff chain of a matching current session.
+Inferred landing tests appear in the row `Landing tests before (by session)`.
+The report excludes older sessions because the staff record retains only current sessions.
+
+#### Landing wait on natedev
+
+`claude_commands_natedev_waits_for_landing` holds other local steps for `claude_commands`.
+The hold starts when a verified landing test needs or holds a local reservation.
+The hold ends when the test releases its reservation or no longer needs a local place.
+An AWS run does not hold local steps.
+The queue keeps the waiter in its original place and shows the reason in Builds.
+
+`natedev_reroute_seconds` sets the interval for a fresh check of other eligible gate targets.
+The queue keeps the same request and original arrival during the check.
+The placement service still assigns at most one target.
+Cargo checks use `waiting_pass_seconds`.
 
 ### Mac disk floor
 

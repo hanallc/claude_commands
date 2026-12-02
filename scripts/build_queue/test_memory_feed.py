@@ -4399,6 +4399,7 @@ const refresh = createPageRefresh(tick);
             (admission_records.PressureUnavailable("cannot read /private/proc/pressure/memory"), "/private/proc/pressure/memory", False),
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
+            (admission_records.LandingWait(), admission_records.LANDING_WAIT_TEXT, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
             (admission_records.BehindHead("compiler", 2, "second-session"), "behind #2 · compiler: nextest", True),
         )
@@ -5706,6 +5707,24 @@ const refresh = createPageRefresh(tick);
         for rows in (integration["walk"], integration["waiters"]):
             row, = [row for row in rows if row.get("kind") == "cloud"]
             self.assertEqual(row["name"], "sdlc: integrate")
+
+    def test_landing_gate_rows_show_landing_name_on_local_and_cloud_rows(self) -> None:
+        job = StepJob("test-landing")
+        page = self.gate_job_page("gate", (), job=job)
+        local_run, = [row for row in page["walk"] if row.get("queued")]
+        cloud_run, = [row for row in page["walk"] if row.get("kind") == "cloud"]
+        local_wait, = [row for row in page["waiters"] if not row.get("kind")]
+        cloud_wait, = [row for row in page["waiters"] if row.get("kind") == "cloud"]
+        for row in (local_run, cloud_run, local_wait, cloud_wait):
+            self.assertEqual(row["name"], "devtools: test landing")
+            self.assertEqual(row["title"]["step"], "test landing")
+            self.assertEqual(row.get("about"), "Tests a checkpoint while natemerge lands it")
+            self.assertEqual(row.get("changes"), "")
+
+        page = self.gate_job_page("gate", (), job=job, showrunner=True)
+        for rows in (page["walk"], page["waiters"]):
+            row, = [row for row in rows if row.get("kind") == "cloud"]
+            self.assertEqual(row["name"], "sdlc: test landing")
 
     def test_cloud_full_tests_use_the_test_all_name_and_description(self) -> None:
         page = self.gate_job_page("gate", ("python3", "scripts/production/gate.py", "--tests-only", "--full"))

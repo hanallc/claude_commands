@@ -1,4 +1,7 @@
 """Read the display names, prose names and descriptions of build steps."""
+from __future__ import annotations
+
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -92,7 +95,7 @@ SCRIPT_SUFFIXES = frozenset({".awk", ".bash", ".fish", ".js", ".lua", ".mjs", ".
                              ".sh", ".ts", ".zsh"})
 VERIFY_VERBS = frozenset({"check", "test", "lint", "doc", "build", "example", "final", "example-test"})
 RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "taplo", "rust-analyzer",
-    "targeted-test", "merge-gate", "gate", "integrate", "test-all", "test-modules",
+    "targeted-test", "merge-gate", "gate", "integrate", "test-all", "test-landing", "test-modules",
     "test-affected", "test-nightly", "fast-track", "toolchain-trial", "promote", HAND_MADE.step}
 QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
@@ -268,7 +271,8 @@ def live_process_arguments(process: Path, start_time: str) -> list[str] | Comman
     return CommandUnreadable("the process lifetime ended")
 
 
-def gate_job_from_process(step: str, process: Path, *, start_time: str = "") -> StepJob | OtherCommand | CommandUnreadable:
+def gate_job_from_process(step: str, process: Path, *, start_time: str = "",
+                          include_landing: bool = False) -> StepJob | OtherCommand | CommandUnreadable:
     """Read the gate job from the gate process or its copies.py supervisor."""
     if step not in GATE_STEPS:
         return OTHER_COMMAND
@@ -280,7 +284,37 @@ def gate_job_from_process(step: str, process: Path, *, start_time: str = "") -> 
         return argv
     copied = copies_run_command(argv)
     command = copied.arguments if isinstance(copied, CopiesRunCommand) else argv
-    return command_job(command) if command_program(command) in GATE_SCRIPTS else OTHER_COMMAND
+    if command_program(command) not in GATE_SCRIPTS:
+        return OTHER_COMMAND
+    return process_command_job(command, process, start_time=start_time) if include_landing else command_job(command)
+
+
+def process_command_job(argv: Sequence[str], process: Path, *, start_time: str = "") -> StepJob | OtherCommand:
+    """Name a gate test as a landing test if a verified ancestor runs the land."""
+    job = command_job(argv)
+    if (not isinstance(job, StepJob) or job.step not in ("test-all", "test-modules")
+            or command_program(argv) != "gate.py"):
+        return job
+
+    from scripts.build_hold.build_hold import process_start_time
+    from scripts.build_targets import build_targets
+    from scripts.production.land_runs import NoNatemergeLand, natemerge_land
+
+    if not process.name.isdecimal():
+        return job
+    pid = int(process.name)
+    proc = process.parent
+    lineage = build_targets.read_caller_lineage(proc, pid, start_time or process_start_time(pid, proc))
+    if (isinstance(lineage, build_targets.ConfirmedCallerLineage)
+            and not isinstance(natemerge_land(proc, lineage.processes), NoNatemergeLand)):
+        return StepJob("test-landing")
+    return job
+
+
+def current_command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
+    """Name the job that this process will start."""
+    proc = Path(os.environ.get("VERIFY_PROC_ROOT", "/proc"))
+    return process_command_job(argv, proc / str(os.getpid()))
 
 
 def _test_job(arguments: Sequence[str], *, affected: bool) -> StepJob:

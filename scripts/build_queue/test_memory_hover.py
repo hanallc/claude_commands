@@ -3739,6 +3739,13 @@ renderWalk = reading => { painted = reading; };
                     "name": "fixture", "need": 1, "since": 100, "why": memory_feed.wait_why(reason)}]})
                 self.assertIn("Waits for  "+expected, str(hover))
 
+    def test_landing_wait_hover_shows_the_full_reason(self) -> None:
+        reason = admission_records.LandingWait()
+        data = {"read_at": 200, "waiters": [{"name": "claude_commands test all", "need": 1,
+            "since": 100, "why": memory_feed.wait_why(reason), "reason": admission_records.LANDING_WAIT_TEXT}]}
+        hover = cast(list[str], self.page_expression("tipText('wait:fixture-wait-0', data)", data))
+        self.assertEqual(hover[1].count(admission_records.LANDING_WAIT_TEXT), 1)
+
     def test_build_space_wait_shows_the_reason_in_the_chart_and_tooltip(self) -> None:
         wait = admission_records.BuildSpaceLow(8, 10)
         reason = "8 GiB free, 10 GiB required"

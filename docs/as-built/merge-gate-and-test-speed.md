@@ -620,6 +620,9 @@ Omit the inner `--repo` option or use `--repo .` or `--repo '{tree}'` to select 
 `gate-step` replaces `{tree}` with the prepared checkout path before validation and launch.
 The early check resolves only the named module paths in the snapshot.
 A standalone named run on natedev waits for the build hold to clear and takes one local admission reservation.
+The queue names a verified landing test `test landing`.
+It gives the test limited priority and can hold other tests on natedev.
+The direct checkpoint command can still merge and push its branch.
 A named run on natedev uses the build hold exemption for the unit in `max_runs.exempt_unit`.
 A named run on natedev uses a live ancestor's reservation when they share the admission queue or CPU pool.
 It reads the reservation from the state folder in the grant and checks that release has not started.
