@@ -1916,11 +1916,18 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
 Each render has an ETag in the HTML and the response headers.
+The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
 Studio keeps the displayed rows and their data time.
 The successful read keeps the status live.
 Studio refreshes the counts from other pages and retries eligible Closed rows.
-A new render sends the full page with a new ETag.
+The cache also keeps the preceding render of each query, including queries with filters.
+For a Studio refresh with that ETag and `X-Studio-Delta: 1`, the server sends a JSON delta with the new ETag.
+The delta includes changed and added rows, removed keys, and the new order if it changed.
+It also includes the list markup outside the rows, including the status, filters, counts, and top band.
+The comparison ignores the random title request and its signature.
+Studio builds the new list from the delta and the retained rows, then applies it through the full refresh path.
+The server sends the full page if the delta is unavailable or the request has no eligible ETag.
 Requests for a delivery or version card still read the full response.
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened for reading or listed, by its file stamp before the read;
