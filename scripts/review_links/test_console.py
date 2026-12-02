@@ -351,13 +351,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertTrue((folder / change_page.BROWSER_MANIFEST).is_file())
         markup = ConsoleMarkup()
         markup.feed(source)
-        self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "images", "studio",
+        self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
                                         "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
         # Settings has an icon. Each other page has an icon and a new mark.
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
-        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 10)
-        self.assertEqual(source.count('<span class="new-mark" hidden>'), 9)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 30)
+        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
+        self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
@@ -540,16 +540,16 @@ addEventListener('load', async () => {
         _ = (self.configuration / "console.conf").write_text("\n\n".join(reversed(blocks)))
         with patch.object(memory_feed, "page_url", side_effect=FileNotFoundError("fixture page absent"), create=True):
             pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["placement_disk", "review", "studio", "images", "disks",
-                                                             "builds", "aws_machines", "aws", "accounts"])
+        self.assertEqual([page.identity for page in pages], ["placement_disk", "review", "studio", "images", "alerts",
+                                                             "disks", "builds", "aws_machines", "aws", "accounts"])
         self.assertIsInstance(pages[3].destination, console.AvailablePage)
-        self.assertIsInstance(pages[5].destination, console.UnavailablePage)
+        self.assertIsInstance(pages[6].destination, console.UnavailablePage)
         markup = ConsoleMarkup()
         source = console.render(pages, console.UnavailablePage()).decode()
         self.assertEqual(source.count(page_frame.BUTTON_STATES), 1)
         markup.feed(source)
-        self.assertEqual(markup.pages, ["placement_disk", "review", "studio", "images", "disks", "builds", "aws_machines",
-                                        "aws", "accounts", "settings"])
+        self.assertEqual(markup.pages, ["placement_disk", "review", "studio", "images", "alerts", "disks", "builds",
+                                        "aws_machines", "aws", "accounts", "settings"])
         self.assertIn('data-page="rebuilds"\ndata-url="" data-title', source)
         self.assertIn('aria-label="Builds — Not available"', source)
         self.assertNotIn("fixture page absent", source)
@@ -561,7 +561,8 @@ addEventListener('load', async () => {
             "python:scripts.build_queue.memory_feed:fixture_page_url_absent")
         _ = configuration.write_text(source)
         pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["accounts", "aws", "aws_machines", "builds", "disks", "images", "studio", "review", "placement_disk"])
+        self.assertEqual([page.identity for page in pages], ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
+                                                             "review", "placement_disk"])
         self.assertIsInstance(pages[3].destination, console.UnavailablePage)
         self.assertIsInstance(pages[-2].destination, console.AvailablePage)
         self.assertIn('aria-label="Builds — Not available"', console.render(pages, console.read_rebuilds()).decode())

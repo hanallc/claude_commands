@@ -24,6 +24,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from scripts.alerts import switch
 from scripts.buildlog import mac_idle, mac_idle_alert, store
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
@@ -434,8 +435,16 @@ def notice_kind(transport: Transport,
     return NoticeKind.MESSAGE
 
 
+# The Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
+# The Machine down row switches with notices.<machine>.
+HELD_IDLE_ALERT = 2
+AWS_ALERT = 66
+
+
 def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
                 since: float, now: float, settings: conf.ConfigRead) -> bool:
+    if machine == "aws" and not switch.allowed(AWS_ALERT):
+        return True
     if kind is NoticeKind.PUSH and not settings.value(
             f"notices.{machine}", conf.on_off, default=True, recover_invalid=False,
             host_override=conf.HostOverride.IGNORED):
@@ -480,6 +489,8 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
     """
     from scripts.mac_test import mac_test
 
+    if not switch.allowed(HELD_IDLE_ALERT):
+        return
     path = paths.state / f"{machine}-block.json"
     saved = fresh_alert(paths, now)
     if isinstance(saved, NoFreshAlert) or (saved["state"], saved["cause"]) != ("idle", "blocked"):

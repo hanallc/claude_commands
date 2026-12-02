@@ -311,6 +311,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/usage/context_economy_cache.py", "ANCHOR_BYTES",
         "Use a fixed sample to verify the cached scan position.",
     ),
+    InternalLiteral(
+        "scripts/whoami/run_out.py", "ESTIMATE_STEP_LIMIT",
+        "Keep the one-decimal estimate one display step under the next whole reading.",
+    ),
 )
 
 
