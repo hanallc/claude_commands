@@ -445,7 +445,9 @@ subprocess.run = fail_log_put
         self.production_boot_stubs(('',), candidate_change='rename')
 
     def test_candidate_accepts_the_affected_suite_mode(self) -> None:
-        self.production_boot_stubs(('',), mode=gate.SuiteMode.TARGETED)
+        for deadline_stop in (False, True):
+            with self.subTest(deadline_stop=deadline_stop):
+                self.production_boot_stubs(('',), mode=gate.SuiteMode.TARGETED, deadline_stop=deadline_stop)
 
     def test_candidate_accepts_the_new_suite_mode_values(self) -> None:
         for mode in gate.SuiteMode:
@@ -472,7 +474,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE) -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: bool = False) -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -531,7 +533,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + '    with open(os.environ["FIXTURE"] + "/received-memory-stop", "w") as output:\n'
                     + '        output.write(str(kwargs["machine"].module_memory_stop.gib))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-record", "w") as output: output.write(os.environ.get("RECORD_USED_READS", ""))\n'
-                    + '    return SimpleNamespace(passed=True, jobs=(), seconds=1, peak_memory_mib=0)\n')
+                    + ('    report = "time limit: fixture deadline"\n' if deadline_stop else '    report = ""\n')
+                    + '    return SimpleNamespace(passed=not report, jobs=(), seconds=1, peak_memory_mib=0, time_limit_report=report)\n')
                 _ = (repo / 'scripts/aws_target/gate_box.py').write_text(
                     'import json\nfrom pathlib import Path\nfrom typing import cast\n'
                     + f'GUEST_TRANSFERS = {gate_box.GUEST_TRANSFERS!r}\n'
@@ -790,7 +793,8 @@ elif name == 'runuser':
                 self.assertTrue(results, log + reply.stderr)
                 passed = failure in ('', 'final log upload', 'shell log signal', 'transient result upload')
                 expected_error = not passed or candidate_change in ('missing', 'old transfer')
-                self.assertEqual(results[-1]['verdict'], 'error' if expected_error else 'pass',
+                verdict = 'error' if expected_error else 'fail' if deadline_stop else 'pass'
+                self.assertEqual(results[-1]['verdict'], verdict,
                                  log + '\n' + str(results[-1].get('error', '')))
                 if failure == 'source rejection upload':
                     rejection = boot_errors[failure]
@@ -894,6 +898,8 @@ elif name == 'runuser':
                     self.assertTrue(record['dirty'])
                     self.assertEqual(record['dirty_paths'], ['scripts/fixture/test_one.py'])
                     self.assertEqual(record['dirty_path_count'], 1)
+                    if deadline_stop:
+                        self.assertIs(result.get('history_limit_stopped'), True)
                     self.assertLess(trace.index('upload log'), trace.index('tools shell'))
                     print('Production boot stages: ' + ' -> '.join(stages))
 

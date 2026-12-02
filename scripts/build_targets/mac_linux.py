@@ -47,7 +47,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.gate_targets import (
     SSH_CONNECT_TIMEOUT_SECONDS as SSH_CONNECT_TIMEOUT_SECONDS, SSH_OPTIONS as SSH_OPTIONS,
 )
-from scripts.buildlog import machine_facts, store
+from scripts.buildlog import machine_facts, sample as machine_sample, store
 from scripts.lib import atomic_file, build_copies, build_folders, conf, git_exclude, process_group, process_start
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state, eligibility
@@ -2340,8 +2340,8 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
                         received_at = time()
                         report = admission_records.parse_guest_memory_report(reply_line[len(memory_prefix):])
                         if report['attempt'] == armed.attempt and report['resident_bytes'] >= 0:
-                            sample = admission_records.GuestMemorySample(attempt=dispatch.assignment.attempt,
-                                resident_bytes=report['resident_bytes'], read_at=received_at)
+                            sample = admission_records.GuestMemorySample(**report, read_at=received_at)
+                            sample['attempt'] = dispatch.assignment.attempt
                             atomic_file.atomic_sample(admission_records.guest_memory_path(Path(sidecar)), json.dumps(sample))
             elif not reply_line.startswith(progress_prefix):
                 stdout.extend(reply_line)
@@ -3725,11 +3725,28 @@ def report_guest_memory(attempt: str, reply: int, reply_lock: Lock) -> Generator
     stopped = Event()
 
     def sample() -> None:
+        previous: machine_sample.CpuTicks | machine_sample.Unmeasured = machine_sample.Unmeasured.VALUE
+        busy_total = 0.0
+        busy_samples = 0
         try:
             while not stopped.is_set():
+                ticks = machine_sample.read_cpu_ticks(PROC_ROOT / 'stat')
+                busy = None
+                if (isinstance(previous, machine_sample.CpuTicks) and isinstance(ticks, machine_sample.CpuTicks)
+                        and all(current >= before for current, before in zip(ticks, previous, strict=True))):
+                    elapsed = ticks.total - previous.total
+                    idle = ticks.idle - previous.idle
+                    waiting = ticks.iowait - previous.iowait
+                    if elapsed > 0:
+                        busy = 100 * (elapsed - idle - waiting) / elapsed
+                        busy_total += busy
+                        busy_samples += 1
+                previous = ticks
                 used = guest_resident_bytes(os.getpid())
                 if used is not None:
                     record = admission_records.GuestMemoryReport(attempt=attempt, resident_bytes=used)
+                    if busy is not None:
+                        record['cpu'] = {'now': busy, 'average': busy_total / busy_samples}
                     line = (GUEST_MEMORY + json.dumps(record) + '\n').encode()
                     if len(line) <= PIPE_BUF and reply_lock.acquire(blocking=False):
                         try:

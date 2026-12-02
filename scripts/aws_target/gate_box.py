@@ -344,6 +344,8 @@ try:
             margin_s = settings.number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
+            history_sets_deadline = 0 < history_s <= life_s
+            deadline_s = history_s if history_sets_deadline else life_s
             recording = gate_request.get('record_used_reads') is True
             if recording:
                 from scripts.test_times.module_run import RECORD_USED_READS
@@ -352,10 +354,11 @@ try:
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
                                         suite_location=suite_location,
-                                        time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
+                                        time_limit=gate_runner.gate_record.GateTimeLimit(deadline_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
                                         mode=gate_runner.SuiteMode(links['mode']))
+            result['history_limit_stopped'] = history_sets_deadline and bool(gate.time_limit_report)
             if recording:
                 measured = [job.times for job in gate.jobs if isinstance(job.times, dict)]
                 print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "

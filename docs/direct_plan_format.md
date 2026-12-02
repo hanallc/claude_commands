@@ -69,6 +69,7 @@ to rediscover after a context compaction lives in the doc.
 ## Phases
 
 <!-- PHASE NUMBERING — binds every command that edits this doc.
+     Readers accept an optional uppercase letter, digits, an optional dot and digits, and up to two lowercase letters.
      N is a bare integer, numbered from 1, contiguous, in execution order.
      Never a letter suffix (`4a`, `2b1a`) — those stop sorting and make ranges
      unreadable. Any spine edit (insert, split, merge, reorder, delete)

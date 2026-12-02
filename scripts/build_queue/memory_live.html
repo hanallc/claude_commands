@@ -3437,7 +3437,7 @@ function buildStepEvidence(key, data, row, cells, tooltip, limits) {
   };
   return {evidence, clippedTip};
 }
-// List 1024: a running row's share of its whole machine's CPU now, with the run's mean under it when known.
+// Show the latest CPU percent and the run mean when available.
 function cpuSharePercent(value) { return value < 10 ? `${value.toFixed(1)}%` : `${Math.round(value)}%`; }
 function cpuShareText(share) {
   if (!share) return "—";

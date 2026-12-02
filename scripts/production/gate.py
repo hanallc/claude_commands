@@ -2597,6 +2597,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     if (pending or running) and now >= deadline + hold_seconds_now and not time_limit_report:
                         time_limit_report = stop_at_time_limit(
                             running, results, began + hold_seconds_now, deadline + hold_seconds_now)
+                        if (time_limit_report and isinstance(time_limit, gate_record.GateTimeLimit)
+                                and isinstance(time_limit.history_factor, float)
+                                and not isinstance(suite_location, GateBoxParent)):
+                            from scripts.lib import limit_stops
+
+                            limit_stops.record(limit_stops.ConfigLimit("gate", "gate_time_limit_factor"),
+                                               time_limit.history_factor, f"{mode.value} {sha[:12]}".rstrip())
                         reason = "time limit"
                         for request in pending:
                             result = GateJobResult(request.suite, request.module, 124, 0,

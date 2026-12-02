@@ -140,7 +140,8 @@ def known_names() -> KnownNames:
         except (OSError, ValueError):
             continue
         repositories.add(name)
-    return KnownNames(frozenset(repositories), frozenset(row.name for row in rows if row.kind == "unit"))
+    return KnownNames(frozenset(repositories), frozenset(
+        name for row in rows if row.kind == "unit" for name in row.current_and_former_names))
 
 
 @dataclass(frozen=True)

@@ -34,7 +34,7 @@ from scripts.aws_target.gate_box import (
 from scripts.aws_target import cloud_gate, gate_source, ledger
 from scripts.aws_target.s3_presign import SigningKey as SigningKey, presign as presign
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable
-from scripts.aws_target.config import read_settings, account_settings_path, gate_deployment, gate_regions
+from scripts.aws_target.config import read_settings, account_settings_path, default_gate_types, gate_deployment, gate_regions
 from scripts.lib import conf, origin_deletion
 from scripts.build_queue import snapshot_codec
 from scripts.build_queue.admission_jobs import StepJob
@@ -220,7 +220,7 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
     readings = worker.book.read_bills()
     day = datetime.fromtimestamp(worker.clock(), UTC).date().isoformat()
     rate, reserved_type = max((ledger.gate_rate(readings, size, fallback, int(worker.clock()), day).usd_per_hour, size)
-                              for size in cloud_gate.settings().words('instance_types'))
+                              for size in default_gate_types(cloud_gate.settings()))
     policy = read_settings(worker.settings_path)
     state = worker.book.read_snapshot()
     now = int(worker.clock())

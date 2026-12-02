@@ -367,11 +367,18 @@ class ExistingWorktreeBranch:
 
 
 @dataclass(frozen=True)
+class DetachedWorktreeCommit:
+    """Create a detached worktree with a Git lock from the start."""
+    commit: str
+    lock_reason: str
+
+
+@dataclass(frozen=True)
 class LinkedEditableRepository:
     """Create a persistent linked worktree at the exact caller path."""
     path: Path
     source: Path
-    branch: NewWorktreeBranch | ExistingWorktreeBranch
+    branch: NewWorktreeBranch | ExistingWorktreeBranch | DetachedWorktreeCommit
     allow_empty: bool = False
 
 
@@ -3217,7 +3224,12 @@ def _create_build_folder(request: _AllocationRequest,
                     if isinstance(original, (LinkedEditableRepository, RemoteEditableRepository)):
 
                         if isinstance(original, LinkedEditableRepository):
-                            command = ["git", "-C", str(original.source), "worktree", "add", str(path), original.branch.name]
+                            command = ["git", "-C", str(original.source), "worktree", "add"]
+                            if isinstance(original.branch, DetachedWorktreeCommit):
+                                command.extend(("--detach", "--lock", "--reason", original.branch.lock_reason,
+                                                "--", str(path), original.branch.commit))
+                            else:
+                                command.extend((str(path), original.branch.name))
                         else:
                             command = ["git", "clone", "--depth", str(original.depth), "--branch", original.ref,
                                        "--", original.url, str(path)]

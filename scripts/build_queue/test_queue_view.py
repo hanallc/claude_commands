@@ -24,6 +24,7 @@ from scripts.build_queue import admission_protocol as wire, cloud_progress, prog
 from scripts.build_queue.admission_wire import CloudGroup
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import NOW, QueueFixture, head_reading
+from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
 from scripts.lint import memory_admit as gate
 from scripts.lib.build_steps import StepNames
 from scripts.message.unit_labels import UnitLabels
@@ -514,16 +515,34 @@ class MacQueueViewTests(unittest.TestCase):
                 "host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\nmirror_root=~/.local/state/mac-test/mirror\n")
             path = fixture.root / "mac-builds.json"
             now = NOW
-            for elapsed, seconds in (("03:04", 184), ("02:03:04", 7384), ("1-02:03:04", 93784)):
+            for elapsed, seconds, samples in (
+                ("03:04", 184, (("", CpuNotReported()),)),
+                ("02:03:04", 7384, (("", CpuNotReported()),)),
+                ("1-02:03:04", 93784, (("", CpuNotReported()),)),
+                ("03:05", 185, (
+                    ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
+                    ("mac host cpu 60 20 120 0 40\n", BoxCpu(40, 40)),
+                    ("mac host cpu 120 40 140 0 80\n", BoxCpu(80, 60)))),
+                ("03:06", 186, (
+                    ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
+                    ("mac host cpu 30 10 160 0 0\n", BoxCpu(0, 0)),
+                    ("", CpuNotReported()),
+                    ("", CpuNotReported()),
+                    ("mac host cpu 60 20 220 0 -\n", CpuNotReported()),
+                    ("mac host cpu 100 40 260 0 60\n", BoxCpu(60, 30)))),
+            ):
                 with self.subTest(elapsed=elapsed):
-                    result = subprocess.CompletedProcess(["ssh"], 0,
-                        stdout=json.dumps({"builds": [{"pid": 710001, "folder": "/Users/nate/mac clone", "started_at": now - seconds,
-                            "resident_bytes": 1048576, "test_pid": 710002, "command": "cargo nextest run --jobs=4",
-                            "repository": "hana", "progress_tail": "", "recorded_unit": "", "session": ""}]}) + "\nrc=0\n", stderr="")
+                    stdout = json.dumps({"builds": [{"pid": 710001, "folder": "/Users/nate/mac clone",
+                        "started_at": now - seconds, "resident_bytes": 1048576, "test_pid": 710002,
+                        "command": "cargo nextest run --jobs=4", "repository": "hana", "progress_tail": "",
+                        "recorded_unit": "", "session": ""}]}) + "\nrc=0\n"
                     with (mock.patch.object(queue_view, "mac_reading_path", return_value=path),
-                          mock.patch.object(subprocess, "run", return_value=result),
                           mock.patch.object(time, "time", return_value=now)):
-                        queue_view.refresh_mac_builds()
+                        for stderr, expected in samples:
+                            result = subprocess.CompletedProcess(["ssh"], 0, stdout=stdout, stderr=stderr)
+                            with mock.patch.object(subprocess, "run", return_value=result):
+                                queue_view.refresh_mac_builds()
+                            self.assertEqual(queue_view.read_mac_builds().cpu.share_for(710001, now - seconds), expected)
                         reading = queue_view.read_mac_builds()
                     self.assertEqual(reading.error, "")
                     self.assertEqual(reading.read_at, now)

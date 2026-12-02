@@ -20,7 +20,7 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import Mapping, Callable, Generator, Sequence
+from collections.abc import Mapping, Callable, Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -678,6 +678,7 @@ class StaffRow:
     clone_of: ProducerClone | NotAClone = field(default_factory=NotAClone, kw_only=True)
     design_claim: DesignWorkerClaim | NoDesignWorkerClaim = field(default=NO_DESIGN_WORKER_CLAIM, kw_only=True)
     code_mode: CodeMode | NoCodeMode = field(default_factory=NoCodeMode, kw_only=True)
+    former_names: tuple[str, ...] = field(default=(), kw_only=True)
     unknown_fields: dict[str, object] = field(default_factory=dict, kw_only=True, compare=False)
 
     @property
@@ -688,6 +689,10 @@ class StaffRow:
 
     def reports_to(self, identity: StaffId) -> bool:
         return self.parent == ReportsTo(identity)
+
+    @property
+    def current_and_former_names(self) -> tuple[str, ...]:
+        return (self.name, *self.former_names)
 
     def to_json(self) -> dict[str, object]:
         value: dict[str, object] = {**self.unknown_fields, "id": self.id, "kind": self.kind, "name": self.name, "parent": self.parent.id if isinstance(self.parent, ReportsTo) else None, "current_session": self.current_session}
@@ -737,6 +742,8 @@ class StaffRow:
             if self.kind != "unit":
                 raise StaffRefused(f"{self.kind} cannot hold code_mode")
             value["code_mode"] = True
+        if self.former_names:
+            value["former_names"] = list(self.former_names)
         return value
 
     @classmethod
@@ -772,7 +779,16 @@ class StaffRow:
                        if isinstance(role, str) and role in WORKER_ROLES else WorkerRoleUnknown())
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
-        known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending"))
+        known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending", "former_names"))
+        former_names: list[str] = []
+        if "former_names" in fields:
+            raw_names = fields["former_names"]
+            if not isinstance(raw_names, list):
+                raise StaffUnreadable("invalid former_names")
+            for former_name in cast(list[object], raw_names):
+                if not isinstance(former_name, str):
+                    raise StaffUnreadable("invalid former_names")
+                former_names.append(former_name)
         design_claim: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM
         if "design_claim" in fields:
             raw_claim = fields["design_claim"]
@@ -844,7 +860,7 @@ class StaffRow:
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
-                   unknown_fields=_unknown_fields(fields, known_fields))
+                   former_names=tuple(former_names), unknown_fields=_unknown_fields(fields, known_fields))
 
 
 def unit_command(unit: StaffRow | UnitType) -> str:
@@ -1785,6 +1801,19 @@ def validate_unit_name_for_write(name: str) -> None:
         raise StaffRefused(f"unit name {name!r} must not end in -unit")
 
 
+def require_available_name(name: str, other_rows: Iterable[StaffRow]) -> None:
+    """Refuse a name that another row held before."""
+    folded = name.casefold()
+    if any(held.casefold() == folded for row in other_rows for held in row.former_names):
+        raise StaffRefused(f"{name}: another staff row has this name")
+
+
+def _require_available_current_name(name: str, other_rows: Iterable[StaffRow]) -> None:
+    folded = name.casefold()
+    if any(row.name.casefold() == folded for row in other_rows):
+        raise StaffRefused(f"{name}: another staff row has this name")
+
+
 def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = ()) -> None:
     """Check the complete proposed graph before any bytes are replaced."""
     indexed: dict[StaffId, StaffRow] = {}
@@ -1826,6 +1855,8 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         if row.kind == "session":
             standalone_names.add(folded)
         folded_names.add(folded)
+        for former_name in row.former_names:
+            validate_name("unit", former_name)
         key = (row.kind, None if row.kind == "showrunner" else row.parent, row.name)
         if key in names:
             raise StaffRefused(f"{row.kind} name already exists: {row.name}")
@@ -2727,6 +2758,7 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         return admitted
     if kind == "unit":
         validate_unit_name_for_write(name)
+        require_available_name(name, rows)
     if not runtime_id:
         raise StaffRefused(f"{kind} {name}: native runtime identity is not proved")
     staff_id = native_id(runtime_id)
@@ -3042,6 +3074,8 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -
             return row
         if row.kind != source:
             raise StaffRefused(f"{identity}: role change requires a {source}")
+        if not promoting or destination.name != row.name:
+            require_available_name(destination.name, (other for other in rows if other.id != row.id))
         _require_document_change(row, doc)
         rows[rows.index(row)] = changed
         if not promoting:
@@ -3102,15 +3136,21 @@ def rename(staff_id: StaffId, new_name: str, *,
             row = _required(rows, staff_id)
             if isinstance(showrunner_log, ShowrunnerLog) and row.kind != "showrunner":
                 raise StaffRefused(f"{row.kind} cannot hold showrunner_log")
+            others = tuple(other for other in rows if other.id != row.id)
+            former_names = row.former_names
+            if new_name != row.name and row.kind != "producer":
+                require_available_name(new_name, others)
             if row.kind == "unit":
                 validate_unit_name_for_write(new_name)
-            if row.kind == "producer":
+                if new_name != row.name and row.name not in former_names:
+                    former_names = (*former_names, row.name)
+            elif row.kind == "producer":
                 validate_name(row.kind, new_name)
                 if row.name.casefold() == "morty" or row.awaits_legacy_removal:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
-                if any(other.id != row.id and other.name.casefold() == new_name.casefold() for other in rows):
-                    raise StaffRefused(f"{new_name}: another staff row has this name")
-            renamed = replace(row, name=new_name, showrunner_log=showrunner_log
+                _require_available_current_name(new_name, others)
+                require_available_name(new_name, others)
+            renamed = replace(row, name=new_name, former_names=former_names, showrunner_log=showrunner_log
                               if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
             rows[rows.index(row)] = renamed
             return renamed
@@ -3129,6 +3169,27 @@ def rename(staff_id: StaffId, new_name: str, *,
         except (OSError, ValueError, display_failure) as error:
             print(f"anomaly: worker display: {error}", file=sys.stderr)
     return renamed
+
+
+def _add_former_name(staff_id: StaffId, name: str) -> StaffRow:
+    validate_name("unit", name)
+    if not is_owner():
+        return _remote_row(["add-former-name", staff_id, f"--name={name}"])
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, staff_id)
+        if row.kind != "unit":
+            raise StaffRefused(f"{row.name}: adding a former name requires a unit")
+        others = tuple(other for other in rows if other.id != row.id)
+        _require_available_current_name(name, others)
+        require_available_name(name, others)
+        if name in row.current_and_former_names:
+            return row
+        changed = replace(row, former_names=(name, *row.former_names))
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _transaction(edit)
 
 
 def move(staff_id: StaffId, new_parent: ReportsTo | StaffRoot) -> StaffRow:
@@ -4421,6 +4482,10 @@ def _parser() -> argparse.ArgumentParser:
     _ = rename_parser.add_argument("target")
     _ = rename_parser.add_argument("--name", required=True)
     _ = rename_parser.add_argument("--showrunner-log", default="")
+    former_name = verbs.add_parser("add-former-name", help="record a unit name from before a rename")
+    _ = former_name.add_argument("target", help="unit staff id")
+    _ = former_name.add_argument("--name", required=True, help="former unit name")
+    _ = former_name.add_argument("--json", action="store_true")
     move_parser = verbs.add_parser("move", help="move a unit and its live tab to another showrunner")
     _ = move_parser.add_argument("target", help="<showrunner production_name>/<unit>")
     _ = move_parser.add_argument("destination", nargs="?", help="new showrunner production_name")
@@ -4601,6 +4666,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                                PresentWorktree(arguments.machine, Path(arguments.path)), arguments.unit_type or "direct"))
     if arguments.verb == "rename":
         return rename(StaffId(arguments.target), arguments.name, showrunner_log=arguments.log_binding())
+    if arguments.verb == "add-former-name":
+        return _add_former_name(StaffId(arguments.target), arguments.name)
     if arguments.verb == "move":
         return move(StaffId(arguments.target), _parent(arguments.parent))
     if arguments.verb == "remove-unit-record":

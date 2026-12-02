@@ -61,9 +61,18 @@ def read_power_profile(path: Path) -> PowerProfile | Unmeasured:
 
 
 class CpuTicks(NamedTuple):
+    user: int
+    nice: int
+    system: int
     idle: int
     iowait: int
-    total: int
+    irq: int
+    softirq: int
+    steal: int
+
+    @property
+    def total(self) -> int:
+        return sum(self)
 
 
 def parse_cpu_ticks(text: str) -> CpuTicks:
@@ -73,8 +82,7 @@ def parse_cpu_ticks(text: str) -> CpuTicks:
             fields = line.split()[1:]
             if len(fields) < 8:
                 raise ValueError("cpu stat lacks the first eight counters")
-            ticks = [int(value) for value in fields[:8]]
-            return CpuTicks(ticks[3], ticks[4], sum(ticks))
+            return CpuTicks(*(int(value) for value in fields[:8]))
     raise ValueError("cpu stat lacks aggregate cpu line")
 
 

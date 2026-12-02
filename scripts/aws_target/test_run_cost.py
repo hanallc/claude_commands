@@ -100,7 +100,7 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
     def test_a_type_with_no_box_time_gets_a_default_that_scales_with_its_vcpus(self) -> None:
         config = self.root / 'cloud_gate.conf'
         ledger_test_support.override_fixture_settings(config,
-            'instance_types=c7a.4xlarge c7a.8xlarge\nlifetime_minutes=20\ngate_wait_usd_per_minute=0\n')
+            'instance_types.default=c7a.4xlarge c7a.8xlarge\nlifetime_minutes=20\ngate_wait_usd_per_minute=0\n')
         evidence = run_cost.RunEvidence({}, {}, {}, {}, {}, Decimal(0))
         home = 'us-east-2'
         pricing = run_cost.GateRunPricing.from_config(conf.read(config), evidence, home, ('gate',))

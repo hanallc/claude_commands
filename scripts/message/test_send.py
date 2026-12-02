@@ -87,6 +87,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.repeat_guard_test_support import install_guard_test_budget, run_guard_in_process
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, fixture_session
+from scripts.whoami import usage_store
 
 
 RELAY = send.relay
@@ -946,10 +947,11 @@ send._bound_relay(message, 2, [], {}, attempt)
             session_root = home / "session"
             session_root.mkdir()
             with mock.patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes),
-                                             "SESSION_TEMP_ROOT": str(session_root),
+                                             "SESSION_TEMP_ROOT": str(session_root), "USER_ZONE": "UTC",
                                              "PATH": str(binaries) + os.pathsep + os.environ["PATH"]}, clear=True):
+                _ = write_config_fixture(home / ".claude/config/accounts.conf", "claude_credit_accounts=none")
                 _ = (home / ".claude.json").write_text("{}")
-                for label in ("claude1", "claude3"):
+                for label in ("claude1", "claude2", "claude3"):
                     _ = (notes / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
                     self.assertEqual(accounts.setup(label), [])
                     _ = (accounts.account_dir(label) / ".claude.json").write_text(json.dumps({
@@ -962,19 +964,67 @@ send._bound_relay(message, 2, [], {}, attempt)
                     }}}))
                 groups = accounts.groups_file()
                 groups.parent.mkdir(parents=True, exist_ok=True)
-                _ = groups.write_text(json.dumps({"showrunners": "claude3"}))
-                for caller, expected in (("claude1", "claude1"), ("", "claude3")):
-                    with self.subTest(caller=caller):
+                selections = {"showrunners": "claude3", "units": "claude2", "producers": "claude2"}
+                worker_routes = accounts.accounts_config_file()
+                worker_routes.parent.mkdir(parents=True, exist_ok=True)
+                now = datetime.now(timezone.utc)
+                reset = now + timedelta(days=1)
+                worker_route = {"label": "claude2", "until": reset.isoformat()}
+                exhausted_home = send.RefusedRelayRequest(
+                    "refused", "accounts: claude1 has credit use off and no weekly usage left. "
+                    + f"Weekly usage resets at {reset:%Y-%m-%d %H:%M %z}.")
+                cases: tuple[tuple[str, staff.Kind, str | send.RefusedRelayRequest,
+                                   tuple[role_map.ClaudeGroup, ...], bool], ...] = (
+                    ("claude1", "session", "claude1", (), True),
+                    ("", "session", "claude3", (), True),
+                    ("claude1", "unit", "claude2", (), True),
+                    ("claude1", "showrunner", "claude3", (), True),
+                    ("claude1", "producer", "claude2", (), True),
+                    ("claude1", "worker", "claude2", (), True),
+                    ("claude1", "unit", "claude1", ("units",), True),
+                    ("claude1", "showrunner", "claude1", ("showrunners",), True),
+                    ("claude1", "producer", "claude3", ("producers",), True),
+                    ("claude1", "producer", "claude1", ("producers", "showrunners"), True),
+                    ("claude1", "worker", "claude1", (), False),
+                    ("", "worker", "claude3", (), False),
+                    ("claude1", "worker", "claude1", ("showrunners",), False),
+                    ("", "unit", exhausted_home, ("units",), True),
+                )
+                for caller, kind, expected, omitted_groups, claude_worker_route_active in cases:
+                    with self.subTest(caller=caller, kind=kind, omitted_groups=omitted_groups,
+                                      claude_worker_route_active=claude_worker_route_active):
+                        _ = groups.write_text(json.dumps({group: label for group, label in selections.items()
+                                                          if group not in omitted_groups}))
+                        routes: dict[str, object] = {"workers": "codex1"}
+                        if claude_worker_route_active:
+                            routes["workers_claude"] = worker_route
+                        _ = worker_routes.write_text(json.dumps(routes))
                         if caller:
                             os.environ["CLAUDE_CONFIG_DIR"] = str(accounts.account_dir(caller))
                         else:
                             _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                        if isinstance(expected, send.RefusedRelayRequest):
+                            login = "claude1@example.invalid"
+                            write_text_atomic(home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+                            with usage_store.read_lock():
+                                usage_store.write({login: usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+                                    left=0, at=now.isoformat(), resets=reset.isoformat()))})
                         os.environ["CLAUDE_CODE_SESSION_ID"] = "caller-session"
+                        identity = staff.StaffId("caller-session")
+                        member = staff.StaffRow(identity, kind, "fixture", staff.StaffRoot(), current_session=identity)
+                        membership = staff.StaffSnapshot(()) if kind == "session" else staff.StaffSnapshot((member,))
                         with (mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
-                    mock.patch.object(send, "claude_binary", return_value="claude"),
+                              staff.supplied_snapshot(membership),
+                              mock.patch.object(send, "claude_binary", return_value="claude"),
                               mock.patch.object(send, "STATE", home / "message-state"),
                               mock.patch.object(send, "run", return_value=(0, "", "")) as launch):
-                            _ = send.relay(fixture_bound_message("uds:/unused", "test", "hello", "body"), 10)
+                            message = fixture_bound_message("uds:/unused", "test", "hello", "body")
+                            result = send.relay(replace(message, stamp=send.ClaudeSender(identity)), 10)
+                        if isinstance(expected, send.RefusedRelayRequest):
+                            self.assertIsInstance(result, send.RefusedRelayRequest)
+                            self.assertEqual(result, expected)
+                            launch.assert_not_called()
+                            continue
                         environment = cast(dict[str, str], launch.call_args.args[3])
                         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir(expected)))
                         self.assertEqual(environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
@@ -1878,14 +1928,53 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         message = send.Message(address, "reply-name", "Reply", "Saved reply", None, stamp=send.CodexSender(native))
         path = send.queue_path(address)
         path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(json.dumps({"time": send.now().isoformat(), "from": message.sender,
-            "to": address, "summary": message.summary, "text": message.text, "key": None,
-            "reason": "offline", "sender_native_id": "codex:" + native, "stable_recipient": "session:recipient"}) + "\n")
-        with mock.patch.object(roster, "sender_identity", side_effect=AssertionError("Recovery must retain the origin")):
-            code, lines = send.recover_socket_queues(sessions.read_registry(), send.now())
-        self.assertEqual(code, 0, lines)
-        self.assertEqual(self.relayed[-1].stamp, message.stamp)
-        self.assertIn("Sender native id: codex:" + native, send.agent_text(self.relayed[-1]))
+        current_home = accounts.account_dir("claude3")
+
+        def launch(recovered: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                   attempt: send.ClaudeDeliveryAttempt) -> send.Result:
+            del command, attempt
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(current_home))
+            return self.relay(recovered, timeout)
+
+        for moved in (False, True):
+            with self.subTest(moved=moved), ExitStack() as fixture:
+                at = send.now()
+                if moved:
+                    identity = staff.StaffId("fixed-sender")
+                    sender = staff.StaffRow(identity, "unit", "sender", staff.StaffRoot(),
+                                            current_session=staff.StaffId(native), unit_type=staff.UnitDetails("direct"))
+                    self.staff_rows[identity] = sender
+                    mailbox = send.ConversationRecipient(send.machine(), "recipient")
+                    send.enqueue(message, "offline", at, mailbox=mailbox)
+                    _ = send.queue_for("session:recipient").replace(path)
+                    entry, = send.read_queue(path)
+                    self.assertEqual(entry.get("sender_staff_id"), identity)
+                    self.staff_rows[identity] = replace(sender, current_session=staff.StaffId("restarted-sender"))
+                    notes = self.root / "notes"
+                    _ = fixture.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+                        "AGENT_NOTES_DIR": str(notes), "CLAUDE_CONFIG_DIR": str(accounts.account_dir("claude1")),
+                        "SESSION_TEMP_ROOT": str(self.root / "relay-sessions")})))
+                    _ = write_config_fixture(self.root / "config/accounts.conf")
+                    write_text_atomic(notes / "claude3.md", "---\nlogin: fixture@example.invalid\n---\n")
+                    write_text_atomic(self.root / ".claude.json", "{}")
+                    self.assertEqual(accounts.setup("claude3"), [])
+                    write_text_atomic(current_home / ".claude.json", '{"oauthAccount":{"emailAddress":"fixture@example.invalid"}}')
+                    write_text_atomic(accounts.groups_file(), json.dumps({"units": "claude3"}))
+                    _ = fixture.enter_context(mock.patch.object(send, "relay", REAL_RELAY))
+                    _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
+                    _ = fixture.enter_context(mock.patch.object(models_registry, "claude_model", return_value="sonnet"))
+                    _ = fixture.enter_context(mock.patch.object(send, "_bound_relay", new=launch))
+                else:
+                    _ = path.write_text(json.dumps({"time": at.isoformat(), "from": message.sender,
+                        "to": address, "summary": message.summary, "text": message.text, "key": None,
+                        "reason": "offline", "sender_native_id": "codex:" + native, "stable_recipient": "session:recipient"}) + "\n")
+                self.relayed.clear()
+                with mock.patch.object(roster, "sender_identity", side_effect=AssertionError("Recovery must retain the origin")):
+                    code, lines = send.recover_socket_queues(sessions.read_registry(), send.now())
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(len(self.relayed), 1)
+                self.assertEqual(self.relayed[-1].stamp, message.stamp)
+                self.assertIn("Sender native id: codex:" + native, send.agent_text(self.relayed[-1]))
 
 
     def test_ssh_receiver_keeps_the_origin_stamp_and_reply_name(self) -> None:
@@ -4583,18 +4672,37 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_unwritten_relay_mismatch_refuses_and_releases_the_send_key(self) -> None:
         self.session("recipient", "Recipient")
-        options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", "notice",
-                                 "--repeat-minutes", "30", "--text", "body"])
         events = stream(INIT, call("changed body"), answer(OK))
         result = send.read_relay(
             send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET, send.RelayRequestNotForwarded()), "body")
-        with mock.patch.object(send, "relay", side_effect=(result, self.outcome)) as relay:
-            first = send.send(options)
-            self.assertIsInstance(first, send.RefusedRelayRequest)
-            self.assertEqual(first, send.RefusedRelayRequest("refused", "SendMessage used a different target or payload"))
-            self.assertEqual(self.claims("notice"), {})
-            self.assertEqual(send.send(options).outcome, "sent")
-            self.assertEqual(relay.call_count, 2)
+        assert isinstance(result, send.RefusedRelayRequest)
+        for reason in ("mismatch", "account"):
+            with self.subTest(reason=reason), ExitStack() as fixture:
+                key = f"notice-{reason}"
+                options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", key,
+                                         "--repeat-minutes", "30", "--text", key])
+                expected = send.RefusedRelayRequest("refused", "SendMessage used a different target or payload")
+                if reason == "account":
+                    identity = staff.StaffId("fixture-sender")
+                    self.staff_rows[identity] = staff.StaffRow(
+                        identity, "unit", "sender", staff.StaffRoot(),
+                        current_session=identity, unit_type=staff.UnitDetails("direct"))
+                    _ = fixture.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+                        "CODEX_THREAD_ID": identity, "CLAUDE_CONFIG_DIR": str(self.root / "unscoped")})))
+                    _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
+                    _ = fixture.enter_context(mock.patch.object(send, "_bound_relay",
+                        side_effect=AssertionError("A refused account must not start a relay")))
+                    expected = send.RefusedRelayRequest("refused", "accounts: caller has no numbered Claude account")
+                with mock.patch.object(send, "relay", side_effect=REAL_RELAY if reason == "account" else (result, self.outcome)) as relay:
+                    first = send.send(options)
+                    self.assertIsInstance(first, send.RefusedRelayRequest)
+                    self.assertEqual(first, expected)
+                    self.assertEqual(self.claims(key), {})
+                    self.assertFalse((self.root / "queue").exists())
+                    if reason == "account":
+                        relay.side_effect = [self.outcome]
+                    self.assertEqual(send.send(options).outcome, "sent")
+                    self.assertEqual(relay.call_count, 2)
 
     def test_queued_relay_reports_recipient_that_exits_during_delivery(self) -> None:
         self.session("recipient", "Recipient")
@@ -8841,15 +8949,19 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         binaries = self.root / "bin"
         binaries.mkdir()
         (self.root / "sessions").mkdir()
+        (self.root / "peer-sessions").mkdir()
         self.ssh_log = self.root / "ssh.jsonl"
         ssh = binaries / "ssh"
         _ = ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import base64, gzip, json, os, sys\n"
+            + "import base64, gzip, json, os, shlex, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps({'args': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
             + "if 'roster.py' in sys.argv[-1]:\n"
             + "    print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "    raise SystemExit(int(os.environ.get('SSH_ROSTER_STATUS', '0')))\n"
+            + "if 'sessions.py' in sys.argv[-1]:\n"
+            + "    os.environ['NOTIFIER_SESSIONS_DIR'] = os.path.join(os.environ['HOME'], 'peer-sessions')\n"
+            + f"    os.execv(sys.executable, [sys.executable, {sessions.__file__!r}, *shlex.split(sys.argv[-1])[2:]])\n"
             + "print(os.environ.get('SSH_SEND_RESULT', 'SENT: fixture recipient'))\n"
             + "raise SystemExit(int(os.environ.get('SSH_SEND_STATUS', '0')))\n",
             encoding="utf-8",
@@ -9098,24 +9210,39 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "mac")
 
     def test_remote_only_addresses_are_looked_up_before_local_transport_fallback(self) -> None:
-        for address in ("session:peer", "worker:peer-run/impl", "codex:peer-thread"):
-            with self.subTest(address=address):
-                self.peer([self.row("peer", address)])
-                listed = roster.peer_roster(os.environ)
-                listing = io.StringIO()
-                with mock.patch.object(roster, "roster", return_value=listed), redirect_stdout(listing):
-                    self.assertEqual(roster.main(["--json"]), 0)
-                document = cast(dict[str, object], json.loads(listing.getvalue()))
-                printed = cast(list[roster.SerializedRosterEntry], document["entries"])[0]
-                self.assertEqual(printed["machine"], "mac")
-                status, output, errors = self.run_main(printed["address"])
+        directory = self.enterContext(short_socket_directory())
+        listener = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        path = str(Path(directory) / "peer.sock")
+        listener.bind(path)
+        write_text_atomic(self.root / "peer-sessions" / f"{os.getpid()}.json", json.dumps({
+            "pid": os.getpid(), "sessionId": "peer", "name": "peer", "updatedAt": 1, "messagingSocketPath": path,
+        }))
+        for address, problems in (
+            ("session:peer", ()), ("worker:peer-run/impl", ()), ("codex:peer-thread", ()),
+            ("session:peer", ("peer session source unreadable",)),
+        ):
+            with self.subTest(address=address, problems=problems):
+                if problems:
+                    self.peer([], problems=problems)
+                    target, host = address, "mac"
+                else:
+                    self.peer([self.row("peer", address)])
+                    listed = roster.peer_roster(os.environ)
+                    listing = io.StringIO()
+                    with mock.patch.object(roster, "roster", return_value=listed), redirect_stdout(listing):
+                        self.assertEqual(roster.main(["--json"]), 0)
+                    document = cast(dict[str, object], json.loads(listing.getvalue()))
+                    printed = cast(list[roster.SerializedRosterEntry], document["entries"])[0]
+                    self.assertEqual(printed["machine"], "mac")
+                    target, host = printed["address"], printed["machine"]
+                status, output, errors = self.run_main(target)
                 self.assertEqual((status, errors), (0, ""), output)
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertTrue(all(cast(list[str], call["args"])[2] == printed["machine"]
+                self.assertTrue(all(cast(list[str], call["args"])[2] == host
                                     for call in self.ssh_calls()))
-        self.assertEqual(len(self.forwarded()), 3)
+        self.assertEqual(len(self.forwarded()), 4)
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.daemon_calls, [])
 
@@ -9270,7 +9397,9 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         director = self.row("queue", "codex:director-thread", machine="natedev")
         self.local = self.recipient_roster([director], [])
         os.environ["SSH_SNAPSHOT"], os.environ["SSH_ROSTER_STATUS"] = "ssh: connection refused", "255"
-        for target, expected_status in (("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("missing-name", 2)):
+        for target, expected_status in (
+            ("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("session:missing-peer", 3), ("missing-name", 2),
+        ):
             if expected_status == 2:
                 self.local = roster.Roster([], [])
                 self.staff_rows.clear()
@@ -9639,11 +9768,20 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_registry(self.root / ".claude/config/models.conf")
         _ = (self.root / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": "sender@example.invalid"}}))
+        _ = write_config_fixture(self.root / "config/accounts.conf")
+        label = "claude2"
+        login = f"{label}@example.invalid"
+        write_text_atomic(self.root / "agents" / f"{label}.md", f"---\nlogin: {login}\n---\n")
+        self.assertEqual(accounts.setup(label), [])
+        claude_home = accounts.account_dir(label)
+        write_text_atomic(claude_home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+        write_text_atomic(accounts.groups_file(), json.dumps({"units": label}))
         executable = self.root / ".local/bin/claude"
         executable.parent.mkdir(parents=True)
         _ = executable.write_text(python_tool_source(
-            "import json, socket, sys\n"
+            "import json, os, socket, sys\n"
             + "from scripts.message.test_send import INIT, OK, STAND_IN, answer, call, guarded_payload, relay_wire, stream\n"
+            + f"assert os.environ.get('CLAUDE_CONFIG_DIR') == {str(claude_home)!r}\n"
             + "prompt = sys.stdin.read()\n"
             + "target = json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith('- to: ')))\n"
             + "summary = json.loads(next(line[11:] for line in prompt.splitlines() if line.startswith('- summary: ')))\n"

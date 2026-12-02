@@ -177,6 +177,36 @@ class MainPublishTests(PublicationTestCase):
                 )
                 self.assertEqual(child.returncode, 23, child.stdout + child.stderr)
 
+    def test_push_direct_uses_the_supplied_commit_without_reading_head(self) -> None:
+        repo = self.repository
+        real_git = shutil.which("git")
+        if real_git is None:
+            self.fail("Git is required for the publication fixture")
+        _ = repo.change()
+        _ = repo.git(repo.checkout, "commit", "-qam", "tune(example): amount 2 -> 3")
+        selected = repo.head()
+        _ = repo.git(repo.checkout, "commit", "--allow-empty", "-qm", "Unrelated work")
+        git = repo.programs / "git"
+        _ = git.write_text(
+            '#!/bin/sh\nif [ "$#" -eq 2 ] && [ "$1" = rev-parse ] && [ "$2" = HEAD ]; then exit 94; fi\n'
+            + f'exec {shlex.quote(real_git)} "$@"\n',
+        )
+        git.chmod(0o755)
+        gh = repo.programs / "gh"
+        _ = gh.write_text("#!/bin/sh\nprintf '%s\\n' '123 2026-01-01T00:00:00Z'\n")
+        gh.chmod(0o755)
+        script = Path(__file__).resolve().parents[1] / "validate_and_push/push_direct.sh"
+        environment = {**repo.env, "PUSH_TARGET_BRANCH": "main", "CI_PUSH_REPO": "github.com/fixture/example"}
+        command = ["bash", str(script)]
+        for arguments in (("--publish-only", selected), ("--follow-published", selected, "pushed")):
+            with self.subTest(mode=arguments[0]):
+                result = subprocess.run([*command, *arguments], cwd=repo.checkout, env=environment,
+                                        capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(repo.remote_tip(), selected)
+                if arguments[0] == "--follow-published":
+                    self.assertIn(f"sha:     {selected}", result.stdout.splitlines())
+
     def test_push_refuses_to_publish_unrelated_local_commits(self) -> None:
         repo = self.repository
         remote = repo.remote_tip()

@@ -2854,6 +2854,23 @@ class RosterTests(unittest.TestCase):
         self.assertNotIsInstance(result.problems[0], roster.UnreadableSessionRecordProblem)
         self.assertIsInstance(result.problems[1], roster.UnreadableSessionRecordProblem)
 
+    def test_peer_snapshot_with_an_unreadable_entry_keeps_the_other_rows(self) -> None:
+        first = replace(self._entry("first", "freestanding", "session:first"), machine="mac")
+        unreadable = replace(first, name="unreadable")
+        last = replace(self._entry("last", "worker", "worker:run/last"), machine="mac",
+                       status="closed", reach=roster.CannotReceiveMessages("closed"),
+                       worker_closure=roster.WorkerClosure.CONFIRMED)
+        snapshot = roster.RosterSnapshot(roster.Roster([first, unreadable, last], [])).encode()
+        document = cast(dict[str, object], json.loads(snapshot))
+        entries = cast(list[dict[str, object]], document["entries"])
+        entries[1]["status"] = 0
+        os.environ["SSH_SNAPSHOT"] = json.dumps(document)
+
+        result = roster.peer_roster(os.environ)
+
+        self.assertEqual(result.entries, [first, last])
+        self.assertEqual(result.problems, ["mac: roster snapshot entry 2: snapshot needs string status"])
+
     def test_snapshot_round_trips_every_relationship_reach_thread_and_session_state(self) -> None:
         base = self._entry("base", "freestanding", "session:base")
         rows = [
@@ -2873,6 +2890,8 @@ class RosterTests(unittest.TestCase):
             replace(base, kind="codex", role="worker", session=roster.NoClaudeSession(),
                     reach=roster.CannotReceiveMessages("between turns; no unit director is running"),
                     assignment=roster.WorkerAssignment("test", "/remote/no-thread")),
+            replace(base, role="worker", reach=roster.CannotReceiveMessages("closed"),
+                    assignment=roster.WorkerAssignment("astra-reviewer", "/remote/old-run")),
             replace(base, role="worker", status="closed", reach=roster.CannotReceiveMessages("closed"),
                     worker_closure=roster.WorkerClosure.CONFIRMED),
             replace(base, role="worker", status="incomplete: closed", reach=roster.CannotReceiveMessages("closed")),

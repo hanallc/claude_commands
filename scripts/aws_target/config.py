@@ -62,6 +62,29 @@ def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tup
     return regions
 
 
+# The cloud_gate keys of the gate types (List 1051). Only a --box-type run takes a type of the second list.
+DEFAULT_GATE_TYPES = 'instance_types.default'
+TESTING_GATE_TYPES = 'instance_types.allowed_for_testing'
+
+
+def default_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
+    """Read the types a run takes when no --box-type names one, in tie-break order."""
+    return values.words(DEFAULT_GATE_TYPES)
+
+
+def testing_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
+    """Read the types that only a --box-type run can name. An empty value names none."""
+    found = values.values(TESTING_GATE_TYPES)
+    if TESTING_GATE_TYPES not in found:
+        raise conf.Unusable(f'{TESTING_GATE_TYPES}: key is missing')
+    return tuple(found[TESTING_GATE_TYPES].split())
+
+
+def allowed_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
+    """Read every type a --box-type run can name: the default types, then the types allowed for testing."""
+    return tuple(dict.fromkeys((*default_gate_types(values), *testing_gate_types(values))))
+
+
 def gate_deployment(path: Path, home: str) -> dict[str, object]:
     """Migrate the single-region record once and read the regional form."""
     from scripts.lib.atomic_file import write_text_atomic

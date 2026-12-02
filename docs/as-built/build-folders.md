@@ -351,6 +351,7 @@ It uses the Git files to find the shared Git directory for each worktree.
 It reads the origin once per shared Git directory and applies the configured alias.
 The origin lookup clears inherited Git variables and uses the configured Git timeout.
 The guard applies the same build forms to `claude` as to other repositories.
+The `<unit>` part accepts current and former names from unit rows.
 The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`.
 The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
 

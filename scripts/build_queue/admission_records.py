@@ -1378,9 +1378,15 @@ GUEST_MEMORY_INTERVAL_SECONDS = 5
 GUEST_MEMORY_MAX_AGE_SECONDS = 3 * GUEST_MEMORY_INTERVAL_SECONDS
 
 
+class GuestCpuShare(TypedDict):
+    now: float
+    average: float
+
+
 class GuestMemoryReport(TypedDict):
     attempt: str
     resident_bytes: int
+    cpu: NotRequired[GuestCpuShare]
 
 
 class GuestMemorySample(GuestMemoryReport):
@@ -1394,6 +1400,7 @@ class ConfirmedGuestMemory:
     attempt: str
     resident_bytes: int
     read_at: float
+    cpu: remote.BoxCpu | remote.CpuNotReported = remote.CpuNotReported()
 
 
 class GuestMemoryUnavailable(_FieldlessTag):
@@ -1438,7 +1445,11 @@ def read_guest_memory(sidecar: Path, attempt: str, now: float
         return GuestMemoryUnavailable()
     if (sample["attempt"] == attempt and sample["resident_bytes"] >= 0
             and guest_memory_fresh(sample["read_at"], now)):
-        return ConfirmedGuestMemory(**sample)
+        cpu = sample.get("cpu")
+        share: remote.BoxCpu | remote.CpuNotReported = remote.CpuNotReported()
+        if cpu is not None and 0 <= cpu["now"] <= 100 and 0 <= cpu["average"] <= 100:
+            share = remote.BoxCpu(**cpu)
+        return ConfirmedGuestMemory(attempt, sample["resident_bytes"], sample["read_at"], share)
     return GuestMemoryUnavailable()
 
 
