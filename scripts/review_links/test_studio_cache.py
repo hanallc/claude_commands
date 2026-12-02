@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -216,6 +217,30 @@ class StudioPageCacheTests(unittest.TestCase):
             case.cache.close()
         self.assertEqual(page.body, b":second:2")
         self.assertEqual(case.renderer.renders, 2)
+
+    def test_each_render_writes_one_report_line_with_its_count_query_seconds_and_cause(self) -> None:
+        case = self.fixture(interval=0.01)
+        lines: list[str] = []
+        changed = threading.Event()
+
+        def report(line: str) -> None:
+            lines.append(line)
+            if line.endswith("(change)"):
+                changed.set()
+
+        case.cache.report = report
+        with periods(60):
+            _ = case.cache.read("")
+            _ = case.cache.read("")
+            _ = case.cache.read("show=answered")
+            case.cache.start()
+            write(case.record, "second")
+            self.assertTrue(changed.wait(10))
+            case.cache.close()
+        shown = [re.sub(r"\d+\.\d\d s", "N s", line) for line in lines[:3]]
+        self.assertEqual(shown, ["Studio render 1 of the start query: N s, CPU N s (read)",
+                                 "Studio render 2 of 'show=answered': N s, CPU N s (read)",
+                                 "Studio render 3 of the start query: N s, CPU N s (change)"])
 
     def test_the_background_worker_drops_a_query_after_the_warm_period_but_keeps_the_start_query(self) -> None:
         case = self.fixture(interval=0.01)

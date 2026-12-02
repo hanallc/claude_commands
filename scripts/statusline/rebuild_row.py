@@ -637,9 +637,22 @@ def write_changes(config: str | Path, run: CommandRunner | None = None) -> None:
                 machines[machine] = asdict(replace(changes, legacy_commits=legacy_commits))
             elif changes is not None:
                 machines[machine] = [asdict(change) for change in changes]
-        atomic_file.write_text_atomic(sessions_path(cache), json.dumps(known))
+        _write_when_changed(sessions_path(cache), json.dumps(known))
         with _lock_observations(cache):
-            atomic_file.write_text_atomic(changes_path(cache), json.dumps(machines))
+            _write_when_changed(changes_path(cache), json.dumps(machines))
+
+
+def _write_when_changed(path: Path, text: str) -> None:
+    """Keep a file with the same text, so its stamp moves only on a change (List 1104).
+
+    The console renders Studio and rebuilds Review when the stamp of a file they read moves.
+    """
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
+    atomic_file.write_text_atomic(path, text)
 
 
 def _decode_commits(value: object) -> tuple[Change, ...]:

@@ -1929,6 +1929,13 @@ class RebuildRowTests(unittest.TestCase):
                 self.assertEqual([command[-1] for command in commands if command[0] == "git"],
                                  [f"{'a' * 40}..main", f"{'b' * 40}..main"])
                 self.assertEqual(sum(command[0] == "rg" for command in commands), 1)
+                # A refresh with the same answers keeps both files and their stamps.
+                cache = rebuild_row.cache_path(config)
+                kept = [os.stat(path) for path in (rebuild_row.changes_path(cache), rebuild_row.sessions_path(cache))]
+                rebuild_row.write_changes(config, run)
+                self.assertEqual([(stat.st_ino, stat.st_mtime_ns) for stat in kept],
+                                 [((now := os.stat(path)).st_ino, now.st_mtime_ns)
+                                  for path in (rebuild_row.changes_path(cache), rebuild_row.sessions_path(cache))])
                 commands.clear()
                 mac_reachable = False
                 switched["natedev"] = "c" * 40
