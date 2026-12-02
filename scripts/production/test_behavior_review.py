@@ -162,6 +162,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
                 prompt_ledger.append(path.stem, words.text, words.time)
         return self.write(path, "".join(json.dumps(turn) + "\n" for turn in turns))
 
+    def recorded_transcript(self, turn: dict[str, object], prompt: str) -> Path:
+        path = self.home / ".claude/projects/fixture/recorded-conversation.jsonl"
+        prompt_ledger.append(path.stem, prompt, datetime.fromisoformat(cast(str, turn["timestamp"])))
+        return self.write(path, json.dumps(turn) + "\n")
+
     def requested(self, source: Path, quote: str, test: str = "test_move") -> dict[str, str]:
         return {"test": f"test_fixture.py::{test}", "finding": "requested", "quote": quote, "source": str(source),
                 "date": "2000-01-01", "change": "Change the timing."}
@@ -516,6 +521,21 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
                 finding = self.verify_requested(self.transcript(turn, absorbed_row()), quote)
                 self.assertIsInstance(finding, expected)
 
+        pasted = ('Show the first row.\n<pasted_content id="first">\nHide the first row.\n</pasted_content>\n'
+                  + 'Keep the middle row.\n<pasted_content id="second">\nHide the last row.\n</pasted_content id="second">\n'
+                  + 'Show the last row.')
+        turn = {**self.typed_turn(pasted), "pastedContents": {"first": "Hide the first row.", "second": "Hide the last row."}}
+        source = self.recorded_transcript(turn, pasted)
+        for quote, expected in (
+            ("Show the first row.", behavior_review.NateRequest),
+            ("Keep the middle row.", behavior_review.NateRequest),
+            ("Show the last row.", behavior_review.NateRequest),
+            ("Hide the first row.", behavior_review.NateSpecified),
+            ("Hide the last row.", behavior_review.NateSpecified),
+        ):
+            with self.subTest(quote=quote):
+                self.assertIsInstance(self.verify_requested(source, quote), expected)
+
     def test_queued_human_command_verifies_a_quote_and_uses_attachment_time(self) -> None:
         prompts: tuple[str | list[dict[str, object]], ...] = (MOVE_REQUEST, [{"type": "text", "text": MOVE_REQUEST}])
         for prompt in prompts:
@@ -630,6 +650,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         _ = self.git("commit", "--allow-empty", "-m", quote)
         commit_message = self.repo / ".git/COMMIT_EDITMSG"
         typed = self.typed_turn(quote)
+        pasted = f"<pasted_content>\n{quote}\n</pasted_content>"
+        generated = f"{quote}\n<system-reminder>Script output.</system-reminder>"
+        prefixed = f"Another Claude session sent a message.\n{quote}"
+        recorded = {"paste": pasted, "paste metadata": pasted,
+                    "generated tag with typed words": generated, "generated prefix with typed words": prefixed}
         for case, source in (
             ("notes", notes), ("commit", commit_message), ("missing", self.root / "missing.md"),
             ("external JSONL", self.write(self.root / "fake.jsonl", json.dumps(typed))),
@@ -644,8 +669,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("cross-session", {**typed, "origin": {"kind": "peer"}}),
             ("hook", {**typed, "promptSource": "system"}),
             ("forwarded", {**typed, "turnOrigin": "forwarded"}),
-            ("paste", self.typed_turn(f"<pasted_content>\n{quote}\n</pasted_content>")),
+            ("paste", self.typed_turn(pasted)),
             ("paste metadata", {**typed, "pastedContents": {"1": quote}}),
+            ("generated tag with typed words", self.typed_turn(generated)),
+            ("generated prefix with typed words", self.typed_turn(prefixed)),
             ("missing provenance", {"type": "user", "timestamp": typed["timestamp"], "message": typed["message"]}),
             ("missing date", {**typed, "timestamp": ""}),
             ("missing quote", self.typed_turn("The move starts at once.")),
@@ -667,9 +694,12 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("attachment prompt parts", self.queued_prompt(quote, prompt=[{"type": "text", "text": quote}])),
         ):
             with self.subTest(case=case):
-                source = self.transcript(turn, absorbed_row())
+                source = (self.recorded_transcript(turn, recorded[case]) if case in recorded
+                          else self.transcript(turn, absorbed_row()))
                 cited = {"sentence fragment": "move at once.", "abbreviation": "Move at once."}.get(case, quote)
                 self.assertIsInstance(self.verify_requested(source, cited), behavior_review.NateSpecified)
+                if case == "paste":
+                    self.assertEqual(list(behavior_request.transcript_words(source)), [])
 
     def test_an_unverified_request_requires_a_question(self) -> None:
         args, key = self.changed_range()

@@ -20,6 +20,13 @@ GENERATED_PREFIXES = (
     "SessionStart hook ",
 )
 EMPTY_PASTE = re.compile(r'<pasted_content(?: id="(?P<id>[^"]+)")?>\s*</pasted_content(?: id="(?P=id)")?>')
+PASTE_TAG = re.compile(r"</?pasted_content(?:\s|>|$)", re.IGNORECASE)
+PASTE_BLOCK = re.compile(
+    r'<pasted_content(?:\s+id="(?P<id>[^"]+)")?(?:\s[^>]*)?>'
+    + rf'(?:(?!{PASTE_TAG.pattern}).)*'
+    + r'</pasted_content(?:\s+id="(?P=id)")?\s*>',
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 @dataclass(frozen=True)
@@ -29,14 +36,21 @@ class NateWords:
 
 
 @dataclass(frozen=True)
-class QueuedNateWords(NateWords):
+class TranscriptPrompt(NateWords):
+    """Keep the full prompt for the record hash."""
+
+    full_text: str
+
+
+@dataclass(frozen=True)
+class QueuedNateWords(TranscriptPrompt):
     source_uuid: str
 
 
 # Exclude rows with these flags or keys.
 NOT_TYPED_FLAGS = ("isSidechain", "isMeta", "isCompactSummary", "isSynthetic", "isVisibleInTranscriptOnly")
 NOT_TYPED_KEYS = frozenset({"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
-                            "turnCompanion", "pastedContents"})
+                            "turnCompanion"})
 # The fields Claude Code writes in a queued_command attachment for a prompt typed during a turn.
 QUEUED_PROMPT_FIELDS = frozenset({"type", "prompt", "source_uuid", "delivery_id", "commandMode", "origin",
                                   "timestamp", "humanTurn", "imagePasteIds", "inlinedImagePaths"})
@@ -46,7 +60,7 @@ def _not_typed(fields: dict[str, object]) -> bool:
     return any(fields.get(key) for key in NOT_TYPED_FLAGS) or not fields.keys().isdisjoint(NOT_TYPED_KEYS)
 
 
-def typed_turn(row: object) -> Iterator[NateWords]:
+def typed_turn(row: object) -> Iterator[TranscriptPrompt]:
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
@@ -70,7 +84,8 @@ def queued_turn(row: object, *, all_ages: bool = False) -> Iterator[QueuedNateWo
         return
     fields = cast(dict[str, object], row)
     attachment = fields.get("attachment")
-    if fields.get("type") != "attachment" or not isinstance(attachment, dict) or _not_typed(fields):
+    if (fields.get("type") != "attachment" or not isinstance(attachment, dict) or _not_typed(fields)
+            or (all_ages and "pastedContents" in fields)):
         return
     attachment = cast(dict[str, object], attachment)
     if (attachment.get("type") != "queued_command" or attachment.get("origin") != {"kind": "human"}
@@ -89,10 +104,11 @@ def queued_turn(row: object, *, all_ages: bool = False) -> Iterator[QueuedNateWo
     source_uuid = attachment.get("source_uuid")
     if isinstance(prompt, str) or (isinstance(delivery_id, str) and delivery_id):
         for words in _prompt_words(prompt, moment, all_ages=all_ages):
-            yield QueuedNateWords(words.text, words.time, source_uuid if isinstance(source_uuid, str) else "")
+            yield QueuedNateWords(words.text, words.time, words.full_text,
+                                  source_uuid if isinstance(source_uuid, str) else "")
 
 
-def transcript_prompts(rows: Iterable[object], *, all_ages: bool) -> Iterator[NateWords]:
+def transcript_prompts(rows: Iterable[object], *, all_ages: bool) -> Iterator[TranscriptPrompt]:
     """Read display prompts or prompts that qualify for a ledger check."""
     if all_ages:
         for row in rows:
@@ -120,7 +136,7 @@ def transcript_prompts(rows: Iterable[object], *, all_ages: bool) -> Iterator[Na
                 pending.setdefault(words.source_uuid, []).append(words)
 
 
-def _display_typed_turn(row: object) -> Iterator[NateWords]:
+def _display_typed_turn(row: object) -> Iterator[TranscriptPrompt]:
     """Keep typed prompts from before Claude Code added provenance fields."""
     if not isinstance(row, dict):
         return
@@ -140,7 +156,7 @@ def _display_typed_turn(row: object) -> Iterator[NateWords]:
         content = "\n".join(part_text for part in parts
                             if part.get("type") == "text" and isinstance(part_text := part.get("text"), str))
     if isinstance(content, str) and (words := typed_words(content, all_ages=True)):
-        yield NateWords(words, moment)
+        yield TranscriptPrompt(words, moment, content)
 
 
 def _timestamp(stamp: object, *, all_ages: bool) -> datetime | None:
@@ -153,7 +169,7 @@ def _timestamp(stamp: object, *, all_ages: bool) -> datetime | None:
     return moment if all_ages or moment.utcoffset() is not None else None
 
 
-def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) -> Iterator[NateWords]:
+def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) -> Iterator[TranscriptPrompt]:
     if isinstance(content, str):
         words = content
     elif isinstance(content, list):
@@ -174,11 +190,11 @@ def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) 
         return
     checked = typed_words(words, all_ages=all_ages)
     if checked or (not all_ages and not words):
-        yield NateWords(checked, moment)
+        yield TranscriptPrompt(checked, moment, words)
 
 
 def typed_words(text: str, *, all_ages: bool = False) -> str:
-    """Clean text for display or keep the exact words for a ledger check."""
+    """Return the words to display or use as a quote."""
     start = text.lstrip()
     if start.startswith(GENERATED_PREFIXES):
         return ""
@@ -188,6 +204,11 @@ def typed_words(text: str, *, all_ages: bool = False) -> str:
         text = GENERATED_BLOCK.sub("", text)
         stripped = text.strip()
         return "" if not stripped or EMPTY_PASTE.fullmatch(stripped) else text
-    if re.search(rf"<(?:pasted_content|{GENERATED_TAGS})(?:\s|>)", text, flags=re.I):
+    if re.search(rf"<(?:{GENERATED_TAGS})(?:\s|>)", text, flags=re.I):
         return ""
-    return text
+    if PASTE_TAG.search(text) is None:
+        return text
+    words = PASTE_BLOCK.sub("\n", text)
+    if PASTE_TAG.search(words) or words.lstrip().startswith(GENERATED_PREFIXES):
+        return ""
+    return words if words.strip() else ""

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import BinaryIO, TypedDict, cast
 
 from scripts.lib import atomic_file, prompt_ledger, transcripts
-from scripts.production.nate_turns import NateWords, QueuedNateWords, transcript_prompts
+from scripts.production.nate_turns import QueuedNateWords, TranscriptPrompt, transcript_prompts
 
 STATE_NAME = ".queued.json"
 IMPORT_LOCK_NAME = ".import.lock"
@@ -110,7 +110,7 @@ def record_queued(path: Path) -> None:
                 for words in transcript_prompts(rows, all_ages=False):
                     if (isinstance(words, QueuedNateWords) and stream.tell() > offset
                             and (since is None or words.time >= since)):
-                        write(prompt_ledger.Entry(source.stem, words.text, words.time, "queued"))
+                        write(prompt_ledger.Entry(source.stem, words.full_text, words.time, "queued"))
             state["offsets"][source.stem] = end
         _save(folder, state)
 
@@ -127,7 +127,7 @@ def _session_files(home: Path) -> list[Path]:
     return sorted({path.resolve() for path in home.glob(".claude*/projects/*/*.jsonl")})
 
 
-def _recent_words(path: Path, since: datetime) -> tuple[list[NateWords], int]:
+def _recent_words(path: Path, since: datetime) -> tuple[list[TranscriptPrompt], int]:
     """Read the typed and queued prompts since `since` from one file, and the offset of its last whole line."""
     with path.open("rb") as stream:
         size = stream.seek(0, os.SEEK_END)
@@ -169,7 +169,7 @@ def _import(folder: Path, now: datetime, days: int) -> int:
             offsets[path.stem] = status.st_size
             continue
         found, offsets[path.stem] = _recent_words(path, since)
-        entries.extend(prompt_ledger.Entry(path.stem, words.text, words.time, "imported", now) for words in found)
+        entries.extend(prompt_ledger.Entry(path.stem, words.full_text, words.time, "imported", now) for words in found)
     with prompt_ledger.writing(folder) as write:
         if _state(folder) is not None:
             return 0

@@ -68,11 +68,13 @@ def _transcript_turns(path: Path) -> Iterator[tuple[NateWords, bool]]:
     with transcripts.open_transcript(source) as stream:
         for words in transcript_prompts(_transcript_rows(stream), all_ages=False):
             record = record or _current_record()
-            if isinstance(words, QueuedNateWords) and not refreshed and not record.has(session_id, words.text, words.time):
+            counts = record.has(session_id, words.full_text, words.time)
+            if isinstance(words, QueuedNateWords) and not refreshed and not counts:
                 # Read queued prompts before the Stop hook records them.
                 prompt_record.record_queued(source)
                 record, refreshed = prompt_ledger.Index.current(), True
-            yield words, record.has(session_id, words.text, words.time)
+                counts = record.has(session_id, words.full_text, words.time)
+            yield NateWords(words.text, words.time), counts
 
 
 def transcript_words(path: Path) -> Iterator[NateWords]:

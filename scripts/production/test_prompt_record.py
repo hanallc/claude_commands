@@ -157,6 +157,17 @@ class PromptRecordTests(unittest.TestCase):
         self.assertEqual(len(self.lines()), 3)
         self.assertEqual(prompt_ledger.chain(self.folder)[0], [])
 
+        moment = NOW + timedelta(minutes=1)
+        pasted = "<pasted_content>\nHide the queued row.\n</pasted_content>"
+        mixed = f"Keep the queued row.\n{pasted}"
+        _ = self.session("s1", queued_row(pasted, moment, "paste"), absorbed_row("paste"),
+                         queued_row(mixed, moment, "mixed"), absorbed_row("mixed"))
+        record_queued(path)
+        self.assertEqual(len(self.lines()), 4)
+        self.assertEqual(self.sources()[-1], ("s1", prompt_ledger.digest(mixed), "queued"))
+        self.assertEqual(behavior_request.verified_dates(path, {"Keep the queued row.", "Hide the queued row."}),
+                         {"Keep the queued row.": moment.date()})
+
     def test_a_session_new_to_the_record_keeps_its_rows_before_the_start_out(self) -> None:
         _ = prompt_record.import_recent(NOW)
         path = self.session("s9", queued_row("forged before", NOW - timedelta(minutes=1), "before"),
