@@ -377,8 +377,8 @@ def unlock_card() -> str:
             + '<p class="unlock-note">The new time applies now on both machines. '
             + 'You do not need to run github-warmup now.</p>'
             + '<p class="unlock-note">One day before a machine locks, the Accounts page shows a warning on its '
-            + 'GitHub unlock row. When a machine locks, your phone gets “GitHub keys locked on natedev: '
-            + 'Run github-warmup in a terminal on natedev”.</p></section>')
+            + 'GitHub unlock row. When a machine locks, your phone gets a message that names the machine '
+            + 'and tells you to run github-warmup in a terminal there.</p></section>')
 
 
 def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
