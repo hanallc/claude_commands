@@ -3484,7 +3484,8 @@ def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] |
             if not stat.S_ISDIR(owner.lstat().st_mode):
                 continue
             keeper = staff.StaffId(owner.name)
-            path = folder(keeper)
+            store = _store(keeper)
+            path = store.folder()
             location = str(path)
             if not record_store.saved_path_exists(path):
                 continue
@@ -3493,7 +3494,7 @@ def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] |
                 continue
             seen.add(physical)
             for row in sorted(path.iterdir()):
-                if not row.name.startswith("L") or row.suffix != ".md":
+                if row.suffix != ".md" or not store.valid_id(row.stem):
                     continue
                 location = f"{keeper}/{row.stem}"
                 try:
@@ -6866,6 +6867,20 @@ def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.Sta
     return _change(keeper, identity, edit, FieldChange("Updated", {"producer": producer}), source).item
 
 
+def move_owner(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
+               owner: staff.StaffId, *, source: str) -> bool:
+    """Change only the owner and log if the item still has the previous owner."""
+    store = _store(keeper)
+    with store.locked():
+        fields, body = store.read(identity)
+        if fields["owner"] != previous or owner == previous:
+            return False
+        fields["owner"] = owner
+        event = ItemChange(now(), FieldChange("Updated", {"owner": owner}), source)
+        store.write(identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
+    return True
+
+
 @contextmanager
 def require_no_open_producer_items(keeper: staff.StaffId, producer: staff.StaffId) -> Generator[None]:
     """Hold the List lock after confirming the producer has no open items."""
@@ -8716,6 +8731,7 @@ def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
 
 
 TYPE_MOVE_SOURCE = "item type move"
+OWNER_MOVE_SOURCE = "owner-move"
 
 
 def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> str:
@@ -8738,6 +8754,32 @@ def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: boo
             lines.append(f"{kind.value}: {len(entries)}")
             lines.extend("  " + entry for entry in entries)
     return "\n".join(lines) + "\n"
+
+
+def _cli_owner_move(members: staff.StaffSnapshot, assignments: Sequence[str], *, write: bool) -> None:
+    showrunners = staff.active(members, "showrunner")
+    targets: dict[staff.StaffId, staff.StaffRow] = {}
+    for assignment in assignments:
+        removed, _, target = assignment.partition("=")
+        if not removed or not target:
+            raise ListError("Use --to REMOVED_ID=SHOWRUNNER.")
+        row = members.resolve_member_reference(target)
+        if (not isinstance(row, staff.StaffRow) or row not in showrunners
+                or isinstance(row.exited, staff.Exited) or row.id in members.pending_retire):
+            raise ListError(f"{target}: choose a live showrunner.")
+        targets[staff_id(removed, "removed owner")] = row
+    for entry in scan_list_records():
+        item = entry.item
+        owner = item.owner
+        if isinstance(owner, UnassignedOwner) or members.page_name(owner, unavailable=""):
+            continue
+        target_row = targets.get(owner)
+        destination = "no target" if target_row is None else f"{target_row.name} ({target_row.id})"
+        if write and target_row is not None and not move_owner(
+                entry.keeper, item.id, owner, target_row.id, source=OWNER_MOVE_SOURCE):
+            destination += " (owner changed before the move)"
+        title = item.title if len(item.title) <= 80 else item.title[:77] + "..."
+        print(f"{item.id}  {item.state}  {title}  {owner} -> {destination}")
 
 
 def mark_move(keeper: staff.StaffId, *, write: bool) -> str:
@@ -9170,6 +9212,10 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = commands.add_parser("model-move", help="dry run: say what the item model move changes; write nothing")
     type_move_command = commands.add_parser("type-move", help="give each item with no type its most likely type")
     _ = type_move_command.add_argument("--write", action="store_true", help="save the types; without it, write nothing")
+    owner_move_command = commands.add_parser("owner-move", help="find List items whose owner has no staff row")
+    _ = owner_move_command.add_argument("--to", action="append", default=[], metavar="REMOVED_ID=SHOWRUNNER",
+                                        help="name a showrunner for a removed owner")
+    _ = owner_move_command.add_argument("--write", action="store_true", help="move the items that have a target")
     marks_move_command = commands.add_parser("mark-move", help="convert old wait states to marks")
     _ = marks_move_command.add_argument("--write", action="store_true", help="save the marks")
     withdrawal = commands.add_parser("withdraw-ask", help="withdraw an open List ask")
@@ -9308,6 +9354,9 @@ def main(argv: list[str] | None = None) -> int:
             fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
             return 0
         record = staff.snapshot()
+        if name == "owner-move":
+            _cli_owner_move(record, cast(list[str], args.to), write=cast(bool, args.write))
+            return 0
         if name == "queue":
             owner, item_id, as_json = (cast(staff.StaffId | None, args.owner), cast(str | None, args.id),
                                        cast(bool, args.json))

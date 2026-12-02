@@ -166,6 +166,10 @@ The reader and the move restore the work state from before the wait. Both use Wo
 An old Answered work item gets New answer if the answer is unread.
 A second write prints `unchanged`.
 
+`the_list.py owner-move` lists each item whose owner has no staff row. It writes nothing.
+Add `--to REMOVED_ID=SHOWRUNNER` for each removed owner and `--write` to move those items to a live showrunner.
+The move changes only the owner and keeps the state, also Closed. Each moved item gets one `owner-move` log entry.
+
 ### Owner move
 
 `scripts/production/owner_move.py --out <folder>` reads the List and changes no record (List 1103 Phase 3).
