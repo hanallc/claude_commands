@@ -2499,6 +2499,17 @@ def live_runs(runs: Path, worker: str, *, identity: str = "") -> list[RunRecord]
     return evidence.require_readable()
 
 
+def live_runs_for_owners(runs: Path, worker_names: frozenset[str],
+                         staff_ids: frozenset[staff.StaffId]) -> list[RunRecord]:
+    """Read runs whose owner matches by name or by staff ID."""
+    def owns(raw: dict[str, object]) -> bool:
+        return ((isinstance(name := raw.get("worker"), str) and name in worker_names)
+                or (isinstance(identity := raw.get("staff_id"), str) and identity in staff_ids))
+
+    # A name match can have a different staff ID in its file name.
+    return _live_runs(runs, owns, frozenset()).require_readable()
+
+
 @contextlib.contextmanager
 def prepared_run_admission(run: Path) -> Generator[bool]:
     """Exclude detached starts while a prepared run's pointer is cleared."""
