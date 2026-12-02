@@ -11,7 +11,7 @@ from datetime import datetime
 from scripts.alerts import active, registry, switch
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
-from scripts.review_links import change_page, console_tune, page_frame, page_version
+from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
@@ -255,7 +255,7 @@ STYLE = '''<style>[hidden]{display:none!important}
 main{max-width:1640px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
 .dot.green{background:#4fb477}.dot.yellow{background:var(--warning)}.dot.red{background:var(--error)}
-.alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;max-width:420px}
+.alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;max-width:/* Page list width */}
 .alerts-roll li{border-bottom:1px solid var(--line)}.alerts-roll li:last-child{border-bottom:0}
 .alerts-roll .overall,.alerts-roll .line{display:flex;align-items:center;gap:10px;padding:8px 14px;font-size:13.5px}
 .alerts-roll .overall{font-weight:600;font-size:14px}
@@ -314,7 +314,7 @@ dl.alert-detail dd.quote{font-family:ui-monospace,monospace;font-size:12px;backg
 .alert-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.alert-switch:disabled{cursor:wait}
 col.c-dot{width:3%}col.c-num{width:5%}col.c-name{width:11%}col.c-start{width:15%}col.c-value{width:11%}col.c-to{width:8%}
 col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:20%}col.c-switch{width:7%}
-</style>'''
+</style>'''.replace("/* Page list width */", console_theme.PAGE_LIST_WIDTH)
 
 SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';

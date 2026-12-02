@@ -1,4 +1,4 @@
-"""The color tokens and base type of the console pages, in the light, dark and High contrast themes.
+"""The color tokens, base type and page list width of the console pages, in the light, dark and High contrast themes.
 
 page_frame owns the main column and the page title; this module holds no main or h1 rule.
 """
@@ -7,6 +7,9 @@ from __future__ import annotations
 # A page takes the tokens alone, or the tokens and the base rules.
 TOKENS_PLACEHOLDER = "/*__CONSOLE_TOKENS__*/"
 PLACEHOLDER = "/*__CONSOLE_THEME__*/"
+
+# The console page list and the Alerts section list use this width.
+PAGE_LIST_WIDTH = "244px"
 
 _LIGHT_QUOTA = "--error:#c22d2c;--warning:#8a5a00"
 _DARK_QUOTA = "--error:#ef7372;--warning:#e3a83f"
