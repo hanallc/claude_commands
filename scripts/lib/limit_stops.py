@@ -1,12 +1,12 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""One record line each time a limit stops or refuses work, and a reader for natedev and the Mac.
+"""One record line each time a limit stops or refuses work, and a reader for each workstation.
 
 A caller at a limit calls `record` with the limit, its value and the work it stopped.
 The line holds the time with its zone, the machine, the limit, the value, the work and a count.
 It holds no email, token or file content. A failed write prints one anomaly line and never
 changes what the caller does.
 
-Usage: limit_stops.py --since 2026-12-01T09:00   the stops of natedev and the Mac since then
+Usage: limit_stops.py --since 2026-12-01T09:00   the stops of each workstation since then
        limit_stops.py --since ... --here --json  the stops in this machine's record, as JSON lines
 A `--since` time without a zone is in the user's zone.
 """
@@ -71,8 +71,19 @@ def record_path() -> Path:
 
 
 def _this_machine() -> str:
-    """The workstation alias, without a config read, so a record never depends on one."""
-    return "mac" if sys.platform == "darwin" else "natedev"
+    """This workstation's alias from machines.conf; the platform when the file cannot name it.
+
+    The read prints no warning, so a caller's output never changes because of a record.
+    """
+    from scripts.lib import conf
+
+    platform = "darwin" if sys.platform == "darwin" else "linux"
+    try:
+        with conf.diagnostics(report=False):
+            settings = conf.read("machines")
+            return next(alias for alias in settings.words("aliases") if settings.text(f"{alias}.platform") == platform)
+    except (OSError, ValueError, StopIteration):
+        return sys.platform
 
 
 def record(limit: Limit, value: float, work: str, *, machine: str = "", count: int = 1) -> None:
@@ -168,7 +179,7 @@ def _shown(line: StopLine) -> str:
 
 
 def main(arguments: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Print the stops that limits made on natedev and the Mac.")
+    parser = argparse.ArgumentParser(description="Print the stops that limits made on each workstation.")
     _ = parser.add_argument("--since", required=True, help="ISO time; without a zone it is in the user's zone")
     _ = parser.add_argument("--here", action="store_true", help="read only this machine's record")
     _ = parser.add_argument("--json", action="store_true", help="print JSON lines")
