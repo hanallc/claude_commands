@@ -130,6 +130,12 @@ class DetachRunTests(unittest.TestCase):
 
 
 class CopyRemoverTests(unittest.TestCase):
+    def remove_as(self, path: Path, owner: str) -> tuple[int, str, str]:
+        with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover(owner, frozenset())),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            status = copies.main(["remove", "--copy", str(path)])
+        return status, output.getvalue(), errors.getvalue()
+
     def test_the_current_showrunner_of_the_unit_may_remove_its_copy(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         environment: dict[str, str] = {}
@@ -164,38 +170,158 @@ class CopyRemoverTests(unittest.TestCase):
         link.symlink_to(outside, target_is_directory=True)
         (unit.parent / "linked").symlink_to(unit, target_is_directory=True)
 
-        def remove(path: Path, owner: str) -> tuple[int, str, str]:
-            with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover(owner, frozenset())),
-                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-                status = copies.main(["remove", "--copy", str(path)])
-            return status, output.getvalue(), errors.getvalue()
-
-        status, _, error = remove(orphaned, "other")
+        status, _, error = self.remove_as(orphaned, "other")
         self.assertNotEqual(status, 0)
         self.assertIn("belongs to unit 'queue'", error)
         self.assertTrue(orphaned.is_dir())
-        self.assertEqual(remove(orphaned, "queue"), (0, f"pruned {orphaned}\n", ""))
+        self.assertEqual(self.remove_as(orphaned, "queue"), (0, f"pruned {orphaned}\n", ""))
         self.assertFalse(orphaned.exists())
         self.assertTrue(unit.is_dir())
-        self.assertEqual(remove(occupied, "queue"),
+        self.assertEqual(self.remove_as(occupied, "queue"),
                          (0, f"kept {occupied}: the test-run copy parent is not empty\n", ""))
         self.assertTrue(marker.is_dir())
-        status, _, error = remove(live, "queue")
+        status, _, error = self.remove_as(live, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("the numbered copy or its lock exists", error)
         self.assertTrue(live.is_dir())
         for path in (link, unit.parent / "linked" / occupied.name):
             with self.subTest(path=path):
-                self.assertNotEqual(remove(path, "queue")[0], 0)
+                self.assertNotEqual(self.remove_as(path, "queue")[0], 0)
         self.assertTrue(link.is_symlink())
         self.assertTrue(outside.is_dir())
         self.assertTrue(marker.is_dir())
         sole = unit.with_name("sole") / "1"
         sole.mkdir(parents=True)
-        self.assertEqual(remove(sole, "sole"), (0, f"pruned {sole}, {sole.parent}\n", ""))
+        self.assertEqual(self.remove_as(sole, "sole"), (0, f"pruned {sole}, {sole.parent}\n", ""))
         self.assertFalse(sole.exists())
         self.assertFalse(sole.parent.exists())
         self.assertTrue(sole.parent.parent.is_dir())
+
+    def test_remove_copy_prunes_only_empty_named_gate_parents(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        build = build_folders.build_root()
+        empty = build / "test-runs/claude/queue/topic"
+        empty.mkdir(parents=True)
+        output = build / "claude/queue/topic"
+        output.mkdir(parents=True)
+        run = build / "test-runs/claude/live/topic/run"
+        run.mkdir(parents=True)
+
+        status, _, error = self.remove_as(empty, "other")
+        self.assertNotEqual(status, 0)
+        self.assertIn("belongs to unit 'queue'", error)
+        self.assertTrue(empty.is_dir())
+        status, message, error = self.remove_as(run.parent, "live")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("parent is not empty", message)
+        self.assertTrue(run.is_dir())
+
+        kept = (0, f"kept {empty}: its worktree output exists\n", "")
+        self.assertEqual(self.remove_as(empty, "queue"), kept)
+        self.assertTrue(empty.is_dir())
+        self.assertTrue(output.is_dir())
+        output.rmdir()
+        output.symlink_to(root / "absent", target_is_directory=True)
+        self.assertEqual(self.remove_as(empty, "queue"), kept)
+        self.assertTrue(empty.is_dir())
+        self.assertTrue(output.is_symlink())
+        output.unlink()
+
+        with build_folders.build_folder_creation(output):
+            self.assertEqual(self.remove_as(empty, "queue"), (0, f"kept {empty}: its worktree output claim is held\n", ""))
+            self.assertTrue(empty.is_dir())
+
+        self.assertEqual(self.remove_as(empty, "queue"), (0, f"pruned {empty}, {empty.parent}\n", ""))
+        self.assertFalse(empty.parent.exists())
+        self.assertTrue(empty.parent.parent.is_dir())
+
+    def test_remove_copy_prunes_the_named_gate_parent_after_an_ended_run(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        build = build_folders.build_root()
+        output = build / "claude/queue/topic"
+        output.mkdir(parents=True)
+        path = build / "test-runs/claude/queue/topic/run"
+        lock = path.with_name(path.name + ".lock")
+        lease = build_folders.lease_path(path)
+        ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True, timeout=5)
+        parent = path.parent
+        removal = f"removed {path}: test run folder of an ended process"
+        for output_exists, outcome in ((True, f"Kept {parent}: its worktree output exists"),
+                                       (False, f"Pruned {parent}, {parent.parent}")):
+            with self.subTest(output_exists=output_exists):
+                path.mkdir(parents=True)
+                lock.touch()
+                _ = lease.write_text(json.dumps({"pid": int(ended.stdout)}))
+                self.assertEqual(self.remove_as(path, "queue"), (0, f"{removal}. {outcome}\n", ""))
+                for entry in (path, lock, lease):
+                    self.assertFalse(entry.exists(), entry)
+                if output_exists:
+                    self.assertTrue(parent.is_dir())
+                    output.rmdir()
+        self.assertFalse(parent.parent.exists())
+        self.assertTrue(parent.parent.parent.is_dir())
+
+    def test_remove_copy_prunes_an_empty_build_unit_under_its_allocation_lock(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        unit = build_folders.build_root() / "claude/queue"
+        unit.mkdir(parents=True)
+
+        with build_folders.unit_allocation_lock(unit, exclusive=False):
+            status, _, error = self.remove_as(unit, "queue")
+            self.assertNotEqual(status, 0)
+            self.assertIn("the unit allocation lock is held", error)
+            self.assertTrue(unit.is_dir())
+
+        entry = unit / "local"
+        entry.touch()
+        self.assertNotEqual(self.remove_as(unit, "queue")[0], 0)
+        self.assertTrue(entry.is_file())
+        entry.unlink()
+        self.assertEqual(self.remove_as(unit, "queue"), (0, f"removed {unit}: empty build unit folder\n", ""))
+        self.assertFalse(unit.exists())
+        self.assertTrue(unit.parent.is_dir())
+
+    def test_remove_copy_releases_an_ended_direct_test_run_and_its_leftover_pair(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {**os.environ, **private_copy_config(root).environment}
+        parent = root / "build/claude/queue/topic/test-runs"
+        path = parent / "run"
+        path.mkdir(parents=True)
+        lock = path.with_name(path.name + ".lock")
+        lease = build_folders.lease_path(path)
+        lock.touch()
+        _ = lease.write_text(json.dumps({"pid": os.getpid()}))
+        marker = path / "output"
+        _ = marker.write_text("test output")
+        arguments = ["remove", "--copy", str(path)]
+        with mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover("queue", frozenset())):
+            result = invoke_cli(copies, lambda: copies.main(arguments), arguments, environment, root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("the lease does not prove that the test run process has ended", result.stderr)
+            self.assertTrue(marker.is_file())
+            self.assertTrue(lock.is_file())
+            self.assertTrue(lease.is_file())
+
+            ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True, timeout=5)
+            _ = lease.write_text(json.dumps({"pid": int(ended.stdout)}))
+            result = invoke_cli(copies, lambda: copies.main(arguments), arguments, environment, root)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, f"removed {path}: test run folder of an ended process\n", ""))
+            for entry in (path, lock, lease):
+                self.assertFalse(entry.exists(), entry)
+            self.assertTrue(parent.is_dir())
+
+            lock.touch()
+            _ = lease.write_text(json.dumps({"pid": int(ended.stdout)}))
+            result = invoke_cli(copies, lambda: copies.main(arguments), arguments, environment, root)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, f"removed {path}: lock and lease pair of a removed folder\n", ""))
+            for entry in (lock, lease):
+                self.assertFalse(entry.exists(), entry)
+            self.assertTrue(parent.is_dir())
 
 
 class RunCopyTests(unittest.TestCase):

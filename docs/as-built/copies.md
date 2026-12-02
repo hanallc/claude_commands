@@ -162,6 +162,16 @@ Each release prints `removed <path>` and writes one `sweep_trim` build log row w
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
 When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
+The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
+It removes the direct test run only when the lease proves that the owner process has ended.
+The command accepts a named gate parent at `/build/test-runs/<repo>/<unit>/<name>` when the name identifies a worktree output.
+It prunes a named gate parent only when it is empty and its worktree output is absent.
+A symbolic link at the output path counts as present.
+The output claim lock prevents output creation during pruning.
+After pruning, it removes the unit parent if it is empty.
+It also checks those parents after it removes an ended gate test run or its remaining lock and lease pair.
+The command accepts an empty build unit folder at `/build/<repo>/<unit>`.
+It holds the unit allocation lock during removal.
 Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
 The two-day sweep lists idle numbered copies with expired use stamps for manual review.
