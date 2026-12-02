@@ -300,12 +300,16 @@ class StudioPageCacheTests(unittest.TestCase):
         stamps = {root / f"item-{index}.md": record_store.MISSING_STAMP for index in range(20)}
         stamps[link] = record_store.file_stamp(link)
 
-        with patch.object(os.path, "islink", wraps=os.path.islink) as check:
-            directories = studio_cache.source_directories(stamps, ())
-
-        self.assertNotIn(call(str(link)), check.call_args_list)
-        self.assertIn(link.name, directories[root].anchors)
-        self.assertIn(target.name, directories[nested].files)
+        with patch.dict(os.environ, {"CONF_DIR": str(root / "config")}):
+            settings = conf.path("review_links")
+            for overrides, checks_each_link in (("", False), ("source_link_scan_entries=1\n", True)):
+                with self.subTest(checks_each_link=checks_each_link):
+                    _ = write_config_fixture(settings, overrides)
+                    with patch.object(os.path, "islink", wraps=os.path.islink) as check:
+                        directories = studio_cache.source_directories(stamps, ())
+                    self.assertEqual(call(str(link)) in check.call_args_list, checks_each_link)
+                    self.assertIn(link.name, directories[root].anchors)
+                    self.assertIn(target.name, directories[nested].files)
 
     def test_source_watch_follows_a_dangling_link_created_before_registration(self) -> None:
         case = self.fixture()

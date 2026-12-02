@@ -44,7 +44,6 @@ _ADD_EVENTS = 0x20000000  # Paths to the same inode share their events.
 _DIRECTORY_EVENTS = _ENTRY_CHANGE | _DIRECTORY_LOST | _ONLY_DIRECTORY
 _EVENT_HEADER = struct.Struct("=iIII")
 _SCAN_LINKS_AFTER = 16
-_MAX_LINK_SCAN_ENTRIES = 4096
 
 
 class StampPolling(Enum):
@@ -67,6 +66,11 @@ def source_directories(stamps: Mapping[Path, record_store.FileStamp],
     """Find directories that can report changes to the current sources."""
     directories: dict[str, DirectoryInterest] = {}
     active_links: set[str] = set()
+    try:
+        link_scan_entries = _watch_settings().whole("source_link_scan_entries")
+    except conf.Unusable:
+        # Check each source for a link if the shared scan bound is unavailable.
+        link_scan_entries = 0
 
     @cache
     def follow_directory(path: str) -> str | None:
@@ -102,11 +106,13 @@ def source_directories(stamps: Mapping[Path, record_store.FileStamp],
 
     @cache
     def child_links(parent: str) -> set[str] | None:
+        if not link_scan_entries:
+            return None
         try:
             with os.scandir(parent) as entries:
                 links: set[str] = set()
                 for index, entry in enumerate(entries):
-                    if index == _MAX_LINK_SCAN_ENTRIES:
+                    if index == link_scan_entries:
                         return None
                     if entry.is_symlink():
                         links.add(entry.name)

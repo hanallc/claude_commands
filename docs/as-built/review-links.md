@@ -1243,6 +1243,8 @@ Files such as the console's news record do not trigger a build when they share a
 On Linux, one inotify reader watches directories for both the Review and Studio workers.
 A source event wakes its worker to check stamps. A queue overflow wakes both workers.
 The reader watches each symbolic link on a source path, including paths to missing targets.
+The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
+If a directory exceeds the limit, the workers check each source individually.
 Both workers check stamps every 30 seconds when all their directory watches work.
 When a watch is unavailable, Review checks stamps every half second.
 The Review worker also retries a failed build on the half-second timer.
