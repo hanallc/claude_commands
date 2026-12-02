@@ -408,3 +408,14 @@ linus 14:02 EST Dec 1: in real use, hana and spacetime resumed after the 11:02 E
 Cause: `stop_resume._resume_once` starts a row with a saved pane entry by its own launch path. That path moves the launch folder (`worktrees.moved_launch_folder`) but never calls the conversation move. Tip B put the conversation move only in `restart.start_row`, which `_resume_once` calls only for a row without a saved entry or an enrolled showrunner worker.
 
 Fix: one placement function in `worktree_links`, called by both launch paths before a Claude resume. Test: the saved-entry resume in a moved folder moves the conversation file.
+
+### Phase 1124 — A limit that stops work writes one record line (List 1124)  · status: tip 806a7b9194 sent to linus (worktree postmaster/limitstop)
+linus 19:26 EST Dec 1 (producer brain; nate 19:23 EST: "Okay yes. Try it"). Tip time Dec 3 10:00 EST.
+
+1. One shared function writes one record line when a limit stops or refuses work: time with zone, machine, limit (config file and key, or code place), its value and the work it stopped. No email, token or file content.
+2. The caller can name the machine and give a count of stops (builds: natedev records Mac stops of mac_test abandoned_session_minutes from a count that offload.py removal_script prints).
+3. One command prints the stops of natedev and the Mac since a given time.
+4. Calls at 9 limits: agent_notes job.timeout_seconds, parts.quota.timeout_seconds, watchdog.recovery_seconds; accounts role_map_timeout_seconds; shutdown stop_grace_seconds, start_seconds, move.stuck_seconds; the fixed 15 s in agents/stop_resume.py; production rename_run_stop_wait_seconds.
+5. No limit changes value or behavior. No page.
+
+As built: `scripts/lib/limit_stops.py` (`record`, `--since` print over ssh). Tip 806a7b9194 on origin/postmaster-limitstop, gate --affected 744/0 clean, sent to linus 20:50 EST Dec 1. The first tip 89270857c8 was red in `lib/test_user_zone.py`; the fix adds limit_stops to its machine-zone allow list. Coverage limits sent: start_seconds only at the `_start_session` "never started" point; stop_grace_seconds not in detached_runs, kill_action or waiting_stop (builds).
