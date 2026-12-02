@@ -290,6 +290,8 @@ if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'l
         if [[ $run_status_line == *$'\n'* ]]; then printf '%s\n' "${run_status_line%$'\n'*}"; fi
         report_verdict "$verdict" "$key"
         if [[ -n $run_cleanup_line ]]; then printf '%s\n' "$run_cleanup_line"; fi
+        # The fixed folder holder retires its fence.
+        if [[ $remote == *$'\ntest -f "$HOME"/'*'.folder || exit 75'* ]]; then exit "$run_ssh_status"; fi
         # The startup hook gives the settle start the dataclass code cache, as scripts/lib/py does.
         PYTHONPATH=''' + shlex.quote(startup_pythonpath("")) + r''' python3 - "$claim_file" <<'SETTLE_FENCE'
 ''' + python_tool_source(r'''

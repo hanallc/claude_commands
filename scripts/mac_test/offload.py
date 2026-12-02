@@ -685,10 +685,24 @@ base.with_suffix(".lock").touch()
     return shlex.join(["python3", "-c", program, *arguments])
 
 
+@dataclass(frozen=True)
+class CommandTimeLimit:
+    """Maximum seconds allowed for one child command."""
+
+    seconds: float
+
+
+class NoCommandTimeLimit:
+    """A child command allowed to run until it completes."""
+
+
+NO_COMMAND_TIME_LIMIT = NoCommandTimeLimit()
+
+
 def start_fence_command(identity: claim_state.ClaimIdentity, target: str, *, settle: bool = False,
                         scope_key: str = "run", report_holders: bool = False,
                         leftover_observation: tuple[str, float, str] | None = None,
-                        wait_for_fence: bool = True) -> str:
+                        fence_wait: CommandTimeLimit | NoCommandTimeLimit = NO_COMMAND_TIME_LIMIT) -> str:
     """Use the prepared identity without permitting recreation after release."""
     key = pending_start_key(identity)
     relative = str(start_fence_relative(identity, target, scope_key=scope_key))
@@ -780,9 +794,21 @@ with lock:
             script, timeout, machine_id = leftover_observation
             arguments.extend((script.encode().hex(), str(timeout), machine_id))
         return shlex.join(arguments)
+    acquire = '''import time
+deadline = time.monotonic() + float(sys.argv[3])
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.exit("the dispatch fence wait timed out")
+    try:
+        fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        time.sleep(min(0.05, remaining))
+''' if isinstance(fence_wait, CommandTimeLimit) else "fcntl.flock(8, fcntl.LOCK_EX)\n"
     program = '''import fcntl, os, pathlib, sys
 base = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
-fcntl.flock(8, fcntl.LOCK_EX''' + ("" if wait_for_fence else " | fcntl.LOCK_NB") + ''')
+''' + acquire + '''\
 try:
     current = base.with_suffix(".lock").stat()
 except FileNotFoundError:
@@ -795,9 +821,10 @@ if not matches:
 '''
     lock = shlex.quote(relative + ".lock")
     missing = start_fence_command(identity, target, settle=True, scope_key=scope_key)
+    limit = [str(fence_wait.seconds)] if isinstance(fence_wait, CommandTimeLimit) else []
     return (f'if [ ! -f "$HOME"/{lock} ]; then {missing}; exit 75; fi\n'
             + f'exec 8<"$HOME"/{lock} || exit 75\n'
-            + shlex.join(["python3", "-c", program, encoded, key]) + " || exit 75\n")
+            + shlex.join(["python3", "-c", program, encoded, key, *limit]) + " || exit 75\n")
 
 
 MAC_VERDICT_REPORTER = r'''import pathlib, sys
@@ -844,9 +871,9 @@ INHERIT_DISPATCH_FENCE = f'export {DISPATCH_FENCE_DESCRIPTORS}="${{{DISPATCH_FEN
 
 
 def dispatch_fence_setup(identity: claim_state.ClaimIdentity, target: str, scope_key: str, *,
-                         wait_for_fence: bool = True) -> str:
+                         fence_wait: CommandTimeLimit | NoCommandTimeLimit = NO_COMMAND_TIME_LIMIT) -> str:
     """Require the current fence and any fixed folder record."""
-    setup = start_fence_command(identity, target, scope_key=scope_key, wait_for_fence=wait_for_fence)
+    setup = start_fence_command(identity, target, scope_key=scope_key, fence_wait=fence_wait)
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
         record = fixed_folder_record(identity, target, scope_key)
         setup += f"test -f {remote_home_path(str(record.path))} || exit 75\n"
@@ -1009,19 +1036,7 @@ IgnoredPathListingResult = tuple[str, ...] | IgnoredPathListingFailed
 IGNORED_PATH_LISTING_FAILED = IgnoredPathListingFailed()
 
 
-@dataclass(frozen=True)
-class CommandTimeLimit:
-    """Maximum seconds allowed for one child command."""
-
-    seconds: float
-
-
-class NoCommandTimeLimit:
-    """A child command allowed to run until it completes."""
-
-
 CommandDeadline = CommandTimeLimit | ClaimReleaseDeadline | NoCommandTimeLimit
-NO_COMMAND_TIME_LIMIT = NoCommandTimeLimit()
 
 
 class IdleProcess:
@@ -2151,6 +2166,14 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
             with closing(bounded_output_lines(holder.stdout, lambda: deadline - time.monotonic())) as replies:
                 _, line = next(replies, (RunStream.RUNNER, b""))
                 if line.startswith(b"build_folder_held="):
+                    if not line.endswith(b"\n"):
+                        raise ValueError("the remote host sent an incomplete build folder refusal")
+                    try:
+                        reason = cast(object, json.loads(line.removeprefix(b"build_folder_held=")))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        raise ValueError("the remote host sent an invalid build folder refusal") from None
+                    if not isinstance(reason, str) or not reason.strip():
+                        raise ValueError("the remote host sent an invalid build folder refusal")
                     raise BlockingIOError("the fixed build folder is held")
                 if not line.startswith(b"build_folder="):
                     raise ValueError("the remote host did not report its build folder")
@@ -3408,10 +3431,12 @@ def extended_regex_literal(text: str) -> str:
 
 
 def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 1, *,
-                           mirror_root: MacMirrorRoot | None = None, saved_checkout: RecordedOffloadCheckout | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER) -> str:
-    """Define select_leftovers: the user's processes running from the scoped mirrors.
+                           mirror_root: MacMirrorRoot | None = None,
+                           saved_checkout: RecordedOffloadCheckout | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
+                           include_open_files: bool = False) -> str:
+    """Define select_leftovers for the user's processes that use the checkout.
 
-    A repository's scope stops at its own mirror. Brackets around the first character prevent the pattern from matching its assignment.
+    Restrict each repository to its mirror. Use brackets around the first character to exclude the pattern assignment.
     """
     fixed = saved_checkout if isinstance(saved_checkout, RecordedOffloadCheckout) else offload_fixed_folder.get()
     if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
@@ -3424,7 +3449,7 @@ def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 
     if not isinstance(fixed, NoFixedOffloadFolder):
         mirror = "[/]" + extended_regex_literal(str(fixed.path)[1:])
         command_pattern = f"{mirror}([/'\"[:space:]]|$)"
-        cwd_pattern = f"^n{mirror}(/|$)"
+        file_pattern = f"^n{mirror}(/|$)"
     else:
         root = (mirror_root if mirror_root is not None else mac_mirror_root()).relative
         mirror = f"[{root[0]}]" + root[1:].replace(".", "[.]")
@@ -3433,10 +3458,11 @@ def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 
             command_pattern = f"{mirror}([/'\"[:space:]]|$)"
         else:
             command_pattern = f"{mirror}/"
-        cwd_pattern = f"^n.*/{mirror}(/|$)"
+        file_pattern = f"^n.*/{mirror}(/|$)"
+    file_scope = "" if include_open_files else " -d cwd"
     return (
         f"mirror_command_pattern={shlex.quote(command_pattern)}\n"
-        + f"mirror_cwd_pattern={shlex.quote(cwd_pattern)}\n"
+        + f"mirror_file_pattern={shlex.quote(file_pattern)}\n"
         + r'''select_leftovers() {
     if command_pids=$(pgrep -u "$(id -u)" -f "$mirror_command_pattern"); then
         :
@@ -3444,9 +3470,11 @@ def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 
         selector_result=$?
         [ "$selector_result" -eq 1 ] || return 1
     fi
-    cwd_records=$(lsof -a -u "$(id -u)" -d cwd -Fpn) || return 1
-    cwd_pids=$(printf '%s\n' "$cwd_records" | awk -v pattern="$mirror_cwd_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
-    printf '%s\n%s\n' "$command_pids" "$cwd_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
+'''
+        + f'    file_records=$(lsof -a -u "$(id -u)"{file_scope} -Fpn) || return 1\n'
+        + r'''\
+    file_pids=$(printf '%s\n' "$file_records" | awk -v pattern="$mirror_file_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
+    printf '%s\n%s\n' "$command_pids" "$file_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
 }
 '''
     )
@@ -3525,10 +3553,23 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorS
             _ = locks.enter_context(retire_fixed_offload_fence(fence))
         output = "leftovers=0\nrc=0\n"
         if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-            selector = mirror_selector_script(repository, target, slot, saved_checkout=folder)
-            result = subprocess.run(["sh", "-c", selector + "\n" + checks],
-                                    stdout=subprocess.PIPE, text=True, check=False,
-                                    pass_fds=build_folders.held_build_folder_descriptors())
+            selector = mirror_selector_script(repository, target, slot, saved_checkout=folder,
+                                              include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
+            command = ["sh", "-c", selector + "\n" + checks]
+            descriptors = build_folders.held_build_folder_descriptors()
+            if isinstance(recovery, ReclaimIdleFixedFolder):
+                from scripts.lib import process_supervisor
+
+                timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+                try:
+                    result = process_supervisor.run(command, timeout=timeout, pass_fds=descriptors)
+                except subprocess.TimeoutExpired as error:
+                    raise BlockingIOError(f"{record.path}: the saved attempt scan timed out") from error
+                if result.stderr:
+                    print(result.stderr, file=sys.stderr, end="", flush=True)
+            else:
+                result = subprocess.run(command, stdout=subprocess.PIPE, text=True,
+                                        check=False, pass_fds=descriptors)
             output = result.stdout
             if result.returncode or not isinstance(parse_leftover_check(output), LeftoversEnded):
                 if isinstance(recovery, ReclaimIdleFixedFolder):
@@ -3867,7 +3908,8 @@ def check_finished_fixed_offload(controller: ProcessController, config: OffloadC
         connection = eligibility.read_connection_settings(config.source)
     except (OSError, ValueError) as error:
         return LeftoverCheckFailed(f"cleanup settings unavailable: {error}")
-    setup = dispatch_fence_setup(identity, request.target, controller.claim_scope_key, wait_for_fence=False)
+    setup = dispatch_fence_setup(identity, request.target, controller.claim_scope_key,
+                                 fence_wait=CommandTimeLimit(connection.leftover_timeout_s))
     checks = leftover_check_script(repository, request.target, request.slot, observe=True)
     return read_leftovers(connection, config.host, setup + checks, request.target).result
 
@@ -4249,9 +4291,7 @@ def claimed_run(
             if fixed_folder:
                 controller.fixed_clearance = FixedOffloadClearance.PERMITTED
             else:
-                released = finish_offload_claim(controller, request.target)
-                if isinstance(released, ClaimReleaseConfirmed) and evidence.completion == "confirmed":
-                    observe_cleanup(evidence, LeftoversEnded())
+                _ = finish_offload_claim(controller, request.target)
 
 
 def finish_offload_claim(controller: ProcessController, target: str, *,

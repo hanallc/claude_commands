@@ -79,14 +79,11 @@ with patch.object(remote, "this_machine", return_value=machine), \
     sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
 '''
 
-SETTLE_FENCE_STUB = """        python3 - "$claim_file" <<'SETTLE_FENCE'"""
 OFFLOAD_COMMAND_STUB = r'''
 if [[ ${0##*/} == ssh && ${!#} == *'mac_queue_run.py hold-offload-folder '* ]]; then
     MAC_TEST_ZERO_HELD_STATUS=1 exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
 fi
-''' + COMMAND_STUB.replace(SETTLE_FENCE_STUB, r'''        # The fixed folder holder retires its own fence.
-        if [[ $remote == *$'\ntest -f "$HOME"/'*'.folder || exit 75'* ]]; then exit "$run_ssh_status"; fi
-''' + SETTLE_FENCE_STUB, 1)
+''' + COMMAND_STUB
 
 
 def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
@@ -870,9 +867,9 @@ raise SystemExit(offload.main())
         if not remote:
             remote = self.leftover_events()[-1]["args"][-1]
         assignments = {match[1]: match[2] for match in
-                       re.finditer(r"^mirror_(command|cwd)_pattern=(.+)$", remote, re.MULTILINE)}
+                       re.finditer(r"^mirror_(command|file)_pattern=(.+)$", remote, re.MULTILINE)}
         command, = shlex.split(assignments["command"])
-        cwd, = shlex.split(assignments["cwd"])
+        cwd, = shlex.split(assignments["file"])
         self.assertIn("build[.]fixture", command)
 
         def normalize(pattern: str) -> str:
@@ -892,10 +889,10 @@ raise SystemExit(offload.main())
         else:
             command, cwd = HANA_COMMAND_PATTERN, HANA_CWD_PATTERN
         self.assertIn(f"mirror_command_pattern={shlex.quote(command)}\n", remote)
-        self.assertIn(f"mirror_cwd_pattern={shlex.quote(cwd)}\n", remote)
+        self.assertIn(f"mirror_file_pattern={shlex.quote(cwd)}\n", remote)
         self.assertIn('pgrep -u "$(id -u)" -f "$mirror_command_pattern"', remote)
         self.assertIn('lsof -a -u "$(id -u)" -d cwd -Fpn', remote)
-        self.assertIn("awk -v pattern=\"$mirror_cwd_pattern\" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }'", remote)
+        self.assertIn("awk -v pattern=\"$mirror_file_pattern\" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }'", remote)
         self.assertNotIn("pkill", remote)
         self.assertNotIn("PIPESTATUS", remote)
         self.assertNotIn(FIXTURE_MIRROR_ROOT + "/", remote.replace(FIXTURE_MIRROR_PATTERN + "/", ""))

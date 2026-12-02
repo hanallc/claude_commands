@@ -2913,6 +2913,7 @@ def release_exact_claims(
                     command += offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                                                          report_holders=paths.platform == "macos") + "\n"
                 if watched_claim is None and isinstance(remote_work, KeepRemoteWork):
+                    # This status confirms fence settlement. It does not count processes.
                     command += "printf 'leftovers=0\\nrc=0\\n'\n"
                 observed = offload.read_leftovers(connection, record["remote_host"], command, paths.target,
                                                   release_deadline=release_deadline)

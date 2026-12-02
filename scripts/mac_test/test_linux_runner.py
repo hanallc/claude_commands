@@ -726,7 +726,7 @@ class LinuxCopyTests(unittest.TestCase):
             )
         elif argv[0] == "ssh":
             self.stamps.append(argv[-1])
-            return offload.CommandOutput(0, "", "")
+            return offload.CommandOutput(0, "rc=0\n", "")
         else:
             self.fail(f"Unexpected external command: {argv}")
         return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
