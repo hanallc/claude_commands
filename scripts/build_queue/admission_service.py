@@ -6246,6 +6246,11 @@ class AdmissionServer:
                 disk_recovery = answer
             eligibility = (placement.TemporaryExclusion(answer.reason)
                 if isinstance(answer, target_config.ExcludedTarget) else placement.AllowedHost())
+            if destination.provider == "mac" and isinstance(eligibility, placement.AllowedHost):
+                try:
+                    _ = offload.mac_mirror_root()
+                except conf.Unusable as error:
+                    eligibility = placement.TemporaryExclusion(str(error))
         paths = claim_state.state_paths(destination.target)
         if isinstance(shared, _MacHostReading):
             held = shared.claims

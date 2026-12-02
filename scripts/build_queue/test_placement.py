@@ -5251,6 +5251,27 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             self.assertNotIn("mirror_setup", script)
             self.assertNotIn("fixture-mirrors", script)
 
+    def test_mac_probe_excludes_a_step_with_an_unusable_mirror_root(self) -> None:
+        with PlacementFixture() as fixture:
+            settings, request, destination = self.target_settings_fixture(fixture, platform="macos")
+            _ = write_config_fixture(settings, "linux_only.hana=\n")
+            _ = write_config_fixture(fixture.root / "mac_test.conf", "mirror_root=/invalid\n")
+            reply = offload.CommandOutput(0, "free_gib=1000\nhost=fixture\nrc=0\n", "")
+
+            server = fixture.server
+            key = server.host_evidence_key(request, destination)
+            server.host_requests[key] = request
+            worker = ManualEvidenceWorker(key, fixture.read_host_evidence, fixture.clock, server.reading_events, 1)
+            try:
+                with mock.patch.object(offload.ProcessController, "capture", return_value=reply):
+                    worker.probe_mac_cycle()
+                    evidence = worker.evidence(key)
+            finally:
+                worker.close()
+            assert isinstance(evidence, placement.FreshHostEvidence), evidence
+            assert isinstance(evidence.eligibility, placement.TemporaryExclusion), evidence.eligibility
+            self.assertIn("mirror_root", evidence.eligibility.reason)
+
     def test_edit_during_read_uses_the_stamp_of_the_read_contents(self) -> None:
         with PlacementFixture() as fixture, conf.report_key_changes(), redirect_stderr(io.StringIO()) as warnings:
             settings, _request, _destination = self.target_settings_fixture(fixture)
