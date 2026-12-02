@@ -306,7 +306,7 @@ def end_tip(repository: Path, owner: staff.StaffRow, origin: Origin, tip: Tip, n
             step_report.report("branch", "deleted", f"origin/{tip.branch}")
         return replace(tip, state=TipState.DELETED, deleted_at=now)
     except (OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused, production_doc.Refusal,
-            worktree_records.Refused, land_runs.GateStateMoveRequired, checkpoint_gate.Stop) as error:
+            worktree_records.Refused, checkpoint_gate.Stop) as error:
         step_report.report("branch", "kept", f"{tip.branch}: {' '.join(str(error).splitlines())}")
         return tip
 

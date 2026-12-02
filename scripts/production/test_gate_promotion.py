@@ -608,13 +608,6 @@ sys.meta_path.insert(0, NoRepositoryModules())
                       result.stderr)
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.base)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
-        with self.subTest(config="merge_gate.conf"):
-            _ = (self.unit / "config/gate.conf").rename(self.unit / "config/merge_gate.conf")
-            older = self.commit(self.unit, "use the old gate config path")
-            with self.assertRaises(GateRefused) as refused:
-                gate.check_promotion(self.unit, older)
-            self.assertIn("cannot read live state: state_reader: stderr: stored rows need conversion; run its conversion",
-                          str(refused.exception))
 
     def test_promotion_runs_the_target_tree_state_check(self) -> None:
         self.write(self.unit / "config/gate.conf",

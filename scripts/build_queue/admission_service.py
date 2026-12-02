@@ -2751,7 +2751,11 @@ class RegisteredServiceWrites:
 
 
 class StateIntents:
-    """Persist finalization before history; remove the entry only after history."""
+    """Persist finalization before history; remove the entry only after history.
+
+    clear changes memory only. The caller's next save writes the removal; a stop before it
+    finishes the entry again from its saved intent.
+    """
     def __init__(self, reservations: dict[str, ReservationRecord],
                  advance_generation: Callable[[], None], episode: str,
                  persist: Callable[[], None], fault: Callable[[str], None],
@@ -2809,7 +2813,6 @@ class StateIntents:
         del self.reservations[self.episode]
         if self.retire_verify_grant is not None:
             self.retire_verify_grant(record.reservation_id)
-        self.persist()
 
 
 @dataclass(frozen=True)
@@ -5570,46 +5573,52 @@ class AdmissionServer:
             self._finish_verify_grant(record.reservation_id, started=True)
         record = replace(record, ending=ending)
         self.reservations[episode] = record
-        self.persist()
-        row = reservation_row(record)
-        if isinstance(ending, (OwnerExited, NotEnding, LocalGrantReturned)):
-            lifetime = self._lifetime(record)
-            if isinstance(lifetime, gate.PopulatedStepScope):
-                self._finish_verify_grant(record.reservation_id, started=True)
-                self.persist()
-                self._watch_scope(lifetime, episode)
-                return
-            self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
-        elif isinstance(ending, CallerRelease) and episode not in self.placement_requests:
-            self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
-        ended_at = (step_estimator.epoch(record.finalization["ended_at"])
-                    if isinstance(record.finalization, dict) else self.clock.now())
-        if isinstance(self.system_reader, OperatingSystemReader):
-            self.system_reader.release_trace(record, ending, ended_at)
-        if record.episode.startswith("uid:"):
-            self._sample_runner(record, 0, ended_at)
-        self.progress_history.finish(record.reservation_id, ended_at, ended_at - step_estimator.HISTORY_DAYS * 86400)
-        if record.sidecar:
-            self.progress_captures.remove(Path(record.sidecar))
-        path = Path(record.path)
-        outcome, status, end_kind = finalization_outcome(ending)
-        if isinstance(ending, TokenWaiting):
-            row_waiter = record.queue_waiter.copy()
-            row_waiter["token_left_at"] = ending.left_at
-            key = _place_key(record.owner, row_waiter["since"])
-            place = self.places.get(key)
-            if place is not None:
-                if place.episode == record.episode and place.move_id:
-                    row_waiter["move_id"] = place.move_id
-                if isinstance(place.lost_launch_at, float):
-                    self.lost_move_ids.discard(place.move_id)
-            self.places[key] = waiter_place(row_waiter, record.episode, run=record.run)
-        _ = gate.finalize_reservation(path, row, outcome, datetime.fromtimestamp(ended_at, UTC), status,
-            intents=StateIntents(self.reservations, self._advance_build_history, episode, self.persist, self.fault,
-                                self.places, RegisteredServiceWrites(self.writes),
-                                retire_verify_grant=lambda reservation: self._finish_verify_grant(reservation, started=False),
-                                forget_lost_move=self.lost_move_ids.discard),
-            end_kind=end_kind)
+        # The finalization intent save also writes this ending. A stop before that save leaves no ending:
+        # a live caller repeats its release, and a gone caller's step ends as owner_gone.
+        try:
+            row = reservation_row(record)
+            if isinstance(ending, (OwnerExited, NotEnding, LocalGrantReturned)):
+                lifetime = self._lifetime(record)
+                if isinstance(lifetime, gate.PopulatedStepScope):
+                    self._finish_verify_grant(record.reservation_id, started=True)
+                    self.persist()
+                    self._watch_scope(lifetime, episode)
+                    return
+                self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
+            elif isinstance(ending, CallerRelease) and episode not in self.placement_requests:
+                self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
+            ended_at = (step_estimator.epoch(record.finalization["ended_at"])
+                        if isinstance(record.finalization, dict) else self.clock.now())
+            if isinstance(self.system_reader, OperatingSystemReader):
+                self.system_reader.release_trace(record, ending, ended_at)
+            if record.episode.startswith("uid:"):
+                self._sample_runner(record, 0, ended_at)
+            self.progress_history.finish(record.reservation_id, ended_at, ended_at - step_estimator.HISTORY_DAYS * 86400)
+            if record.sidecar:
+                self.progress_captures.remove(Path(record.sidecar))
+            path = Path(record.path)
+            outcome, status, end_kind = finalization_outcome(ending)
+            if isinstance(ending, TokenWaiting):
+                row_waiter = record.queue_waiter.copy()
+                row_waiter["token_left_at"] = ending.left_at
+                key = _place_key(record.owner, row_waiter["since"])
+                place = self.places.get(key)
+                if place is not None:
+                    if place.episode == record.episode and place.move_id:
+                        row_waiter["move_id"] = place.move_id
+                    if isinstance(place.lost_launch_at, float):
+                        self.lost_move_ids.discard(place.move_id)
+                self.places[key] = waiter_place(row_waiter, record.episode, run=record.run)
+            _ = gate.finalize_reservation(path, row, outcome, datetime.fromtimestamp(ended_at, UTC), status,
+                intents=StateIntents(self.reservations, self._advance_build_history, episode, self.persist, self.fault,
+                                    self.places, RegisteredServiceWrites(self.writes),
+                                    retire_verify_grant=lambda reservation: self._finish_verify_grant(reservation, started=False),
+                                    forget_lost_move=self.lost_move_ids.discard),
+                end_kind=end_kind)
+        except Exception:
+            # A release that fails before its intent save keeps its ending, so a restart finishes the step.
+            self.persist()
+            raise
         if ((started or not isinstance(ending, LocalGrantReturned)) and record.step != "doc"
                 and isinstance(record.place, wire.LocalPlace) and isinstance(record.run, wire.RunIdentity)
                 and self._run_alive(record.run)
@@ -10246,6 +10255,7 @@ def export_priority(directory: Path) -> None:
                 datetime.now(UTC), status, intents=StateIntents(state.reservations,
                     advance_generation, episode, persist, _no_fault, state.places, writes),
                 end_kind=end_kind)
+            persist()
         except Exception as error:
             raise ValueError(f"cannot finalize reservation {record.reservation_id}: {error}; service state kept") from error
     path = gate.queue_priority_path(directory)

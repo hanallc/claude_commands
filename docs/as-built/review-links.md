@@ -140,6 +140,9 @@ Below **Undo time**, the macOS-style switch **Show closed items in The Studio** 
 The server saves it in `.review-link-studio-closed.json` in the store folder. The switch moves at once; a refused save moves it back.
 When off, the Studio hides closed items, has no Closed chip, and counts no closed item. A link to a closed item in an open item still opens it.
 An open Studio takes a new switch state on its next refresh.
+The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
+The card lists each machine as unlocked until a time with the days left, locked, or unknown.
+A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
@@ -617,6 +620,7 @@ The page renders these controls with the following functions.
 3. `go_button` takes the button label and the page and key for the setting.
    Call `pageSettingControls.connectGo(root, slider, amount, describe)` with the slider and the amount input.
    Return `newValue`, `monthlyChange` in USD, and an optional `liveNote` from `describe`.
+   A control without an amount input passes `null` for `amount` and returns `summary`, the confirmation sentence.
    Go uses the slider live value as the old value in each confirmation.
    The Go button shows the confirmation line before Confirm can send the choice.
    Cancel closes the confirmation. Confirm disables the controls while the server saves.
@@ -632,7 +636,7 @@ The POST requires a same-origin Origin header and the current request token.
 The server validates exact decimal steps from the minimum.
 It refuses pairs absent from the table.
 The AWS Machines page uses `aws_machines` in this table and in the POST.
-The frame leaves the table empty for a page to register its settings.
+The table holds `settings` with `github_unlock_days` in `config/accounts.conf`, whole days from 1 to 90.
 The route calls `tune.py` with the page and Go button in the reason and user words.
 It returns Saved with HTTP 200, Refused with HTTP 400, or SaveFailed with HTTP 503.
 Each result includes `live_value` from a fresh configuration read.

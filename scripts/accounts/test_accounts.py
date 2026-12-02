@@ -118,11 +118,21 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
                 and isinstance(node.annotation.value, ast.Name)
                 and node.annotation.value.id == "conf" and node.annotation.attr == "ConfigRead"):
             configured_names.add(node.arg)
+    # A module constant such as UNLOCK_DAYS_KEY = "github_unlock_days" names its key.
+    constants = {target.id: statement.value.value for statement in tree.body
+                 if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Constant)
+                 and isinstance(statement.value.value, str)
+                 for target in statement.targets if isinstance(target, ast.Name)}
     readers: dict[str, set[str]] = {}
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.args and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args):
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            key = first.value
+        elif isinstance(first, ast.Name) and first.id in constants:
+            key = constants[first.id]
+        else:
             continue
         receiver = node.func.value
         configured = isinstance(receiver, ast.Name) and receiver.id in configured_names
@@ -137,7 +147,7 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
             kind = node.func.attr
             if kind == "value" and len(node.args) == 2 and isinstance(node.args[1], ast.Name) and node.args[1].id == "str":
                 kind = "text"
-            readers.setdefault(node.args[0].value, set()).add(kind)
+            readers.setdefault(key, set()).add(kind)
     return readers
 
 
