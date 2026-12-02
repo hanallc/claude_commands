@@ -5422,88 +5422,62 @@ try {
         }
         if (queuedComparison) {
           assert.ok(beforePage, 'The queued comparison needs the previous page.');
-          const cases = [
-            ['queued_none','Queued, in order of submission'],
-          ];
+          const reading = readings.queued_none;
+          const title = 'Queued, in order of submission';
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const width of [1400,900,390]) {
               await call('Emulation.setDeviceMetricsOverride', {width,height:1200,deviceScaleFactor:1,mobile:false});
               await navigate('memory_live.html');
-              for (const [name,title] of cases) {
-                await show(readings[name]);
-                const state=await evaluate(`(() => {
-                  const walk=document.querySelector('#walk');
-                  const heading=walk.querySelector('.walk-chart .queue-title');
-                  const header=heading.parentElement;
-                  const columns=walk.querySelector('.walk-table tr.queue-head');
-                  const room=walk.querySelector('.wrow.room');
-                  const after=getComputedStyle(room,'::after'),before=getComputedStyle(room,'::before');
-                  const running=getComputedStyle(document.querySelector('.section-head'));
-                  const rows=[...walk.querySelectorAll('.walk-table tr[data-tip]')];
-                  const textBottom=element=>{
-                    const range=document.createRange();range.selectNodeContents(element);
-                    return range.getBoundingClientRect().bottom;
-                  };
-                  return {title:heading.textContent,font:getComputedStyle(heading).font,
-                    hover:tipText(heading.dataset.tip,latest).join('\\n'),
-                    clipped:getComputedStyle(heading.firstElementChild).textOverflow==='ellipsis' && getComputedStyle(heading.firstElementChild).overflow==='hidden',
-                    headerHeight:header.getBoundingClientRect().height,
-                    headerOffset:header.getBoundingClientRect().top-columns.getBoundingClientRect().top,
-                    bottomOffset:textBottom(heading)-textBottom(columns.querySelector('th')),
-                    nextGap:header.nextElementSibling.getBoundingClientRect().top-header.getBoundingClientRect().bottom,
-                    noEmptyRow:!walk.querySelector('tr.queue-title'),
-                    runningFont:running.font,afterWidth:after.borderTopWidth,beforeWidth:before.borderTopWidth,
-                    afterColor:after.borderTopColor,beforeColor:before.borderTopColor,
-                    roomTop:room.getBoundingClientRect().top,headingTop:heading.getBoundingClientRect().top,
-                    roomBottom:room.getBoundingClientRect().bottom,
-                    aligned:walk.classList.contains('beside') && rows.every(row=>{
-                      const chart=walk.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]') || room;
-                      return Math.abs(row.getBoundingClientRect().top-chart.getBoundingClientRect().top)<=1;
-                    }),beside:walk.classList.contains('beside')};
-                })()`);
-                assert.equal(state.title,`${title} (${readings[name].waiters.length})`);
-                assert.ok(state.hover.startsWith('Queued  ' + readings[name].waiters.length + '\n'));
-                assert.match(state.hover,/Order  submission order/);
-                assert.equal(state.font,state.runningFont);
-                assert.equal(state.headerHeight,30);
-                assert.equal(state.nextGap,0);
-                assert.equal(state.noEmptyRow,true);
-                if(name==='queued_long') assert.equal(state.clipped,true);
-                assert.equal(state.afterWidth,'1px');
-                assert.equal(state.afterWidth,state.beforeWidth);
-                assert.equal(state.afterColor,state.beforeColor);
-                assert.ok(state.headingTop>=state.roomBottom);
-                if(state.beside) {
-                  assert.equal(state.aligned,true);
-                  assert.ok(Math.abs(state.headerOffset)<=1,'The title and columns use different rows.');
-                  assert.ok(Math.abs(state.bottomOffset)<=2,'The title and columns have different text bottoms.');
-                }
-                if (comparisonImages) comparisons.push({theme,width,name,...state});
-              }
-            }
-            await call('Emulation.setDeviceMetricsOverride', {width:1400,height:1200,deviceScaleFactor:1,mobile:false});
-            let beforeRoomTop, beforeWaitTop;
-            for (const version of ['before','after']) {
-              await navigate(version==='before'?'before.html':'memory_live.html');
-              await show(readings.queued_two);
+              await show(reading);
               const state=await evaluate(`(() => {
                 const walk=document.querySelector('#walk');
-                return {roomTop:walk.querySelector('.wrow.room').getBoundingClientRect().top,
-                  waitTop:walk.querySelector('.wrow.wait').getBoundingClientRect().top,
-                  title:walk.querySelector('.walk-chart .queue-title')?.textContent || ''};
+                const heading=walk.querySelector('.walk-chart .queue-title');
+                const header=heading.parentElement;
+                const columns=walk.querySelector('.walk-table tr.queue-head');
+                const rows=[...walk.querySelectorAll('.walk-table tr[data-tip]')];
+                const textBottom=element=>{
+                  const range=document.createRange();range.selectNodeContents(element);
+                  return range.getBoundingClientRect().bottom;
+                };
+                return {title:heading.textContent,font:getComputedStyle(heading).font,
+                  hover:tipText(heading.dataset.tip,latest).join('\\n'),
+                  headers:[...columns.querySelectorAll('th')].map(${headerName}),
+                  free:header.querySelector('.free-amount')?.textContent,
+                  freeBarWidth:header.querySelector('.roomb')?.getBoundingClientRect().width,
+                  headerHeight:header.getBoundingClientRect().height,
+                  headerOffset:header.getBoundingClientRect().top-columns.getBoundingClientRect().top,
+                  bottomOffset:textBottom(heading)-textBottom(columns.querySelector('th')),
+                  nextGap:header.nextElementSibling.getBoundingClientRect().top-header.getBoundingClientRect().bottom,
+                  extraRow:!!walk.querySelector('.wrow.room, tr.room, tr.queue-title'),
+                  runningFont:getComputedStyle(document.querySelector('.section-head')).font,
+                  aligned:rows.every(row=>{
+                    const chart=walk.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]');
+                    return chart && Math.abs(row.getBoundingClientRect().top-chart.getBoundingClientRect().top)<=1;
+                  }),beside:walk.classList.contains('beside')};
               })()`);
-              if(version==='before') {
-                beforeRoomTop=state.roomTop;
-                beforeWaitTop=state.waitTop;
-                assert.equal(state.title,cases[2][1]);
-              } else {
-                assert.ok(Math.abs(state.roomTop-beforeRoomTop)<=1,'The room row moved.');
-                assert.equal(state.title,`${cases[2][1]} (${readings.queued_two.waiters.length})`);
-                assert.ok(state.waitTop<beforeWaitTop,'The separate title row remains.');
+              assert.equal(state.title,`${title} (${reading.waiters.length})`);
+              assert.ok(state.hover.startsWith('Queued  ' + reading.waiters.length + '\n'));
+              assert.match(state.hover,/Order  submission order/);
+              assert.deepEqual(state.headers,queuedHeaders);
+              assert.match(state.free,/^Free .*GiB$/);
+              assert.ok(state.freeBarWidth>0,'The Waiting header has no Free bar.');
+              assert.equal(state.font,state.runningFont);
+              assert.equal(state.headerHeight,30);
+              assert.equal(state.nextGap,0);
+              assert.equal(state.extraRow,false);
+              if(state.beside) {
+                assert.equal(state.aligned,true);
+                assert.ok(Math.abs(state.headerOffset)<=1,'The title and columns use different rows.');
+                assert.ok(Math.abs(state.bottomOffset)<=2,'The title and columns have different text bottoms.');
               }
-              await capture(`${version}-${theme}-queued`,'#walk');
+              if (comparisonImages) comparisons.push({theme,width,name:'queued_none',...state});
+              if (width===1400) await capture(`after-${theme}-queued`,'#walk');
             }
+            await call('Emulation.setDeviceMetricsOverride', {width:1400,height:1200,deviceScaleFactor:1,mobile:false});
+            await navigate('before.html');
+            await show(reading);
+            await capture(`before-${theme}-queued`,'#walk');
           }
         }
         if (blocksComparison) {
