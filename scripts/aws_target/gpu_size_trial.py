@@ -2280,8 +2280,8 @@ class GpuTrialWorker:
                     root_gib, gpu_user_data(links, str(manifest['system']), str(manifest['toolchain']), tag_expires, stop_at))
                 arguments = launch.arguments(regional, subnet, account.text('root_device_name'), policy)
                 vcpus = largest_gate_vcpus((size,))
+                self.require_no_open_gpu_trial(stop_at, current_attempt=attempt)
                 if isinstance(mode, HanaGpuRequest):
-                    self.require_no_open_gpu_trial(stop_at, current_attempt=attempt)
                     if self.available_gpu_vcpus(region, vcpus) < vcpus:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
                     if isinstance(self.price_zone(regional, size, maximum, (subnet,)), str):

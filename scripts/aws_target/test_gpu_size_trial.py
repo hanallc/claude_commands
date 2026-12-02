@@ -2958,6 +2958,45 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertTrue(ledger.gate_is_open(earlier))
         self.assertTrue(all(isinstance(row.state, ledger.GateTerminated) for row in comparison))
 
+    def test_comparison_waits_for_another_gpu_trial_and_refuses_at_the_deadline(self) -> None:
+        now = int(self.fake.clock())
+        earlier = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.2'), Decimal(0),
+            region=self.fake.region, instance_type='g4dn.2xlarge', mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget('earlier-hana-nextest', Decimal('6')))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, earlier), ledger.GateReserved)
+        instance = 'i-earlier'
+        self.book.resolve_gate(earlier.attempt, ledger.GateRunning(instance))
+        self.fake.instances[instance] = 'shutting-down'
+
+        blocked = shutil.copytree(self.folder, self.folder.with_name('blocked-comparison'))
+        manifest_path = blocked / 'manifest.json'
+        trial.write_json(manifest_path, {**trial.read_json(manifest_path), 'trial': blocked.name})
+        notice = 'waits for the confirmed end of the last GPU machine'
+        with (redirect_stdout(StringIO()) as output,
+              self.assertRaisesRegex(ValueError, 'An earlier GPU trial booking remains open')):
+            self.worker.execute(blocked, self.deployment)
+        request = trial.read_json(blocked / 'boxes' / self.fake.types[0] / 'request.json')
+        self.assertEqual(self.fake.clock(), ledger.instant(request, 'stop_at'))
+        self.assertEqual(output.getvalue().splitlines().count(notice), 1)
+        self.assertEqual(self.fake.launch_requests, [])
+        self.assertNotIn('terminate-instances', self.fake.events)
+        saved, refused = self.book.read_snapshot().gate_reservations
+        self.assertEqual(saved.state, ledger.GateRunning(instance))
+        self.assertIsInstance(refused.state, ledger.GateAbsent)
+
+        def close_during_wait(seconds: float) -> None:
+            self.assertEqual(self.fake.launch_requests, [])
+            self.fake.pause(seconds)
+            self.fake.instances[instance] = 'terminated'
+            self.book.resolve_gate(earlier.attempt, ledger.GateTerminated(int(self.fake.clock()), instance))
+
+        with (mock.patch.object(self.worker.gates, 'pause', side_effect=close_during_wait) as pause,
+              redirect_stdout(StringIO()) as output):
+            self.worker.execute(self.folder, self.deployment)
+        pause.assert_called_once_with(cloud_gate.settings().whole('gpu_size_trial_result_poll_s'))
+        self.assertEqual(output.getvalue().splitlines().count(notice), 1)
+        self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
+
     def test_comparison_tries_the_next_size_after_a_capacity_refusal(self) -> None:
         first, second = self.fake.types
         self.fake.launch_errors[self.fake.region, first] = (
