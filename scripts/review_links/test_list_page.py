@@ -616,9 +616,10 @@ if(example.search){
 }
 if(example.filterOn){
  reset().click();
- const all=chip('owner','all');
+ // L1018: the Owner chips are in the Owner pop-up, so the Owner pill is the first filter.
+ const all=chip('owner','all'),ownerPill=document.querySelector('[data-picker="owner"] [data-picker-open]');
  check(!words.value && !blocked() && all.getAttribute('aria-pressed')==='true'
-  && document.activeElement===all,'Show all items resets the filters and focuses the first filter.');
+  && document.activeElement===ownerPill,'Show all items resets the filters and focuses the first filter.');
  check(!empty() && rows.every(row=>!row.hidden),'Show all items reveals every row.');
 }
 ''')
@@ -11686,10 +11687,13 @@ try{
 const rows=['owner','producer','show'].map(name=>document.querySelector('[data-filter-row="'+name+'"]'));
 const left=row=>row.querySelector('button').getBoundingClientRect().left;
 const ownerChips=[...rows[0].querySelectorAll('button')];
-check(new Set(ownerChips.map(button=>button.getBoundingClientRect().top)).size>1,
- 'The owner chips wrap onto more than one line.');
+// L1018: the Owner chips are in the Owner pop-up; the Filter line takes the place of the Owner row.
+check(rows[0].closest('[data-picker="owner"] [data-picker-pop]')!==null,'The owner chips are in the Owner pop-up.');
+const filterLine=document.querySelector('.list-filter-line');
+const lines=[filterLine,rows[1],rows[2]];
 const rowLeft=row=>row.getBoundingClientRect().left;
-check(rows.every(row=>Math.abs(rowLeft(row)-rowLeft(rows[0]))<1) && Math.abs(left(rows[2])-left(rows[0]))<1
+const ownerPill=filterLine.querySelector('.list-picker-pill').getBoundingClientRect().left;
+check(lines.every(row=>Math.abs(rowLeft(row)-rowLeft(filterLine))<1) && Math.abs(left(rows[2])-ownerPill)<1
  && Math.abs(left(rows[1])-rowLeft(rows[1]))<1,'The filter rows align and the picture tabs start at the row edge.');
 const ownerName=number=>document.querySelector('[data-number="'+number+'"] .list-owner-name');
 check(ownerName(16).textContent==='spacetimebuilds','The owner name without hyphens shows in full.');
@@ -11706,7 +11710,7 @@ const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();
 const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
-check(words.bottom<=rows[0].getBoundingClientRect().top,'Search is above Owner.');
+check(words.bottom<=filterLine.getBoundingClientRect().top,'Search is above the Filter line.');
 if(innerWidth>640){
  const side=document.querySelector('.studio-side').getBoundingClientRect();
  const count=document.querySelector('[data-list-count]').getBoundingClientRect();
