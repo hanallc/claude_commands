@@ -3017,6 +3017,58 @@ function installCardTransport(view){
         self.assertIn(current, cache.get().records)
         self.assertIn(key, cache.get().records)
 
+    def test_snapshot_worker_keeps_the_snapshot_when_moved_sources_read_the_same(self) -> None:
+        doc = self.fixture.production
+        self.enterContext(patch.dict(os.environ, fixture_git_environment(doc.parent), clear=True))
+
+        def git(*arguments: str) -> str:
+            return subprocess.run(['git', '-C', str(doc.parent), '-c', 'user.name=Fixture',
+                                   '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', *arguments],
+                                  check=True, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        _ = git('add', doc.name)
+        _ = git('commit', '-m', 'Set the current proposals folder.')
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        folder = doc.parent
+        self.assertIn(folder, before.source_checks.entries)
+        builds = Mock(wraps=review_page.build_snapshot)
+
+        def changes_seen(paths: Sequence[Path]) -> None:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while any(cache.get().source_stamps[path] != review_page.source_stamp(path) for path in paths):
+                self.assertLess(time.monotonic(), deadline, 'The worker did not take the new stamps.')
+                time.sleep(0.02)
+            cache.synchronize()
+
+        with patch.object(review_page, 'build_snapshot', builds):
+            # A file made and removed leaves the folder entries the same.
+            temporary = folder / 'probe.tmp'
+            _ = temporary.write_text('{}\n')
+            temporary.unlink()
+            changes_seen([folder])
+            # A new ref and a commit that does not change the document leave its history the same.
+            heads = doc.parent / '.git/refs/heads'
+            _ = git('branch', 'side')
+            _ = git('switch', 'side')
+            _ = git('commit', '--allow-empty', '-m', 'Change no file.')
+            _ = git('switch', 'main')
+            changes_seen([heads, doc.parent / '.git/HEAD'])
+            builds.assert_not_called()
+            self.assertEqual(cache.get().version, before.version)
+            # A commit that changes the document needs a new snapshot.
+            _ = git('switch', 'side')
+            _ = doc.write_text(doc.read_text() + '\n')
+            _ = git('commit', '-am', 'Change the document.')
+            _ = git('switch', 'main')
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not builds.called:
+                self.assertLess(time.monotonic(), deadline, 'A history change did not rebuild the snapshot.')
+                time.sleep(0.02)
+            cache.synchronize()
+
     def test_snapshot_worker_keeps_the_last_snapshot_after_an_unexpected_error(self) -> None:
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
         self.addCleanup(cache.close)
