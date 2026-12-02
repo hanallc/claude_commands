@@ -141,6 +141,7 @@ class ProducerRoleColorTests(unittest.TestCase):
         use_fixture_history(self, configuration)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS)
         _ = write_config_fixture(configuration / "statusline.conf", "role.producer=pink\n")
+        _ = write_config_fixture(configuration / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         reading = accounts.StatusReading((replace(status_row("plain-account"), roles=("producers",)),), (), (),
                                          timezone.utc, AT)
@@ -523,7 +524,7 @@ MOVE_DIALOG_PROBE = '''<script>
    dialog.querySelector('[data-move-current]').textContent==='The units run on claude1 now.','the form names the role and account');
   check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
    'the form reads the units settings');
-  check(target('claude2').parentElement.textContent==='claude260%—' &&
+  check(target('claude2').parentElement.textContent==='claude260.0%—' &&
    target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows both quotas and account color');
   check(resetName.textContent==='claude2' && resetTime.textContent==='Mon 11-16 15:00 UTC' && !when('reset').disabled
    && reason.hidden,'the reset choice names the target and its reset time');
@@ -1445,7 +1446,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   for(let wait=0;wait<5;wait++) await paint();
   check(panel.hidden && !button.isConnected,'Clear closes the panel and removes the button');
   check(!document.querySelector('[data-quota-account=claude1]'),'a refresh from before the clear does not bring the alert back');
-  check(percent.isConnected && percent.textContent==='4%' && getComputedStyle(percent).color===color,
+  check(percent.isConnected && percent.textContent==='4.0%' && getComputedStyle(percent).color===color,
    'the percentage keeps its color');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1456,6 +1457,7 @@ window.fetch=(url,options)=>options?.method==='POST'
     def test_board_draws_the_table_and_only_hand_steps_without_the_upcoming_list(self) -> None:
         config = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='accounts-board-config-')))
         _ = write_config_fixture(config / "accounts.conf", ACCOUNT_SETTINGS)
+        _ = write_config_fixture(config / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = (config / 'statusline.conf').write_text('account.claude1=brown\nrole.unit-director=yellow\nrole.worker=#c0c0c0\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
         reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>", "* <login>"), (), timezone.utc, AT,
@@ -3677,6 +3679,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "statusline.conf"
             _ = write_config_fixture(config.parent / "accounts.conf", ACCOUNT_SETTINGS)
+            _ = write_config_fixture(config.parent / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
             for value, expected in (("brown", "#af875f"), ("magenta", "#800080"),
                                     ("#A0522D", "#A0522D"), ("#af875f", "#af875f"), ("", ""),
                                     ('red;position:fixed', ""), ('\"><script>alert(1)</script>', "")):
