@@ -1127,18 +1127,18 @@ No repo change. Measure branch `testcut-d3profile` 08c964ca57 (never merges). So
 - No single test is costly. In `test_list_page` the browser uses 0.69 core for the full module time (83.1 s CPU in 120.9 s wall). The top test is 4.9 s.
 - builds read D5 at 18:30 EST and gave the go for the L2 measures and the L3 read (phase 43).
 
-### Phase 43 — List 643: L2 and L3 measures, what the browser and the codex fake do  · status: todo
+### Phase 43 — List 643: L2 and L3 measures, the test_serve.py cut, and two base red flakes  · status: done
 
-#### Work Order
+#### As-built
+Sources: builds, 18:30, 19:14, 19:34, 19:35, 19:38 and 19:39 EST Dec 1. Measure branches `testcut-d3profile` and `testcut-l2serve` are removed.
 
-**Goal:** name the cause of the browser CPU in the 3 browser modules and of the codex fake CPU in `test_codex_hooks`, each with a cut and its measured gain.
+- L2 `test_list_page` and `test_review_page` (box trace, each fourth test): the CPU is page load and render in each test, about 6.4 pages for each test. There is no idle load (timers 0.24 s, animation frames 0.17 s of 22.9 s traced). No cheap cut; builds chose no page-load cut.
+- L2 `test_serve`: each version notice test started its own Firefox, at about 2.6 CPU s for each start. Cut: the tests share one Firefox for the module. The three lifecycle tests check the same three behaviors on the shared Firefox, with an Assertion-Change line each (builds go 19:14). AWS pair, c7a.8xlarge eu-north-1, control `test_review_page`: 130.20 -> 95.33 CPU s; control-scaled gain 29.19 s (22.4 %). Tip `testcut-serveff` 5f8b38e67e, green --affected (738 modules).
+- L3 `test_codex_hooks`: 1491 codex fake starts at 22.8 ms (34 s) and 85 installer runs at 340 ms (28.9 s). The cost is the installer design, a new app-server for each step. builds chose no L3 change.
+- Temp git flake (`test_verify_nix_shell`, `test_coverage_overlap`): a commit starts detached `git maintenance`, which writes in .git/objects after the commit returns, so the TemporaryDirectory removal fails. `module_run.private_run_roots` adds maintenance.auto=false through GIT_CONFIG_COUNT for every gate module; fixtures that drop the GIT_ variables add `git_test_support.NO_DETACHED_MAINTENANCE`. Tip `testcut-gitflake` 327b1278ba, green --affected (771 modules).
+- Sampler flake (`test_invoke_scope`): `process_running` read a reaped zombie as running when the reap fell between its signal check and its stat read. It now returns False for a missing stat file when procfs exists. Tip `testcut-sampler` 2454dc4d57, green --affected (739 modules).
 
-**Source:** builds, 18:30 EST Dec 1: "Go for L2 steps 1 and 2 and the L3 read. All are measures and reads; no product change before I answer your causes and cuts." and "Send me each cause with its cut and its measured gain."
-
-**Spec:**
-1. On `testcut-d3profile` (never merges): a sampler reads the own CPU of each descendant process each 0.25 s. It prints the CPU by process kind (Chrome browser, renderer, GPU, utility; Firefox main and tab; the guardian; other programs) and by test as "kind|" rows.
-2. On the same branch, the fixture Chrome traces each fourth test (`toplevel` and `devtools.timeline`). It prints the thread CPU by process and thread, and the own CPU by event, as "trace|" rows.
-3. One AWS box run of `review_links/test_serve.py`, `review_links/test_list_page.py` and `review_links/test_review_page.py`, with the override.
-4. L3: read the codex fake in `test_codex_hooks` and name where its CPU goes.
-5. For each cut, measure the gain with an AWS pair on a measure branch. Each test and each assert stays.
-6. Send builds each cause, its cut and its gain. Make no product change before builds answers.
+**Gotchas:**
+- With `GIT_CONFIG_GLOBAL=/dev/null`, `maintenance.auto` is on. strace shows 1 maintenance process for each commit without the setting, 0 with it.
+- `cleanup_old_folders` refuses an environment with GIT_CONFIG_COUNT, so its tests remove the runner setting in setUp.
+- `finish-phase` and `start-phase` print "phase table not written: StaffUnreadable" for run owner da82452f; the phase records are written.
