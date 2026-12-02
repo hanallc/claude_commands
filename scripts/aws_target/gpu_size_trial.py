@@ -802,7 +802,8 @@ def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *,
     expression = ('let host = builtins.getFlake "path:/etc/nixos"; '
         + 'hana = builtins.getFlake ' + nix_string('path:' + str(source)) + '; '
         + 'pkgs = import host.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ '
-        + 'host.inputs.lanzaboote.inputs.rust-overlay.overlays.default ]; }; '
+        # The host's own rust-overlay input moves with each flake update; lanzaboote's copy stays at its pin.
+        + 'host.inputs.rust-overlay.overlays.default ]; }; '
         + 'fallback = if builtins.pathExists ' + nix_string(str(source / 'rust-toolchain.toml'))
         + ' then pkgs.rust-bin.fromRustupToolchainFile (builtins.toPath '
         + nix_string(str(source / 'rust-toolchain.toml')) + ') else pkgs.symlinkJoin { '

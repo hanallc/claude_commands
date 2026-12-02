@@ -349,6 +349,7 @@ elif name == 'cargo':
                 self.assertRegex(expression, r'sha256 = "[a-f0-9]{64}"')
                 self.assertIn('paths = [ nextest chosen ]', expression)
                 self.assertNotIn('pkgs.cargo-nextest', expression)
+                self.assertIn('overlays = [ host.inputs.rust-overlay.overlays.default ]', expression)
                 return toolchain
             if argv[0] == toolchain + '/bin/cargo-nextest':
                 self.assertEqual(argv[1:], ['nextest', '--version'])
