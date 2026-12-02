@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, override
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs, parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
@@ -318,7 +318,7 @@ class ReviewSnapshot:
             found = [record for record in self.records.values() if matches(record)] if allow_shown_id else []
             if not found and include_done:
                 found = [record for record in review_items.read(root, members=self.members, kinds=TYPES,
-                                                                show=ReviewState.DONE) if matches(record)]
+                    show=ReviewState.DONE, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY) if matches(record)]
             if len(found) == 1:
                 item = found[0]
         if item is not None and isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange):
@@ -653,7 +653,8 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
     items = review_items.read(root, members=members, show='active', sources=sources, zone=zone,
-                              include_filed=True, retain_moved_questions=True)
+                              include_filed=True, retain_moved_questions=True,
+                              unrouted_alerts=change_routing.UnroutedAlerts.NOTIFY)
     items.extend(moved_report_evidence(members, sources, zone))
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
@@ -1322,7 +1323,8 @@ def legacy_completed_item(root: Path, path: str, query: str, members: staff.Staf
 
 def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str) -> ReviewItem | None:
     kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
-    items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE)
+    items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE,
+                              unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
     exact = next((item for item in items if item.key == reference), None)
     if exact is not None or not legacy:
         return exact
@@ -1639,27 +1641,11 @@ def studio_question_receivers(target: review_actions.StudioQuestionTarget,
     return dict.fromkeys(('answer', 'question', 'later'), receiver)
 
 
-@dataclass(frozen=True)
-class LinkedChangeRecords(review_items.ExactReviewRecord):
-    keys: frozenset[str] = frozenset()
-
-    @override
-    def includes(self, path: Path, key: str = '') -> bool:
-        return self.path == path and (not key or key in self.keys)
-
-
 def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo) -> dict[str, ReviewItem]:
-    selected: dict[Path, set[str]] = {}
-    for key in keys:
-        if match := re.fullmatch(r'([^/\\]+)/C[1-9][0-9]*', key):
-            selected.setdefault(change_review.list_file(match[1]), set()).add(key)
-    found: dict[str, ReviewItem] = {}
-    sources = ReviewSourceStamps()
-    for path, wanted in selected.items():
-        selection = LinkedChangeRecords(path, '', staff.StaffId(''), keys=frozenset(wanted))
-        for item in review_items.change_items(root, members, zone=zone, sources=sources, selection=selection):
-            found[item.key] = review_items.normalize_times(item, zone)
-    return found
+    items = review_items.change_items(root, members, zone=zone, sources=ReviewSourceStamps(),
+                                     selection=review_items.RequestedReviewKeys(frozenset(keys)),
+                                     unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
+    return {item.key: review_items.normalize_times(item, zone) for item in items}
 
 
 def linked_change_verdict(item: ReviewItem) -> str:
@@ -2432,7 +2418,8 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
     else:
         question_item = None
     if outcome == 'read':
-        item = question_item or next((item for item in review_items.read(root) if item.key == key), None)
+        item = question_item or next((item for item in review_items.read(
+            root, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY) if item.key == key), None)
         if item is not None and can_acknowledge_answer(item):
             def verify_answer() -> None:
                 if review_items.read_current(root, item, staff.snapshot()) != item:
@@ -2441,7 +2428,8 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
             saved = acknowledge_answer(root, item, verify_answer)
             return ReviewActionResult(saved.delivery, saved.answer)
     if outcome == 'later' or key.startswith(('investigation/', 'proposal/', 'efficiency/')):
-        item = next((item for item in review_items.read(root) if item.key == key), None)
+        item = next((item for item in review_items.read(
+            root, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY) if item.key == key), None)
         if item is None:
             raise question_record.AnswerRefused('this item is not on the page')
         if review_items.pending_list_move(item) is not investigation.NoListMove.ABSENT:

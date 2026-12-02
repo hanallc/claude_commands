@@ -3082,15 +3082,22 @@ The counts request reads the Question stores and checks their List handoffs in o
 If that pass fails, the server reads each showrunner separately to keep counts from readable stores.
 The linked updates use the published Review records when their sources still match and they contain every requested key.
 A changed card marks the snapshot as partial until the Review worker publishes a full snapshot.
-Studio uses the disk projection while the snapshot is partial.
-A missing key or stale source uses the full Review projection.
-The server reuses that projection while its files, folders, staff and time zone match.
+Studio detail and linked updates read the named keys from disk when the snapshot is stale or partial.
+If a current snapshot lacks some keys, Studio reads only those keys from disk.
+The disk read uses the Review projection on the selected rows.
+The full and keyed reads validate each Change list before they use its routing metadata.
+The full read reports faults for every row it checks.
+The keyed read opens delivery files and checks production documents only for the requested rows.
+It uses the same check order and reports the same faults for those rows.
+The disk read matches investigation IDs from the report headers.
+Page requests log unrouted changes without sending an alert. The Review build can send the alert.
+The server reuses the results while the keys, files, folders, staff and time zone match.
 The source check tracks store discovery paths, folder aliases, and the exact reply proof for each submitted record.
 Studio caches history from each production checkout's HEAD.
 The source check tracks Git directory links and the attributes that affect the history patches.
-Only the full read can assign an owner to a legacy Question with no recorded owner.
+Only a read across all refs can identify the owner of a legacy Question with no recorded owner.
 If a Question or Proposal link is missing, Studio also searches the other refs for that link.
-It remembers which links were missing while the sources of the full read still match.
+It remembers missing links while the sources of the keyed read still match.
 An incomplete projection uses the existing disk read and bypasses the cache.
 If a source changes during the read, the server returns the result and checks the sources again on the next request.
 

@@ -73,14 +73,14 @@ from scripts.production import (
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
-    reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
+    reply_proofs, reply_tokens, review_link, review_save_bug, review_submissions, studio_cache,
 )
 from scripts.review_links import (
-    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
+    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, efficiency_reviews, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
@@ -15068,6 +15068,353 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIsNot(cache.read(case.root, members), first)
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
 
+    def test_studio_detail_reads_only_the_linked_review_list(self) -> None:
+        case = self.review_fixture(changes=3)
+        listing = case.fixture.review_list
+        saved = change_review.save_verdict(listing, 'C1', 'works', case.fixture.production)
+        self.assertIsInstance(saved, change_review.VerdictSaved)
+        unrelated = listing.with_name('change-review - unrelated.md')
+        _ = unrelated.write_bytes(listing.read_bytes())
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the linked changes', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, ('page-owner/C1', 'page-owner/C2'), source='nate')
+        entry = list_page.ListRecord(keeper, item)
+        active = review_page.build_snapshot(case.root).records
+        self.assertNotIn('page-owner/C1', active)
+        self.assertIn('page-owner/C2', active)
+        full = {record.key: record for record in review_items.read(case.root)}
+        with patch.object(secrets, 'token_hex', return_value='a' * 32):
+            expected = list_page.render_item_detail(case.root, entry, status=case.status, review_records=full)
+            with patch.object(review_items, 'change_item', wraps=review_items.change_item) as project:
+                detail = list_page.render_item_detail(case.root, entry, status=case.status, review_records=active)
+        self.assertIn(b'>page-owner/C1</a>', expected)
+        self.assertIn(b'>page-owner/C2</a>', expected)
+        self.assertEqual(detail, expected)
+        self.assertEqual({(args.args[0], args.args[1]['#']) for args in project.call_args_list},
+                         {(listing, 'C1'), (listing, 'C2')})
+
+    def test_studio_detail_leaves_unrouted_alerts_to_the_review_build(self) -> None:
+        case = self.review_fixture(changes=1)
+        listing = case.fixture.review_list
+        original = listing.read_text(encoding='utf-8')
+        replaced = original.replace(case.fixture.unit.id, 'unrouted-fixture-owner')
+        self.assertNotEqual(original, replaced)
+        _ = listing.write_text(replaced, encoding='utf-8')
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the unrouted change', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        key = 'page-owner/C1'
+        item = the_list.link(keeper, item.id, (key,), source='nate')
+        with (production_staff_record(),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify):
+            detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper, item),
+                                                  status=case.status, review_records={})
+            self.assertIn(b'>unrouted/C1</a>', detail)
+            notify.assert_not_called()
+            snapshot = review_page.build_snapshot(case.root)
+            self.assertIn(key, snapshot.records)
+            notify.assert_called_once()
+
+    def test_studio_detail_projects_the_named_question_and_proposal(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        keeper = fixture_member('producer', name='morty').id
+        question = case.question('Question for this detail')
+        other_question = case.question('Question for another detail')
+        proposal = review_submissions.submit(request(new_item_dialog.SubmissionKind.PROPOSAL, recipient=keeper))
+        other = review_submissions.submit(request(new_item_dialog.SubmissionKind.PROPOSAL, 'other', recipient=keeper))
+        proposal_key = review_items.proposal_record_key(proposal.path)
+        item = the_list.add(keeper, 'Read the linked reviews', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, (question, proposal_key), source='nate')
+        entry = list_page.ListRecord(keeper, item)
+        full = {record.key: record for record in review_items.read(case.root)}
+        self.assertIn(question, full)
+        self.assertIn(proposal_key, full)
+        linked_path = review_items.source_path(full[question])
+        other_path = review_items.source_path(full[other_question])
+        with patch.object(secrets, 'token_hex', return_value='a' * 32):
+            expected = list_page.render_item_detail(case.root, entry, status=case.status, review_records=full)
+            with patch.object(record_store, 'read_header', wraps=record_store.read_header) as read:
+                detail = list_page.render_item_detail(case.root, entry, status=case.status, review_records={})
+        self.assertEqual(detail, expected)
+        paths = {args.args[0] for args in read.call_args_list}
+        self.assertIn(linked_path, paths)
+        self.assertIn(proposal.path, paths)
+        self.assertNotIn(other_path, paths)
+        self.assertNotIn(other.path, paths)
+
+    def test_studio_detail_keeps_unavailable_links_as_text(self) -> None:
+        case = self.review_fixture(changes=1)
+        unreadable = change_routing.delivery_path(case.root, case.fixture.review_list, 'C1')
+        unreadable.mkdir()
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read unavailable links', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, ('page-owner/C1', 'retired/C9'), source='nate')
+        entry = list_page.ListRecord(keeper, item)
+        detail = list_page.render_item_detail(case.root, entry, status=case.status, review_records={})
+        links = detail.split(b'<div data-list-review-links>', 1)[1].split(b'</div>', 1)[0]
+        self.assertIn(list_page.REVIEW_UNAVAILABLE.encode(), links)
+        self.assertIn('page-owner/C1 · retired/C9'.encode(), links)
+        self.assertNotIn(b'<a ', links)
+
+    def test_studio_detail_reads_saved_verdicts_after_the_snapshot_changes(self) -> None:
+        case = self.review_fixture(changes=2)
+        listing = case.fixture.review_list
+        self.assertIsInstance(change_review.save_verdict(listing, 'C1', 'works', case.fixture.production),
+                              change_review.VerdictSaved)
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, 'Read both verdicts', owner=the_list.UnassignedOwner.NATE, source='nate', changes={})
+        keys = ('page-owner/C1', 'page-owner/C2')
+        item = the_list.link(keeper, item.id, keys, source='nate')
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        self.assertNotIn(keys[0], snapshot.records)
+        self.assertEqual(snapshot.records[keys[1]].state, review_items.ReviewState.OPEN)
+        self.assertIsInstance(change_review.save_verdict(listing, 'C2', 'works', case.fixture.production),
+                              change_review.VerdictSaved)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status)):
+            detail = self.studio_detail(keeper, item)
+        self.assertIn('Reviews done — decide: close, keep or park'.encode(), detail.body)
+        for key in keys:
+            self.assertIn(f'>{key}</a>'.encode(), detail.body)
+
+    def test_studio_keyed_reviews_match_full_read_after_source_renames(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture(changes=1)
+        keeper = self.configure_list_keeper().id
+        report = case.investigation(ready=False)
+        report_path = investigation.review_record_path(report.owner, report.id)
+        archive = report_path.parent / 'archive'
+        archive.mkdir()
+        _ = report_path.rename(archive / 'renamed report.md')
+        question = case.question('Question in a renamed file')
+        question_path = case.question_path(question)
+        renamed_question = question_path.rename(question_path.with_name('renamed question.md'))
+        proposal = review_submissions.submit(request(new_item_dialog.SubmissionKind.PROPOSAL, recipient=keeper))
+        renamed_proposal = proposal.path.rename(proposal.path.with_name('renamed proposal.md'))
+        listing = case.fixture.review_list
+        _ = listing.rename(listing.with_name('change-review - renamed.md'))
+        keys = frozenset((review_items.investigation_record_key(report),
+                          question.rpartition('/')[0] + '/' + renamed_question.name,
+                          review_items.proposal_record_key(renamed_proposal), 'renamed/C1'))
+        former_keys = frozenset((question, review_items.proposal_record_key(proposal.path), 'page-owner/C1'))
+        members = staff.snapshot()
+        full = {record.key: record for record in list_page.read_linked_reviews(case.root, members=members)}
+        self.assertTrue(keys <= full.keys())
+        self.assertTrue(former_keys.isdisjoint(full))
+        selected = list_page.read_linked_reviews(
+            case.root, members=members, selection=review_items.RequestedReviewKeys(keys | former_keys))
+        self.assertEqual({record.key: record for record in selected}, {key: full[key] for key in keys})
+
+    def test_studio_keyed_change_uses_routing_metadata_from_other_lists(self) -> None:
+        case = self.review_fixture(changes=1)
+        child = fixture_member('showrunner', name='child', parent=case.fixture.showrunner_id)
+        _ = staff.move(case.fixture.unit.id, staff.ReportsTo(child.id))
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=page-owner\n')
+        listing = case.fixture.review_list
+        child_list = listing.with_name('change-review - child.md')
+        contents = listing.read_bytes()
+        members = staff.snapshot()
+        key = 'page-owner/C1'
+        for name, content, display_id in (
+                ('valid', contents, 'child/C1'),
+                ('leading blank line', b'\n' + contents, 'child/C1'),
+                ('invalid UTF-8', contents + b'\xff', 'page-owner/C1')):
+            with self.subTest(name=name):
+                _ = child_list.write_bytes(content)
+                full = {record.key: record for record in list_page.read_linked_reviews(case.root, members=members)}
+                self.assertEqual(full[key].id, display_id)
+                with patch.object(review_items, 'change_item', wraps=review_items.change_item) as project:
+                    selected = list_page.read_linked_reviews(
+                        case.root, members=members, selection=review_items.RequestedReviewKeys(frozenset({key})))
+                self.assertEqual(selected, [full[key]])
+                self.assertEqual([args.args[0] for args in project.call_args_list], [listing])
+
+    def test_studio_keyed_change_matches_full_routing_for_list_faults(self) -> None:
+        case = self.review_fixture(changes=2)
+        child = fixture_member('showrunner', name='child', parent=case.fixture.showrunner_id)
+        _ = staff.move(case.fixture.unit.id, staff.ReportsTo(child.id))
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=page-owner\n')
+        listing = case.fixture.review_list
+        contents = listing.read_bytes()
+        preamble, header, body = contents.split(b'---', 2)
+        affected = listing.with_name('change-review - child.md')
+        peer = listing.with_name('change-review - peer.md')
+        _ = peer.write_bytes(contents)
+        members = staff.snapshot()
+        for fault, content, mode, expected_owner in (
+                ('leading blank line', b'\n' + contents, 0o600, child.id),
+                ('invalid UTF-8', contents + b'\xff', 0o600, case.fixture.showrunner_id),
+                ('missing header', body, 0o600, case.fixture.showrunner_id),
+                ('missing table', b'---'.join((preamble, header, b'\n# Missing review table\n')),
+                 0o600, case.fixture.showrunner_id),
+                ('wrong cell count', contents.replace(b'| C1 |', b'| C1 | extra |', 1), 0o600, child.id),
+                ('unreadable file', contents, 0o000, case.fixture.showrunner_id)):
+            with self.subTest(fault=fault):
+                _ = affected.write_bytes(content)
+                affected.chmod(mode)
+                try:
+                    full_sources = review_items.ReviewSourceStamps()
+                    full = list_page.read_linked_reviews(case.root, members=members, sources=full_sources)
+                    expected_keys = {f'{owner}/C{number}' for owner in ('page-owner', 'peer') for number in (1, 2)}
+                    if fault in ('leading blank line', 'missing header'):
+                        expected_keys.update(('child/C1', 'child/C2'))
+                    elif fault == 'wrong cell count':
+                        expected_keys.add('child/C2')
+                        self.assertIn((affected, 'C1'), full_sources.notices)
+                    self.assertEqual({record.key for record in full}, expected_keys)
+                    keyed_sources = review_items.ReviewSourceStamps()
+                    selection = review_items.RequestedReviewKeys(frozenset({'page-owner/C1', 'child/C1'}))
+                    keyed = list_page.LinkedReviewCache().read(case.root, members, selection=selection,
+                                                              sources=keyed_sources)
+                    self.assertEqual(keyed, {record.key: record for record in full if record.key in selection.keys})
+                    self.assertEqual(keyed_sources.notices, full_sources.notices)
+                    for record in full:
+                        with self.subTest(key=record.key):
+                            self.assertIsInstance(record.source, review_items.ChangeSource)
+                            assert isinstance(record.source, review_items.ChangeSource)
+                            self.assertEqual(record.owner, expected_owner)
+                            selection = review_items.RequestedReviewKeys(frozenset({record.key}))
+                            selected, = list_page.read_linked_reviews(case.root, members=members, selection=selection)
+                            self.assertIsInstance(selected.source, review_items.ChangeSource)
+                            assert isinstance(selected.source, review_items.ChangeSource)
+                            self.assertEqual(selected.owner, record.owner)
+                            self.assertEqual(selected.source.assignment, record.source.assignment)
+                finally:
+                    affected.chmod(0o600)
+
+    def test_studio_keyed_changes_match_full_read_for_row_faults(self) -> None:
+        case = self.review_fixture(changes=2)
+        listing = case.fixture.review_list
+        marked = datetime.fromisoformat('2026-11-01T12:00:00-05:00')
+        _ = change_review.mark_row(listing, 'C2', marked, case.fixture.production)
+        _ = change_review.record_review_log(listing, 'C2', 'Check the result', case.fixture.production)
+        lines = listing.read_text(encoding='utf-8').splitlines(keepends=True)
+        header = next(line for line in lines if line.startswith('| # |'))
+        fields = header.strip().split('|')
+        urgency_cell = fields.index(' Urgency ')
+        log_cell = fields.index(' Review log ')
+        index = next(i for i, line in enumerate(lines) if line.startswith('| C2 |'))
+        good, damaged = 'page-owner/C1', 'page-owner/C2'
+        members = staff.snapshot()
+        baseline = next(item for item in list_page.read_linked_reviews(case.root, members=members) if item.key == good)
+        for cell, value in ((1, ' C2 | extra '), (log_cell, ' { '), (urgency_cell, ' INVALID ')):
+            row = lines[index].split('|')
+            row[cell] = value
+            _ = listing.write_text(''.join((*lines[:index], '|'.join(row), *lines[index+1:])), encoding='utf-8')
+            full_sources = review_items.ReviewSourceStamps()
+            full = list_page.read_linked_reviews(case.root, members=members, sources=full_sources)
+            self.assertEqual(full, [baseline])
+            self.assertTrue(any(entry == 'C2' for _, entry in full_sources.notices))
+            for keys in (frozenset({good}), frozenset({good, damaged})):
+                with self.subTest(cell=fields[cell].strip(), requested=keys):
+                    keyed_sources = review_items.ReviewSourceStamps()
+                    selected = list_page.LinkedReviewCache().read(
+                        case.root, members, selection=review_items.RequestedReviewKeys(keys), sources=keyed_sources)
+                    self.assertEqual(selected, {good: baseline})
+                    self.assertEqual(keyed_sources.notices, full_sources.notices if damaged in keys else {})
+
+    def test_full_change_read_checks_production_before_urgency(self) -> None:
+        case = self.review_fixture(changes=1)
+        listing = case.fixture.review_list
+        production = case.fixture.production
+        _ = change_review.mark_row(listing, 'C1', datetime.fromisoformat('2026-11-01T12:00:00-05:00'), production)
+        lines = listing.read_text(encoding='utf-8').splitlines(keepends=True)
+        header = next(line for line in lines if line.startswith('| # |'))
+        urgency_cell = header.split('|').index(' Urgency ')
+        index = next(i for i, line in enumerate(lines) if line.startswith('| C1 |'))
+        cells = lines[index].split('|')
+        cells[urgency_cell] = ' INVALID '
+        lines[index] = '|'.join(cells)
+        _ = listing.write_text(''.join(lines), encoding='utf-8')
+        is_file = Path.is_file
+
+        def check_file(path: Path, *, follow_symlinks: bool = True) -> bool:
+            if path == production:
+                raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+            return is_file(path, follow_symlinks=follow_symlinks)
+
+        members = staff.snapshot()
+        full_sources = review_items.ReviewSourceStamps()
+        with patch.object(Path, 'is_file', check_file):
+            full = list_page.read_linked_reviews(case.root, members=members, sources=full_sources)
+            self.assertEqual(full, [])
+            self.assertEqual(full_sources.notices, {(production, 'C1'): f'Could not load {production} (C1).'})
+            keyed_sources = review_items.ReviewSourceStamps()
+            keyed = list_page.LinkedReviewCache().read(
+                case.root, members, selection=review_items.RequestedReviewKeys(frozenset({'page-owner/C1'})),
+                sources=keyed_sources)
+        self.assertEqual(keyed, {})
+        self.assertEqual(keyed_sources.notices, full_sources.notices)
+
+    def test_studio_keyed_change_reads_only_its_delivery_file(self) -> None:
+        case = self.review_fixture(changes=3)
+        listing = case.fixture.review_list
+        selected_delivery = change_routing.delivery_path(case.root, listing, 'C1')
+        deliveries = {change_routing.delivery_path(case.root, listing, row) for row in ('C1', 'C2', 'C3')}
+        opened: list[Path] = []
+        read_text = Path.read_text
+
+        def read_file(path: Path, encoding: str | None = None, errors: str | None = None,
+                      newline: str | None = None) -> str:
+            if path in deliveries:
+                opened.append(path)
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        members = staff.snapshot()
+        selection = review_items.RequestedReviewKeys(frozenset({'page-owner/C1'}))
+        with patch.object(Path, 'read_text', read_file):
+            selected = list_page.read_linked_reviews(case.root, members=members, selection=selection)
+        self.assertEqual([item.key for item in selected], ['page-owner/C1'])
+        self.assertEqual(opened, [selected_delivery])
+
+    def test_change_page_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        case = self.review_fixture(changes=1)
+        listing = case.fixture.review_list
+        original = listing.read_text(encoding='utf-8')
+        _ = listing.write_text(original.replace(case.fixture.unit.id, 'unrouted-fixture-owner'), encoding='utf-8')
+        folder = case.root / 'z12345'
+        folder.mkdir()
+        manifest: change_page.PageManifest = {"review_list": str(listing), "production": str(case.fixture.production),
+                                              "rows": ["C1"], "token": "test-token"}
+        _ = (folder / change_page.MANIFEST).write_text(json.dumps(manifest), encoding='utf-8')
+        with (production_staff_record(), patch.object(self.server, 'root', case.root),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            response = self.request('/z12345/changes.html')
+            self.assertEqual(response.status, 200, response.body)
+            self.assertIn(b'unrouted/C1', response.body)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_studio_keyed_efficiency_ignores_an_unrelated_malformed_entry_id(self) -> None:
+        case = self.review_fixture()
+        _, key = case.decisions()
+        ledger = Path(key.removeprefix('efficiency/').rpartition('/')[0])
+        _ = efficiency_reviews.path(ledger).write_text(json.dumps({'bad-id': {}}))
+        members = staff.snapshot()
+        full = {record.key: record for record in list_page.read_linked_reviews(case.root, members=members)}
+        selection = review_items.RequestedReviewKeys(frozenset({key}))
+        selected = list_page.read_linked_reviews(case.root, members=members, sources=[], selection=selection)
+        self.assertEqual(selected, [full[key]])
+
+    def test_full_efficiency_read_rejects_a_malformed_saved_entry_without_a_ledger_line(self) -> None:
+        case = self.review_fixture()
+        _, key = case.decisions()
+        ledger = Path(key.removeprefix('efficiency/').rpartition('/')[0])
+        _ = efficiency_reviews.path(ledger).write_text(json.dumps({'E2': {}}), encoding='utf-8')
+        with self.assertRaisesRegex(KeyError, 'log'):
+            _ = review_items.read(case.root, kinds=(review_items.ReviewType.EFFICIENCY,), sources=[])
+
     def test_list_fills_a_linked_change_beside_a_missing_key_from_one_read(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
@@ -15111,6 +15458,33 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(counts.encode(), response.body)
         self.assertIn(b"data-list-review-read-error", response.body)
         self.assertNotIn(b"data-list-review-key=", response.body)
+
+    def test_list_returns_requested_link_when_another_change_list_has_a_malformed_row(self) -> None:
+        case = self.review_fixture(changes=1)
+        child = fixture_member('showrunner', name='child', parent=case.fixture.showrunner_id)
+        _ = staff.move(case.fixture.unit.id, staff.ReportsTo(child.id))
+        listing = case.fixture.review_list
+        affected = listing.with_name('change-review - child.md')
+        _ = affected.write_bytes(listing.read_bytes().replace(b'| C1 |', b'| C1 | extra |', 1))
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, 'Show the requested change', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        key = 'page-owner/C1'
+        _ = the_list.link(keeper, item.id, (key,), source='nate')
+        counts = '<aside class="list-counts">2 questions</aside>'
+        with (patch.object(self.server, 'root', case.root),
+              patch.object(list_page, 'counts_strip', return_value=counts),
+              patch.object(review_save_bug, 'file_source_failure') as file_failure):
+            snapshot = review_page.build_snapshot(case.root)
+            self.assertEqual(snapshot.records[key].id, 'child/C1')
+            self.assertTrue(any(f'{affected} (C1)' in notice for notice in snapshot.notices))
+            file_failure.reset_mock()
+            response = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}')
+        self.assertEqual(response.status, 200)
+        self.assertIn(counts.encode(), response.body)
+        self.assertIn(b'>child/C1</a>', response.body)
+        self.assertNotIn(b'data-list-review-read-error', response.body)
+        file_failure.assert_not_called()
 
     def test_list_serves_linked_items_with_a_producer_directory_document(self) -> None:
         case = self.review_fixture(changes=2)

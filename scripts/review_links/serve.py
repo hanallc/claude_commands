@@ -3365,13 +3365,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (FileNotFoundError, the_list.ListError):
             self.send_error(404)
             return
-        reviews = server.list_review_records()
         if detail_only:
+            reviews = server.list_review_records(fresh_for=staff.snapshot())
             content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
                                                    review_records=reviews)
         else:
             content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
-                                       query=query, review_records=reviews, version_item=entry)
+                                       query=query, review_records=server.list_review_records(), version_item=entry)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
@@ -3538,7 +3538,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not wanted:
             # Words are the only sign of this save in the log. An action with no words stays pending.
             return False
-        item = next((item for item in review_items.read(server.root, include_filed=True) if item.key == key), None)
+        items = review_items.read(server.root, include_filed=True, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
+        item = next((item for item in items if item.key == key), None)
         return item is not None and any(event.who == 'nate' and event.time >= since and wanted in ' '.join(event.words.split())
                                         for event in item.log)
 
