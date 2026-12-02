@@ -1214,3 +1214,34 @@ Source: bob through builds, Dec 2 (items a, b and c). No repo change.
 - builds order: late imports, then the verify seed helper, then the main script from bytecode, then the hook profile.
 
 **State of the Dec 1 design (phase 23):** levers A, B and C are done (phases 24 to 28). The AWS pairs of B and C gave 16.2 and 23.3 CPU s, against an estimate of 550 to 900. The design did not cover the main script compile or the startup hook.
+
+### Phase 51 — List 643: cut c step 1, one verify seed helper with class bytecode  · status: done
+
+#### As-built
+Source: builds 10:49 EST Dec 2 (step 1 only). Tip `testcut-verifyseed-r1` 6a43eb6d95, green --affected (756 modules). The AWS pair is with builds.
+
+- `scripts/lib/helper_tree_test_support.py` adds `FixtureTreeSeed`. It saves the class seed once and restores it at the same path in each test, with the source mtimes kept.
+- `FixtureTreeSeed.python_environment` gives the class one bytecode folder (`PYTHONPYCACHEPREFIX`) and drops `PYTHONDONTWRITEBYTECODE`.
+- The token wait, lint scope, seeded example and final pass fixtures gain a class bytecode folder. The Mac offload, Mac only, fail closed, doc and hold fixtures keep theirs. `ExampleWorkspaceFixture` and `VerifyRunPlaceTests` keep their own setup, because each test has a different root. `TreeWatchFixture` keeps `PYTHONDONTWRITEBYTECODE`.
+- Pair modules: the 148 test modules that use a changed fixture.
+- Step 2 (hard links for the helper files) waits for a gain in this pair with flat controls.
+
+**Gotchas:**
+- CPython checks timestamp bytecode by source size and whole-second mtime. In a shared bytecode folder, a same-size rewrite of an imported source in the same second runs the old code. Give such a rewrite a new mtime second.
+- A bytecode prefix moves all bytecode lookups, stdlib too, into the prefix. The first start in each class compiles the stdlib modules that it imports.
+
+### Phase 52 — List 643: L2, late imports on the tested command path  · status: done
+
+#### As-built
+Source: builds 10:57 EST Dec 2. Tip `testcut-lateimports-r1` 1619a23439, green --affected (764 modules). The AWS pair is with builds.
+
+- `build_folders.py` imports `git_files`, `atomic_file`, `cargo_target_config`, `process_start`, `gate_state_paths`, `boot_identity` and `path_within` in the functions that use them. `stable --path`: 148 to 134 modules per start, before the main merge.
+- `models_registry.py` imports `atomic_file` only on its write paths: 114 to 98 modules for a `shell` read.
+- `admission_client.py` imports `process_stat` in `_has_live_ancestor`: 166 to 165 for `code-version`. `place-step` loads it through `admission_records` in any case.
+- A `mac_test.py` trial saved about 3 ms per start. It was removed.
+- After the main merge, `buildlog.repository` (L1182) imports `git_files` at the top, so `stable --path` loads it again.
+- Pair modules: 24 test modules that start the three tools.
+
+**Gotchas:**
+- One `-X importtime` start per form gives no usable ms: each after sample read higher than its before sample. Count modules for the scope, and use the AWS pair for the gain.
+- A test that patches a name where the code reads it must follow a late import: patch the module attribute (`atomic_file.write_text_atomic`), not the importer's name.
