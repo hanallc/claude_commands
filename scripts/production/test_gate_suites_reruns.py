@@ -263,6 +263,26 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertTrue(all(event["suite"] == "hooks" for event in events[-2:]))
         self.assertEqual(sum(event["event"] == "start" for event in events), self.module_count + 1)
 
+    @gate_suites("hooks")
+    def test_whole_machine_memory_stop_reports_red_without_a_rerun(self) -> None:
+        machine = gate.WholeMachine(rerun_failed_modules=True, module_memory_stop=gate.BoxModuleMemoryStop(8))
+        output = io.StringIO()
+        with (mock.patch.dict(os.environ, self.environment),
+              self.sampling_module_memory({"hooks/test_first.py": (9216.0, 32.0)}),
+              redirect_stdout(output)):
+            run = gate.run_suites(self.checkout, machine=machine)
+        log = output.getvalue()
+        self.assertFalse(run.passed, log)
+        result, = run.executions
+        self.assertEqual(run.jobs, (result,))
+        self.assertTrue(result.memory_stopped)
+        self.assertIn("hooks: RED", log)
+        self.assertIn("hooks/test_first.py killed: peak memory 9.000 GiB exceeds the box module memory stop of 8 GiB", log)
+        self.assertIn("Largest module peak: 9.000 GiB (sampled memory); module: hooks/test_first.py", log)
+        self.assertEqual(result.peak_mib, 9216.0)
+        self.assertEqual([event["event"] for event in self.module_events()], ["start"])
+        self.assertFalse(any(call["tool"] == "send.py" for call in self.calls()))
+
     @gate_suites("lib", "hooks")
     def test_a_rerun_runs_only_the_failed_tests_of_its_module(self) -> None:
         module = self.checkout / "scripts/lib/test_first.py"
