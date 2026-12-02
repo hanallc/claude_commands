@@ -1136,14 +1136,15 @@ def send_button(label: str, receiver: SendReceiver, attributes: str, *, show_rec
 
 
 def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
-                   primary: bool = False, selected: bool = False,
+                   primary: bool = False, selected: bool = False, suggested: bool = False,
                    receiver: SendReceiver = SendWithoutName.UNAVAILABLE,
                    with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
     """Render the verdict for a change or a List repair."""
     label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
     pressed = 'aria-pressed="true" ' if selected else ""
+    highlight = 'data-suggested ' if suggested else ""
     style = ' class="primary"' if primary else ""
-    return send_button(label, receiver, f'{pressed}name="{item_type}" value="{action}"{style}',
+    return send_button(label, receiver, f'{pressed}{highlight}name="{item_type}" value="{action}"{style}',
                        with_words=with_words)
 
 
