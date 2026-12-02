@@ -50,6 +50,15 @@ MIRROR_SESSION = ".copy-session"
 MIRROR_METADATA = (MIRROR_SESSION, MIRROR_MARK, MIRROR_RECORD)
 MIRROR_REMOVAL_SUFFIX = ".copy-removing.json"
 MIRROR_LEASE_FDS = "COPIES_MIRROR_LEASE_FDS"
+DIAGNOSTIC_FIELD_CHARS = 240
+REPOSITORY_CLAIM_REFUSAL = "held by repository claim "
+
+
+def claim_display_field(value: str) -> str:
+    """Clean and limit one claim field for display."""
+    from scripts.lib.display_text import display_field
+
+    return display_field(value)[:DIAGNOSTIC_FIELD_CHARS].rstrip()
 
 
 def inherited_mirror_descriptors() -> tuple[int, ...]:
@@ -286,7 +295,8 @@ def serve() -> int:
         holders: dict[str, dict[str, str]] = {}
         held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
             import_module("scripts.copies.copies").held_remote_mirrors)
-        mirrors = [{"host": held.identity.host, "path": held.identity.path, "session": held.session}
+        mirrors = [{"host": held.identity.host, "path": held.identity.path,
+                    "session": claim_display_field(held.session)}
                    for held in held_remote_mirrors()]
         for claim in (*mac_test.read_claims(paths), *mac_test.read_lost_mac_fences(paths)):
             record = claim.record
@@ -305,8 +315,10 @@ def serve() -> int:
                 names.add(name if isinstance(name, str) else "*")
                 session = record.get("holder_session") or record.get("submitting_session")
                 what = record.get("what")
-                if isinstance(name, str) and isinstance(session, str) and session.strip() and isinstance(what, str):
-                    _ = holders.setdefault(name, {"session": session, "what": what})
+                if isinstance(name, str) and isinstance(session, str) and isinstance(what, str):
+                    clean_session = claim_display_field(session)
+                    if clean_session:
+                        _ = holders.setdefault(name, {"session": clean_session, "what": claim_display_field(what)})
         reply: dict[str, object] = {"repositories": sorted(names), "mirrors": mirrors}
         if holders and "*" not in names:
             reply["holders"] = holders

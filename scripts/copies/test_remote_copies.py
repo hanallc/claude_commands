@@ -134,13 +134,41 @@ class RemoteCopiesTests(unittest.TestCase):
             "repositories": [name],
             "holders": {name: {"session": "claim-holder", "what": "mac-linux test-affected"}},
             "mirrors": [],
-        }, "held by session claim-holder (mac-linux test-affected)", remote=True)
+        }, 'held by repository claim {"session": "claim-holder", "what": "mac-linux test-affected"}', remote=True)
+
+    def test_mirror_removal_cleans_holder_fields_from_old_replies(self) -> None:
+        name = self.source.name
+        limit = floor_claims.DIAGNOSTIC_FIELD_CHARS
+        line = json.dumps({"session": "claim holder " + "s" * (limit - len("claim holder ")),
+                           "what": "gate tests " + "w" * (limit - len("gate tests "))})
+        self.assert_floor_claim_refusal({
+            "repositories": [name],
+            "holders": {name: {"session": "claim\nholder\x00 " + "s" * limit,
+                               "what": "gate\ttests\x1b " + "w" * limit}},
+            "mirrors": [],
+        }, f"held by repository claim {line}")
 
     def test_mirror_removal_names_the_matching_mirror_session(self) -> None:
         self.assert_floor_claim_refusal({
             "repositories": [],
-            "mirrors": [{"host": "host", "path": str(self.mirror.parent), "session": "other-mirror"}],
-        }, "held by session other-mirror")
+            "mirrors": [{"host": "host", "path": str(self.mirror.parent), "session": "other\nmirror\x1b"}],
+        }, "held by session other mirror")
+
+    def test_a_live_mirror_lease_requires_a_matching_registration_to_name_the_holder(self) -> None:
+        owner, holder = self.list_members()
+        mirror = replace(self.remote(str(owner.id), str(self.mirror.parent)), session=holder.current_session)
+        self.mirror.mkdir(parents=True)
+        with copies.remote_lease(mirror):
+            copies.record_remote_holder(mirror)
+            key = file_lock.device_key(copies.remote_lease_path(mirror))
+            identity = floor_claims.MirrorIdentity(mirror.host, mirror.path)
+            for pid, expected in ((os.getpid(), floor_claims.HeldMirror(identity, mirror.session)),
+                                  (os.getpid() + 1, floor_claims.UnknownClaimHolder())):
+                with (self.subTest(pid=pid),
+                      mock.patch.object(file_lock, "held_flock_pids", return_value={key: pid})):
+                    claims = floor_claims.ClaimSnapshot(frozenset(), copies.held_remote_mirrors())
+                    self.assertEqual(claims.matching_claim(str(self.mirror), self.root), expected)
+                    self.assertTrue(claims.holds(str(self.mirror), self.root))
 
     def test_mirror_removal_with_an_old_claim_reply_has_no_holder_session(self) -> None:
         self.assert_floor_claim_refusal({"repositories": [self.source.name], "mirrors": []},

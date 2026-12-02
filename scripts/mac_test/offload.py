@@ -1231,7 +1231,7 @@ class MacReconnectUnconfirmed:
 
 @dataclass(frozen=True)
 class MirrorBusyRefusal:
-    """A receiver or runner could not acquire the mirror."""
+    """The diagnostic reports a busy mirror."""
 
     holder: KnownMacJob | RecordedMirrorSession | UnreadableMacHolder
 
@@ -1859,10 +1859,9 @@ class ProcessController:
                 self.stop()
             self.active = IDLE_PROCESS
             startup_refused = isinstance(status, UnresolvedSlotStartup)
-            mirror_refused = isinstance(mirror_refusal, MirrorBusyRefusal)
-            if isinstance(self.pending, AcknowledgedStartOperation) or mirror_refused or mismatch or startup_refused:
+            if isinstance(self.pending, AcknowledgedStartOperation) or mismatch or startup_refused:
                 self.pending = SettledDispatchOperations()
-            if (mirror_refused or mismatch or startup_refused) and not isinstance(status, ReportedMacStatus):
+            if (mismatch or startup_refused) and not isinstance(status, ReportedMacStatus):
                 self.attempt_evidence.execution = execution_identity.ExecutionNotStarted()
             output.close()
             if uses_ssh and process.stderr is not None:
@@ -1883,13 +1882,13 @@ class ProcessController:
             return MissingMacStatus(cleanup.detail(), cleanup)
         if mismatch:
             return ToolVersionMismatch(mismatch)
-        if isinstance(mirror_refusal, MirrorBusyRefusal):
-            return mirror_refusal
         if isinstance(status, UnresolvedSlotStartup):
             return status
         if (exit_status == 255 and disconnect is not None
                 and not (malformed_verdict or ssh_local_error)):
             return disconnect
+        if finished_output and exit_status != 255 and isinstance(mirror_refusal, MirrorBusyRefusal):
+            return mirror_refusal
         return MissingMacStatus(f"runner exited with status {exit_status} without a final status")
 
 
@@ -2058,18 +2057,35 @@ def write_mirror_busy(config: OffloadConfig, repository: str, target: str) -> No
 
 def mirror_busy_refusal(detail: str) -> MirrorBusyRefusal | NoMirrorBusyRefusal:
     """Read the receiver or runner diagnostic, including older receivers."""
+    detail = detail.rstrip()
     match = re.search(
         r"(?:^copy: rsync: |^|; )copies: [^\r\n]+?: busy; "
+        + r"(?:(?P<repository>" + re.escape(floor_claims.REPOSITORY_CLAIM_REFUSAL) + r")|"
         + r"(?:held by a live claim|held by session(?: (?P<session>[^;\r\n]*?))?"
-        + r"(?: \((?P<what>[^\r\n]*)\))?)(?=; |$)",
-        detail.rstrip(),
+        + r"(?: \((?P<what>[^\r\n]*)\))?)(?=; |$))",
+        detail,
     )
     if match is None:
         return NoMirrorBusyRefusal()
-    session = (match["session"] or "").strip()
+    if match["repository"]:
+        try:
+            value, end = cast(tuple[object, int], json.JSONDecoder().raw_decode(detail, match.end()))
+        except (ValueError, RecursionError):
+            return NoMirrorBusyRefusal()
+        if end == len(detail) or detail.startswith("; ", end):
+            match value:
+                case {"session": str(session), "what": str(what)}:
+                    session = floor_claims.claim_display_field(session)
+                    if session:
+                        label = floor_claims.claim_display_field(what)
+                        return MirrorBusyRefusal(KnownMacJob(f"session {session} ({label})"))
+                case _:
+                    pass
+        return NoMirrorBusyRefusal()
+    session = floor_claims.claim_display_field(match["session"] or "")
     what: str | None = match["what"]
     if what is not None and what not in (MirrorBusyCheck.LEASE.value, MirrorBusyCheck.PROCESS.value):
-        return MirrorBusyRefusal(KnownMacJob(f"session {session} ({what})"))
+        return MirrorBusyRefusal(KnownMacJob(f"session {session} ({floor_claims.claim_display_field(what)})"))
     check = MirrorBusyCheck(what or "")
     holder = RecordedMirrorSession(session, check) if session and session != "unreadable" else UnreadableMacHolder(check)
     return MirrorBusyRefusal(holder)
@@ -3052,7 +3068,8 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         + """printf '\\n%s\\n' "$trim_status"; } 2>&1 | LC_ALL=C awk '"""
         + r'{ sub(/\r$/, "") } /[^[:space:]]/ { detail = last; last = $0 } '
         + 'END { gsub(/[^ -~]+/, " ", detail); '
-        + 'if (length(detail) > 240) detail = substr(detail, 1, 119) "..." substr(detail, length(detail) - 117); '
+        + f'if (length(detail) > {floor_claims.DIAGNOSTIC_FIELD_CHARS}) '
+        + 'detail = substr(detail, 1, 119) "..." substr(detail, length(detail) - 117); '
         + """printf "%s %s", last, detail }') """
         + "|| trim_report='1 cannot read trim output'; "
         + 'trim_status=${trim_report%% *}; trim_detail=${trim_report#* }; '
@@ -4044,10 +4061,6 @@ def claimed_run(
         if (isinstance(remote_status, (MalformedMacVerdict, MacSshLocalError))
                 or isinstance(remote_status, MissingMacStatus) and isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
             return MacCleanupUnconfirmed(elapsed_seconds(started), remote_status.detail)
-        if isinstance(remote_status, MirrorBusyRefusal):
-            release_allowed = True
-            write_mirror_busy(config, repository.name, request.target)
-            return BusyMacDecline(remote_status.holder, elapsed_seconds(started))
         if not isinstance(remote_status, (ReportedMacStatus, MacNextestSetupFailed)):
             if isinstance(controller.pending, PendingStartOperation):
                 settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot)
@@ -4064,6 +4077,10 @@ def claimed_run(
             release_allowed = isinstance(checked, LeftoversEnded)
             observe_cleanup(evidence, checked)
             report_leftover_check(checked, request)
+            # A busy line can come from the test. Use it only after cleanup confirms that the work ended.
+            if release_allowed and isinstance(remote_status, MirrorBusyRefusal):
+                write_mirror_busy(config, repository.name, request.target)
+                return BusyMacDecline(remote_status.holder, elapsed_seconds(started))
             detail = (remote_status.detail if isinstance(remote_status, MissingMacStatus)
                       else "runner sent no final status")
             return LostMacRun(elapsed_seconds(started), detail)
@@ -5120,11 +5137,12 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         outcome = placement.AttemptCompleted(result.status)
     elif isinstance(result, NoTestMatchedOnMac):
         outcome = placement.AttemptDeclined("no_tests")
-    elif (isinstance(result, LostMacRun) and evidence.cleanup == "confirmed"
+    elif (isinstance(result, (LostMacRun, BusyMacDecline)) and evidence.cleanup == "confirmed"
           and isinstance(controller.pending, SettledDispatchOperations)):
-        outcome = (placement.PrelaunchRefused("lost")
+        reason = result.reason if isinstance(result, BusyMacDecline) else "lost"
+        outcome = (placement.PrelaunchRefused(reason)
                    if not evidence.launch_authorized and isinstance(evidence.execution, execution_identity.ExecutionNotStarted)
-                   else placement.AttemptDeclined("lost"))
+                   else placement.AttemptDeclined(reason))
     elif (isinstance(result, (DeclinedMacRun, BusyMacDecline))
           and isinstance(evidence.execution, execution_identity.ExecutionNotStarted)):
         outcome = placement.PrelaunchRefused(result.reason)

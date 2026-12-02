@@ -567,6 +567,25 @@ class RunnerCompletionTests(unittest.TestCase):
             self.assertEqual(controller.stream_mac_run(["ssh", "fixture", "run"]), offload.ReportedMacStatus(42))
         self.assertNotIn("mac_exit=42", log.getvalue())
 
+    def test_busy_removal_before_ssh_disconnect_leaves_start_pending(self) -> None:
+        controller = offload.ProcessController()
+        controller.native_verdict = offload.NativeMacVerdictChannel(Path("fixture-fence"), "fixture-attempt")
+        transport = b"client_loop: send disconnect: Broken pipe\n"
+        for refusal in (
+            b'held by session claim-holder (gate tests)',
+            b'held by repository claim {"session": "claim-holder", "what": "gate tests"}',
+            b'held by session claim-holder',
+            b'held by a live claim',
+        ):
+            output = b"test running\ncopies: /mirror/hana: busy; " + refusal + b"\n"
+            with (self.subTest(refusal=refusal), fixture_ssh_process(output, transport, 255) as process,
+                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as log):
+                answer = controller.stream_mac_run(["ssh", "fixture", "run"])
+                self.assertIsInstance(controller.pending, offload.PendingStartOperation)
+                self.assertIsInstance(controller.attempt_evidence.execution, execution_identity.ExecutionEvidenceUnavailable)
+                self.assertIsInstance(answer, offload.MacSshDisconnected)
+                self.assertIn(output.decode(), log.getvalue())
+
     def test_capture_timeout_closes_the_pipes_before_reaping(self) -> None:
         arguments = ["ssh", "fixture", "true"]
         controller = offload.ProcessController()
@@ -1218,6 +1237,15 @@ class MacPlacementWaitTests(unittest.TestCase):
 
 @final
 class BusyHolderTests(unittest.TestCase):
+    def test_mirror_busy_refusal_reads_only_the_structured_repository_job(self) -> None:
+        for what in ("mirror lease", "mirror process check", 'test (workspace); retry "quoted"'):
+            with self.subTest(what=what):
+                holder = json.dumps({"session": "claim-holder", "what": what})
+                detail = (f"copy: rsync: copies: /mirror/hana: busy; held by repository claim {holder}"
+                          + "; rsync error: code 12 (protocol error)")
+                self.assertEqual(offload.mirror_busy_refusal(detail),
+                                 offload.MirrorBusyRefusal(offload.KnownMacJob(f"session claim-holder ({what})")))
+
     def test_mirror_busy_refusal_reads_the_repository_claim_holder(self) -> None:
         detail = ("copy: rsync: copies: /mirror/hana: busy; "
                   "held by session claim-holder (test (workspace); retry); rsync error: code 12")
@@ -2696,6 +2724,17 @@ select.select([], [], [], 2)
                         else:
                             self.assertEqual(copies.owned_remote_mirrors(owner.id), [])
                 self.assertFalse(self.claim_file.exists())
+
+    def test_busy_run_output_keeps_claim_when_leftovers_remain(self) -> None:
+        self.fixture["run_status_reported"] = False
+        self.fixture["run_lines"] = [{"stream": "stdout", "text": "copies: /mirror/hana: busy; held by a live claim"}]
+        self.fixture["cleanup_lines"] = ["leftovers=3", "rc=0"]
+        self.sync_fixture()
+        result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("lost", "cleanup_unconfirmed")
+        self.assertTrue(self.claim_file.exists())
+        self.assertTrue(any("select_leftovers()" in event["args"][-1] for event in self.events_for("ssh")))
 
     def test_copy_refusal_records_cleanup_without_receiver_proof_as_unconfirmed(self) -> None:
         self.fixture["rsync_status"] = 23

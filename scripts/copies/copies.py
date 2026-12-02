@@ -2273,8 +2273,8 @@ def remote_lease_path(mirror: RemoteFolderRegistration) -> Path:
     return remote_registry() / (remote_key(mirror.host, mirror.path) + ".lease")
 
 
-def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:
-    """Read the recorded pid and session together before resolving the live holder's name."""
+def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str | HolderNotRecorded:
+    """Read the session from a registration that matches the live lease PID."""
     try:
         raw = cast(object, json.loads(remote_record_path(mirror).read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -2283,8 +2283,16 @@ def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: L
         return HolderNotRecorded()
     fields = cast(dict[str, object], raw)
     session = fields.get("session")
-    if fields.get("holder_pid") != pid or not isinstance(session, str):
+    recorded_pid = fields.get("holder_pid")
+    if type(recorded_pid) is not int or recorded_pid != pid or not isinstance(session, str):
         return HolderNotRecorded()
+    return session
+
+
+def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:
+    session = registered_lease_session(mirror, pid)
+    if isinstance(session, HolderNotRecorded):
+        return session
     names = staff_names.read()
     if isinstance(names, UnavailableStaffNames):
         return HolderNameUnavailable()
@@ -2335,8 +2343,13 @@ def held_remote_mirrors() -> tuple[floor_claims.HeldMirror, ...]:
         pids = file_lock.held_flock_pids([device for _, device in devices])
     except OSError:
         return ()
-    return tuple(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path), mirror.session)
-                 for mirror, device in devices if device in pids)
+    held: list[floor_claims.HeldMirror] = []
+    for mirror, device in devices:
+        if (pid := pids.get(device)) is not None:
+            session = registered_lease_session(mirror, pid)
+            held.append(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path),
+                                               session if isinstance(session, str) else ""))
+    return tuple(held)
 
 
 def record_remote_holder(mirror: RemoteFolderRegistration) -> None:
@@ -3269,15 +3282,18 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                 holder = claims.matching_claim(str(tree), tree.parent,
                     exemption=floor_claims.MirrorIdentity(args.host, args.path))
                 match holder:
-                    case floor_claims.RepositoryClaimHolder(session=session, what=what):
-                        label = " ".join(what.splitlines())
-                        raise CopyError(f"{tree}: busy; held by session {session} ({label})")
-                    case floor_claims.HeldMirror(session=session):
-                        raise CopyError(f"{tree}: busy; held by session {session}")
-                    case floor_claims.UnknownClaimHolder():
-                        raise CopyError(f"{tree}: busy; held by a live claim")
+                    case floor_claims.RepositoryClaimHolder(session=session, what=what) if (
+                            clean_session := floor_claims.claim_display_field(session)):
+                        label = json.dumps({"session": clean_session, "what": floor_claims.claim_display_field(what)},
+                                           ensure_ascii=False)
+                        raise CopyError(f"{tree}: busy; {floor_claims.REPOSITORY_CLAIM_REFUSAL}{label}")
+                    case floor_claims.HeldMirror(session=session) if (
+                            clean_session := floor_claims.claim_display_field(session)):
+                        raise CopyError(f"{tree}: busy; held by session {clean_session}")
                     case floor_claims.NoMatchingClaim():
                         pass
+                    case _:
+                        raise CopyError(f"{tree}: busy; held by a live claim")
             record = tree / floor_claims.MIRROR_RECORD
             raw = floor_claims.read_mirror_record(record if record.exists() else authority)
             marker_owner = raw.get("owner")
