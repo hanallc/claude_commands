@@ -38,7 +38,7 @@ from urllib.parse import unquote, urlsplit
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_index, git_rescue,
-    process_group, process_start, scratch, session_folder,
+    process_group, process_start, scratch, session_call, session_folder,
 )
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
@@ -50,12 +50,13 @@ from scripts.lib.copy_record import (
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
 from scripts.lib.build_copies import CopyGitFailure, source_checkout
+from scripts.build_queue.admission_wire import RunIdentity
 from scripts.build_queue.admission_records import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
     copy_owner_admission, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
 )
-from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, copy_owner
+from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
 from scripts.lib.build_steps import (
     GATE_SCRIPTS,
     TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
@@ -471,6 +472,11 @@ def commit_at(repo: Path, revision: str) -> str:
 
 def caller_owner() -> str:
     """Read the calling session's owner from the local staff record."""
+    return str(caller_owner_row().id)
+
+
+def caller_owner_row() -> StaffRow:
+    """Read the calling session's unit owner row from the local staff record."""
     from scripts.production import staff
 
     try:
@@ -480,7 +486,7 @@ def caller_owner() -> str:
     row = record.owner_of(staff.caller_identity())
     if row is None:
         raise CopyError("calling session has no staff row or unit owner")
-    return str(row.id)
+    return row
 
 
 type GitSettings = dict[str, list[str]]
@@ -1598,7 +1604,7 @@ def gate_command_source_check(command: Sequence[str], *,
 def _command_copy(
     owner: str, repo: str | Path, policy: SourcePolicy, command: Sequence[str], *,
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
-    check_source: Callable[[Path], None] | None = None,
+    check_source: Callable[[Path], None] | None = None, replaces: tuple[RunIdentity, ...] = (),
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
     from scripts.build_queue import first_step
@@ -1620,7 +1626,7 @@ def _command_copy(
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
                 admission = first_step.admitted_run(command, source, targets=gate_targets,
-                                                    place_unnamed_gate=place_unnamed_gate)
+                                                    place_unnamed_gate=place_unnamed_gate, replaces=replaces)
                 admitted = scope.enter_context(admission)
                 tree = scope.enter_context(standing(owner, source, policy, merge=merge, step=label, command=command))
                 admitted.handoff(tree)
@@ -2744,6 +2750,41 @@ def mirror_blocks(tree: Path) -> int:
     return int(size[0]) * 1024 if answer.returncode == 0 and size and size[0].isdigit() else 0
 
 
+def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
+    """Return the unit's numbered copy folders in one repository, or in every repository."""
+    if repo is not None:
+        return [build_folders.unit_folder(build_folders.repo_word(repo), unit)]
+    root = build_folders.build_root()
+    try:
+        repositories = sorted(root.iterdir())
+    except FileNotFoundError:
+        return []
+    return [folder for repository in repositories
+            if not build_folders.excluded_build_root_child(repository.name) and repository.is_dir()
+            and (folder := build_folders.unit_folder(repository.name, unit, root=root)).is_dir()]
+
+
+def release_unit_copies(unit: str, repo: Path | None) -> None:
+    """Remove the unit's idle numbered copies under the pool locks. A busy copy stays."""
+    for folder in unit_copy_folders(unit, repo):
+        for result in build_copies.release_unit_copies(folder):
+            if isinstance(result, build_copies.KeptCopy):
+                print(f"kept {result.path}: {result.reason}")
+                continue
+            record_copy_release(result.path, result.bytes_freed)
+            print(f"removed {result.path}")
+
+
+def record_copy_release(copy: Path, freed: int) -> None:
+    """Write one build log row for a released numbered copy, as a mirror removal does."""
+    from scripts.buildlog import record
+
+    try:
+        record.sweep_trim(os.path.abspath(copy), freed, "whole", "copy release", time.time())
+    except OSError as error:
+        print(f"copies: could not record removal of {copy}: {error}", file=sys.stderr)
+
+
 def record_mirror_removal(tree: Path, freed: int) -> None:
     """Write one build log row for a whole mirror removal, as the sweep takes do."""
     from scripts.buildlog import record
@@ -3005,6 +3046,19 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
         return subprocess.CompletedProcess(command, wait_command_child(start))
 
 
+def replaced_runs(values: Sequence[str]) -> tuple[RunIdentity, ...]:
+    """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
+    from scripts.build_queue import admission_client
+
+    runs: list[RunIdentity] = []
+    for value in values:
+        run = admission_client.parse_run_identity(value)
+        if not isinstance(run, RunIdentity):
+            raise CopyError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
+        runs.append(run)
+    return tuple(runs)
+
+
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
     from scripts.build_queue import first_step
@@ -3022,6 +3076,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     source = Path(args.repo or "").expanduser().resolve()
     check_source = gate_command_source_check(command, numbered_copy=True)
     verification = verify_command(command)
+    replaces = replaced_runs(args.replaces)
+    if replaces and isinstance(verification, VerifyCommand):
+        raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
@@ -3052,7 +3109,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                     raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
                 targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
-                                                         gate_targets=targets, check_source=check_source))
+                                                         gate_targets=targets, check_source=check_source,
+                                                         replaces=replaces))
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
@@ -3455,6 +3513,7 @@ class CopyArguments(argparse.Namespace):
     merge: str | None = None
     publish: list[str] = []
     targets: str = ""
+    replaces: list[str] = []
     lease_fd: list[int] = []
     command: list[str] = []
     source: str = ""
@@ -3545,6 +3604,8 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
     _ = run.add_argument("--targets", default="", help="name the gate targets in a comma-separated list")
+    _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_ID", dest="replaces",
+                         help="replace a waiting run of your unit and keep the earliest place (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",
                          help="copy a built relative path into a scratch folder")
     _ = run.add_argument("command", nargs=argparse.REMAINDER)
@@ -3583,6 +3644,34 @@ def run_type_check(args: CopyArguments) -> int:
     if status not in (0, 1):
         tell(f"The type check ended with exit {status}")
     return status
+
+
+# These exits of detached_runs.py start end the call: started, at the live-run limit, or refused by its gate.
+DETACH_END_STATUSES = (0, 4, 125, 126)
+# detached_runs.py start exit 3: the caller is not a worker, unit director or showrunner.
+RUN_ATTACHED_STATUS = 3
+
+
+def detach_run(arguments: list[str]) -> int | None:
+    """Start a run that a Claude session typed again under detached_runs.py (List 1079).
+
+    A session stop (a move, a restart) ends every command in the session's shell; a detached run keeps
+    its queue place and sends its result to the session. Codex workers detach their runs themselves.
+    Return the exit status of this call, or None when the run stays attached here.
+    """
+    if (os.environ.get("UNIT_DETACHED_RUN") or os.environ.get("CODEX_THREAD_ID")
+            or not os.environ.get("CLAUDE_CODE_SESSION_ID") or not session_call.typed_by_session(os.getpid())):
+        return None
+    scripts = Path(__file__).resolve().parents[1]
+    python = str(scripts / "lib" / "py")
+    status = subprocess.run([python, str(scripts / "agents" / "detached_runs.py"), "start",
+                             "--label", f"copies.py {shlex.join(arguments)}",
+                             "--", python, str(Path(__file__).resolve()), *arguments]).returncode
+    if status in DETACH_END_STATUSES:
+        return status
+    if status != RUN_ATTACHED_STATUS:
+        print(f"copies: detached_runs.py could not detach this run (exit {status}); running attached", file=sys.stderr)
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3648,6 +3737,9 @@ def main(argv: list[str] | None = None) -> int:
             policy: SourcePolicy = (WorktreeSource(args.commit, args.apply_uncommitted) if args.apply_uncommitted else
                                     CommittedSource(args.commit))
             merge: MergePolicy = MergeRevision(args.merge) if args.merge else NoMerge()
+            detached = detach_run(sys.argv[1:] if argv is None else argv)
+            if detached is not None:
+                return detached
             return run_copy(args, command, policy, merge)
         if args.action == "gate-step":
             return run_gate_step(args, command_tail(args.command))
@@ -3658,7 +3750,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
-            remove_trees(caller_owner(), scope)
+            owner = caller_owner_row()
+            release_unit_copies(owner.name, None if args.repo is None else Path(args.repo).expanduser().resolve())
+            remove_trees(str(owner.id), scope)
     except RunTerminated:
         print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
         return TERMINATED_EXIT

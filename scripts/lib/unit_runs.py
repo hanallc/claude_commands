@@ -247,6 +247,11 @@ def state_dir() -> Path:
     return Path.home() / ".local/state"
 
 
+def staff_run_folder(staff_id: str) -> Path:
+    """The run folder of a staff member that has no open run of its own."""
+    return state_dir() / "staff" / "workers" / staff_id
+
+
 def history_root_in(state: Path) -> Path:
     """The history folder inside one state folder, as history_root picks it, for a reader given that folder."""
     return moved_folder(state / HISTORY_NAME, state / FORMER_HISTORY_NAME)

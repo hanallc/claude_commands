@@ -65,6 +65,8 @@ from scripts.build_queue.admission_wire import (
     QueueHeadDrop as QueueHeadDrop,
     QueueUndoRequest as QueueUndoRequest,
     KeptPlaceEndRequest as KeptPlaceEndRequest,
+    ServiceReloadRequest as ServiceReloadRequest,
+    RunWithdrawRequest as RunWithdrawRequest,
     QueueMoved as QueueMoved,
     QueueMoveConflict as QueueMoveConflict,
     WordsNotGiven as WordsNotGiven,

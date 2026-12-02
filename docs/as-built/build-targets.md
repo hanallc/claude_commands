@@ -133,12 +133,14 @@ The retained remote helpers remain unreachable from these three commands.
 Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
 The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.
 The release time must be in the future.
-Both keep the target held until explicit release.
+Both keep the target held until the release time or an earlier release.
 A holder file uses its holder's fixed staff ID.
 Its `release_eta` stores the release instant; old `"unknown"` values remain readable.
-At that instant, status shows `release overdue since HH:MM <zone>`.
-The enforcer sends the holder one overdue message and keeps the hold in force.
-The holder releases the hold or repeats clear or drain with a later ETA.
+At that instant, the enforcer releases the hold and sends the holder one message (List 288).
+The user gets no message for a hold that ends.
+The holder can release the hold earlier, or repeat clear or drain with a later ETA to extend it.
+Under the release lock, the enforcer reads the holder file again, so an extended hold stays.
+If the enforcer does not run, status shows `release overdue since HH:MM <zone>`.
 `HolderIdentity.name` supplies the current display name.
 An explicit holder outside staff keeps its given key.
 Without `--holder`, the caller's native session must resolve to a staff member.
@@ -505,8 +507,8 @@ clones, mktemp folders, scratchpad clones, scratch.py folders, other `/tmp`,
 Real budget and floor takes write one `sweep_trim` build-log row per affected
 target through `record.sweep_trim`. It records the host, absolute `folder`, UTC
 `at`, confirmed `bytes_freed`, `extent` (`whole` or `partial`) and `cause`
-(`budget take` or `floor take`). Mac session and mirror removals also write the causes
-`abandoned session` and `mirror removal`; the natedev readers skip them. `whole` means none of the scanned build units
+(`budget take` or `floor take`). Mac session removals, mirror removals and numbered copy releases also write the causes
+`abandoned session`, `mirror removal` and `copy release`; the natedev readers skip them. `whole` means none of the scanned build units
 or incremental directories remain. Only successful last-link unlinks count as
 freed bytes; artifacts still linked from a clone free nothing. The floor writes
 the row before releasing the target's locks. Orphan cleanup alone writes no

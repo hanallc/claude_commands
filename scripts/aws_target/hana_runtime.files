@@ -79,6 +79,7 @@ scripts/lib/python_startup/sitecustomize.py
 scripts/lib/release_waiter.py
 scripts/lib/removal_guard.py
 scripts/lib/scratch.py
+scripts/lib/session_call.py
 scripts/lib/session_folder.py
 scripts/lib/session_paths.py
 scripts/lib/showrunner_state.py

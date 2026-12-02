@@ -506,6 +506,26 @@ The service persists run places with waiter places through the generic codec in 
 After a restart, the service restores live run places and removes ended run places.
 Older run records use empty defaults for the queue row ID and repository name.
 
+### Waiting runs of one unit
+
+A unit can have more than one waiting run in each repository (List 590).
+A new run enters the line as its own run. Without `--replace`, it replaces no other run.
+A run id is `pid:start`, the value of `BUILDLOG_RUN`.
+`copies.py run --replace <run id>` replaces a waiting run of the same unit and repository. The option can repeat.
+The new run takes the earliest place of the runs it replaces, of any job.
+Each replaced run ends with `Replaced: a newer run of <unit> took the place of this run.`
+The service refuses a `--replace` that names a run that does not wait, or a run of another unit or repository. The new run then does not enter the line.
+A verify run takes no `--replace`, because `verify.sh` makes its own first request.
+At the first wait of a copies run, the client reads the view once.
+It names the other waiting runs of the unit and repository, with run id, job and place, and the number of waiting steps in the line.
+For each run it prints `Submit with --replace <run id> to keep place <N>.`, and then the withdraw command.
+nate chose the name `--replace` (12-01, via bob).
+`queue_place.py withdraw <run id>` removes one waiting run of the caller's unit. It sends a `RunWithdrawRequest`, which needs the service account.
+The withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
+The service refuses a withdraw of a run with a grant, an ended run, or a run of another unit.
+A failed run keeps its place for the next run of its key: unit, repository and job kind.
+When runs of the key wait, only the oldest of them takes the failed place.
+
 ### The admission service
 
 `scripts/build_queue/admission_service.py` is the only live admitter. Its epoll loop owns the queue and reservations.
@@ -1483,6 +1503,21 @@ Under systemd, the service then runs the new code in the same process with `exec
 It sends `RELOADING=1` before `execv` and `READY=1` when the new listener is ready, so the systemd restart delay does not apply.
 One case keeps the delay: a source change found while the service restores its state at start, with an unusable first configuration, stops the service before it takes the inherited socket. systemd then restarts it after its normal delay.
 The service logs the changed source paths before `execv`.
+
+A producer or a showrunner can ask for the same reload in place with `/build:reload "<reason>"` (List 1066).
+The skill runs `admission_client.py reload --words "<reason>"`.
+The client sends one `service_reload` request with its session id and the words.
+The service reads the staff record and accepts only a `producer` or `showrunner` row.
+It refuses any other session with "Refused: only a producer or a showrunner can reload the build queue. Send the reason to your showrunner."
+It also refuses empty words, an unreadable staff record and a caller with another uid.
+On acceptance the service writes the actor, the staff id and the words in the journal and sends `Ok`.
+It answers no other request after that.
+When the `Ok` has left the caller's connection, it saves its state and runs the same `execv` reload.
+The journal line before `execv` names the actor and the words.
+The client then reads the view from the new process and prints three lines:
+the request time in the user zone with the actor and the words,
+the reload time and the source revision,
+and the waiting and running run counts before and after the reload.
 The replacement sends `READY=1`, then hashes the Python sources under `scripts` and logs the hash.
 The hash includes sources that load only after startup.
 A failed start of the new code exits, and `Restart=always` starts the service again.

@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 
-from scripts.aws_target.daily_limit import DailyLimitScope
+from scripts.aws_target.daily_limit import DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.gate_pin import GatePin, gate_pin
 from scripts.build_queue import placement
 from scripts.build_queue.scaler_reading import UNAVAILABLE_PROVIDER, ScalerChild, ScalerReadingFailed
@@ -27,7 +27,8 @@ LIVE_SWITCH_INTERVAL = 0.05
 def availability(*, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
                  ) -> placement.Available | placement.Unavailable:
     """Use CPU time without a pause, as the ledger reading of the real provider does."""
-    _ = daily_limit
+    if isinstance(daily_limit, OutsideDailyLimit):
+        time.sleep(3600)
     if pin.pinned:
         return placement.Unavailable(pin.words())
     if mode is SuiteMode.TARGETED:
@@ -193,6 +194,37 @@ class ScalerChildTests(unittest.TestCase):
         self.assertFalse(reader.is_alive())
         self.assertEqual([seconds for seconds in answer_seconds if seconds >= VIEW_ANSWER_SECONDS], [])
         self.assertIn(placement.AllowedHost(), readings)
+
+    def test_an_aws_reading_stuck_in_the_pipe_read_does_not_block_the_service_close(self) -> None:
+        from scripts.build_queue.admission_test_support import AdmissionFixture
+
+        child = ScalerChild(__name__)
+        failures: list[ScalerReadingFailed] = []
+
+        def read_stuck() -> None:
+            try:
+                # The fake provider never answers a run outside the daily limit.
+                _ = child.read(SuiteMode.GATE, OutsideDailyLimit("nate: test"))
+            except ScalerReadingFailed as error:
+                failures.append(error)
+
+        with AdmissionFixture() as fixture:
+            fixture.server.scaler_reader = child
+            reader = threading.Thread(target=read_stuck, name="placement-evidence-aws", daemon=True)
+            reader.start()
+            deadline = time.monotonic() + READING_CPU_SECONDS * 10
+            while child.availability.process is None or not child.availability.lock.locked():
+                self.assertLess(time.monotonic(), deadline, "the AWS reading did not start")
+                time.sleep(0.01)
+            process = child.availability.process
+            started = time.monotonic()
+            fixture.server.close()
+            seconds = time.monotonic() - started
+            reader.join(timeout=READING_CPU_SECONDS * 10)
+        self.assertLess(seconds, READING_CPU_SECONDS * 10)
+        self.assertFalse(reader.is_alive())
+        self.assertIsNotNone(process.poll())
+        self.assertEqual(len(failures), 1)
 
 
 if __name__ == "__main__":
