@@ -223,6 +223,23 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
             self.assertEqual(run_cost.read_placement_run_history(self.state, now + 1, values, policy, home), matched)
             self.assertEqual(decode.call_count, 2)
 
+    def test_placement_history_keeps_its_result_until_a_row_leaves_the_window(self) -> None:
+        self.configure_gate('max_gate_minutes=20\n')
+        values, policy = conf.read(self.root / 'cloud_gate.conf'), conf.read(self.settings)
+        home, size = 'us-east-2', 'c7a.4xlarge'
+        start = 1_800_000_000
+        days = 86400 * policy.whole('run_cost_days')
+        expiry: dict[str, object] = {'attempt': 'kept', 'time': start + 100, 'instance_type': size,
+                                    'mode': 'gate', 'result': run_cost.EXPIRED_RESULT}
+        _ = ledger.CostLedger(self.state).launch_history_path.write_text(json.dumps(expiry) + '\n')
+        first = run_cost.read_placement_run_history(self.state, start + 200, values, policy, home).run_history
+        self.assertIn((size, home, 'gate'), first.evidence.latest_expiries)
+        later = run_cost.read_placement_run_history(self.state, start + 300, values, policy, home).run_history
+        self.assertIs(later, first)
+        gone = run_cost.read_placement_run_history(self.state, start + 101 + days, values, policy, home).run_history
+        self.assertIsNot(gone, first)
+        self.assertEqual(gone.evidence.latest_expiries, {})
+
     def test_placement_history_reindexes_a_rewritten_journal(self) -> None:
         self.configure_gate('max_gate_minutes=20\n')
         values, policy = conf.read(self.root / 'cloud_gate.conf'), conf.read(self.settings)
