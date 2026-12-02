@@ -5440,10 +5440,10 @@ try {
                   const {fontFamily,fontSize,fontWeight}=getComputedStyle(element);
                   return [fontFamily,fontSize,fontWeight];
                 };
-                const textBottom=element=>{
-                  const range=document.createRange();range.selectNodeContents(element);
-                  return range.getBoundingClientRect().bottom;
-                };
+                const firstColumn=columns.querySelector('th');
+                const columnStyle=getComputedStyle(firstColumn);
+                const columnTextTop=firstColumn.getBoundingClientRect().top
+                  + parseFloat(columnStyle.paddingTop) + parseFloat(columnStyle.borderTopWidth);
                 return {title:heading.textContent,font:font(heading),
                   hover:tipText(heading.dataset.tip,latest).join('\\n'),
                   headers:[...columns.querySelectorAll('th:not(.row-action, .kill)')].map(${headerName}),
@@ -5452,7 +5452,7 @@ try {
                   headerHeight:header.getBoundingClientRect().height,
                   columnsHeight:columns.getBoundingClientRect().height,
                   headerOffset:header.getBoundingClientRect().top-columns.getBoundingClientRect().top,
-                  bottomOffset:textBottom(heading)-textBottom(columns.querySelector('th')),
+                  headingOffset:heading.getBoundingClientRect().top-columnTextTop,
                   nextGap:header.nextElementSibling.getBoundingClientRect().top-header.getBoundingClientRect().bottom,
                   extraRow:!!walk.querySelector('.wrow.room, tr.room, tr.queue-title'),
                   runningFont:font(document.querySelector('#walk-title')),
@@ -5474,7 +5474,7 @@ try {
               if(state.beside) {
                 assert.equal(state.aligned,true);
                 assert.ok(Math.abs(state.headerOffset)<=1,'The title and columns use different rows.');
-                assert.ok(Math.abs(state.bottomOffset)<=2,'The title and columns have different text bottoms.');
+                assert.ok(Math.abs(state.headingOffset)<=1,'The title and column text start at different heights.');
               }
               if (comparisonImages) comparisons.push({theme,width,name:'queued_none',...state});
               if (width===1400) await capture(`after-${theme}-queued`,'#walk');
