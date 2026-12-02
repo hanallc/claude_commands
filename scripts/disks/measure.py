@@ -1,7 +1,8 @@
 """Measure each configured drive into the Disks page data file.
 
 One measure at a time: a second call while a measure runs exits at once.
-Each drive's du walk runs at the lowest CPU priority under a memory cap.
+With a cargo-tonnage size file, the folder sizes come from that file, and the measure reads no drive.
+Without one, each drive's du walk runs at the lowest CPU priority under a memory cap.
 du holds only the folders on its current path, so its memory does not grow with the number of files.
 The drives run at the same time.
 """
@@ -30,6 +31,9 @@ from scripts.lib import conf, file_lock, process_stop
 from scripts.lib.atomic_file import write_text_atomic
 
 LOCK_BUSY_EXIT = 3
+TONNAGE_VERSION = 1
+# cargo-tonnage states a drive as ready, walking or error. A walking drive has the sizes so far.
+READY, WALKING, WALK_ERROR = "ready", "walking", "error"
 MOUNT_TABLE = Path("/proc/self/mountinfo")
 # The mount table writes a space, a tab, a newline and a backslash in a path as an octal escape.
 MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
@@ -50,6 +54,9 @@ class Drive(TypedDict):
     floor: NotRequired[int | None]
     tree: NotRequired[Folder]
     error: NotRequired[str]
+    # From cargo-tonnage only: ready or walking, and when the last whole walk ended (None before the first).
+    sizes: NotRequired[str]
+    walked_at: NotRequired[float | None]
 
 
 class DisksData(TypedDict):
@@ -58,6 +65,37 @@ class DisksData(TypedDict):
     render_seconds: float
     keep_bytes: int
     drives: list[Drive]
+    # From cargo-tonnage only: when it last wrote its size file, when Measure now asked for a walk that has not
+    # shown yet, and why the ask failed.
+    sizes_at: NotRequired[float]
+    rewalk_at: NotRequired[float]
+    rewalk_error: NotRequired[str]
+
+
+@dataclass(frozen=True)
+class WalkedDrive:
+    """One drive of the cargo-tonnage size file."""
+
+    state: str
+    walked_at: float | None
+    error: str | None
+    folders: dict[str, int]
+
+
+@dataclass(frozen=True)
+class TonnageSizes:
+    """The cargo-tonnage size file: when it was written, its least folder size, and each drive by mount."""
+
+    updated_at: float
+    keep_bytes: int
+    drives: dict[str, WalkedDrive]
+
+
+@dataclass(frozen=True)
+class SizesFault:
+    """Why the measure has no folder sizes from cargo-tonnage."""
+
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -136,14 +174,108 @@ class MeasureSettings:
     output_folder: Path
     max_depth: int
     max_lines: int
+    # The cargo-tonnage size file, or None for a du walk.
+    tonnage_file: Path | None
+    cache_seconds: int
 
 
 def read_settings() -> MeasureSettings:
     settings = conf.read("disks")
+    tonnage_file = settings.value("tonnage_file", str, allow_blank=True)
     return MeasureSettings(settings.words("drives"), settings.whole("measure.keep_bytes"),
                            settings.text("measure.memory_max"), settings.whole("measure.timeout_seconds"),
                            Path(os.path.expanduser(settings.text("output_folder"))),
-                           settings.whole("measure.max_depth"), settings.whole("measure.max_lines"))
+                           settings.whole("measure.max_depth"), settings.whole("measure.max_lines"),
+                           Path(tonnage_file) if tonnage_file else None, settings.whole("cache_seconds"))
+
+
+def read_tonnage(path: Path) -> TonnageSizes | SizesFault:
+    """Read the cargo-tonnage size file. It is in memory, so no file means that the service did not start since boot."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return SizesFault(f"cargo-tonnage has not written {path} since the last boot")
+    except OSError as error:
+        return SizesFault(f"cannot read {path}: {error.strerror or error}")
+    try:
+        return parse_tonnage(cast(object, json.loads(text)))
+    except ValueError as error:
+        return SizesFault(f"{path} is not a cargo-tonnage size file: {error}")
+
+
+def parse_tonnage(raw: object) -> TonnageSizes:
+    """Check each field of the size file; a wrong field raises ValueError with its name."""
+    record = _mapping(raw, "the file")
+    if record.get("version") != TONNAGE_VERSION:
+        raise ValueError(f"version {record.get('version')!r}, not {TONNAGE_VERSION}")
+    drives: dict[str, WalkedDrive] = {}
+    for entry in _sequence(record.get("drives"), "drives"):
+        drive = _mapping(entry, "a drive")
+        state = drive.get("state")
+        if state not in (READY, WALKING, WALK_ERROR):
+            raise ValueError(f"state {state!r}")
+        error = drive.get("error")
+        if error is not None and not isinstance(error, str):
+            raise ValueError("error is not text")
+        walked_at = drive.get("walked_at")
+        folders = {os.path.normpath(_text(path, "a folder")): _whole(size, "a folder size")
+                   for path, size in _mapping(drive.get("folders"), "folders").items()}
+        drives[os.path.normpath(_text(drive.get("mount"), "mount"))] = WalkedDrive(
+            state, None if walked_at is None else _number(walked_at, "walked_at"), error, folders)
+    return TonnageSizes(_number(record.get("updated_at"), "updated_at"), _whole(record.get("keep_bytes"), "keep_bytes"),
+                        drives)
+
+
+def _mapping(value: object, name: str) -> dict[object, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} is not an object")
+    return cast(dict[object, object], value)
+
+
+def _sequence(value: object, name: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"{name} is not a list")
+    return cast(list[object], value)
+
+
+def _text(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} is not text")
+    return value
+
+
+def _whole(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} is not a whole number")
+    return value
+
+
+def _number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{name} is not a number")
+    return float(value)
+
+
+def request_rewalk(timeout_seconds: int) -> str | None:
+    """Ask cargo-tonnage to walk its drives again. None when it accepts; otherwise the reason."""
+    try:
+        result = subprocess.run(["cargo-tonnage", "rewalk"], capture_output=True, text=True, timeout=timeout_seconds,
+                                check=False)
+    except subprocess.TimeoutExpired:
+        return f"cargo-tonnage rewalk gave no answer in {timeout_seconds} seconds"
+    except OSError as error:
+        return f"cargo-tonnage rewalk did not start: {error}"
+    if result.returncode == 0:
+        return None
+    return (result.stderr.strip().splitlines() or [f"cargo-tonnage rewalk exited {result.returncode}"])[-1]
+
+
+def rewalk_pending(rewalk_at: float, drives: Sequence[Drive], now: float, cache_seconds: int) -> bool:
+    """Whether the walk that Measure now asked for has not shown yet: a ready drive's last walk ended before the ask.
+    A walking drive shows by its own state. The wait ends after cache_seconds."""
+    if now - rewalk_at >= cache_seconds:
+        return False
+    return any(drive.get("sizes") == READY and (drive.get("walked_at") or 0.0) < rewalk_at for drive in drives)
 
 
 Runner = Callable[[Sequence[str], int], subprocess.CompletedProcess[str]]
@@ -233,7 +365,25 @@ def drive_floors(mounts: Sequence[str]) -> dict[int, int | None]:
     return {entry.device: None if entry.root_device and floor is None else entry.floor_bytes for entry in floors}
 
 
-def measure_drive(mount: str, settings: MeasureSettings, floors: dict[int, int | None], runner: Runner) -> Drive:
+def tonnage_drive(drive: Drive, sizes: TonnageSizes | SizesFault) -> Drive:
+    """Add a drive's folder tree from the cargo-tonnage size file, or the reason that it has none."""
+    if isinstance(sizes, SizesFault):
+        drive["error"] = sizes.reason
+        return drive
+    walked = sizes.drives.get(os.path.normpath(drive["mount"]))
+    if walked is None:
+        drive["error"] = "cargo-tonnage does not measure this drive"
+    elif walked.state == WALK_ERROR:
+        drive["error"] = f"cargo-tonnage could not walk this drive: {walked.error or 'no reason given'}"
+    else:
+        drive["tree"] = folder_tree(drive["mount"], walked.folders, sizes.keep_bytes)
+        drive["sizes"], drive["walked_at"] = walked.state, walked.walked_at
+    return drive
+
+
+def measure_drive(mount: str, settings: MeasureSettings, floors: dict[int, int | None], runner: Runner,
+                  tonnage: TonnageSizes | SizesFault | None = None) -> Drive:
+    """Measure one drive: its capacity and floor, then its folder sizes from cargo-tonnage or a du walk."""
     drive: Drive = {"mount": mount}
     try:
         usage = filesystem.filesystem_usage(mount)
@@ -245,6 +395,8 @@ def measure_drive(mount: str, settings: MeasureSettings, floors: dict[int, int |
         drive["total"] = usage.total
     drive["used"], drive["free"] = usage.used, usage.free
     drive["floor"] = floors.get(device)
+    if tonnage is not None:
+        return tonnage_drive(drive, tonnage)
     try:
         result = runner(walk_command(mount, settings), settings.timeout_seconds)
     except subprocess.TimeoutExpired:
@@ -274,7 +426,9 @@ class TimerMeasure(Enum):
 
 def measure(settings: MeasureSettings, runner: Runner = run_command,
             floors: Callable[[Sequence[str]], dict[int, int | None]] = drive_floors,
-            *, reservation: MeasureReservation | TimerMeasure = TimerMeasure.REQUEST) -> int:
+            *, reservation: MeasureReservation | TimerMeasure = TimerMeasure.REQUEST, rewalk: bool = False,
+            ask_rewalk: Callable[[int], str | None] = request_rewalk) -> int:
+    """Measure the drives and publish the data file. Rewalk first asks cargo-tonnage for a new walk."""
     settings.output_folder.mkdir(parents=True, exist_ok=True)
     active = settings.output_folder / disks_page.ACTIVE_FILE
     coordination = settings.output_folder / disks_page.COORD_FILE
@@ -296,10 +450,25 @@ def measure(settings: MeasureSettings, runner: Runner = run_command,
     complete = False
     try:
         started = time.perf_counter()
+        sizes: TonnageSizes | SizesFault | None = None
+        rewalk_at: float | None = None
+        if settings.tonnage_file is not None:
+            rewalk_at = carried_rewalk(settings.output_folder)
+            if rewalk:
+                asked = time.time()
+                if (refused := ask_rewalk(settings.timeout_seconds)) is None:
+                    rewalk_at = asked
+                else:
+                    data["rewalk_error"] = refused
+            sizes = read_tonnage(settings.tonnage_file)
+            if isinstance(sizes, TonnageSizes):
+                data["keep_bytes"], data["sizes_at"] = sizes.keep_bytes, sizes.updated_at
         found = floors(settings.drives)
         with ThreadPoolExecutor(max_workers=len(settings.drives)) as pool:
-            drives = [pool.submit(measure_drive, mount, settings, found, runner) for mount in settings.drives]
+            drives = [pool.submit(measure_drive, mount, settings, found, runner, sizes) for mount in settings.drives]
             data["drives"] = [drive.result() for drive in drives]
+        if rewalk_at is not None and rewalk_pending(rewalk_at, data["drives"], time.time(), settings.cache_seconds):
+            data["rewalk_at"] = rewalk_at
         data["render_seconds"] = time.perf_counter() - started
         complete = True
     finally:
@@ -317,21 +486,34 @@ def measure(settings: MeasureSettings, runner: Runner = run_command,
     return 0
 
 
+def carried_rewalk(folder: Path) -> float | None:
+    """The last measure's open rewalk ask, which this measure keeps until the walk shows."""
+    try:
+        data = cast(object, json.loads((folder / DATA_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    value = cast(dict[str, object], data).get("rewalk_at") if isinstance(data, dict) else None
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--generation", type=int, default=0)
     _ = parser.add_argument("--lock-fd", type=int, default=-1)
+    _ = parser.add_argument("--rewalk", action="store_true", help="ask cargo-tonnage for a new walk first")
     args = parser.parse_args(argv, namespace=MeasureArguments())
     if args.generation == 0 and args.lock_fd == -1:
-        return measure(read_settings())
+        return measure(read_settings(), rewalk=args.rewalk)
     if args.generation <= 0 or args.lock_fd < 0:
         parser.error("--generation and --lock-fd must specify one reservation")
-    return measure(read_settings(), reservation=MeasureReservation(args.generation, file_lock.ExclusiveLock(args.lock_fd)))
+    return measure(read_settings(), reservation=MeasureReservation(args.generation, file_lock.ExclusiveLock(args.lock_fd)),
+                   rewalk=args.rewalk)
 
 
 class MeasureArguments(argparse.Namespace):
     generation: int = 0
     lock_fd: int = -1
+    rewalk: bool = False
 
 
 if __name__ == "__main__":

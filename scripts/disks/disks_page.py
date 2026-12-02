@@ -157,10 +157,28 @@ def measured_at(folder: Path) -> float | None:
     return float(value) if isinstance(value, int | float) else None
 
 
-def launch_measure(generation: int, lock: file_lock.ExclusiveLock) -> None:
-    """Start measure.py with its reserved generation and inherited lock; a thread collects its exit status."""
+def sizes_change(folder: Path) -> bool:
+    """Whether the last measure's sizes still change: cargo-tonnage walks a drive, or a walk that Measure now asked
+    for has not shown yet. Each request then measures again, so the page follows the walk."""
+    try:
+        data = cast(object, json.loads((folder / DATA_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    record = cast(dict[str, object], data)
+    drives = record.get("drives")
+    walking = isinstance(drives, list) and any(isinstance(drive, dict) and cast(dict[str, object], drive).get("sizes") == "walking"
+                                                for drive in cast(list[object], drives))
+    return walking or record.get("rewalk_at") is not None
+
+
+def launch_measure(generation: int, lock: file_lock.ExclusiveLock, rewalk: bool) -> None:
+    """Start measure.py with its reserved generation and inherited lock; a thread collects its exit status.
+    Rewalk asks cargo-tonnage for a new walk first."""
     process = subprocess.Popen([sys.executable, "-m", "scripts.disks.measure", "--generation", str(generation),
-                                "--lock-fd", str(lock.descriptor)], cwd=REPOSITORY, stdin=subprocess.DEVNULL,
+                                "--lock-fd", str(lock.descriptor), *(["--rewalk"] if rewalk else [])],
+                               cwd=REPOSITORY, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                                pass_fds=(lock.descriptor,))
     reap_measure(process)
@@ -183,12 +201,14 @@ def published_generation(folder: Path) -> int:
     return cast(int, cast(dict[str, object], data).get("generation", 0)) if isinstance(data, dict) else 0
 
 
-def start_measure(now: float, launch: Callable[[int, file_lock.ExclusiveLock], None] = launch_measure,
+def start_measure(now: float, launch: Callable[[int, file_lock.ExclusiveLock, bool], None] = launch_measure,
                   *, force: bool = False) -> MeasureRequest:
-    """Start a measure without waiting. Force skips the cache check; a running measure still prevents a launch."""
+    """Start a measure without waiting. Force skips the cache check and asks cargo-tonnage for a new walk;
+    a running measure still prevents a launch."""
     folder = output_folder()
     last = measured_at(folder)
-    if not force and last is not None and now - last < conf.read("disks").whole("cache_seconds"):
+    if (not force and last is not None and now - last < conf.read("disks").whole("cache_seconds")
+            and not sizes_change(folder)):
         return MeasureRequest(MeasureStart.CURRENT, published_generation(folder))
     folder.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(folder / COORD_FILE):
@@ -199,7 +219,7 @@ def start_measure(now: float, launch: Callable[[int, file_lock.ExclusiveLock], N
         try:
             target = published_generation(folder) + 1
             write_text_atomic(folder / ACTIVE_FILE, str(target) + "\n", new_file_mode=0o644)
-            launch(target, lock)
+            launch(target, lock, force)
         finally:
             lock.close()
     return MeasureRequest(MeasureStart.STARTED, target)

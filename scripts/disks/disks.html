@@ -129,6 +129,7 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 <main>
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
+  <p class="action-failure" id="rewalk-failure" role="alert" hidden></p>
   <div class="grid" id="drives"></div>
   <div class="grid" id="cards">
     <section class="card" id="sessions" hidden></section>
@@ -336,6 +337,33 @@ function minutes(seconds) {
   return `${count} minute${count === 1 ? "" : "s"}`;
 }
 
+// cargo-tonnage sizes: a walk that goes on, or sizes that cargo-tonnage has not written for longer than the cache time.
+function sizesNote(drive, sizesAt, now, cacheSeconds) {
+  if (drive.sizes === "walking") return drive.walked_at == null
+    ? "cargo-tonnage is walking this drive for the first time since boot. The sizes so far show."
+    : "cargo-tonnage is walking this drive again. The sizes change as it walks.";
+  if (drive.tree && sizesAt != null && now - sizesAt > cacheSeconds)
+    return `Sizes are old: cargo-tonnage last wrote them ${age(now - sizesAt)}.`;
+  return "";
+}
+
+// Write each drive's sizes note again, so "Sizes are old" shows without new data.
+function refreshSizesNotes() {
+  if (!data) return;
+  const now = Date.now() / 1000;
+  for (const drive of data.drives) {
+    const note = document.querySelector(`#drives .note.sizes[data-mount="${CSS.escape(drive.mount)}"]`);
+    if (!note) continue;
+    note.textContent = sizesNote(drive, data.sizes_at, now, settings.cache_seconds);
+    note.hidden = !note.textContent;
+  }
+}
+
+// The drives change while cargo-tonnage walks or a walk that Measure now asked for has not shown.
+function walking() {
+  return Boolean(data && (data.rewalk_at != null || data.drives.some(drive => drive.sizes === "walking")));
+}
+
 function floorNote(drive) {
   if (drive.floor == null || !drive.total) return "The cleanup floor is unknown.";
   return `Cleanup starts below ${size(drive.floor)} free (${Math.round(100 * drive.floor / drive.total)}%).`;
@@ -476,7 +504,8 @@ function headHtml(drive) {
     html += `<div class="bar"><div class="used" style="width:${(100 * drive.used / drive.total).toFixed(2)}%"></div>${mark}</div>`
       + `<p class="note">${drive.floor == null ? "" : '<span class="mark"></span>'}${floorNote(drive)}</p>`;
   }
-  return html;
+  const sizes = data ? sizesNote(drive, data.sizes_at, Date.now() / 1000, settings.cache_seconds) : "";
+  return html + `<p class="note sizes" data-mount="${esc(drive.mount)}"${sizes ? "" : " hidden"}>${esc(sizes)}</p>`;
 }
 
 // A row that opens and closes answers a click, Enter and space.
@@ -700,6 +729,7 @@ async function readData(current) {
   const next=await response.json();
   if(current()){
     if(!data || next.measured_at!==data.measured_at || next.generation!==data.generation) show(next);
+    else refreshSizesNotes();
     finishMeasure(next);
   }
   return next;
@@ -708,13 +738,24 @@ async function readData(current) {
 function show(next) {
   data = next;
   if (data) render(); else { renderCards(); }
+  showActionFailure(rewalkFailure, data?.rewalk_error ? `Measure now did not start a new walk: ${data.rewalk_error}.` : "");
+  showBusy();
+}
+
+// A measure that runs and a walk that goes on both show as measuring.
+function busyText() {
+  return measuring || walking() ? 'Measuring…' : '';
+}
+
+function showBusy() {
+  document.getElementById("measure-now").disabled=Boolean(busyText());
+  pageRefresh.setBusy(busyText());
 }
 
 function setMeasuring(value) {
   clearTimeout(measureTimer);
   measuring=value;
-  document.getElementById("measure-now").disabled=Boolean(measuring);
-  pageRefresh.setBusy(measuring ? 'Measuring…' : '');
+  showBusy();
   if(measuring) measureTimer=setTimeout(()=>{
     pageRefresh.abandon();
     setMeasuring(null);
@@ -752,7 +793,7 @@ async function loadDisks(supersede=false,current=()=>true){
   }
   if(!current()) return;
   if(data) return {readAt:data.measured_at,renderSeconds:data.render_seconds,answeredAt:Date.now()/1000,
-   busy:measuring ? 'Measuring…' : ''};
+   busy:busyText()};
 }
 const updateSessions = sessionsView(document.getElementById("sessions"));
 stepTip.hoverTips(document.getElementById("tip"), tipFor, fitSessionTip);
@@ -760,8 +801,9 @@ __PAGE_REFRESH_SCRIPT__
 __ACTION_STATUS_SCRIPT__
 const pageRefresh=createPageRefresh(loadDisks,()=>settings.poll_seconds);
 const measureFailure=document.getElementById("measure-failure");
+const rewalkFailure=document.getElementById("rewalk-failure");
 document.getElementById("measure-now").addEventListener("click",async()=>{
- if(measuring) return;
+ if(busyText()) return;
  showActionFailure(measureFailure);
  pageRefresh.abandon();
  const press={since:Date.now()/1000,target:null};

@@ -43,8 +43,25 @@ DU_OUTPUT = du_output(("/fixture/home/natepiano/rust/target", 40 * GIB), ("/fixt
                       ("/fixture/", 70 * GIB))
 
 
-def settings(folder: Path, *drives: str) -> measure.MeasureSettings:
-    return measure.MeasureSettings(drives, KEEP, "2G", 30, folder, 7, 128)
+def settings(folder: Path, *drives: str, tonnage_file: Path | None = None) -> measure.MeasureSettings:
+    return measure.MeasureSettings(drives, KEEP, "2G", 30, folder, 7, 128, tonnage_file, 600)
+
+
+def tonnage_drive(mount: str, state: str = "ready", walked_at: float | None = 900.0, error: str | None = None,
+                  folders: dict[str, int] | None = None) -> dict[str, object]:
+    """One drive of a cargo-tonnage size file, in the agreed form (List 1099)."""
+    return {"mount": mount, "state": state, "walked_at": walked_at, "error": error,
+            "folders": {mount: 3 * GIB} if folders is None else folders}
+
+
+def write_tonnage(path: Path, *drives: dict[str, object], updated_at: float = 990.0, keep_bytes: int = KEEP // 2) -> Path:
+    _ = path.write_text(json.dumps({"version": 1, "host": "natedev", "updated_at": updated_at, "keep_bytes": keep_bytes,
+                                    "drives": list(drives)}))
+    return path
+
+
+def no_walk(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+    raise AssertionError(f"a measure from the size file ran {argv}")
 
 
 def no_floors(mounts: Sequence[str]) -> dict[int, int | None]:
@@ -300,7 +317,8 @@ class MeasureTests(unittest.TestCase):
                 mock.patch.object(measure, "measure", return_value=0) as run:
             try:
                 self.assertEqual(measure.main(["--generation", "8", "--lock-fd", str(lock.descriptor)]), 0)
-                run.assert_called_once_with(settings(folder, str(folder)), reservation=measure.MeasureReservation(8, lock))
+                run.assert_called_once_with(settings(folder, str(folder)), reservation=measure.MeasureReservation(8, lock),
+                                            rewalk=False)
             finally:
                 lock.release()
 
@@ -389,6 +407,137 @@ class MeasureTests(unittest.TestCase):
             self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors),
                              measure.LOCK_BUSY_EXIT)
         self.assertFalse((folder / disks_page.DATA_FILE).exists())
+
+
+
+class TonnageTests(unittest.TestCase):
+    """List 1099: on natedev the folder sizes come from the cargo-tonnage size file; the measure reads no drive."""
+
+    def temporary(self) -> Path:
+        _ = self.enterContext(redirect_stdout(io.StringIO()))
+        return Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def data(self, folder: Path) -> measure.DisksData:
+        return cast(measure.DisksData, json.loads((folder / disks_page.DATA_FILE).read_text()))
+
+    def run_measure(self, folder: Path, sizes: Path, *drives: str, rewalk: bool = False,
+                    answer: str | None = None, now: float = 1000.0) -> list[int]:
+        asks: list[int] = []
+
+        def ask(timeout: int) -> str | None:
+            asks.append(timeout)
+            return answer
+
+        with mock.patch("scripts.disks.measure.time.time", return_value=now):
+            self.assertEqual(measure.measure(settings(folder, *drives, tonnage_file=sizes), no_walk, no_floors,
+                                             rewalk=rewalk, ask_rewalk=ask), 0)
+        return asks
+
+    def test_each_drive_takes_its_tree_state_and_walk_time_from_the_size_file(self) -> None:
+        folder = self.temporary()
+        second = folder / "second"
+        second.mkdir()
+        sizes = write_tonnage(folder / "sizes.json",
+                              tonnage_drive(str(folder), folders={str(folder): 6 * GIB, f"{folder}/a/b": 4 * GIB}),
+                              tonnage_drive(f"{second}/", state="walking", walked_at=None,
+                                            folders={str(second): GIB, f"{second}/c": KEEP}))
+        _ = self.run_measure(folder, sizes, str(folder), str(second))
+        data = self.data(folder)
+        self.assertEqual((data["keep_bytes"], data.get("sizes_at")), (KEEP // 2, 990.0))
+        first, walking = data["drives"]
+        self.assertEqual((first.get("sizes"), first.get("walked_at"), first.get("floor")), ("ready", 900.0, 300 * GIB))
+        self.assertGreater(first.get("total", 0), 0)
+        tree = first.get("tree")
+        assert tree is not None
+        self.assertEqual((tree["size"], [(child["name"], child["size"]) for child in tree["children"]]),
+                         (6 * GIB, [("a/b", 4 * GIB)]))
+        self.assertEqual((walking.get("sizes"), walking.get("walked_at")), ("walking", None))
+        self.assertEqual(walking.get("tree", {}).get("size"), GIB)
+        self.assertNotIn("rewalk_at", data)
+
+    def test_a_missing_or_wrong_file_or_drive_gives_each_drive_its_reason(self) -> None:
+        folder = self.temporary()
+        sizes = folder / "sizes.json"
+        for contents, expected in (
+            (None, f"cargo-tonnage has not written {sizes} since the last boot"),
+            ('{"version": 2}', f"{sizes} is not a cargo-tonnage size file: version 2, not 1"),
+            ("[", f"{sizes} is not a cargo-tonnage size file: Expecting value: line 1 column 2 (char 1)"),
+            (json.dumps({"version": 1, "updated_at": 1, "keep_bytes": 1,
+                         "drives": [tonnage_drive(str(folder), folders={str(folder): -1})]}),
+             f"{sizes} is not a cargo-tonnage size file: a folder size is not a whole number"),
+            (json.dumps({"version": 1, "updated_at": 1, "keep_bytes": 1, "drives": [tonnage_drive("/elsewhere")]}),
+             "cargo-tonnage does not measure this drive"),
+            (json.dumps({"version": 1, "updated_at": 1, "keep_bytes": 1,
+                         "drives": [tonnage_drive(str(folder), state="error", walked_at=None, error="EIO", folders={})]}),
+             "cargo-tonnage could not walk this drive: EIO"),
+        ):
+            with self.subTest(contents=contents):
+                sizes.unlink(missing_ok=True)
+                if contents is not None:
+                    _ = sizes.write_text(contents)
+                _ = self.run_measure(folder, sizes, str(folder))
+                drive = self.data(folder)["drives"][0]
+                self.assertEqual(drive.get("error"), expected)
+                self.assertNotIn("tree", drive)
+                self.assertGreater(drive.get("total", 0), 0)
+
+    def test_measure_now_asks_for_a_walk_and_keeps_the_ask_until_the_walk_shows(self) -> None:
+        folder = self.temporary()
+        sizes = write_tonnage(folder / "sizes.json", tonnage_drive(str(folder), walked_at=900.0))
+        self.assertEqual(self.run_measure(folder, sizes, str(folder), rewalk=True), [30])
+        self.assertEqual(self.data(folder).get("rewalk_at"), 1000.0)
+        self.assertEqual(self.run_measure(folder, sizes, str(folder), now=1005.0), [], "a request alone asks no walk")
+        self.assertEqual(self.data(folder).get("rewalk_at"), 1000.0, "the walk has not shown, so the ask stays")
+        _ = write_tonnage(sizes, tonnage_drive(str(folder), state="walking", walked_at=900.0))
+        _ = self.run_measure(folder, sizes, str(folder), now=1010.0)
+        self.assertNotIn("rewalk_at", self.data(folder), "the walking state shows the walk")
+        _ = write_tonnage(sizes, tonnage_drive(str(folder), walked_at=1020.0))
+        _ = self.run_measure(folder, sizes, str(folder), now=1030.0)
+        self.assertNotIn("rewalk_at", self.data(folder))
+
+    def test_an_ask_that_never_shows_ends_after_the_cache_time(self) -> None:
+        folder = self.temporary()
+        sizes = write_tonnage(folder / "sizes.json", tonnage_drive(str(folder), walked_at=900.0))
+        _ = self.run_measure(folder, sizes, str(folder), rewalk=True)
+        _ = self.run_measure(folder, sizes, str(folder), now=1599.0)
+        self.assertEqual(self.data(folder).get("rewalk_at"), 1000.0)
+        _ = self.run_measure(folder, sizes, str(folder), now=1600.0)
+        self.assertNotIn("rewalk_at", self.data(folder))
+
+    def test_a_refused_ask_records_its_reason_and_still_reads_the_sizes(self) -> None:
+        folder = self.temporary()
+        sizes = write_tonnage(folder / "sizes.json", tonnage_drive(str(folder)))
+        _ = self.run_measure(folder, sizes, str(folder), rewalk=True, answer="cargo-tonnage: the service is down")
+        data = self.data(folder)
+        self.assertEqual(data.get("rewalk_error"), "cargo-tonnage: the service is down")
+        self.assertNotIn("rewalk_at", data)
+        self.assertEqual(data["drives"][0].get("tree", {}).get("size"), 3 * GIB)
+
+    def test_the_rewalk_request_gives_none_or_the_reason(self) -> None:
+        def run(code: int, stderr: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(["cargo-tonnage", "rewalk"], code, "", stderr)
+
+        for result, expected in ((run(0, ""), None), (run(1, "cargo-tonnage: no service\n"), "cargo-tonnage: no service"),
+                                 (run(2, ""), "cargo-tonnage rewalk exited 2"),
+                                 (subprocess.TimeoutExpired(["cargo-tonnage"], 30), "cargo-tonnage rewalk gave no answer in 30 seconds"),
+                                 (FileNotFoundError("no cargo-tonnage"), "cargo-tonnage rewalk did not start: no cargo-tonnage")):
+            with self.subTest(expected=expected), mock.patch("scripts.disks.measure.subprocess.run",
+                                                            side_effect=[result]) as call:
+                self.assertEqual(measure.request_rewalk(30), expected)
+                call.assert_called_once_with(["cargo-tonnage", "rewalk"], capture_output=True, text=True, timeout=30,
+                                             check=False)
+
+    def test_without_a_size_file_the_measure_walks_and_asks_no_walk(self) -> None:
+        folder = self.temporary()
+
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
+
+        self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors, rewalk=True,
+                                         ask_rewalk=lambda _timeout: self.fail("a du measure asked cargo-tonnage")), 0)
+        data = self.data(folder)
+        self.assertEqual((data["keep_bytes"], data["drives"][0].get("tree", {}).get("size")), (KEEP, KEEP))
+        self.assertFalse({"sizes_at", "rewalk_at", "rewalk_error"} & data.keys())
 
 
 if __name__ == "__main__":

@@ -238,6 +238,19 @@ class DisksPageTests(unittest.TestCase):
         self.assertEqual([row["start"] for row in top], [0, 60 * GIB, 90 * GIB, 93 * GIB])
         self.assertEqual(sum(cast(int, row["size"]) for row in top), 100 * GIB)
 
+    def test_a_drive_note_names_a_walk_or_old_sizes(self) -> None:
+        # List 1099: cargo-tonnage states each drive; sizes older than the cache time are old.
+        tree: dict[str, object] = {"name": "/build", "size": 1, "other": 1, "children": []}
+        drives: list[tuple[dict[str, object], int]] = [
+            ({"sizes": "walking", "walked_at": None, "tree": tree}, 1000), ({"sizes": "walking", "walked_at": 900, "tree": tree}, 1000),
+            ({"sizes": "ready", "walked_at": 900, "tree": tree}, 1600), ({"sizes": "ready", "walked_at": 900, "tree": tree}, 4601),
+            ({"error": "cargo-tonnage could not walk this drive: EIO"}, 4601)]
+        calls = [f"sizesNote({json.dumps(drive)}, 1000, {now}, 600)" for drive, now in drives]
+        self.assertEqual(cast(list[str], self.run_page(f"[{', '.join(calls)}]")), [
+            "cargo-tonnage is walking this drive for the first time since boot. The sizes so far show.",
+            "cargo-tonnage is walking this drive again. The sizes change as it walks.",
+            "", "Sizes are old: cargo-tonnage last wrote them 1 hour ago.", ""])
+
     def test_sizes_times_and_the_floor_note_use_the_page_text(self) -> None:
         calls = ("size(3 * GIB / 2)", "size(734 * GIB)", "size(2.6 * 1024 * GIB)", "size(300 * 1024 ** 2)", "share(1, 400)",
                  "age(30)", "age(60)", "age(7200)", "floorNote({floor: 300 * GIB, total: 1500 * GIB})",
@@ -457,6 +470,40 @@ START
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
 
+    def test_a_walk_shows_as_measuring_and_a_refused_walk_shows_its_reason(self) -> None:
+        # List 1099: while cargo-tonnage walks, the sizes change, so the page measures and takes no press.
+        self.assert_status_scenario(r"""
+const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+let generation=1,fileAt=now/1000,drive={mount:'/build',sizes:'walking',walked_at:null},extra={};
+const posts=[];
+function render(){}
+function renderCards(){}
+const fetch=async(url,options)=>{
+ if(url==='measure'){posts.push(options.body);return {ok:true,json:async()=>({state:'current',target:generation})};}
+ return {ok:true,json:async()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[drive],...extra})};
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ check(measureButton.disabled && line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…','A walk shows Measuring.');
+ await measureButton.press();
+ check(!posts.includes('force=1'),'A walk takes no press.');
+ now+=5000;generation++;fileAt=now/1000;drive={mount:'/build',sizes:'ready',walked_at:fileAt};extra={rewalk_at:fileAt-1};
+ await pageRefresh.refresh();
+ check(measureButton.disabled && parts.reason.textContent==='Measuring…','A walk that has not shown yet shows Measuring.');
+ now+=5000;generation++;fileAt=now/1000;extra={rewalk_error:'cargo-tonnage: the service is down'};
+ await pageRefresh.refresh();
+ check(!measureButton.disabled && line.dataset.state==='Live','The end of the walk takes a press again.');
+ check(!rewalkIssue.hidden && rewalkIssue.textContent==='Measure now did not start a new walk: cargo-tonnage: the service is down.',
+  'A refused walk shows its reason.');
+ now+=5000;generation++;fileAt=now/1000;extra={};
+ await pageRefresh.refresh();
+ check(rewalkIssue.hidden,'The next measure clears the reason.');
+ if(failures.length) throw new Error(failures.join('\n'));
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
     def test_a_press_owns_its_request_and_its_deadline_despite_stalled_or_older_reads(self) -> None:
         self.assert_status_scenario(r"""
 const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -657,7 +704,8 @@ const measureButton={disabled:false,addEventListener:(key,run)=>{
  measureButton.press=()=>measureButton.disabled ? undefined : run({currentTarget:measureButton});
 }};
 const measureIssue={hidden:true,textContent:''};
-const elements={'measure-now':measureButton,'measure-failure':measureIssue};
+const rewalkIssue={hidden:true,textContent:''};
+const elements={'measure-now':measureButton,'measure-failure':measureIssue,'rewalk-failure':rewalkIssue};
 document.getElementById=key=>elements[key] || {textContent:JSON.stringify(settingsText)};
 const localStorage={getItem:()=>null};
 """.replace("SETTINGS", json.dumps(SETTINGS))
@@ -927,27 +975,43 @@ async function checkSessionLayout() {
         launches: list[str] = []
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
             folder = Path(directory)
-            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("missing")).state, disks_page.MeasureStart.STARTED)
+            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock, _rewalk: launches.append("missing")).state, disks_page.MeasureStart.STARTED)
             _ = (folder / disks_page.DATA_FILE).write_text(json.dumps({"measured_at": 900}))
-            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("current")).state, disks_page.MeasureStart.CURRENT)
+            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock, _rewalk: launches.append("current")).state, disks_page.MeasureStart.CURRENT)
             _ = (folder / disks_page.ACTIVE_FILE).write_text("1\n")
             with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
-                self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock: launches.append("running")).state, disks_page.MeasureStart.RUNNING)
-            self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock: launches.append("old")).state, disks_page.MeasureStart.STARTED)
+                self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock, _rewalk: launches.append("running")).state, disks_page.MeasureStart.RUNNING)
+            self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock, _rewalk: launches.append("old")).state, disks_page.MeasureStart.STARTED)
             _ = (folder / disks_page.DATA_FILE).write_text("[]")
             self.assertIsNone(disks_page.measured_at(folder))
         self.assertEqual(launches, ["missing", "old"])
+
+    def test_a_walk_keeps_the_sizes_changing_so_each_request_measures(self) -> None:
+        # List 1099: while cargo-tonnage walks a drive, or a walk that Measure now asked for has not shown,
+        # the sizes change, so a request inside the cache time measures again.
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+            folder = Path(directory)
+            for data, state in (({"drives": [{"mount": "/build", "sizes": "ready"}]}, disks_page.MeasureStart.CURRENT),
+                                ({"drives": [{"mount": "/build", "sizes": "walking"}]}, disks_page.MeasureStart.STARTED),
+                                ({"drives": [{"mount": "/build", "sizes": "ready"}], "rewalk_at": 950},
+                                 disks_page.MeasureStart.STARTED)):
+                with self.subTest(data=data):
+                    _ = (folder / disks_page.DATA_FILE).write_text(json.dumps({"measured_at": 900, **data}))
+                    launch = mock.Mock()
+                    self.assertIs(disks_page.start_measure(1000, launch).state, state)
+                    if state is disks_page.MeasureStart.STARTED:
+                        launch.assert_called_once_with(mock.ANY, mock.ANY, False)
 
     def test_a_forced_measure_starts_with_current_data_but_keeps_the_running_lock(self) -> None:
         launches: list[str] = []
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
             folder = Path(directory)
             _ = (folder / disks_page.DATA_FILE).write_text(json.dumps({"measured_at": 900}))
-            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("forced"), force=True).state,
+            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock, _rewalk: launches.append("forced"), force=True).state,
                           disks_page.MeasureStart.STARTED)
             _ = (folder / disks_page.ACTIVE_FILE).write_text("1\n")
             with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
-                self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("running"), force=True).state,
+                self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock, _rewalk: launches.append("running"), force=True).state,
                               disks_page.MeasureStart.RUNNING)
         self.assertEqual(launches, ["forced"])
 
@@ -985,7 +1049,7 @@ raise SystemExit(measure.measure(settings(folder, str(folder)), floors=no_floors
             _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
             children: list[subprocess.Popen[str]] = []
 
-            def launch(generation: int, lock: file_lock.ExclusiveLock) -> None:
+            def launch(generation: int, lock: file_lock.ExclusiveLock, _rewalk: bool) -> None:
                 self.assertEqual(generation, 8)
                 self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
                 with file_lock.exclusive(folder / disks_page.COORD_FILE, wait=False) as coordination:
@@ -1019,7 +1083,7 @@ raise SystemExit(measure.measure(settings(folder, str(folder)), floors=no_floors
             _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
             _ = (folder / disks_page.ACTIVE_FILE).write_text("99\n")
 
-            def launch(generation: int, lock: file_lock.ExclusiveLock) -> None:
+            def launch(generation: int, lock: file_lock.ExclusiveLock, _rewalk: bool) -> None:
                 self.assertEqual(generation, 8)
                 self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
                 with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
@@ -1048,7 +1112,7 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
                 _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
                 children: list[subprocess.Popen[bytes]] = []
 
-                def launch(_generation: int, lock: file_lock.ExclusiveLock) -> None:
+                def launch(_generation: int, lock: file_lock.ExclusiveLock, _rewalk: bool) -> None:
                     child = subprocess.Popen(
                         [sys.executable, "-c", child_code, str(folder), str(lock.descriptor)],
                         pass_fds=(lock.descriptor,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1093,7 +1157,7 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
             launch = mock.Mock()
             self.assertEqual(disks_page.start_measure(1000, launch, force=True),
                              disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 1))
-            launch.assert_called_once_with(1, mock.ANY)
+            launch.assert_called_once_with(1, mock.ANY, True)
 
     def test_the_launcher_passes_the_reserved_descriptor_and_generation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1104,16 +1168,19 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
             process = mock.Mock(wait=collect_exit)
             collector = mock.Mock(start=start_collector)
             try:
-                with mock.patch("scripts.disks.disks_page.subprocess.Popen", return_value=process) as launch, \
-                        mock.patch("scripts.disks.disks_page.threading.Thread", return_value=collector) as thread:
-                    disks_page.launch_measure(8, lock)
-                    launch.assert_called_once_with(
-                        [sys.executable, "-m", "scripts.disks.measure", "--generation", "8",
-                         "--lock-fd", str(lock.descriptor)], cwd=disks_page.REPOSITORY, stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                        pass_fds=(lock.descriptor,))
-                    thread.assert_called_once_with(target=collect_exit, name="disks-measure", daemon=True)
-                    start_collector.assert_called_once_with()
+                for rewalk, flag in ((False, []), (True, ["--rewalk"])):
+                    with self.subTest(rewalk=rewalk), \
+                            mock.patch("scripts.disks.disks_page.subprocess.Popen", return_value=process) as launch, \
+                            mock.patch("scripts.disks.disks_page.threading.Thread", return_value=collector) as thread:
+                        start_collector.reset_mock()
+                        disks_page.launch_measure(8, lock, rewalk)
+                        launch.assert_called_once_with(
+                            [sys.executable, "-m", "scripts.disks.measure", "--generation", "8",
+                             "--lock-fd", str(lock.descriptor), *flag], cwd=disks_page.REPOSITORY, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                            pass_fds=(lock.descriptor,))
+                        thread.assert_called_once_with(target=collect_exit, name="disks-measure", daemon=True)
+                        start_collector.assert_called_once_with()
             finally:
                 lock.release()
 
