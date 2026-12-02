@@ -3093,6 +3093,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             IFS= read -r MAC_FIX_RESULT || true
             IFS= read -r REMOTE_BUILD_TARGET_DIR || true
         } <<< "$result_text"
+        if [[ "$selected_is_mac" == 1 && "$runner_status" == "$LINT_LEFT_QUEUE_STATUS" &&
+                "$result_word" == declined && "$result_reason" == unreachable ]] &&
+                grep -Fxq -- 'mac_placement_check=unreachable' "$MAC_RESULT_FILE"; then
+            mac_placement_retry=1
+        fi
     else
         result_status=$?
         if [[ "$result_status" != 1 ]]; then
@@ -3743,6 +3748,11 @@ placement_once() {
                 printf '%s\n' "${line#left }"
                 buildlog_memory_event left ;;
             refused$'\t'*)
+                if [[ "${mac_placement_retry:-0}" == 1 && ( -n "$PINNED_TARGET" || "$MAC_ONLY" == 1 ) ]]; then
+                    case "${line#*$'\t'}" in
+                        backoff|unreachable) return 78 ;;
+                    esac
+                fi
                 if [[ -n "${PINNED_TARGET:-}" ]]; then
                     pinned_target_refuse "${line#*$'\t'}"
                 fi
@@ -3881,6 +3891,7 @@ take_local_placement() {
 
 route_test() {
     local last_decline="" wait_reason="" wait_holder="" name eligibility reason settings platform refresh_source=0
+    local mac_placement_retry=0
     while IFS=$'\t' read -r name eligibility reason settings platform; do
         if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos && "${natedev_followup:-0}" == 0 ]]; then
             BUILDLOG_MAC=declined
@@ -4016,8 +4027,12 @@ route_test() {
                 continue
             fi
         fi
+        mac_placement_retry=0
         try_reserved_target "$last_decline" || return $?
         [[ "$MAC_PASSED" != 1 ]] || return 0
+        if [[ "$mac_placement_retry" == 1 && ( -n "$PINNED_TARGET" || "$MAC_ONLY" == 1 ) ]]; then
+            continue
+        fi
         if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass did not run" >/dev/null 2>&1 || true

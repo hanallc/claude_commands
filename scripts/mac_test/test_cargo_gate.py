@@ -47,6 +47,9 @@ if mode == "race":
             answer.with_name(answer.name + ".timeout").write_text("timeout")
 if mode == "broken":
     print("not a tab record")
+elif mode == "ssh-failure":
+    print("ssh: Could not resolve hostname natedev", file=sys.stderr)
+    raise SystemExit(255)
 elif mode in ("unreachable", "silent-failure"):
     if mode == "unreachable":
         print("memory admission check failed (no socket); step refused", file=sys.stderr)
@@ -183,26 +186,39 @@ class CargoGateTests(unittest.TestCase):
 
     def test_agent_markers_and_failed_checks_refuse_without_starting_a_program(self) -> None:
         route = "; run it through mac_queue_run.py"
-        cases = [(marker, "", "current", "no placement" + route)
+        cases = [(marker, "", "current", 125, "mac cargo gate refused: no placement" + route)
                  for marker in ("CLAUDECODE", "CODEX_HOME", "SSH_CONNECTION", "SSH_CLIENT")]
         # A failed check names its own cause: a timeout only when the timer ended it.
-        cases += [("SSH_CONNECTION", "episode/attempt", mode, reason) for mode, reason in (
+        cases += [("SSH_CONNECTION", "episode/attempt", mode, 125, f"mac cargo gate refused: {reason}") for mode, reason in (
             ("closed", "placement episode/attempt closed" + route), ("linux", "target is linux" + route),
             ("slow", "no answer in 1s"), ("broken", "invalid placement answer"),
             ("unknown", "placement not found" + route),
             ("unreachable", "placement check failed with status 2: admission service unavailable: no socket"),
             ("silent-failure", "placement check failed with status 2"))]
-        cases += [("SSH_CONNECTION", value, "current", "no placement" + route) for value in
+        cases += [("SSH_CONNECTION", value, "current", 125, "mac cargo gate refused: no placement" + route) for value in
                   ("episode/a;touch injected", "e$(id)/a", "episode/a/b", "episode/a b")]
-        for marker, placement, mode, reason in cases:
-            with self.subTest(marker=marker, mode=mode), tempfile.TemporaryDirectory() as temporary:
+        cases.append(("SSH_CONNECTION", "episode/attempt", "ssh-failure", 75,
+                      "mac cargo gate: cannot reach natedev (ssh status 255): ssh: Could not resolve hostname natedev"))
+        configured_cases = [(125, *case) for case in cases]
+        configured_cases += [(75, "SSH_CONNECTION", "episode/attempt", mode, status, message)
+                             for mode, status, message in (
+                                 ("closed", 2, "mac cargo gate refused: placement episode/attempt closed" + route),
+                                 ("broken", 2, "mac cargo gate refused: invalid placement answer"),
+                                 ("slow", 2, "mac cargo gate refused: no answer in 1s"),
+                             )]
+        for refusal_code, marker, placement, mode, status, message in configured_cases:
+            with (self.subTest(marker=marker, mode=mode, refusal_code=refusal_code),
+                  tempfile.TemporaryDirectory() as temporary):
                 root = Path(temporary)
                 environment = {**self.fixture(root), marker: "1", "MAC_PLACEMENT": placement, "CHECK_MODE": mode}
+                if refusal_code != 125:
+                    settings = root / "config/mac_gate.conf"
+                    _ = settings.write_text(settings.read_text().replace("refusal_exit_code=125", "refusal_exit_code=75"))
                 result = self.run_gate(environment)
-                self.assertEqual(result.returncode, 125, result.stdout + result.stderr)
-                self.assertEqual(result.stderr, f"mac cargo gate refused: {reason}\n")
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, message + "\n")
                 self.assertFalse((root / "runs").exists())
-                if reason == "no placement":
+                if message == "mac cargo gate refused: no placement":
                     self.assertFalse((root / "checks").exists())
                 self.assertEqual(list((root / ".local/state/mac-gate").glob("answer-*")), [])
 

@@ -30,6 +30,8 @@ if (( agent_call )); then
     refuse() {
         local refusal=$(conf_value mac_gate refusal_exit_code) || exit 2
         print -u2 -r -- "mac cargo gate refused: $1${2-; run it through mac_queue_run.py}"
+        # Status 75 is reserved for an SSH placement check failure.
+        (( refusal != 75 )) || refusal=2
         exit $refusal
     }
     placement=${MAC_PLACEMENT:-}
@@ -81,6 +83,10 @@ if (( agent_call )); then
         rm -f -- "$answer" "$timed_out" "$errors"
         if ! parse_answer "$answer_text" "$check_status"; then
             (( ! timer_fired )) || refuse "no answer in ${limit}s" ''
+            if (( check_status == 255 )); then
+                print -u2 -r -- "mac cargo gate: cannot reach natedev (ssh status 255)${error_text:+: ${error_text##*$newline}}"
+                exit 75
+            fi
             (( check_status > 1 )) || refuse 'invalid placement answer' ''
             refuse "placement check failed with status $check_status${error_text:+: ${error_text##*$newline}}" ''
         fi

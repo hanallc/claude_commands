@@ -339,20 +339,85 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
 
     def test_pinned_mac_busy_decline_waits_in_its_episode_and_then_runs(self) -> None:
         # The queue sees a free Mac, but another run takes the claim first. The pinned run waits.
+        registry = self.root / "build_targets.conf"
+        _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,natedev,mac2")
+                              + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n")
+        _ = write_config_fixture(self.root / "mac2.conf", (self.root / "mac_test.conf").read_text(),
+                                 template="mac_test")
+        runner = self.runner.read_text()
+        self.assertIn('    if reason not in ("busy", "blocked")', runner)
+        self.write_executable(self.runner, runner.replace(
+            '    if reason not in ("busy", "blocked")',
+            '    if reason == "unreachable":\n'
+            + '        with result.open("a") as report:\n'
+            + '            report.write("mac_placement_check=unreachable\\n")\n'
+            + '    if reason not in ("busy", "blocked")',
+            1,
+        ))
+        for routing, reason in (
+            (("--target", "mac"), "busy"),
+            (("--target", "mac"), "unreachable"),
+            (("--mac", "needs macOS"), "unreachable"),
+            (("--target", "mac2"), "unreachable"),
+        ):
+            with self.subTest(routing=routing, reason=reason):
+                self.clear_observations()
+                self.check_pinned_mac_decline_retries(routing, reason)
+
+    def check_pinned_mac_decline_retries(self, routing: tuple[str, ...], reason: str) -> None:
+        target = routing[1] if routing[0] == "--target" else "mac"
         free = self.runner_state / "mac-free"
-        process = self.start_verify("test", "sample", "--target", "mac", extra={
+        free.unlink(missing_ok=True)
+        process = self.start_verify("test", "sample", *routing, "--no-cache", extra={
             "TEST_RUNNER_BUSY_UNTIL": str(free), "TEST_RUNNER_MAC": "passed",
             "TEST_RUNNER_STATUS": "0", "TEST_FREE_NOW_FREE": "1",
+            "TEST_RUNNER_BUSY_REASON": reason,
             "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1",
         })
         self.addCleanup(self.stop_verify, process)
         self.wait_for_path(self.runner_state / "placement-refusal.json", (process,))
-        busy = cast(dict[str, object], json.loads((self.runner_state / "placement-refusal.json").read_text()))
-        self.assertEqual(busy["reason"], "busy")
+        refused = cast(dict[str, object], json.loads((self.runner_state / "placement-refusal.json").read_text()))
+        self.assertEqual(refused["reason"], reason)
+        self.assertEqual(refused["target"], target)
         _ = free.write_text("free\n")
+        if reason == "unreachable":
+            admission = caller_admission(self, self.root, self.environment)
+            episode = self.runner_episode()
+
+            def retry_is_scheduled() -> bool:
+                with admission.loop_turn():
+                    return any(saved.assignment.episode == episode
+                               and isinstance(saved.state, placement.ClosedAssignment)
+                               and isinstance(saved.retry, placement.RetryAt)
+                               for saved in admission.server.assignments.values())
+
+            self.wait_until(retry_is_scheduled, "the Mac retry", (process,))
+            with admission.loop_turn():
+                retry = next(saved.retry for saved in admission.server.assignments.values()
+                             if saved.assignment.episode == episode
+                             and isinstance(saved.state, placement.ClosedAssignment)
+                             and isinstance(saved.retry, placement.RetryAt))
+                remaining = max(0, retry.deadline - admission.clock.now())
+            controls = caller_provider_controls(self, admission)
+            if target == "mac2":
+                backoff = placement.TemporaryExclusion("backoff")
+                controls.set_host(target, backoff)
+                controls.advance(remaining)
+
+                def backoff_is_published() -> bool:
+                    with admission.loop_turn():
+                        return any(candidate.destination.target == target and candidate.eligibility == backoff
+                                   for candidate in admission.server.placement_eligibility.get(episode, ()))
+
+                self.wait_until(backoff_is_published, "the mac2 backoff", (process,))
+                self.assertEqual(len(self.runner_events()), 1)
+                controls.set_host(target, placement.AllowedHost())
+            else:
+                controls.advance(remaining)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
-        self.assertNotIn("target mac refused", errors)
+        self.assertNotIn(f"target {target} refused", errors)
+        self.assertNotIn("--mac refused", errors)
         self.assertEqual(self.local_runs(), [])
         events = self.runner_events()
         self.assertGreaterEqual(len(events), 2)
@@ -360,7 +425,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         files = {event["args"][event["args"].index("--assignment-file") + 1] for event in events}
         self.assertEqual(len(files), 1, files)
         self.assertEqual(self.last_call()["mac"], "passed_full")
-        self.assertEqual(self.routing_record()["target"], "mac")
+        self.assertEqual(self.routing_record()["target"], target)
 
     def test_policy_refusals_start_nothing(self) -> None:
         result, = self.parser_results([("test", "sample", "--env", "SHOTS")])

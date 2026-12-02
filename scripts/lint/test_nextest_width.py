@@ -254,19 +254,25 @@ run() {{
     def test_failed_version_check_names_its_first_error_line(self) -> None:
         refusing_bin = self.root / "refusing-bin"
         refusing_bin.mkdir()
-        self.write_executable(refusing_bin / "cargo", shell_lines(
-            "#!/usr/bin/env bash",
-            "echo 'mac cargo gate refused: no answer in 10s; run it through mac_queue_run.py' >&2",
-            "echo 'second line' >&2",
-            "exit 125",
-            "",
-        ))
         path = {"PATH": f"{refusing_bin}{os.pathsep}{self.environment['PATH']}"}
-        result = self.run_shell("require_nextest", extra=path)
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "")
         refusal = "mac cargo gate refused: no answer in 10s; run it through mac_queue_run.py"
-        self.assertEqual(result.stderr, f"cargo nextest is required: {refusal}\n")
+        unreachable = "mac cargo gate: cannot reach natedev (ssh status 255)"
+        for status, message, expected_status, expected_error in (
+            (125, refusal, 2, f"cargo nextest is required: {refusal}"),
+            (75, unreachable, 75, unreachable),
+        ):
+            with self.subTest(status=status):
+                self.write_executable(refusing_bin / "cargo", shell_lines(
+                    "#!/usr/bin/env bash",
+                    f"echo '{message}' >&2",
+                    "echo 'second line' >&2",
+                    f"exit {status}",
+                    "",
+                ))
+                result = self.run_shell("require_nextest", extra=path)
+                self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, expected_error + "\n")
 
     def test_version_check_without_error_text_keeps_the_short_message(self) -> None:
         silent_bin = self.root / "silent-bin"

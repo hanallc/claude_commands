@@ -131,9 +131,24 @@ case "$CMD" in
                     esac
                     shift
                 done
-                env ${BUILD_METADATA_ENV[@]+"${BUILD_METADATA_ENV[@]}"} \
-                  cargo metadata --no-deps --format-version 1 ${BUILD_METADATA_ARGS[@]+"${BUILD_METADATA_ARGS[@]}"} | python3 -c \
-                  'import json, sys; print("build_target_directory=" + json.load(sys.stdin)["target_directory"])' ;;
+                metadata_status=0
+                metadata_args=(metadata --no-deps --format-version 1 ${BUILD_METADATA_ARGS[@]+"${BUILD_METADATA_ARGS[@]}"})
+                metadata=$(env ${BUILD_METADATA_ENV[@]+"${BUILD_METADATA_ENV[@]}"} \
+                  cargo "${metadata_args[@]}") || metadata_status=$?
+                mac_gate_bin="$HOME/.claude/scripts/mac_test/cargo_gate/bin"
+                if (( metadata_status == 75 )) && [[ -n "${MAC_PLACEMENT:-}" && "$PATH" == "$mac_gate_bin:"* ]]; then
+                    # The build succeeded. Only the metadata read can retry without the gate.
+                    metadata_status=0
+                    metadata=$(env PATH="${PATH#"$mac_gate_bin:"}" ${BUILD_METADATA_ENV[@]+"${BUILD_METADATA_ENV[@]}"} \
+                      cargo "${metadata_args[@]}") || metadata_status=$?
+                fi
+                if (( metadata_status == 75 )); then
+                    echo 'lint: cargo build passed, but cargo metadata returned status 75.' >&2
+                    exit 1
+                fi
+                python3 -c 'import json, sys; print("build_target_directory=" + json.load(sys.stdin)["target_directory"])' \
+                  <<< "$metadata"
+                exit "$metadata_status" ;;
   check)        resolve_scope "$@"
                 run cargo check ${SCOPE[@]+"${SCOPE[@]}"} "$@" ;;
   mend-check)   resolve_scope "$@"

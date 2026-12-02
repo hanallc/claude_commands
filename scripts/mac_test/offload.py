@@ -275,6 +275,13 @@ class WaitClaimAdoptionDeclined(DeclinedMacRun):
 
 
 @dataclass(frozen=True)
+class MacPlacementCheckUnavailable(DeclinedMacRun):
+    """The Mac could not reach natedev to check the placement."""
+
+    reason: Literal["unreachable"] = field(default="unreachable", init=False)
+
+
+@dataclass(frozen=True)
 class KnownMacJob:
     """The text identifies the job that holds the Mac."""
     what: str
@@ -2039,6 +2046,8 @@ def write_result(
                        + f"unresolved_count={count}\nevidence_at={evidence.evidence_at}\n")
         if isinstance(result, MacRunOutage):
             details += f"outage=MAC_STATUS_MISSING\noutage_since={result.outage_since}\n"
+        if isinstance(result, MacPlacementCheckUnavailable):
+            details += "mac_placement_check=unreachable\n"
         if isinstance(result, (PassedOnMac, PassedOnTarget)) and result.build_target_directory:
             details += f'build_target_directory={result.build_target_directory}\n'
         _ = destination.path.write_text(
@@ -4065,14 +4074,18 @@ def claimed_run(
             return LostMacRun(elapsed_seconds(started), detail)
         eligibility.linux_version_decline_path(request.target, repository.name).unlink(missing_ok=True)
         setup_failed = isinstance(remote_status, MacNextestSetupFailed)
+        # The Mac Cargo gate uses the existing retry status when its SSH check exits 255.
+        placement_unreachable = isinstance(remote_status, ReportedMacStatus) and remote_status.status == os.EX_TEMPFAIL
         fetch_fence = fence_setup
         if not fetch_fence and post_fetch_cleanup and isinstance(identity, claim_state.ClaimIdentity):
             fetch_fence = dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
         if fetch_fence:
             fetch_fence += INHERIT_DISPATCH_FENCE
         fetched = (fetch_folder(controller, config, request, repository, fence_setup=fetch_fence)
-                   if not recovered_pending and not setup_failed and isinstance(request.fetch, FetchFolder) else FetchNotRun())
-        if (not recovered_pending and post_fetch_cleanup and isinstance(remote_status, ReportedMacStatus)
+                   if not recovered_pending and not (setup_failed or placement_unreachable)
+                   and isinstance(request.fetch, FetchFolder) else FetchNotRun())
+        if (not recovered_pending and not placement_unreachable and post_fetch_cleanup
+                and isinstance(remote_status, ReportedMacStatus)
                 and not isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
             verdict = f"mac_exit={remote_status.status}"
             report = [native_verdict.prefix + verdict, verdict] if native_verdict is not None else [verdict]
@@ -4098,7 +4111,7 @@ def claimed_run(
             release_allowed = False
         elif (post_fetch_cleanup and not fixed_folder and isinstance(identity, claim_state.ClaimIdentity)
                 and pending_start_path(request.target, identity, scope_key=controller.claim_scope_key).exists()
-                and (setup_failed or isinstance(remote_status.cleanup, CleanupUnconfirmed))
+                and (setup_failed or placement_unreachable or isinstance(remote_status.cleanup, CleanupUnconfirmed))
                 and not isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
             settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot)
             release_allowed = isinstance(settlement, StartSettled)
@@ -4112,6 +4125,13 @@ def claimed_run(
         elif not isinstance(remote_status.cleanup, CleanupStreamTimedOut):
             release_allowed = True
         seconds = elapsed_seconds(started)
+        if placement_unreachable:
+            evidence.execution = execution_identity.ExecutionNotStarted()
+            write_backoff(time.time() + config.unreachable_backoff_s, request.target)
+            if routed_mac_command and not release_allowed:
+                return MacCleanupUnconfirmed(seconds, "the Mac could not reach natedev (ssh status 255) and its cleanup did not end")
+            print("mac_test: the Mac could not reach natedev (ssh status 255). The step returns to the queue.")
+            return MacPlacementCheckUnavailable(seconds)
         if isinstance(remote_status, MacNextestSetupFailed):
             evidence.execution = execution_identity.ExecutionNotStarted()
             if routed_mac_command and not release_allowed:

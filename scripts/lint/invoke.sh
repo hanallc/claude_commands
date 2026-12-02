@@ -682,17 +682,23 @@ sweep_after_step() {
     )
 }
 
-# A failed version check prints its first error line, so a refusal such as the
-# Mac cargo gate's names its own cause instead of a missing nextest.
+# Keep the Mac gate's retry status. For other failures, include the first error line.
 require_nextest() {
-    local error
-    if ! error=$(
+    local error status
+    if error=$(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         cargo nextest --version 2>&1 >/dev/null
     ); then
-        echo "cargo nextest is required${error:+: ${error%%$'\n'*}}" >&2
-        exit 2
+        return 0
+    else
+        status=$?
     fi
+    if [[ "$status" == "$LINT_LEFT_QUEUE_STATUS" ]]; then
+        printf '%s\n' "${error%%$'\n'*}" >&2
+        exit "$status"
+    fi
+    echo "cargo nextest is required${error:+: ${error%%$'\n'*}}" >&2
+    exit 2
 }
 
 # Use the logical or physical core count for the nextest width.

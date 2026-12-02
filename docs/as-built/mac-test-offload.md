@@ -651,6 +651,14 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   Reconnect checks use the same deadline and read the verdict for the original attempt.
   A missed deadline with no verdict yields `MacRunOutage` only after the route saves the exact claim fence.
 
+When the Mac Cargo gate's SSH placement check exits 255, the gate returns the retry status 75.
+The runner applies the Mac unreachable backoff and returns the step to its queue place after claim cleanup.
+A step that requires macOS or pins a macOS target waits in the same queue episode.
+The queue can start other steps on natedev.
+If the SSH check fails during the metadata read after a successful build, `lint build` retries only that read without the gate.
+The gate refuses a placement check timeout. A configured refusal status of 75 uses status 2.
+If cleanup cannot confirm the claim can end, the runner retains the claim and Verify stops the run.
+
 ### `verify.sh test` — `scripts/direct/verify.sh`
 
 `test [<package>] --run-ignored only` runs only ignored tests on the selected target.

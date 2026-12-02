@@ -141,16 +141,39 @@ for = ["fixture"]
             _ = invoke.write_text('run() { "$@"; }\n')
             cargo = root / "cargo"
             output = str(root / "cargo output")
-            _ = cargo.write_text(f'#!{sys.executable}\nimport json, sys\n'
-                + 'if sys.argv[1:] == ["build", "--workspace", "--bins"]:\n    raise SystemExit(0)\n'
+            _ = cargo.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
+                + 'from pathlib import Path\n'
+                + 'built = Path(os.environ["HOME"]) / "build-complete"\n'
+                + 'if sys.argv[1:] == ["build", "--workspace", "--bins"]:\n'
+                + '    built.touch()\n    raise SystemExit(0)\n'
+                + 'assert built.exists()\n'
                 + 'assert sys.argv[1:] == ["metadata", "--no-deps", "--format-version", "1"]\n'
                 + f'print(json.dumps({{"target_directory": {output!r}}}))\n')
             cargo.chmod(0o755)
-            environment = {**os.environ, "HOME": str(root), "PATH": str(root) + os.pathsep + os.environ["PATH"]}
-            result = subprocess.run(["bash", str(lint), "build", "--workspace", "--bins"],
-                cwd=root, env=environment, capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "build_target_directory=" + output + "\n")
+            gate = root / ".claude/scripts/mac_test/cargo_gate/bin/cargo"
+            gate.parent.mkdir(parents=True)
+            _ = gate.write_text('''#!/bin/sh
+if [ "$1" = metadata ] && [ "$METADATA_GATE_STATUS" = 75 ]; then
+    test -f "$HOME/build-complete" || exit 2
+    echo 'mac cargo gate: cannot reach natedev (ssh status 255)' >&2
+    exit 75
+fi
+exec "$HOME/cargo" "$@"
+''')
+            gate.chmod(0o755)
+            environment = {**os.environ, "HOME": str(root), "MAC_PLACEMENT": "episode/attempt",
+                           "PATH": os.pathsep.join((str(gate.parent), str(root), os.environ["PATH"]))}
+            for gate_status, stderr in (
+                (0, ""), (75, "mac cargo gate: cannot reach natedev (ssh status 255)\n"),
+            ):
+                with self.subTest(gate_status=gate_status):
+                    (root / "build-complete").unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(lint), "build", "--workspace", "--bins"],
+                        cwd=root, env={**environment, "METADATA_GATE_STATUS": str(gate_status)}, capture_output=True, text=True,
+                        check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "build_target_directory=" + output + "\n")
+                    self.assertEqual(result.stderr, stderr)
 
     def test_build_metadata_receives_the_manifest_path_outside_the_workspace(self) -> None:
         for equals in (False, True):
@@ -2241,6 +2264,35 @@ select.select([], [], [], 2)
         self.clear_events()
         self.assert_declined(self.command(), "backoff")
         self.assertEqual(self.events(), [])
+
+    def test_mac_placement_check_ssh_failure_returns_the_step_to_the_queue(self) -> None:
+        self.fixture.update(run_status_line="mac_exit=75", run_cleanup_line="mac_cleanup=kept")
+        self.sync_fixture()
+
+        result = self.command(assigned_adapter=True)
+
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        values = dict(line.split("=", 1) for line in self.result_path.read_text().splitlines())
+        self.assertEqual(set(values), {"mac", "reason", "seconds", "mac_placement_check"})
+        self.assertEqual(values["mac"], "declined")
+        self.assertEqual(values["reason"], "unreachable")
+        self.assertGreaterEqual(float(values["seconds"]), 0.0)
+        self.assertEqual(values["mac_placement_check"], "unreachable")
+        self.assertIn("the Mac could not reach natedev (ssh status 255)", result.stdout)
+        self.assertNotIn("Treat the failure as real", result.stdout)
+        self.assertFalse(self.claim_file.exists())
+        self.clear_events()
+        self.assert_declined(self.command(assigned_adapter=True), "backoff")
+        self.assertEqual(self.events(), [])
+
+        with self.subTest(cleanup="SSH disconnected"):
+            (self.state_directory / "unreachable_until").unlink()
+            self.fixture.update(run_cleanup_line="", cleanup_status=255, cleanup_lines=[])
+            self.sync_fixture()
+            lost = self.command(assigned_adapter=True)
+            self.assertEqual(lost.returncode, 75, lost.stdout + lost.stderr)
+            self.assert_wire("lost", "cleanup_unconfirmed")
+            self.assertTrue(self.claim_file.exists())
 
     def test_invalid_backoff_file_does_not_skip_probe(self) -> None:
         self.state_directory.mkdir()
