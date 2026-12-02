@@ -51,6 +51,7 @@ A scan of past runs (`plan_history.plan_runs`, project timing, `unit_lookup.read
 `staff_directory` keeps the recorded fields of that run, so `merge_checkpoint.merged_checkpoints` and `production_lifecycle.py load --resume` read past it.
 Retirement removes the rows of a unit and its workers, so one retired owner does not stop the scan.
 A live run read still requires the row.
+A scan of run folders also reads a retired owner as `RunOwnerRetired`, with no anomaly line: `unit_runs.director` gives no session (so `held_by_session` puts the run under `""`), `tmp_sweep` keeps no such run as an unreadable record, and the worker dispatch scan in `worker.py` skips it.
 Fixed owner references resolve current staff facts.
 Historical session identities remain event-time data.
 Saved event names remain historical text.
