@@ -353,6 +353,7 @@ elif name == 'cargo':
                 self.assertRegex(expression, r'sha256 = "[a-f0-9]{64}"')
                 self.assertIn('paths = [ nextest chosen ]', expression)
                 self.assertNotIn('pkgs.cargo-nextest', expression)
+                self.assertIn('overlays = [ host.inputs.rust-overlay.overlays.default ]', expression)
                 return toolchain
             if argv[0] == toolchain + '/bin/cargo-nextest':
                 self.assertEqual(argv[1:], ['nextest', '--version'])
@@ -961,6 +962,52 @@ elif name == 'cargo':
                     with self.assertRaisesRegex(ValueError, 'vulkaninfo'):
                         _ = trial.preflight(self.root, {})
 
+    def test_preflight_refuses_a_rust_release_the_overlay_lacks_before_any_hold_wait(self) -> None:
+        expected_timeout = conf.read('aws_target').number('gpu_size_trial_preflight_timeout_s')
+        evaluations: list[tuple[str, ...]] = []
+        for available in (True, False):
+            with self.subTest(available=available):
+                def checked(argv: Sequence[str], _cwd: Path, *, environment: Mapping[str, str] = os.environ,
+                            timeout: float | None = None, capture_stderr: bool = False) -> str:
+                    _ = environment
+                    if 'rev-parse' in argv:
+                        return 'a' * 40
+                    if argv[-1] == 'nixpkgs#vulkan-tools':
+                        return '/nix/store/fixture-vulkan-tools'
+                    if 'command -v "$1"' in argv:
+                        return argv[-1]
+                    if argv[-1] == '--summary':
+                        return HARDWARE
+                    if argv[-1].endswith('in chosen.drvPath'):
+                        evaluations.append(tuple(argv))
+                        self.assertEqual(timeout, expected_timeout)
+                        self.assertTrue(capture_stderr)
+                        if available:
+                            return '/nix/store/fixture-rust.drv'
+                        raise subprocess.CalledProcessError(1, argv, output='', stderr=(
+                            'error:\n       … while evaluating the attribute\n\n'
+                            + '       error: Stable 1.100.1 is not available\n'))
+                    return 'fixture version'
+
+                with (mock.patch.object(trial, 'checked', side_effect=checked),
+                      mock.patch('shutil.which', side_effect=fake_tool_path),
+                      mock.patch.object(trial, 'export_source', return_value=self.root),
+                      mock.patch.object(gate.BuildHoldWait, 'wait_until_free') as hold,
+                      mock.patch.object(gate, 'gate_reservation') as admission):
+                    if available:
+                        self.assertEqual(trial.preflight(self.root, {})['nix'], 'nix')
+                    else:
+                        with self.assertRaisesRegex(
+                                ValueError, '^GPU trial preflight failed for the Nix toolchain: '
+                                            + 'error: Stable 1.100.1 is not available$'):
+                            trial.prepare(self.root, 'HEAD', trial.trial_root() / 'release')
+                hold.assert_not_called()
+                admission.assert_not_called()
+        self.assertEqual(len(evaluations), 2)
+        self.assertEqual(evaluations[0][:5], ('nix', 'eval', '--impure', '--raw', '--expr'))
+        self.assertIn('rust-toolchain.toml', evaluations[0][-1])
+        self.assertIn('host.inputs.rust-overlay.overlays.default', evaluations[0][-1])
+
     def test_junit_config_preserves_groups_and_existing_options(self) -> None:
         original = '[profile.ci]\ndefault-filter="all()"\n[profile.ci.junit]\npath="old.xml"\nstore-success-output=true\n[test-groups.slow]\nmax-threads=1\n'
         parsed = trial.mapping(cast(object, tomllib.loads(trial.junit_config(original, self.root / 'new.xml'))))
@@ -1078,6 +1125,8 @@ elif name == 'cargo':
             if argv[0] == 'git':
                 with mock.patch.object(subprocess, 'run', real_run):
                     return real_checked(argv, cwd, environment=environment)
+            if argv[:2] == ['nix', 'eval'] and argv[-1].endswith('in chosen.drvPath'):
+                return '/nix/store/fixture-rust.drv'
             if argv[:2] == ['nix', 'eval']:
                 self.assertTrue((folder / 'inventory.json').exists())
                 return '/nix/store/fixture-nixpkgs'

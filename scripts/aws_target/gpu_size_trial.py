@@ -412,7 +412,7 @@ def trial_environment() -> dict[str, str]:
 
 
 def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool = False) -> dict[str, str]:
-    """Check external tools before admission without building the Rust toolchain."""
+    """Check external tools and evaluate the Rust toolchain before admission, without building it."""
     timeout = conf.read_or_repository('aws_target').number('gpu_size_trial_preflight_timeout_s')
     tools: dict[str, str] = {}
     specifications = (
@@ -454,6 +454,17 @@ def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool 
                 _ = hardware_vulkan(payload)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise ValueError(f'GPU trial preflight failed for {context}: {error}') from error
+    # A Rust release that the overlay lacks fails here, before the queue wait, and not in preparation.
+    try:
+        _ = checked([tools['nix'], 'eval', '--impure', '--raw', '--expr', toolchain_bindings(source) + 'in chosen.drvPath'],
+                    source, environment=environment, timeout=timeout, capture_stderr=True)
+    except subprocess.CalledProcessError as error:
+        stderr = cast(object, error.stderr)
+        lines = [line.strip() for line in (stderr if isinstance(stderr, str) else '').splitlines() if line.strip()]
+        raise ValueError('GPU trial preflight failed for the Nix toolchain: '
+                         + (lines[-1] if lines else f'exit {error.returncode}')) from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f'GPU trial preflight failed for the Nix toolchain: {error}') from error
     return tools
 
 
@@ -811,6 +822,20 @@ def verify_hana_nextest(source: Path, version: str) -> None:
         raise ValueError('Cargo nextest does not match the Hana CI pin ' + pinned)
 
 
+def toolchain_bindings(source: Path) -> str:
+    """Open a Nix let block that binds `chosen`: the source's own toolchain output, else its rust-toolchain.toml release."""
+    return ('let host = builtins.getFlake "path:/etc/nixos"; '
+        + 'hana = builtins.getFlake ' + nix_string('path:' + str(source)) + '; '
+        + 'pkgs = import host.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ '
+        # The host's own rust-overlay input moves with each flake update; lanzaboote's copy stays at its pin.
+        + 'host.inputs.rust-overlay.overlays.default ]; }; '
+        + 'fallback = if builtins.pathExists ' + nix_string(str(source / 'rust-toolchain.toml'))
+        + ' then pkgs.rust-bin.fromRustupToolchainFile (builtins.toPath '
+        + nix_string(str(source / 'rust-toolchain.toml')) + ') else pkgs.symlinkJoin { '
+        + 'name = "gpu-trial-toolchain"; paths = [ pkgs.rustc pkgs.cargo ]; }; '
+        + 'chosen = hana.packages.x86_64-linux.rust-toolchain or (hana.packages.x86_64-linux.toolchain or fallback); ')
+
+
 def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *, hana_nextest: bool = False) -> str:
     nextest = '''
         nextest = pkgs.runCommand "cargo-nextest-0.9.143" {
@@ -824,15 +849,7 @@ def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *,
         '';
     ''' if hana_nextest else ''
     paths = '[ nextest chosen ]' if hana_nextest else '[ chosen pkgs.cargo-nextest ]'
-    expression = ('let host = builtins.getFlake "path:/etc/nixos"; '
-        + 'hana = builtins.getFlake ' + nix_string('path:' + str(source)) + '; '
-        + 'pkgs = import host.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ '
-        + 'host.inputs.lanzaboote.inputs.rust-overlay.overlays.default ]; }; '
-        + 'fallback = if builtins.pathExists ' + nix_string(str(source / 'rust-toolchain.toml'))
-        + ' then pkgs.rust-bin.fromRustupToolchainFile (builtins.toPath '
-        + nix_string(str(source / 'rust-toolchain.toml')) + ') else pkgs.symlinkJoin { '
-        + 'name = "gpu-trial-toolchain"; paths = [ pkgs.rustc pkgs.cargo ]; }; '
-        + 'chosen = hana.packages.x86_64-linux.rust-toolchain or (hana.packages.x86_64-linux.toolchain or fallback); '
+    expression = (toolchain_bindings(source)
         + nextest + 'in pkgs.symlinkJoin { name = "gpu-trial-toolchain-with-nextest"; paths = ' + paths + '; }')
     toolchain = checked([environment.get('GPU_TRIAL_NIX', 'nix'), 'build', '--impure', '--out-link', str(folder / 'toolchain-profile'),
                          '--print-out-paths', '--expr', expression], folder,
