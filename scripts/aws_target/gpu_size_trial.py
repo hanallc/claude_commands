@@ -35,11 +35,13 @@ from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, 
 from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
+from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
-from scripts.build_queue import admission_records, admission_wire, step_estimator
+from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
 from scripts.build_targets import target_config
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import repository
 from scripts.lib import conf, process_stop
 from scripts.production import gate
@@ -667,8 +669,12 @@ def prepare(repo: Path, commit: str, folder: Path) -> None:
 
 
 @contextmanager
-def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Generator[QueuePlace]:
-    """Hold the natedev place of the preparation: a build row of the trial repository, sized from earlier trials."""
+def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait, *,
+                      held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> Generator[QueuePlace]:
+    """Hold the natedev place of the preparation: a build row of the trial repository, sized from earlier trials.
+
+    A run that holds a live place on another target passes it in `held_place`, so the step skips the natedev line.
+    """
     name = repository.repo_name(str(repo))
     if name is None:
         raise GateRefused(f'Cannot read the repository name of {repo}')
@@ -681,7 +687,8 @@ def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Gen
     try:
         with queue_place('build', source, sizing=sizing, row=RepositoryProgramRow(name),
                          before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
-                         trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
+                         trace_sampling=admission_wire.ProcessTreeTraceSampling(),
+                         held_place=held_place) as place:
             yield place
     except QueuePlaceRefused as error:
         raise GateRefused(str(error)) from error
@@ -2197,9 +2204,22 @@ class StandaloneHanaGpuLaunch:
 STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 
 
+def require_hana_gpu_setup() -> None:
+    """Refuse a hand run when AWS cannot take it, with the gpu_setup check of the queued path."""
+    transport = read_execution_transport(target_config.configured_ssh_target('hana-gpu'))
+    if not isinstance(transport, HanaGpuNextestTransport):
+        raise ValueError('The hana-gpu target does not use the Hana GPU transport')
+    setup = gpu_setup(transport)
+    if isinstance(setup, HanaStepRefused):
+        raise ValueError(setup.reason)
+
+
 def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
                 launch: AssignedHanaGpuLaunch | StandaloneHanaGpuLaunch = STANDALONE_HANA_GPU_LAUNCH
                 ) -> HanaGpuNextestResult:
+    if isinstance(launch, StandaloneHanaGpuLaunch):
+        # The queued path checks AWS before its claim; the hand command checks it here, before the preparation.
+        require_hana_gpu_setup()
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False):
         with redirect_stdout(sys.stderr):
