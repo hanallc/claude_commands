@@ -374,7 +374,7 @@ else:
         verify = self.root / "home/.claude/scripts/direct/verify.sh"
         source = verify.read_text(encoding="utf-8")
         current = r'''set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE" --tree "$VERIFY_COPY_TREE" \
-            --step "$CMD" -- "$@"'''
+            --step "$CMD" ${copy_words[@]+"${copy_words[@]}"} -- "$@"'''
         legacy = 'set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE"'
         self.assertEqual(source.count(current), 1)
         _ = verify.write_text(source.replace(current, legacy), encoding="utf-8")

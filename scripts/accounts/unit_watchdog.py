@@ -83,6 +83,7 @@ class RecoveryFinished:
     """The worker result has been read but not consumed."""
     failure: str
     result_path: Path
+    timed_out: bool = False
 
 
 class RecoverableUnit(TypedDict):
@@ -309,8 +310,9 @@ def _recovery_result(job: RecoveryJob, now: datetime) -> RecoveryStillRunning | 
     result = Path(job["result"])
     if not result.exists() and now - datetime.fromisoformat(job["started"]) < timedelta(seconds=settings().recovery_result_seconds):
         return RecoveryStillRunning()
-    failure = (cast(object, json.loads(result.read_text(encoding="utf-8"))) if result.exists()
-               else "detached restart did not finish within its time limit")
+    if not result.exists():
+        return RecoveryFinished("detached restart did not finish within its time limit", result, timed_out=True)
+    failure = cast(object, json.loads(result.read_text(encoding="utf-8")))
     if not isinstance(failure, str):
         raise ValueError("invalid watchdog recovery result")
     return RecoveryFinished(failure, result)
@@ -450,6 +452,10 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             # Keep the result and job if the fresh read is unreadable.
                             outcome.result_path.unlink(missing_ok=True)
                             _ = outage.pop("job")
+                            if outcome.timed_out:
+                                from scripts.lib import limit_stops
+                                limit_stops.record(limit_stops.ConfigLimit("agent_notes", "watchdog.recovery_seconds"),
+                                                   _recovery_seconds(), f"unit watchdog restart of {unit}")
                             since = datetime.fromisoformat(outage["first_seen"]).astimezone(user_zone()).strftime("%H:%M %Z")
                             text = (f"watchdog: {unit} was down since {since}; restarted on {restored}" if restored else
                                 f"watchdog: {unit} was down since {since}; {failure or 'restart did not make the session live'}; "

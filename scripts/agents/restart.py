@@ -35,7 +35,7 @@ from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
 from scripts.accounts import accounts
-from scripts.lib import conf, models_registry, nix_env, operation_deadline, unit_runs, resume_message
+from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import member_account, shutdown_record, pane_record
@@ -1311,13 +1311,25 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         with scope:
             launch_seconds = (max(start_seconds, settings.number("opening_prompt_seconds"))
                               if kind == "claude" and isinstance(opening, herdr.OpeningPrompt) else start_seconds)
-            result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
-                trust_arguments(kind, str(folder), arguments),
-                opening if kind == "claude" else NO_RESTART_MESSAGE,
-                int(operation_deadline.remaining(launch_seconds) * 1000), agent=row.name,
-                reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
-                                  live.reason if isinstance(live, herdr.UnknownConversation) else ""),
-                codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client)
+            launch_limit = limit_stops.ConfigLimit(
+                "shutdown", "start_seconds" if launch_seconds == start_seconds else "opening_prompt_seconds")
+            launch_work = f"restart of {row.name}: {kind} start not confirmed"
+            allowed = operation_deadline.remaining(launch_seconds)
+            began = time.monotonic()
+            try:
+                result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
+                    trust_arguments(kind, str(folder), arguments),
+                    opening if kind == "claude" else NO_RESTART_MESSAGE,
+                    int(allowed * 1000), agent=row.name,
+                    reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
+                                      live.reason if isinstance(live, herdr.UnknownConversation) else ""),
+                    codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client)
+            except Exception:
+                limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
+                raise
+        if (not isinstance(result.outcome, (herdr.PromptSubmissionNotRequired, herdr.ClaudeTrustNotWritten))
+                and result.outcome.state != "confirmed"):
+            limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
         if isinstance(result.outcome, herdr.ClaudeTrustNotWritten):
             raise ClaudeTrustWriteFailed(result.outcome.reason)
         if not isinstance(result.outcome, herdr.PromptSubmissionNotRequired) and result.outcome.publication_error is not None:

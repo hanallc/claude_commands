@@ -1821,6 +1821,9 @@ A background worker keeps the start query (no filters) and each query read in th
 The worker drops a query after its warm time, so the next read of that query renders.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
+Each process keeps the List items it decodes (`the_list.load`), by path.
+A read opens each file again and decodes it only when its text or the user zone changed.
+An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
 The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
