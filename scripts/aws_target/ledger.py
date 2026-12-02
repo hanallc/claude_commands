@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf, user_zone
+from scripts.lib import conf, machines, user_zone
 from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
@@ -2664,9 +2664,13 @@ def record_limit_alert(event: LimitEvent, notice: str) -> None:
     """Show the spending limit as active on the Alerts page until its period ends."""
     try:
         zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
+        linux_alias = next((workstation.alias for workstation in machines.workstations()
+                            if workstation.platform == "linux"), None)
+        if linux_alias is None:
+            raise ValueError("machines.conf has no Linux workstation")
         active.record(SPENDING_ALERT, active.ActiveAlert(
             happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd} of ${event.limit_usd}.",
-            since=event.at, action="New AWS work drains to natedev. Runs on AWS finish.", notice=notice,
+            since=event.at, action=f"New AWS work drains to {linux_alias}. Runs on AWS finish.", notice=notice,
             sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
             until=limit_period_end(event, zone)))
     except (OSError, ValueError, conf.Unusable) as error:

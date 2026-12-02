@@ -4,7 +4,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 
-from scripts.lib import conf
+from scripts.lib import conf, machines
 
 
 class Unit(enum.Enum):
@@ -183,6 +183,8 @@ def _fixed(text: str, source: str = "") -> tuple[Part, ...]:
 
 
 NIXOS = "A nixos module sends it; a switch needs a nixos change."
+LINUX_ALIAS = next(workstation.alias for workstation in machines.workstations()
+                   if workstation.platform == "linux")
 
 SECTIONS: tuple[Section, ...] = (
     Section("Machines and power", (
@@ -193,7 +195,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(2, "Mac held but idle", "A unit block holds the Mac with no work",
               (_seconds("build_targets", "excluded_notice_seconds.mac"),), "bob, holder", _fixed("Once per block"),
               "Block ends", MACHINE_WATCH),
-        Alert(3, "Mac idle", "No natedev job reaches the Mac", (_seconds("mac_test", "alert_seconds"),),
+        Alert(3, "Mac idle", f"No {LINUX_ALIAS} job reaches the Mac", (_seconds("mac_test", "alert_seconds"),),
               "Phone · builds", (Setting("mac_test", "repeat_minutes", Unit.MINUTES, "Every "),), "Mac answers",
               "scripts/buildlog/mac_idle.py"),
         Alert(4, "Mac claim idle", "A Mac claim or block is idle", (_minutes("mac_test", "block_warn_minutes"),),
@@ -216,9 +218,9 @@ SECTIONS: tuple[Section, ...] = (
     Section("Disk", (
         Alert(10, "Disk floor", "Free space is below the phone line after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
-              "natedev · Phone", _fixed("Once per crossing"), "Space above floor", SWEEP),
+              f"{LINUX_ALIAS} · Phone", _fixed("Once per crossing"), "Space above floor", SWEEP),
         Alert(11, "Floor lock held", "A sweep holds the floor lock too long",
-              (_minutes("lint", "floor_lock_alert_minutes"),), "natedev", _fixed("Once per holder"), "Lock released",
+              (_minutes("lint", "floor_lock_alert_minutes"),), LINUX_ALIAS, _fixed("Once per holder"), "Lock released",
               SWEEP),
         Alert(12, "NixOS disk low", "Text approved, no sender since Nov 21", NONE, "Phone", NONE, "—", "—",
               Missing("The phone text has an approval, but no program sends it since Nov 21.",
@@ -232,10 +234,10 @@ SECTIONS: tuple[Section, ...] = (
         Alert(49, "Floor holder", "A sweep cannot reach the floor", NONE, "Each holder", _fixed("Once per holder"),
               "Floor reached", SWEEP),
         Alert(50, "Floor out of reach", "A sweep cannot reach the floor",
-              (_seconds("lint", "sweep_alert_interval_seconds"),), "natedev",
+              (_seconds("lint", "sweep_alert_interval_seconds"),), LINUX_ALIAS,
               (Setting("lint", "sweep_alert_interval_seconds", Unit.SECONDS, "Every "),), "Floor reached", SWEEP),
-        Alert(51, "Folder walk result", "A disk walk request ends", NONE, "natedev", _fixed("Per request"), "—", SWEEP),
-        Alert(52, "Sweep failure", "A sweep fails", NONE, "natedev", _fixed("Per failure"), "Next good sweep", SWEEP),
+        Alert(51, "Folder walk result", "A disk walk request ends", NONE, LINUX_ALIAS, _fixed("Per request"), "—", SWEEP),
+        Alert(52, "Sweep failure", "A sweep fails", NONE, LINUX_ALIAS, _fixed("Per failure"), "Next good sweep", SWEEP),
         Alert(54, "Mac floor wait", "The Mac floor sweep does not end", (_seconds("mac_test", "floor_sweep_timeout_s"),),
               "—", NONE, "—", "scripts/lib/build_folders.py",
               Missing("A stuck Mac floor sweep is only printed; nobody gets a notice.",
@@ -263,7 +265,7 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("send", "main_sync_repeat_minutes", Unit.MINUTES, "Every "),), "Sync works",
               "scripts/lib/main_sync.py"),
         Alert(55, "Queue reading", "The admission reading fails",
-              (_seconds("build_admission", "reading_alert_seconds"),), "natedev", _fixed("Once per outage"),
+              (_seconds("build_admission", "reading_alert_seconds"),), LINUX_ALIAS, _fixed("Once per outage"),
               "Reading works", ADMISSION),
         Alert(56, "/build space low", "/build free space is below the floor",
               (Setting("build_admission", "free_floor_gib", Unit.GIB),), "builds, bob", _fixed("Once per low spell"),
@@ -355,7 +357,7 @@ SECTIONS: tuple[Section, ...] = (
               "scripts/agents/stop_resume.py"),
         Alert(41, "Refused or needs go", "A session is refused or waits for a go", NONE, "Phone",
               _fixed("Once per subject"), "Answered", SEND),
-        Alert(42, "Unrouted review row", "A review row has no route", NONE, "natedev", _fixed("Once per row"),
+        Alert(42, "Unrouted review row", "A review row has no route", NONE, LINUX_ALIAS, _fixed("Once per row"),
               "Routed", "scripts/production/unrouted_alert.py"),
         Alert(43, "Production backup", "The production backup fails", NONE, "linus", _fixed("Every 24 h"),
               "Next backup", "scripts/production/log_backup.py"),
