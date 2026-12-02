@@ -4679,6 +4679,10 @@ class MachineOffOnPurposeTests(unittest.TestCase):
 
     def test_the_mac_block_and_offload_turn_off_only_the_mac(self) -> None:
         self.assertIsInstance(mac_test.machine_off_on_purpose("mac"), mac_test.OffOnPurpose)
+        _ = write_config_fixture(self.root / "mac_linux.conf")
+        with self.subTest(target="mac-linux"), redirect_stderr(io.StringIO()) as warnings:
+            self.assertIs(mac_test.machine_off_on_purpose("mac-linux"), mac_test.MACHINE_IN_USE)
+            self.assertEqual(warnings.getvalue(), "")
         for target in ("natedev", "hana-aws"):
             with self.subTest(target=target):
                 self.assertIs(mac_test.machine_off_on_purpose(target), mac_test.MACHINE_IN_USE)
