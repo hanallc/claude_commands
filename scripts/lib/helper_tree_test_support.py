@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from functools import cache
+from collections.abc import Callable, Mapping
+from functools import cache, partial
 from itertools import takewhile
 from pathlib import Path
 import os
@@ -33,6 +34,32 @@ def verify_test_environment() -> dict[str, str]:
     environment["LANG"] = environment["LC_ALL"] = "C"
     environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
     return environment
+
+
+class FixtureTreeSeed:
+    """Preserve a fixture tree for restoration at the same path."""
+
+    def __init__(self, root: Path, snapshot: Path) -> None:
+        self.root: Path = root
+        self.snapshot: Path = snapshot
+        _ = shutil.copytree(root, snapshot, symlinks=True)
+        shutil.rmtree(root)
+
+    def restore(self, add_cleanup: Callable[[Callable[[], None]], object]) -> Path:
+        """Restore the tree and register its removal."""
+        _ = add_cleanup(partial(shutil.rmtree, self.root))
+        _ = shutil.copytree(self.snapshot, self.root, symlinks=True)
+        return self.root
+
+    def python_environment(self, base: Mapping[str, str]) -> dict[str, str]:
+        """CPython checks the class bytecode against the source size and whole-second mtime.
+
+        Give a same-size rewrite of an imported source a different mtime second.
+        """
+        environment = dict(base)
+        environment["PYTHONPYCACHEPREFIX"] = str(self.snapshot.parent / "bytecode")
+        _ = environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        return environment
 
 
 class CopyTime(NamedTuple):

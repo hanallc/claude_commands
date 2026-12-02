@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed, VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.checkout_test_support import write_python_tool, write_stdlib_tool
@@ -224,8 +224,7 @@ exit 0
 
 
 class VerifyLintScopeFixture(unittest.TestCase):
-    fixture_root: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_environment: ClassVar[dict[str, str]]
 
     @classmethod
@@ -236,11 +235,8 @@ class VerifyLintScopeFixture(unittest.TestCase):
         builder.root = directory / "case"
         builder.root.mkdir()
         builder.build_fixture()
-        cls.fixture_root = builder.root
-        cls.fixture_seed = directory / "seed"
         cls.fixture_environment = builder.environment.copy()
-        _ = shutil.copytree(builder.root, cls.fixture_seed, symlinks=True)
-        shutil.rmtree(builder.root)
+        cls.fixture_tree = FixtureTreeSeed(builder.root, directory / "seed")
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -253,18 +249,16 @@ class VerifyLintScopeFixture(unittest.TestCase):
     @override
     def setUp(self) -> None:
         # A few feature tests use this fixture directly, without a class lifecycle.
-        if "fixture_seed" not in type(self).__dict__ or not self.fixture_seed.is_dir():
+        if "fixture_tree" not in type(self).__dict__ or not self.fixture_tree.snapshot.is_dir():
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
             self.build_fixture()
             _ = caller_admission(self, self.root, self.environment)
             return
-        self.root = self.fixture_root
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = shutil.copytree(self.fixture_seed, self.root, symlinks=True)
+        self.root = self.fixture_tree.restore(self.addCleanup)
         self.config = self.root / "lint.conf"
         self.events = self.root / "cargo-events.jsonl"
         self.taplo_events = self.root / "taplo-events.jsonl"
-        self.environment = self.fixture_environment.copy()
+        self.environment = self.fixture_tree.python_environment(self.fixture_environment)
         _ = caller_admission(self, self.root, self.environment)
 
     def build_fixture(self) -> None:

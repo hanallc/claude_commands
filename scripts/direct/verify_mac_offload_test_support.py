@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.lib.berth_test_support import write_unconfigured_berth
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
 from scripts.lib.build_folders_test_support import tool_folders
@@ -1046,8 +1047,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         self.placement_policy: dict[str, str] = {}
         self.provider_observations: list[placement.HostEvidenceKey] = []
 
-    fixture_root: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_environment: ClassVar[dict[str, str]]
 
     @classmethod
@@ -1055,15 +1055,12 @@ class VerifyMacOffloadFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="verify-mac-")
         cls.addClassCleanup(temporary.cleanup)
-        cls.fixture_root = Path(temporary.name) / "case"
-        cls.fixture_seed = Path(temporary.name) / "seed"
-        cls.fixture_root.mkdir()
         builder = cls()
-        builder.root = cls.fixture_root
+        builder.root = Path(temporary.name) / "case"
+        builder.root.mkdir()
         builder.build_fixture()
         cls.fixture_environment = builder.environment.copy()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_seed, symlinks=True)
-        shutil.rmtree(cls.fixture_root)
+        cls.fixture_tree = FixtureTreeSeed(builder.root, Path(temporary.name) / "seed")
 
     @override
     def setUp(self) -> None:
@@ -1075,17 +1072,12 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         from scripts.mac_test import claim_state
 
         self.provider_observations = []
-        if "fixture_seed" in type(self).__dict__:
-            self.root = self.fixture_root
-            self.addCleanup(shutil.rmtree, self.root)
+        if "fixture_tree" in type(self).__dict__:
+            self.root = self.fixture_tree.restore(self.addCleanup)
             self.addCleanup(self.remove_build_root)
-            _ = shutil.copytree(self.fixture_seed, self.root, symlinks=True)
             self.fixture_paths()
-            self.environment = self.fixture_environment.copy()
+            self.environment = self.fixture_tree.python_environment(self.fixture_environment)
             self.environment["TEST_ROOT_COMMIT"] = token_hex(20)
-            # The class owns the bytecode cache. Each test restores source at the same path and mtime.
-            self.environment["PYTHONPYCACHEPREFIX"] = str(self.root.parent / "bytecode")
-            _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         else:
             # Standalone consumers own their fixture through doCleanups().
             # The case folder keeps its sibling build root inside the private folder, as the class fixture does.

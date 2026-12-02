@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed, VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -12,7 +12,6 @@ from scripts.lint.memory_test_support import config_environment, write_pressure_
 import json
 import os
 import subprocess
-import shutil
 import tempfile
 import tomllib
 import unittest
@@ -294,8 +293,7 @@ esac
 class SeededExampleWorkspaceFixture(ExampleWorkspaceFixture):
     """Restore one private tool seed at its original paths for each example test."""
 
-    fixture_root: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_environment: ClassVar[dict[str, str]]
     seeded: bool = False
     root: Path = Path()
@@ -309,31 +307,26 @@ class SeededExampleWorkspaceFixture(ExampleWorkspaceFixture):
         builder = ExampleWorkspaceFixture()
         cls.addClassCleanup(builder.doCleanups)
         builder.setUp()
-        cls.fixture_root = builder.root
         seed = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="example-workspace-seed-"))
-        cls.fixture_seed = Path(seed) / "seed"
         cls.fixture_environment = builder.environment.copy()
         # The fixture supplies the entire toolchain and 64 GiB of free memory.
         # Host Nix discovery and Python version probing are separate contracts.
         cls.fixture_environment.update({"IN_NIX_SHELL": "pure"})
         seed_interpreter_cache(builder.root / "cache")
-        _ = shutil.copytree(builder.root, cls.fixture_seed, symlinks=True)
-        shutil.rmtree(builder.root)
+        cls.fixture_tree = FixtureTreeSeed(builder.root, Path(seed) / "seed")
 
     @override
     def setUp(self) -> None:
         # Some existing suites create an UntestedExampleTests instance directly.
         # They keep the original standalone lifecycle and environment.
-        self.seeded = hasattr(type(self), "fixture_seed") and self.fixture_seed.exists()
+        self.seeded = hasattr(type(self), "fixture_tree") and self.fixture_tree.snapshot.exists()
         if not self.seeded:
             super().setUp()
             return
-        self.root = self.fixture_root
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = shutil.copytree(self.fixture_seed, self.root, symlinks=True)
+        self.root = self.fixture_tree.restore(self.addCleanup)
         self.calls = self.root / "cargo-calls"
         self.metadata_calls = self.root / "metadata-calls"
-        self.environment = self.fixture_environment.copy()
+        self.environment = self.fixture_tree.python_environment(self.fixture_environment)
         _ = caller_admission(self, self.root, self.environment)
 
     def prepare_edit_event(self, marker: str, *, before: bool) -> Path:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed, VERIFY_HELPERS, copy_helpers
 
 from scripts.lib.checkout_test_support import fixture_shim_source
 
@@ -16,7 +16,6 @@ from scripts.build_queue import placement
 import json
 import os
 import select
-import shutil
 import selectors
 import subprocess
 import sys
@@ -197,8 +196,7 @@ def release_registered_call(path: Path) -> Generator[None, None, None]:
 class VerifyHoldTools(VerifyMacOffloadFixture):
     """The existing shell contract, seeded once by each hold test class."""
 
-    fixture_root: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_environment: ClassVar[dict[str, str]]
 
     @classmethod
@@ -210,9 +208,7 @@ class VerifyHoldTools(VerifyMacOffloadFixture):
         builder.root = Path(builder.enterContext(tempfile.TemporaryDirectory(prefix="verify-hold-tools-", dir=fixture_parent)))
         builder.build_fixture()
         _ = copy_helpers(builder.home, "scripts/astra", "scripts/accounts")
-        cls.fixture_root = builder.root
         seed_directory = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="verify-hold-seed-", dir=fixture_parent))
-        cls.fixture_seed = Path(seed_directory) / "seed"
         # These tests select a known interpreter, including recorder observers.
         # Version discovery is the lib/py suite's boundary. Preserve every
         # requested script and its real process, without a probe before each.
@@ -228,14 +224,11 @@ class VerifyHoldTools(VerifyMacOffloadFixture):
             "UNIT_RUN_ROOT": str(builder.root / "unit"),
             "SCRATCH_ROOT": str(builder.root / "scratch"),
         }
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_seed, symlinks=True)
-        shutil.rmtree(cls.fixture_root)
+        cls.fixture_tree = FixtureTreeSeed(builder.root, Path(seed_directory) / "seed")
 
     @override
     def setUp(self) -> None:
-        self.root: Path = self.fixture_root
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = shutil.copytree(self.fixture_seed, self.root, symlinks=True)
+        self.root: Path = self.fixture_tree.restore(self.addCleanup)
         self.addCleanup(self.assert_nothing_outlives)
         self.home: Path = self.root / "home"
         self.verify_script: Path = self.home / ".claude/scripts/direct/verify.sh"
@@ -244,10 +237,7 @@ class VerifyHoldTools(VerifyMacOffloadFixture):
         self.runner: Path = self.root / "runner.py"
         self.runner_state: Path = self.root / "runner-state"
         self.cargo_events_path: Path = self.root / "cargo-events.jsonl"
-        self.environment: dict[str, str] = self.fixture_environment.copy()
-        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
-        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        self.environment: dict[str, str] = self.fixture_tree.python_environment(self.fixture_environment)
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         self.placement_policy: dict[str, str] = {}

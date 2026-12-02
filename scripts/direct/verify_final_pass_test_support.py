@@ -1,6 +1,7 @@
 """Seed real Git workspaces for the final gate and its read-only pass query."""
 from __future__ import annotations
 
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
 import json
@@ -17,8 +18,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class FinalPassFixture(ExampleWorkspaceFixture):
-    fixture_root: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_environment: ClassVar[dict[str, str]]
 
     @classmethod
@@ -27,23 +27,19 @@ class FinalPassFixture(ExampleWorkspaceFixture):
         builder = cls()
         cls.addClassCleanup(builder.doCleanups)
         builder.build_fixture()
-        cls.fixture_root = Path(builder.temporary.name)
         seed = tempfile.TemporaryDirectory(prefix="final-seed-")
         cls.addClassCleanup(seed.cleanup)
-        cls.fixture_seed = Path(seed.name) / "fixture"
         cls.fixture_environment = builder.environment.copy()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_seed, symlinks=True)
-        shutil.rmtree(cls.fixture_root)
+        cls.fixture_tree = FixtureTreeSeed(Path(builder.temporary.name), Path(seed.name) / "fixture")
 
     @override
     def setUp(self) -> None:
-        self.addCleanup(shutil.rmtree, self.fixture_root)
-        _ = shutil.copytree(self.fixture_seed, self.fixture_root, symlinks=True)
-        self.root: Path = self.fixture_root / "repo"
-        self.calls: Path = self.fixture_root / "cargo-calls"
-        self.metadata_calls: Path = self.fixture_root / "metadata-calls"
-        self.environment: dict[str, str] = self.fixture_environment.copy()
-        _ = caller_admission(self, self.fixture_root, self.environment)
+        fixture_root = self.fixture_tree.restore(self.addCleanup)
+        self.root: Path = fixture_root / "repo"
+        self.calls: Path = fixture_root / "cargo-calls"
+        self.metadata_calls: Path = fixture_root / "metadata-calls"
+        self.environment: dict[str, str] = self.fixture_tree.python_environment(self.fixture_environment)
+        _ = caller_admission(self, fixture_root, self.environment)
 
     @override
     def tearDown(self) -> None:

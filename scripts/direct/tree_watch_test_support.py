@@ -1,7 +1,7 @@
 """Private Git workspaces and an event-driven clock for the real watcher loop."""
 from __future__ import annotations
 
-from contextlib import chdir
+from contextlib import ExitStack, chdir
 from copy import deepcopy
 import io
 import json
@@ -23,7 +23,7 @@ from unittest import mock
 from scripts.direct import tree_watch
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.git_test_support import commit_repository
-from scripts.lib.helper_tree_test_support import verify_test_environment
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed, verify_test_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 WATCHER = Path(tree_watch.__file__)
@@ -138,8 +138,7 @@ class EventWatcher:
 
 
 class TreeWatchFixture(unittest.TestCase):
-    fixture_root: ClassVar[Path]
-    fixture_snapshot: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_metadata: ClassVar[dict[str, object]]
     nested_metadata: ClassVar[dict[str, object]]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -151,28 +150,26 @@ class TreeWatchFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         directory = tempfile.TemporaryDirectory(prefix="tree-watch-test-")
         cls.addClassCleanup(directory.cleanup)
-        cls.fixture_root = Path(directory.name).resolve() / "case"
-        cls.fixture_root.mkdir()
-        cls.fixture_snapshot = cls.fixture_root.parent / "snapshot"
-        cls.fixture_metadata = write_workspace(cls.fixture_root)
-        tools = cls.fixture_root / "tools"
+        root = Path(directory.name).resolve() / "case"
+        root.mkdir()
+        cls.fixture_metadata = write_workspace(root)
+        tools = root / "tools"
         tools.mkdir()
         rustc = tools / "rustc"
         _ = rustc.write_text("#!/bin/sh\necho 'rustc fixture'\n")
         rustc.chmod(0o755)
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
-        cls.nested_metadata = write_workspace(cls.fixture_root / "rust")
-        shutil.rmtree(cls.fixture_root / "rust/.git")
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot.with_name("nested-untracked"))
-        _ = commit_repository(cls.fixture_root, "nested workspace", "rust", env=verify_test_environment())
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot.with_name("nested-committed"))
-        shutil.rmtree(cls.fixture_root)
+        cls.fixture_tree = FixtureTreeSeed(root, root.with_name("snapshot"))
+        with ExitStack() as cleanup:
+            _ = cls.fixture_tree.restore(cleanup.callback)
+            cls.nested_metadata = write_workspace(root / "rust")
+            shutil.rmtree(root / "rust/.git")
+            _ = shutil.copytree(root, root.with_name("nested-untracked"))
+            _ = commit_repository(root, "nested workspace", "rust", env=verify_test_environment())
+            _ = shutil.copytree(root, root.with_name("nested-committed"))
 
     @override
     def setUp(self) -> None:
-        self.root = self.fixture_root
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = shutil.copytree(self.fixture_snapshot, self.root)
+        self.root = self.fixture_tree.restore(self.addCleanup)
         self.metadata = deepcopy(self.fixture_metadata)
         self.environment = verify_test_environment()
         self.environment.update({
@@ -187,7 +184,7 @@ class TreeWatchFixture(unittest.TestCase):
 
     def nested_workspace(self, *, committed: bool = False) -> Path:
         shutil.rmtree(self.root)
-        snapshot = self.fixture_snapshot.with_name("nested-committed" if committed else "nested-untracked")
+        snapshot = self.root.with_name("nested-committed" if committed else "nested-untracked")
         _ = shutil.copytree(snapshot, self.root)
         # Re-enter the replacement directory; cwd otherwise refers to the removed inode.
         os.chdir(self.root)

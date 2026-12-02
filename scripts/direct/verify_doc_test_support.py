@@ -1,7 +1,7 @@
 """Judge real Git trees with fake Cargo, without changing the caller's index."""
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed, VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import placement
@@ -90,8 +90,7 @@ class VerifyDocFixture(unittest.TestCase):
     config: Path = Path()
     environment: dict[str, str] = {}
 
-    fixture_root: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_environment: ClassVar[dict[str, str]]
 
     @classmethod
@@ -99,33 +98,27 @@ class VerifyDocFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="verify-doc-test-")
         cls.addClassCleanup(temporary.cleanup)
-        cls.fixture_root = Path(temporary.name) / "case"
-        cls.fixture_seed = Path(temporary.name) / "seed"
-        cls.fixture_root.mkdir()
         builder = cls()
-        builder.root = cls.fixture_root
+        builder.root = Path(temporary.name) / "case"
+        builder.root.mkdir()
         builder.build_fixture()
-        builder.environment["PYTHONPYCACHEPREFIX"] = str(cls.fixture_root.parent / "bytecode")
         cls.fixture_environment = builder.environment.copy()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_seed, symlinks=True)
-        shutil.rmtree(cls.fixture_root)
+        cls.fixture_tree = FixtureTreeSeed(builder.root, Path(temporary.name) / "seed")
 
     @override
     def setUp(self) -> None:
         # Dev-feature tests also instantiate this fixture without setUpClass.
-        if "fixture_seed" not in type(self).__dict__ or not self.fixture_seed.exists():
+        if "fixture_tree" not in type(self).__dict__ or not self.fixture_tree.snapshot.exists():
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-doc-test-")))
             self.build_fixture()
             self.start_admission()
             return
-        self.root = self.fixture_root
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = shutil.copytree(self.fixture_seed, self.root, symlinks=True)
+        self.root = self.fixture_tree.restore(self.addCleanup)
         self.repo = self.root / "workspace"
         self.records = self.root / "home/.local/state/verify/doc_pass"
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
-        self.environment = self.fixture_environment.copy()
+        self.environment = self.fixture_tree.python_environment(self.fixture_environment)
         self.start_admission()
 
     def start_admission(self) -> None:

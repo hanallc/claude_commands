@@ -36,9 +36,6 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
     @override
     def build_fixture(self) -> None:
         super().build_fixture()
-        # The class owns the bytecode cache. Each test restores source at the same path.
-        self.environment["PYTHONPYCACHEPREFIX"] = str(self.root.parent / "bytecode")
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         _ = (self.root / "direct.conf").write_text(
             "# whole: 1..\nverify_token_hold_seconds=3600\n"
             + "# whole: 1..\nverify_token_renew_seconds=60\n"

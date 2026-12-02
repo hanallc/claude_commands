@@ -104,7 +104,6 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        # One fixture seed and one bytecode cache serve each test; each test still gets a fresh copy.
         register_fixture_class_cleanup(cls.addClassCleanup, offload_tests.VerifyMacOffloadTests).setUpClass()
 
     @override
@@ -112,7 +111,6 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         _ = set_up_fixture(self.addCleanup, self.fixture)
         scripts = self.fixture.home / ".claude/scripts"
         lint = scripts / "lint"
-        _ = copy_helpers(self.fixture.home, *VERIFY_HELPERS)
         queue = scripts / "build_queue"
         self.memory = queue / "queue_place.py"
         self.restore_client()

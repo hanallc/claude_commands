@@ -104,10 +104,8 @@ class _RecordedWaitFixture(VerifyTokenWaitFixture):
 
     @override
     def setUp(self) -> None:
-        self.root: Path = self.fixture_root
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = shutil.copytree(self.fixture_snapshot, self.root, symlinks=True)
-        self.environment: dict[str, str] = self.fixture_environment.copy()
+        self.root: Path = self.fixture_tree.restore(self.addCleanup)
+        self.environment: dict[str, str] = self.fixture_tree.python_environment(self.fixture_environment)
 
 
 class VerifyMemoryWaitHolderTests(_RecordedWaitFixture):
@@ -542,9 +540,9 @@ class _RecordedHoldWaitFixture(VerifyHoldWaitFixture):
         super().setUpClass(fixture_parent=fixture_parent)
         seed = cls()
         fixture = seed.fixture
-        fixture.root = fixture.fixture_root
+        fixture.root = fixture.fixture_tree.root
         fixture.environment = fixture.fixture_environment.copy()
-        _ = fixture.fixture_seed.rename(fixture.root)
+        _ = fixture.fixture_tree.snapshot.rename(fixture.root)
         try:
             isolate_run_sources(fixture.environment, fixture.root)
             _ = VerifyHoldWaitFixture.record_phase(seed)
@@ -552,7 +550,7 @@ class _RecordedHoldWaitFixture(VerifyHoldWaitFixture):
             cls.recorded_environment = {key: value for key, value in fixture.environment.items()
                                         if fixture.fixture_environment.get(key) != value}
         finally:
-            _ = fixture.root.rename(fixture.fixture_seed)
+            _ = fixture.root.rename(fixture.fixture_tree.snapshot)
 
     def prepare_recorded_seed(self) -> None:
         """Prepare more files for this test class."""

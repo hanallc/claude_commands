@@ -68,7 +68,7 @@ class DevFeatureFixture(SeededExampleWorkspaceFixture):
     def setUpClass(cls) -> None:
         super().setUpClass()
         builder = cls()
-        _ = builder.package(root=cls.fixture_seed)
+        _ = builder.package(root=cls.fixture_tree.snapshot)
         cls.fixture_environment["NEXTEST_TEST_THREADS"] = "2"
 
     @override

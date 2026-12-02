@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import FixtureTreeSeed, VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
@@ -57,8 +57,7 @@ class VerifyTokenWaitFixture(unittest.TestCase):
 
     started_groups: set[int] = set()
 
-    fixture_root: ClassVar[Path]
-    fixture_snapshot: ClassVar[Path]
+    fixture_tree: ClassVar[FixtureTreeSeed]
     fixture_environment: ClassVar[dict[str, str]]
 
     @classmethod
@@ -66,23 +65,18 @@ class VerifyTokenWaitFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="verify-token-")
         cls.addClassCleanup(temporary.cleanup)
-        cls.fixture_root = Path(temporary.name) / "case"
-        cls.fixture_snapshot = Path(temporary.name) / "seed"
-        cls.fixture_root.mkdir()
         builder = cls()
-        builder.root = cls.fixture_root
+        builder.root = Path(temporary.name) / "case"
+        builder.root.mkdir()
         builder.build_fixture()
         cls.fixture_environment = builder.environment.copy()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot, symlinks=True)
-        shutil.rmtree(cls.fixture_root)
+        cls.fixture_tree = FixtureTreeSeed(builder.root, Path(temporary.name) / "seed")
 
     @override
     def setUp(self) -> None:
         self.started_groups = set()
-        self.root = self.fixture_root
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = shutil.copytree(self.fixture_snapshot, self.root, symlinks=True)
-        self.environment = self.fixture_environment.copy()
+        self.root = self.fixture_tree.restore(self.addCleanup)
+        self.environment = self.fixture_tree.python_environment(self.fixture_environment)
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         admission.server.host_probe = lambda key: private_caller_provider(admission, self.environment, key)
