@@ -8852,7 +8852,8 @@ function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
 function versionListHasWork(){
- return Boolean(saving || undoItems.size || reviewDialog.querySelector('iframe[data-saving]'));
+ return Boolean(saving || undoItems.size || document.hasPendingImagePaste?.() ||
+  reviewDialog.querySelector('iframe[data-saving]'));
 }
 function versionListBusy(){
  return Boolean(versionListHasWork() ||
@@ -9632,6 +9633,7 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  new MutationObserver(publishVersionCardIdle).observe(reviewDialog,{
   subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
  });
+ document.addEventListener('paste-image-idle',publishVersionCardIdle);
  versionHost.addEventListener('version-card-shown',publish);
  const toggle=tableView.openItem.querySelector('.list-toggle');
  toggle.disabled=true;
