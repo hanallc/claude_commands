@@ -23,15 +23,12 @@ from typing import cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
-
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lib import build_folder_lock, build_folders, conf, file_lock
-from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 from scripts.lint import tmp_sweep
@@ -810,10 +807,14 @@ class RemoteCopiesTests(unittest.TestCase):
                 child.kill()
                 _ = child.communicate(timeout=10)
 
+    def make_historical_mirror(self, path: Path) -> None:
+        with copies.local_mirror_lease(path, "holder-session"):
+            copies.mark_mirror(path, "alpha", "repository", "holder-session")
+
     def test_sweep_keeps_a_busy_mirror_and_releases_idle_locks_after_cancel(self) -> None:
-        copies.probe_remote_folder(str(self.mirror))
+        self.make_historical_mirror(self.mirror)
         idle = self.mirror.parent / "idle"
-        copies.probe_remote_folder(str(idle))
+        self.make_historical_mirror(idle)
         lock_inode = floor_claims.mirror_lock_path(self.mirror).stat().st_ino
         with copies.local_mirror_lease(self.mirror, "run-session"):
             with self.assertRaisesRegex(RuntimeError, "cancelled sweep"):
@@ -831,7 +832,7 @@ class RemoteCopiesTests(unittest.TestCase):
         self.assertTrue((self.mirror / ".copy-record.json").exists())
 
     def test_live_child_keeps_the_remote_lease_after_owner_exit(self) -> None:
-        copies.probe_remote_folder(str(self.mirror))
+        self.make_historical_mirror(self.mirror)
         ready = self.root / "ready"
         program = (
             "from pathlib import Path; import subprocess,sys; from scripts.copies import copies; "
@@ -993,7 +994,7 @@ signal.pause()
             self.assertTrue((self.mirror / ".copy-record.json").exists())
 
     def test_surviving_process_without_an_inherited_descriptor_keeps_metadata(self) -> None:
-        copies.probe_remote_folder(str(self.mirror))
+        self.make_historical_mirror(self.mirror)
         child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], cwd=self.mirror)
         try:
             with self.assertRaisesRegex(copies.CopyError, "mirror.*busy"):
@@ -1005,7 +1006,7 @@ signal.pause()
             _ = child.wait(timeout=5)
 
     def test_concurrent_sweep_precedes_claim_and_record_locks(self) -> None:
-        copies.probe_remote_folder(str(self.mirror))
+        self.make_historical_mirror(self.mirror)
         entered, release = Event(), Event()
 
         def sweep() -> None:
@@ -1202,54 +1203,6 @@ signal.pause()
             with copies.mirror_lease_set({self.mirror, idle}) as protected:
                 self.assertEqual(protected, frozenset())
             self.assertEqual(scan.call_count, 1)
-
-    def probe_command(self) -> subprocess.CompletedProcess[str]:
-        _ = copy_helpers(self.root, *COPY_HELPERS)
-        tools = self.root / "probe-tools"
-        tools.mkdir()
-        log = self.root / "probe-calls"
-        _ = log.write_text("")
-        python = tools / "python3"
-        _ = python.write_text(f"#!{sys.executable}\n" + f"""import sys
-from pathlib import Path
-from scripts.copies import copies
-from scripts.lib.build_copies_test_support import private_copy_config
-from scripts.mac_test import floor_claims
-log = Path({str(log)!r})
-with log.open('a') as output:
-    output.write('python\\n')
-def trace(frame, event, argument):
-    if event == 'call' and argument is None and frame.f_code.co_filename in (copies.__file__, floor_claims.__file__):
-        if frame.f_code.co_name in ('mirror_local_path', 'mark_mirror'):
-            with log.open('a') as output:
-                output.write(frame.f_code.co_name + '\\n')
-sys.setprofile(trace)
-program_index = sys.argv.index("-c") + 1
-program = sys.argv[program_index]
-sys.argv = sys.argv[program_index:]
-exec(compile(program, '<remote-probe>', 'exec'))
-""")
-        python.chmod(0o755)
-        seed_interpreter_cache(self.root / "probe-cache", python)
-        return subprocess.run(["/bin/sh", "-c", copies.mirror_probe_setup(str(self.mirror))],
-                              env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-                                   "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),
-                                   "XDG_CACHE_HOME": str(self.root / "probe-cache"), "CLAUDE_PYTHON": ""},
-                              capture_output=True, text=True, timeout=10)
-
-    def test_marked_probe_starts_no_remote_python(self) -> None:
-        with copies.local_mirror_lease(self.mirror, "marked-session"):
-            copies.mark_mirror(self.mirror, "alpha", "repository", "marked-session")
-        result = self.probe_command()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "probe-calls").read_text(), "")
-
-    def test_unmarked_probe_checks_the_local_path_before_marking(self) -> None:
-        result = self.probe_command()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "probe-calls").read_text().splitlines(),
-                         ["python", "mirror_local_path", "mark_mirror"])
-        self.assertEqual(floor_claims.read_mirror_record(self.mirror / floor_claims.MIRROR_RECORD)["kind"], "remote-mirror")
 
     def test_allow_list_keeps_only_original_copy_makers(self) -> None:
         settings = conf.read(Path(__file__).resolve().parents[2] / "config/copies.conf").values()

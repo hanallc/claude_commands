@@ -246,7 +246,7 @@ class MacTargetCleanupShellTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         _ = cast(object, self.enterContext(mock.patch.object(nextest_log, "DEFAULT_SETTINGS", mac_settings)))
         self.home_directory = self.root / "home with spaces"
-        self.mirror = self.home_directory / offload.remote_mirror(eligibility.KnownRepository("hana's project"))
+        self.mirror = self.home_directory / offload.mac_mirror_root().relative / "hana's project"
         self.mirror.mkdir(parents=True)
         (self.mirror / floor_claims.MIRROR_MARK).touch()
         self.temporary_directory = self.root / "tmp"
@@ -334,10 +334,12 @@ exit "$CLEANUP_TEST_STATUS"
             settings=conf.read(settings),
         )
 
-        text = (
-            '[ "$(command -v df)" = ' + shlex.quote(str(self.bin_directory / "df")) + ' ] || exit 99\n'
-            + offload.remote_test_command(config, request, eligibility.KnownRepository("hana's project"))
-        )
+        # These shell tests use the historical mirror lease and trim path.
+        with mock.patch.object(offload, "remote_mirror", return_value=str(self.mirror.relative_to(self.home_directory))):
+            text = (
+                '[ "$(command -v df)" = ' + shlex.quote(str(self.bin_directory / "df")) + ' ] || exit 99\n'
+                + offload.remote_test_command(config, request, eligibility.KnownRepository("hana's project"))
+            )
         with build_folders.mac_mirror_hold(self.mirror, build_folders.MacMirrorHold.SHARED,
                                            root=self.mirror.parent) as lease:
             assert isinstance(lease, int), lease
@@ -761,7 +763,7 @@ exit 7
         relative_root = "/".join(("m" * 125, "n" * 125))
         mac_settings = self.root / "config/mac_test.conf"
         _ = mac_settings.write_text(f"mirror_root=~/{relative_root}\n" + nextest_settings())
-        self.mirror = self.home_directory / offload.remote_mirror(eligibility.KnownRepository("hana's project"))
+        self.mirror = self.home_directory / relative_root / "hana's project"
         self.mirror.mkdir(parents=True)
         (self.mirror / floor_claims.MIRROR_MARK).touch()
 

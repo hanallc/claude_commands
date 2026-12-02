@@ -2822,25 +2822,6 @@ def mac_mirror_shell_path(path: str) -> str:
     return '"$HOME"/' + quote_shell_path_parts(path)
 
 
-def mirror_probe_setup(path: str, *, encode_path: bool = False) -> str:
-    """Create a marked probe copy through the registered remote kind."""
-    from scripts.mac_test import floor_claims
-
-    argument = path.encode().hex() if encode_path else path
-    decode = "bytes.fromhex(sys.argv[1]).decode()" if encode_path else "sys.argv[1]"
-    program = "\n".join((
-        "import sys",
-        "from scripts.copies import copies",
-        f"copies.probe_remote_folder({decode})",
-    ))
-    mark = Path(path.removeprefix("~/")) / floor_claims.MIRROR_MARK
-    shell_mark = shlex.quote(str(mark))
-    if not mark.is_absolute():
-        shell_mark = mac_mirror_shell_path(str(mark)) if encode_path else '"$HOME"/' + shell_mark
-    return ("test -f " + shell_mark + ' || "$HOME"/.claude/scripts/lib/py -c ' + shlex.quote(program) + " " +
-            shlex.quote(argument) + " || exit 1")
-
-
 def mark_mirror(tree: Path, owner: str, repo: str, session: str, **extra: object) -> None:
     """Publish mirror metadata before removal authority can disappear."""
     from scripts.lib import scratch
@@ -2852,16 +2833,6 @@ def mark_mirror(tree: Path, owner: str, repo: str, session: str, **extra: object
     }) + "\n")
     write_text_atomic(tree / floor_claims.MIRROR_SESSION, session + "\n")
     write_text_atomic(tree / floor_claims.MIRROR_MARK, "registered remote mirror\n")
-
-
-def probe_remote_folder(path: str) -> None:
-    from scripts.mac_test import floor_claims
-
-    tree = floor_claims.mirror_local_path(path)
-    if tree.is_dir():
-        return
-    with local_mirror_lease(tree, "probe"):
-        mark_mirror(tree, "probe", "probe", "probe")
 
 
 @dataclass(frozen=True)
