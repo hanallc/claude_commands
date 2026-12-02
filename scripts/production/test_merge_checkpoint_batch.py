@@ -1096,7 +1096,7 @@ raise SystemExit(1)
 
         def run(command: list[str], folder: Path, *, merge_head: str = "",
                 raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
-            if not checkpoint_gate.runs_merge_gate(command):
+            if not checkpoint_gate.runs_gate(command):
                 return run_test_command(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
             probe = "--module" in command
             if probe:
@@ -1265,7 +1265,7 @@ raise SystemExit(1)
 
         def stop(command: list[str], folder: Path, *, merge_head: str = "",
                  raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
-            if checkpoint_gate.runs_merge_gate(command) and "--module" not in command:
+            if checkpoint_gate.runs_gate(command) and "--module" not in command:
                 handler = signal.getsignal(signal.SIGTERM)
                 if handler is before or not callable(handler):
                     self.fail("the batch run has no stop handler")
@@ -1370,7 +1370,7 @@ raise SystemExit(1)
 
                 def interrupt(command: list[str], folder: Path, *, merge_head: str = "",
                               raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
-                    if (checkpoint_gate.runs_merge_gate(command) and "--module" not in command
+                    if (checkpoint_gate.runs_gate(command) and "--module" not in command
                             and (not survivors or not (folder / "src/drop-alpha.txt").exists())):
                         raise KeyboardInterrupt
                     return gate(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
