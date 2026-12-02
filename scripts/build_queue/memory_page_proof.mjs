@@ -1285,6 +1285,10 @@ try {
           zeroReading.ram.queued_builds_bytes = 0;
           zeroReading.ram.build_tools_bytes = 0;
           zeroReading.ram.ci_bytes = 0;
+          const rightFallback = {...zeroReading, cap:9, room:1, taken:8,
+            ram:{...zeroReading.ram, cap_bytes:9*gib, room_bytes:gib, build_covered_bytes:8*gib, build_target_bytes:8*gib}};
+          const rightMotionStart = {...rightFallback, cap:8.75, taken:7.75,
+            ram:{...rightFallback.ram, cap_bytes:8.75*gib, build_covered_bytes:7.75*gib, build_target_bytes:7.75*gib}};
           const motionMedia = value => call('Emulation.setEmulatedMedia', {features:[
             {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value},
           ]});
@@ -1320,29 +1324,35 @@ try {
               count:band().querySelectorAll('.free-amount').length, tip:label.closest('[data-tip]').dataset.tip};
             const finish = () => document.getAnimations().forEach(animation => animation.finish());
             const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            render(${JSON.stringify(motionStart)});
-            finish();
-            await frame();
-            render(wide);
-            const animations = document.getAnimations().filter(animation => !(animation instanceof CSSTransition));
-            const roomMove = animations.find(animation => animation.effect.target.matches('.roomb'));
-            const motion = [];
-            if (roomMove) {
-              for (const part of [0, 0.5, 1]) {
-                for (const animation of animations) {
-                  animation.pause();
-                  animation.currentTime = animation.effect.getTiming().duration * part;
+            const sampleMotion = async (before, after, parts) => {
+              render(before);
+              finish();
+              await frame();
+              render(after);
+              const animations = document.getAnimations().filter(animation => !(animation instanceof CSSTransition));
+              const roomMove = animations.find(animation => animation.effect.target.matches('.roomb'));
+              const samples = [];
+              if (roomMove) {
+                for (const part of parts) {
+                  for (const animation of animations) {
+                    animation.pause();
+                    animation.currentTime = animation.effect.getTiming().duration * part;
+                  }
+                  await frame();
+                  samples.push(read());
                 }
-                await frame();
-                motion.push(read());
               }
-            }
-            finish();
-            await frame();
+              finish();
+              await frame();
+              return samples;
+            };
+            const motion = await sampleMotion(${JSON.stringify(motionStart)}, wide, [0, 0.5, 1]);
+            const rightMotion = await sampleMotion(${JSON.stringify(rightMotionStart)}, ${JSON.stringify(rightFallback)},
+              [0, 0.25, 0.5, 0.75, 0.95]);
             render(${JSON.stringify(zeroReading)});
             finish();
             await frame();
-            return {motion, barOnly, zero:read()};
+            return {motion, rightMotion, barOnly, zero:read()};
           })()`);
           const {motion, barOnly, zero} = checks;
           const inBar = value => value.inside && value.color !== value.fallback &&
@@ -1422,9 +1432,49 @@ try {
             shots.push(path);
           }
           await motionMedia('reduce');
+          const spareWidth = await evaluate(`(() => {
+            render(${JSON.stringify(rightFallback)});
+            const walk = document.querySelector('#walk');
+            const title = walk.querySelector('.queue-title');
+            const label = walk.querySelector('.free-amount').getBoundingClientRect();
+            const bar = walk.querySelector('.queue-head .roomb').getBoundingClientRect();
+            const table = walk.querySelector('.walk-table').getBoundingClientRect();
+            const fullTitle = title.firstElementChild.scrollWidth + title.lastElementChild.getBoundingClientRect().width;
+            return {width:innerWidth, titleWidth:title.getBoundingClientRect().width, fullTitle,
+              barRight:bar.right, labelLeft:label.left, labelRight:label.right, tableLeft:table.left,
+              canFit:bar.right + 6 + label.width <= walk.getBoundingClientRect().right - table.width};
+          })()`);
           await call('Emulation.setDeviceMetricsOverride', {width:640,height:1100,deviceScaleFactor:1,mobile:false});
           const nearStart = {...zeroReading, cap:8, room:1, taken:7,
             ram:{...zeroReading.ram, cap_bytes:8*gib, room_bytes:gib, build_covered_bytes:7*gib, build_target_bytes:7*gib}};
+          const queuedNearStart = {...zeroReading, move_revision:'', cap:1.75, room:1, taken:0.75, walk:[],
+            waiters:[{...zeroReading.waiters[0], name:'Q: test', unit:'', order_note:''}],
+            queued_priority_units:Array.from({length:12}, (_, index) => `queued-priority-unit-${index + 1}`),
+            ram:{...zeroReading.ram, cap_bytes:1.75*gib, room_bytes:gib,
+              build_covered_bytes:0.75*gib, build_target_bytes:0.75*gib}};
+          const minimumTitle = await evaluate(`(() => {
+            render(${JSON.stringify(queuedNearStart)});
+            const band = document.querySelector('.walk-chart .queue-head');
+            const title = band.querySelector('.queue-title');
+            const text = title.firstElementChild;
+            const count = title.lastElementChild;
+            const range = document.createRange();
+            range.selectNodeContents(text);
+            const fullWidth = range.getBoundingClientRect().width;
+            range.setStart(text.firstChild, 0);
+            range.setEnd(text.firstChild, 1);
+            const context = document.createElement('canvas').getContext('2d');
+            context.font = canvasFont(text);
+            const textBounds = text.getBoundingClientRect();
+            const countBounds = count.getBoundingClientRect();
+            const label = band.querySelector('.free-amount').getBoundingClientRect();
+            const bar = band.querySelector('.roomb').getBoundingClientRect();
+            return {title:title.textContent, textWidth:textBounds.width, fullWidth,
+              minimumWidth:range.getBoundingClientRect().width + context.measureText('…').width,
+              ellipsis:getComputedStyle(text).textOverflow, textRight:textBounds.right, countLeft:countBounds.left,
+              countRight:countBounds.right, titleRight:title.getBoundingClientRect().right,
+              labelLeft:label.left, barLeft:bar.left, barRight:bar.right};
+          })()`);
           const constrained = await evaluate(`(() => {
             const rows = [];
             for (const reading of [${JSON.stringify(zeroReading)}, ${JSON.stringify(nearStart)}]) {
@@ -1446,8 +1496,29 @@ try {
               const bar = band.querySelector('.roomb')?.getBoundingClientRect();
               const gap = parseFloat(getComputedStyle(walk).getPropertyValue('--queue-heading-gap'));
               const y = (text.top + text.bottom) / 2;
+              const headingText = titleText.firstChild;
+              const headingBox = titleText.getBoundingClientRect();
+              const context = document.createElement('canvas').getContext('2d');
+              context.font = canvasFont(titleText);
+              const ellipsisWidth = context.measureText('…').width;
+              const spaceWidth = context.measureText(' ').width;
+              let ellipsisEnd = headingBox.left + ellipsisWidth;
+              range.setStart(headingText, 0);
+              for (let end = 1; end <= headingText.length; end++) {
+                range.setEnd(headingText, end);
+                const endWithEllipsis = range.getBoundingClientRect().right + ellipsisWidth;
+                if (endWithEllipsis > headingBox.right + 0.25) break;
+                ellipsisEnd = endWithEllipsis;
+              }
+              const countText = title.lastElementChild.firstChild;
+              range.setStart(countText, 1);
+              range.setEnd(countText, countText.length);
+              const countLeft = range.getBoundingClientRect().left;
+              range.selectNodeContents(label);
+              const clipX = bandBox.left + scrollX - 8;
               rows.push({
                 width:innerWidth, beside:walk.classList.contains('beside'), gap, text:label.textContent,
+                countGap:countLeft - ellipsisEnd, countOffset:Math.floor(countLeft - titleBox.left), spaceWidth,
                 bandLeft:bandBox.left, bandRight:bandBox.right, tableLeft:table.left, titleRight:titleBox.right,
                 titleWidth:titleBox.width, fullTitleWidth:titleText.scrollWidth + title.lastElementChild.offsetWidth,
                 ellipsis:getComputedStyle(titleText).textOverflow,
@@ -1456,7 +1527,7 @@ try {
                 labelFits:text.left >= labelBox.left - 0.5 && text.right <= labelBox.right + 0.5 &&
                   [text.left + 1, text.right - 1].every(x =>
                     document.elementFromPoint(x, y)?.closest('.free-amount') === label),
-                clip:{x:bandBox.left+scrollX-8, y:bandBox.top+scrollY, width:innerWidth-bandBox.left+8,
+                clip:{x:clipX, y:bandBox.top+scrollY, width:innerWidth-bandBox.left+8,
                   height:Math.max(walk.querySelector('.wait-first').getBoundingClientRect().bottom, heading.bottom)-bandBox.top,
                   scale:1},
               });
@@ -1473,12 +1544,40 @@ try {
               (row.barRight === null || row.barRight - row.barLeft < row.labelRight - row.labelLeft + 12 &&
                 (row.labelLeft - row.barRight >= 5.5 || row.barLeft - row.labelRight >= 5.5))),
           };
-          assert.ok(Object.values(constrainedFindings).every(Boolean), JSON.stringify({constrainedFindings, constrained}));
-          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:constrained[1].clip});
+          const narrowBand = constrained[1];
+          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:narrowBand.clip});
+          const png = Buffer.from(shot.data,'base64');
+          const pixel = pngPixels(png);
+          const hasTitleInk = x => Array.from({length:26}, (_, y) => pixel(x, y + 9))
+            .some(rgb => rgb.every(channel => channel > 130));
+          const firstTitleInk = Array.from({length:24}, (_, x) => x).find(hasTitleInk);
+          const countPixel = firstTitleInk + narrowBand.countOffset;
+          const countInk = [-1, 0, 1, 2, 3].map(dx => countPixel + dx).find(hasTitleInk);
+          let lastTitleInk = countInk - 1;
+          while (lastTitleInk > 0 && !hasTitleInk(lastTitleInk)) lastTitleInk--;
+          const paintedGap = countInk - lastTitleInk - 1;
+          const polish = {
+            F006: constrained.every(row => Math.abs(row.countGap - row.spaceWidth) <= 1) &&
+              lastTitleInk > 0 && paintedGap <= Math.ceil(narrowBand.spaceWidth) + 3,
+            F003: spareWidth.width === 1440 && spareWidth.canFit && spareWidth.titleWidth + 1 >= spareWidth.fullTitle &&
+              spareWidth.labelLeft - spareWidth.barRight >= 5.5 && spareWidth.labelRight <= spareWidth.tableLeft,
+          };
+          const repair = {
+            F001: checks.rightMotion.length === 5 && checks.rightMotion.every(frame =>
+              frame.titleFits && frame.titleWidth + 1 >= frame.textWidth && frame.labelLeft - frame.titleRight >= 5.5 &&
+              Math.abs(frame.labelLeft - frame.barRight - 6) <= 1),
+            F002: minimumTitle.title.startsWith('Queued, queued-priority-unit-1') && minimumTitle.ellipsis === 'ellipsis' &&
+              minimumTitle.textWidth < minimumTitle.fullWidth && minimumTitle.textWidth >= minimumTitle.minimumWidth &&
+              minimumTitle.textRight <= minimumTitle.countLeft && minimumTitle.countRight <= minimumTitle.titleRight &&
+              minimumTitle.labelLeft - Math.max(minimumTitle.countRight, minimumTitle.barRight) >= 5.5,
+          };
+          assert.ok([...Object.values(constrainedFindings), ...Object.values(polish), ...Object.values(repair)].every(Boolean),
+            JSON.stringify({constrainedFindings, constrained, polish, paintedGap, spareWidth, repair,
+              rightMotion:checks.rightMotion, minimumTitle}));
           const path = join(folder, 'constrained.png');
-          await writeFile(path, Buffer.from(shot.data,'base64'));
+          await writeFile(path, png);
           shots.push(path);
-          console.log(JSON.stringify({pass:true,proof:'Waiting band',findings,constrainedFindings,shots}));
+          console.log(JSON.stringify({pass:true,proof:'Waiting band',findings,constrainedFindings,polish,repair,shots}));
           break browserProof;
         }
         if (capMotionProof || gateMode && !focusedProof) {

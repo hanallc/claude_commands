@@ -4441,14 +4441,12 @@ function fitWalkDetails() {
   // The chart takes its scale from its own track: the memory bar is hidden when RAM readings disagree.
   const range = track.getBoundingClientRect();
   const tableRight = walk.getBoundingClientRect().right - naturalWidth;
-  // Move the table right for the title and the Free label when the walk has space.
-  const heading = walk.querySelector(".walk-chart .queue-title");
-  let headingRight = 0;
-  if (heading) {
-    context.font = canvasFont(heading);
-    headingRight = heading.getBoundingClientRect().left + Math.ceil(context.measureText(heading.textContent).width)
-      + Math.max(roomWidth, parseFloat(getComputedStyle(walk).getPropertyValue("--queue-heading-gap")));
-  }
+  const unit = memoryTrackUnit(latest, range.width);
+  const roomAt = freeBarStart(shown.ram, unit);
+  const capEdge = range.width * (hasCap(latest) ? capFraction : 1);
+  const freeLabel = freeLabelPlacement(walk.querySelector(".walk-chart .queue-head"));
+  const headingRight = freeLabel.tableEdge(Math.min(roomAt, capEdge),
+    Math.min(roomAt + shown.ram.room_bytes / GIB * unit, capEdge), tableRight);
   const capLeft = range.left + range.width * capFraction + 0.5 + tableCapGap;
   const tableLeft = !hasCap(latest) ? tableRight : Math.max(capLeft, Math.min(tableRight, headingRight));
   walk.style.setProperty("--table-left", `${tableLeft - walk.getBoundingClientRect().left}px`);
@@ -4491,39 +4489,113 @@ function fitWalkDetails() {
 
 const FREE_LABEL_INSET = 6;
 
+function fitWaitingTitle(titleText, textWidth) {
+  let context, prefixes;
+  const widths = new Map();
+  function measurePrefixes() {
+    if (!context) {
+      context = document.createElement("canvas").getContext("2d");
+      context.font = canvasFont(titleText);
+      const text = titleText.textContent;
+      prefixes = [...new Intl.Segmenter().segment(text)].map(({index}) => text.slice(0, index));
+    }
+  }
+  function prefixWidth(index) {
+    if (!widths.has(index)) {
+      const text = prefixes[index].trimEnd() + "…";
+      widths.set(index, Math.ceil(context.measureText(text).width * 4) / 4 + 0.25);
+    }
+    return widths.get(index);
+  }
+  return {
+    minimumWidth() {
+      measurePrefixes();
+      return prefixes.length <= 1 ? textWidth : Math.min(textWidth, prefixWidth(1));
+    },
+    place(width) {
+      if (width >= textWidth) {
+        titleText.style.maxWidth = "";
+        return;
+      }
+      measurePrefixes();
+      // End the first flex item at the ellipsis. The count keeps its leading space.
+      let start = 0, end = prefixes.length;
+      while (start < end) {
+        const middle = (start + end) >>> 1;
+        if (prefixWidth(middle) <= width) start = middle + 1;
+        else end = middle;
+      }
+      titleText.style.maxWidth = `${start ? prefixWidth(start - 1) : width}px`;
+    },
+  };
+}
+
 function freeLabelPlacement(band) {
   const walk = band.closest(".walk");
-  const table = walk.classList.contains("beside") ? walk.querySelector(".walk-table") : null;
+  const table = walk.querySelector(".walk-table");
   const headingGap = parseFloat(getComputedStyle(walk).getPropertyValue("--queue-heading-gap"));
   const track = band.querySelector(".track");
   const title = band.querySelector(".queue-title");
   const label = band.querySelector(".free-amount");
   const labelWidth = label.getBoundingClientRect().width;
   const countWidth = title.lastElementChild.getBoundingClientRect().width;
-  const titleWidth = title.firstElementChild.scrollWidth + countWidth;
-  const minimumTitle = countWidth + parseFloat(getComputedStyle(title).fontSize);
-  return (barStart, barWidth) => {
-    const trackBounds = track.getBoundingClientRect();
-    const tableLeft = table?.getBoundingClientRect().left ?? Infinity;
-    const titleStart = band.getBoundingClientRect().left - trackBounds.left;
-    const lastLabelStart = Math.min(trackBounds.right, tableLeft) - trackBounds.left - labelWidth;
-    const firstLabelStart = titleStart + minimumTitle + FREE_LABEL_INSET;
-    const afterTitle = titleStart + titleWidth + FREE_LABEL_INSET;
-    const barEnd = barStart + barWidth;
-    const visibleEnd = Math.min(barEnd, lastLabelStart + labelWidth);
-    const center = barStart + (visibleEnd - barStart - labelWidth) / 2;
-    const leftOfBar = Math.min(lastLabelStart, barStart - FREE_LABEL_INSET - labelWidth);
-    const rightOfBar = Math.max(afterTitle, barEnd + FREE_LABEL_INSET);
-    // nate, 12-02 (I303): Free amount inside the green Free bar (option B).
-    const inside = visibleEnd - barStart >= labelWidth + 2 * FREE_LABEL_INSET && center >= firstLabelStart;
-    const leftTitleLimit = barWidth === 0 || rightOfBar <= lastLabelStart ? afterTitle - FREE_LABEL_INSET : firstLabelStart;
-    const left = leftOfBar >= leftTitleLimit || barWidth > 0 && barEnd + FREE_LABEL_INSET > lastLabelStart;
-    const labelLeft = inside ? center : left ? leftOfBar : Math.min(rightOfBar, lastLabelStart);
-    const titleLimit = Math.min(tableLeft - trackBounds.left - headingGap, labelLeft - FREE_LABEL_INSET);
-    title.style.setProperty("--free-title-width", `${Math.max(0, titleLimit - titleStart)}px`);
-    label.classList.toggle("in-bar", inside);
-    label.style.left = `${labelLeft}px`;
+  const titleRange = document.createRange();
+  titleRange.selectNodeContents(title.firstElementChild);
+  const textWidth = titleRange.getBoundingClientRect().width;
+  const titleWidth = textWidth + countWidth;
+  const fitTitle = fitWaitingTitle(title.firstElementChild, textWidth);
+  let previousKind;
+  function positions(barStart, barEnd, tableLeft) {
+    const bounds = track.getBoundingClientRect();
+    const chartEdge = Math.min(bounds.right, tableLeft) - bounds.left;
+    const lastStart = chartEdge - labelWidth;
+    const titleStart = band.getBoundingClientRect().left - bounds.left;
+    const titleEnd = titleStart + titleWidth;
+    const visibleBarEnd = Math.min(barEnd, chartEdge);
+    const center = (barStart + visibleBarEnd - labelWidth) / 2;
+    const left = Math.min(lastStart, barStart - FREE_LABEL_INSET - labelWidth);
+    const right = Math.min(lastStart, Math.max(titleEnd, barEnd) + FREE_LABEL_INSET);
+    const candidates = [
+      // nate, 12-02 (I303): Free amount inside the green Free bar (option B).
+      {kind:"inside", start:center, fits:visibleBarEnd - barStart >= labelWidth + 2 * FREE_LABEL_INSET},
+      {kind:"left", start:left, fits:barEnd > barStart || left >= titleEnd + FREE_LABEL_INSET},
+      {kind:"right", start:right, fits:right >= barEnd + FREE_LABEL_INSET},
+    ].filter(place => place.fits && place.start >= titleStart);
+    const fullTitle = candidates.find(place => place.start >= titleEnd + FREE_LABEL_INSET);
+    return {bounds, titleStart, titleEnd, lastStart, candidates, fullTitle, visibleBarEnd};
+  }
+  return {
+    tableEdge(barStart, barEnd, tableRight) {
+      const {bounds, titleEnd, fullTitle, visibleBarEnd} = positions(barStart, barEnd, tableRight);
+      const labelEnd = fullTitle?.kind === "inside" ? visibleBarEnd : (fullTitle?.start ?? titleEnd + FREE_LABEL_INSET) + labelWidth;
+      return Math.ceil(bounds.left + Math.max(titleEnd + headingGap, labelEnd));
+    },
+    place(barStart, barEnd) {
+      const tableLeft = table.getBoundingClientRect().left;
+      const {bounds, titleStart, titleEnd, lastStart, candidates, fullTitle} = positions(barStart, barEnd, tableLeft);
+      const titleLimit = tableLeft - bounds.left - headingGap;
+      const requiredTitleEnd = fullTitle && titleEnd <= titleLimit ? titleEnd : titleStart + countWidth + fitTitle.minimumWidth();
+      const choices = candidates.filter(place => place.start >= requiredTitleEnd + FREE_LABEL_INSET);
+      // Keep the same side during motion while it still fits the title. Prefer the bar interior when it fits.
+      const choice = choices[0]?.kind === "inside" ? choices[0] : choices.find(place => place.kind === previousKind) ?? choices[0];
+      previousKind = choice?.kind;
+      const labelLeft = choice?.start ?? lastStart;
+      const titleSpace = Math.max(0, Math.min(titleLimit, labelLeft - FREE_LABEL_INSET) - titleStart);
+      title.style.setProperty("--free-title-width", `${titleSpace}px`);
+      fitTitle.place(Math.max(0, titleSpace - countWidth));
+      label.classList.toggle("in-bar", choice?.kind === "inside");
+      label.style.left = `${labelLeft}px`;
+    },
   };
+}
+
+function memoryTrackUnit(data, width) {
+  const total = data.ram.total_bytes;
+  return width / (recorded(total) && total > 0 ? total / GIB : data.total);
+}
+
+function freeBarStart(ram, unit) {
+  return (buildToolBytes(ram) + ram.queued_builds_bytes + ram.build_covered_bytes) / GIB * unit;
 }
 
 function placeMemoryBars(d) {
@@ -4534,12 +4606,12 @@ function placeMemoryBars(d) {
   const width = range.width;
   const progressEnd = !hasCap(d) ? 0 : Math.max(0, Math.floor(document.querySelector(".walk-bud").getBoundingClientRect().left) - range.left);
   const r = d.ram;
-  const unit = width / (recorded(r.total_bytes) && r.total_bytes > 0 ? r.total_bytes / GIB : d.total);
+  const unit = memoryTrackUnit(d, width);
   const tools = buildToolBytes(r) / GIB * unit;
   const reserved = r.build_covered_bytes / GIB * unit;
   const room = r.room_bytes / GIB * unit;
   const reserveAt = tools + r.queued_builds_bytes / GIB * unit;
-  const roomAt = reserveAt + reserved;
+  const roomAt = freeBarStart(r, unit);
   const end = roomAt + room;
   const box = (left, size, className, tip = "") => size > 0
     ? `<div class="b ${className}" ${tip ? `data-tip="${tip}"` : ""} style="left:${left}px;width:${size}px"></div>` : "";
@@ -4601,7 +4673,7 @@ function placeMemoryBars(d) {
   const label = band.querySelector(".free-amount");
   const freeText = `Free ${shown.memory.room.text}`;
   if (label.textContent !== freeText) label.textContent = freeText;
-  freeLabelPlacement(band)(Math.min(roomAt, chartEdge), Math.max(0, Math.min(room, chartEdge - roomAt)));
+  freeLabelPlacement(band).place(Math.min(roomAt, chartEdge), Math.min(end, chartEdge));
   for (const row of document.querySelectorAll(".wrow.wait")) {
     const waiter = stepRow(row.dataset.tip, d);
     if (waiter.kind === "cloud" || waiter.why === "target") continue;
@@ -4686,11 +4758,11 @@ function moveCap(before) {
     }
     motion.animations.push(element.animate(frames, timing));
     if (key === "room/roomb") {
-      const place = freeLabelPlacement(element.closest(".queue-head"));
+      const freeLabel = freeLabelPlacement(element.closest(".queue-head"));
       placeMovingFreeLabel = () => {
         const bar = element.getBoundingClientRect();
         const trackBounds = element.parentElement.getBoundingClientRect();
-        place(bar.left - trackBounds.left, Math.min(bar.right, trackBounds.right) - bar.left);
+        freeLabel.place(bar.left - trackBounds.left, Math.min(bar.right, trackBounds.right) - trackBounds.left);
       };
     }
   }
