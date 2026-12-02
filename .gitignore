@@ -20,6 +20,10 @@
 !config/**
 /config/showrunners.json
 /config/models.conf.*
+# Old accounts state paths; the state lives in ~/.local/state/accounts/accounts.json.
+/config/accounts.json
+/config/accounts.lock
+/config/showrunners.lock
 !docs/
 !docs/**
 docs/plans/*-log.md
