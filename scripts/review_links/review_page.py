@@ -252,6 +252,7 @@ class ReviewSnapshot:
     delivery_window_seconds: int = record_table.DELIVERY_WINDOW_SECONDS
     submission_keys: dict[str, str] = field(default_factory=dict)
     partial: bool = False
+    source_checks: record_store.SourceChecks = record_store.SourceChecks()
 
     def facts(self) -> dict[str, float | str]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
@@ -667,7 +668,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
         browser,words_rows,refresh_seconds,request_timeout,card_motion,assets,zone,sources.before_read,later,names,log_max_height,read_at=read_at,
         notices=notices, action_notices=action_notices, unavailable_cards=frozenset(unavailable_cards),
         title_limit=title_limit, undo_enabled=undo_enabled, delivery_window_seconds=delivery_window,
-        submission_keys=submission_keys)
+        submission_keys=submission_keys, source_checks=sources.checks())
     return pack_snapshot(snapshot, index, started)
 
 
@@ -1072,6 +1073,7 @@ class ReviewSnapshotCache:
         version = hashlib.sha256((current.version+record_version).encode()).hexdigest()[:20]
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
+                                      source_checks=current.source_checks.merged(sources.checks()),
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
                                       submission_keys=submission_keys, partial=True),
                               index_json(entries), started)
@@ -1100,12 +1102,21 @@ class ReviewSnapshotCache:
                 with self._condition:
                     snapshot = self._snapshot
                     generation = self._generation
-                unchanged = (isinstance(snapshot, ReviewSnapshot)
-                             and all(source_stamp(path)==stamp for path, stamp in snapshot.source_stamps.items()))
+                moved: dict[Path, FileStamp] = {}
+                if isinstance(snapshot, ReviewSnapshot):
+                    moved = {path: now for path, stamp in snapshot.source_stamps.items()
+                             if (now := source_stamp(path)) != stamp}
+                    # A moved stamp that leaves every read the same takes the new stamp and keeps the snapshot.
+                    if moved and snapshot.source_checks.same_read(moved):
+                        with self._condition:
+                            if (self._snapshot is snapshot and self._generation == generation
+                                    and not self._wake.is_set()):
+                                self._snapshot = replace(snapshot, source_stamps={**snapshot.source_stamps, **moved})
+                                continue
                 with self._condition:
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
-                    if unchanged and not self._wake.is_set():
+                    if isinstance(snapshot, ReviewSnapshot) and not moved and not self._wake.is_set():
                         continue
                     self._wake.clear()
                     self._busy = True

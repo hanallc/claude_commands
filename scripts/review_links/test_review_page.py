@@ -52,7 +52,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
-from scripts.review_links import decision_items, list_page, send_hold, staff_names, test_change_page
+from scripts.review_links import decision_items, list_page, send_hold, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -60,7 +60,7 @@ from scripts.review_links.browser_test_support import (
 )
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
-from scripts.statusline import counts_row, rebuild_row
+from scripts.statusline import counts_row
 
 
 def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
@@ -3016,6 +3016,58 @@ function installCardTransport(view){
         self.assertEqual(review_page.source_stamp(doc), doc_stamp)
         self.assertIn(current, cache.get().records)
         self.assertIn(key, cache.get().records)
+
+    def test_snapshot_worker_keeps_the_snapshot_when_moved_sources_read_the_same(self) -> None:
+        doc = self.fixture.production
+        self.enterContext(patch.dict(os.environ, fixture_git_environment(doc.parent), clear=True))
+
+        def git(*arguments: str) -> str:
+            return subprocess.run(['git', '-C', str(doc.parent), '-c', 'user.name=Fixture',
+                                   '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', *arguments],
+                                  check=True, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        _ = git('add', doc.name)
+        _ = git('commit', '-m', 'Set the current proposals folder.')
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        folder = doc.parent
+        self.assertIn(folder, before.source_checks.entries)
+        builds = Mock(wraps=review_page.build_snapshot)
+
+        def changes_seen(paths: Sequence[Path]) -> None:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while any(cache.get().source_stamps[path] != review_page.source_stamp(path) for path in paths):
+                self.assertLess(time.monotonic(), deadline, 'The worker did not take the new stamps.')
+                time.sleep(0.02)
+            cache.synchronize()
+
+        with patch.object(review_page, 'build_snapshot', builds):
+            # A file made and removed leaves the folder entries the same.
+            temporary = folder / 'probe.tmp'
+            _ = temporary.write_text('{}\n')
+            temporary.unlink()
+            changes_seen([folder])
+            # A new ref and a commit that does not change the document leave its history the same.
+            heads = doc.parent / '.git/refs/heads'
+            _ = git('branch', 'side')
+            _ = git('switch', 'side')
+            _ = git('commit', '--allow-empty', '-m', 'Change no file.')
+            _ = git('switch', 'main')
+            changes_seen([heads, doc.parent / '.git/HEAD'])
+            builds.assert_not_called()
+            self.assertEqual(cache.get().version, before.version)
+            # A commit that changes the document needs a new snapshot.
+            _ = git('switch', 'side')
+            _ = doc.write_text(doc.read_text() + '\n')
+            _ = git('commit', '-am', 'Change the document.')
+            _ = git('switch', 'main')
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not builds.called:
+                self.assertLess(time.monotonic(), deadline, 'A history change did not rebuild the snapshot.')
+                time.sleep(0.02)
+            cache.synchronize()
 
     def test_snapshot_worker_keeps_the_last_snapshot_after_an_unexpected_error(self) -> None:
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
@@ -8547,7 +8599,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             questions = counts_row.question_counts(owner, user_zone(), identities, None)
             queues = [next_item.read_queue(kind, self.fixture.production)
                       for kind in ('question', 'change', 'investigation', 'proposal', 'efficiency')]
-            return counts, questions, queues, list_page.counts_strip(members, staff_names.StaffNames(members))
+            return counts, questions, queues, list_page.counts_strip()
 
         with patch.object(review_items, 'read_kind', side_effect=all_states):
             before = results()
@@ -8905,10 +8957,6 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         identities = update_registration.QuestionStaff.for_record(members)
         self.assertIn(key, {item.key for item in review_items.read_open(self.root)})
         self.assertEqual(counts_row.question_counts(owner, user_zone(), identities, None), (1, ''))
-        with patch.object(rebuild_row, 'read', return_value=Mock(machines=())):
-            chips = list_page.counts_strip(members, staff_names.StaffNames(members))
-        self.assertIn('<b>1</b> question', chips)
-        self.assertNotIn('<b>2</b> questions', chips)
 
     def test_response_to_nate_stays_on_review_without_a_footer_count(self) -> None:
         producer = fixture_member('producer', name='bob')

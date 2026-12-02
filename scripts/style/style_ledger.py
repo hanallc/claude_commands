@@ -39,6 +39,7 @@ from scripts.production.issues import Issue, frontmatter
 from scripts.lib import build_folders, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_blob import git_blob_id
+from scripts.lib.user_zone import user_zone
 from scripts.production import staff, session_staff
 
 from scripts.style.git_process import (CheckCouldNotRun as CheckCouldNotRun, GitReadFailed as GitReadFailed,
@@ -92,6 +93,9 @@ LintTool = Literal["clippy", "mend", "rustfmt"]
 ProcessedTipReason = Literal["linted", "own hand-off"]
 # How long every ledger connection waits for another writer's lock before it fails.
 BUSY_TIMEOUT_SECONDS = 30
+# Beside the ledger: one line per membership=rust refill that compares the Rust and Python sites.
+MEMBERSHIP_COMPARE = "membership_compare.log"
+MEMBERSHIP_DIFFERENCES = "membership_compare_differences.log"
 TICKET_NUMBER = re.compile(r"[1-9][0-9]*")
 FINDING_REPLACEMENT_GUIDANCE = (
     "The After text replaces the whole Before span. Supply the full replacement, never the old wording with a new line added. "
@@ -241,6 +245,14 @@ class ListedSite:
     crate: str
     line: int
     text: str
+
+
+def _site_order(site: ListedSite) -> tuple[str, str, int, str]:
+    return site.rule, site.path, site.line, site.text
+
+
+def _site_line(site: ListedSite) -> str:
+    return f"{site.rule} {site.path}:{site.line} {site.text!r}"
 
 
 @dataclass(frozen=True)
@@ -2553,6 +2565,35 @@ def _replaced_triggers(statements: str) -> str:
     return "".join(f"DROP TRIGGER IF EXISTS {name};" for name in names) + "\n" + statements + "\n"
 
 
+# The tables whose rows `cargo style` never reads: the Python refill memo and the schema version.
+LEDGER_REVISION_EXEMPT_PREFIX = "refill_"
+LEDGER_REVISION_EXEMPT_TABLES = ("schema_version", "ledger_revision")
+# A random non-negative 63-bit value; `cargo style` reads it as an unsigned integer.
+LEDGER_REVISION_VALUE = "(random() & 9223372036854775807)"
+# Every other table at schema 52. A table added later adds its triggers in its own migration.
+LEDGER_REVISION_TABLES = (
+    "blocked_finding_needs", "bulk_refusals", "bulk_workspace_tickets", "finding_needs", "fold_withdrawals",
+    "handoffs", "held_cell_corrections", "held_findings", "invalidated_held_judgments", "judgments", "lint_runs",
+    "listed_rules", "listed_sites", "processed_tips", "reconciliation", "rename_dispositions",
+    "rename_gate_refusals", "rename_outer_binding_blocks", "rule_body_withdrawals", "rule_candidates",
+    "rule_generations", "rule_texts", "sync", "sync_waits", "ticket_batch_owners", "ticket_counter",
+    "ticket_finding_yields", "ticket_predecessors", "ticket_proposals", "ticket_publications",
+    "ticket_reservations", "ticket_widened_paths", "ticket_yields", "tickets",
+)
+
+
+def _ledger_revision_triggers(tables: Iterable[str]) -> str:
+    """Give the stored ledger version a new random value on each insert, update and delete.
+
+    `cargo style` keys its stored summaries by this version, so every writer must change it. A random
+    value, not a count, also changes when a ledger is replaced by an older copy and written again.
+    """
+    return "\n".join(
+        f"CREATE TRIGGER IF NOT EXISTS ledger_revision_{table}_{event.lower()} AFTER {event} ON {table} BEGIN "
+        + f"UPDATE ledger_revision SET revision={LEDGER_REVISION_VALUE} WHERE id=1; END;"
+        for table in tables for event in ("INSERT", "UPDATE", "DELETE"))
+
+
 MIGRATIONS = {
     1: """
         CREATE TABLE judgments (
@@ -2927,6 +2968,13 @@ MIGRATIONS = {
             PRIMARY KEY(ticket, finding_id)
         );
     """,
+    # The stored ledger version that keys the summaries of `cargo style`.
+    52: """
+        CREATE TABLE IF NOT EXISTS ledger_revision (
+            id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL
+        );
+    """ + f"INSERT OR IGNORE INTO ledger_revision VALUES (1, {LEDGER_REVISION_VALUE});\n"
+        + _ledger_revision_triggers(LEDGER_REVISION_TABLES),
 }
 
 
@@ -9221,12 +9269,21 @@ class Ledger:
                 self._listed_site_observation = observation
                 return
         if self._membership_source == style_config.ReaderSource.RUST:
+            started = time.monotonic()
             listed = self._rust_listed_sites(tip, checkout, pins)
+            rust_seconds = time.monotonic() - started
             with self._connection:
                 self._store_listed_sites(tip, definitions, listed)
             self._listed_site_observation = observation
+            self._compare_listed_sites(tip, definitions, catalog, listed, rust_seconds)
             return
+        sites = self._python_listed_sites(tip, definitions, catalog)
+        with self._connection:
+            self._store_listed_sites(tip, definitions, sites)
+        self._listed_site_observation = observation
 
+    def _python_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], catalog: str) -> set[ListedSite]:
+        """Enumerate every listing rule's sites at `tip` in Python; the fact cache it fills is committed."""
         # Pre-filter rules share the Rust and generator path universe.
         sites: set[ListedSite] = set()
         facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog)
@@ -9265,8 +9322,36 @@ class Ledger:
                     sites.add(ListedSite(definition.rule_id, candidate.file, tip.crate(candidate.file),
                                          candidate.line, candidate.text))
             facts.finish()
-            self._store_listed_sites(tip, definitions, sites)
-        self._listed_site_observation = observation
+        return sites
+
+    def _compare_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], catalog: str,
+                              listed: set[ListedSite], rust_seconds: float) -> None:
+        """Append one line that compares the stored Rust sites with the Python enumeration at the same tip.
+
+        nate, 2026-12-01, for membership=rust: "we should definitely measure and compare as we go".
+        """
+        started = time.monotonic()
+        try:
+            python = self._python_listed_sites(tip, definitions, catalog)
+        except LedgerError as error:
+            outcome = f"python failed: {error}"
+            python_part = "python failed"
+        else:
+            python_only, rust_only = python - listed, listed - python
+            outcome = ("same" if not python_only and not rust_only
+                       else f"differ: {len(python_only)} only in python, {len(rust_only)} only in rust")
+            python_part = f"python {len(python)} sites"
+            if python_only or rust_only:
+                differences = [f"python only {_site_line(site)}" for site in sorted(python_only, key=_site_order)]
+                differences += [f"rust only {_site_line(site)}" for site in sorted(rust_only, key=_site_order)]
+                with (self.database.parent / MEMBERSHIP_DIFFERENCES).open("a", encoding="utf-8") as log:
+                    _ = log.write(f"tip {tip.commit}\n" + "".join(f"  {line}\n" for line in differences))
+        python_seconds = time.monotonic() - started
+        stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
+        line = (f"{stamp} tip {tip.commit[:10]} {python_part} {python_seconds:.2f} s "
+                + f"rust {len(listed)} sites {rust_seconds:.2f} s {outcome}\n")
+        with (self.database.parent / MEMBERSHIP_COMPARE).open("a", encoding="utf-8") as log:
+            _ = log.write(line)
 
     def _rust_listed_sites(self, tip: RepositoryTip, checkout: Path,
                            pins: tuple[tuple[str, str], ...]) -> set[ListedSite]:

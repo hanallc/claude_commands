@@ -103,11 +103,11 @@ A partial count shows only until the next read result.
 A confirmed or comparison-only zero uses the quiet `For you 0` button.
 The panel says `No actions required.`
 
-The status line shows session review counts under `Review:`.
-It retains adhoc items and the existing review count colors.
+The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
+With no adhoc item, the row is absent.
 A separate `For you:` row names each waiting rebuild and counts the other open actions.
 On Linux, the shell checks the source stamps and deadline before it passes saved session fields to jq.
-These fields include the assignment, branch, Review counts, adhoc count, and For you row.
+These fields include the assignment, branch, adhoc count, and For you row.
 On a miss, `assignment.py` reads the current sources.
 It saves the session fields only after a complete read with unchanged sources and a valid deadline.
 The Mac requests the rebuild machines and counts from the console host without command text.
@@ -116,6 +116,5 @@ The status line omits a known zero count.
 When only the needs scan is incomplete, the status line keeps the valid rebuild names and shows a count such as `1+ actions`.
 For other incomplete reads, it shows `Unavailable`.
 It keeps the known rebuild names when the count is unavailable.
-Legacy review cache labels remain readable during the transition.
 The status line no longer inserts rebuild text into review counts.
 The Rebuilds page remains available at `?page=rebuilds` for commit details.
