@@ -132,6 +132,22 @@ def matches_repository(path: Path, common_dir: Path) -> bool:
         return False
 
 
+# HEAD reflog actions that make a commit in the worktree.
+COMMIT_ACTIONS = ("commit", "cherry-pick", "revert", "rebase (pick)")
+
+
+def unstarted(path: Path) -> bool:
+    """Check from the HEAD reflog of the worktree that no commit was made in it.
+
+    A unit makes a worktree for its next work. Before its first commit, a fast-forward to main can put
+    HEAD on main, but the worktree is not finished. A reflog that cannot be read counts as unstarted.
+    """
+    log = worktree_records.git(path, "reflog", "--format=%gs", "HEAD", check=False)
+    if log.returncode:
+        return True
+    return not any(line.startswith(COMMIT_ACTIONS) or "Merge made by" in line for line in log.stdout.splitlines())
+
+
 def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                        read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                        = process_directories) -> tuple[Path, ...]:
@@ -143,14 +159,31 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
     if destination in paths and matches_repository(destination, common_dir):
         # A retry for a registered checkout creates no new worktree.
         return ()
+    return finished_unit_worktrees(source, destination.parent, unit, snapshot, read_directories=read_directories,
+                                   paths=paths)
+
+
+def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                            read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
+                            = process_directories, paths: tuple[Path, ...] | None = None,
+                            keep_unstarted: bool = False) -> tuple[Path, ...]:
+    """Return each finished worktree of the unit.
+
+    With keep_unstarted, a worktree with no commit made in it stays.
+    """
+    if paths is None:
+        paths = tuple(tree.path for tree in worktrees.linked_trees(source))
+    if not paths:
+        return ()
+    common_dir = git_files.at(source).common_dir
     machine = local_machine()
     homes = {row.worktree.path.resolve() for row in snapshot.rows if row.kind == "unit"
              and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
+    own = [path for path in paths if path not in homes and matches_repository(path, common_dir)
+           and belongs_to_unit(path, unit_folder, unit, snapshot)]
     clean_landed: list[Path] = []
-    for path in paths:
-        if path in homes or not matches_repository(path, common_dir):
-            continue
-        if not belongs_to_unit(path, destination.parent, unit, snapshot):
+    for path in own:
+        if keep_unstarted and unstarted(path):
             continue
         ancestor = worktree_records.git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main",
                                  check=False)

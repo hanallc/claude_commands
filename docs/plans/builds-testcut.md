@@ -757,34 +757,85 @@ List 643 estimate: Dec 5 18:00 EST for A to C (about 7,100 to 7,400 CPU s). For 
 
 ### Phase 24 — List 643: the List 780 used-read hook records in one merge gate each day  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a full test run on AWS pays the cost of the List 780 used-read hook (+1,094 CPU s, phase 23 design) only once each day. The first AWS merge gate runs of the day record used reads; every other test run skips the hook. The measurement that nate said yes to (List 780, Nov 30) stays.
+The List 780 used-read hook runs only in AWS merge gate runs before the first green one of each user-zone day. Every other test run skips it and its cost (about 14% of the test CPU).
 
-**Spec:**
-1. An AWS merge gate records used reads when no green AWS merge gate run started earlier in the same day (user zone). So the first green merge gate run of each day holds a record.
-2. The `--affected` runs, the natedev runs and the pair runs skip the hook.
-3. No new config key and no new flag. `gate.py` reads the gate index, and the AWS request carries `record_used_reads`. The box sets `RECORD_USED_READS=1` for its test modules. `module_run.py` starts the hook only with that variable.
-4. A run that skips the hook writes no `used_reads`, so the record of the last good day stays the newest record.
-5. The recording run prints "used reads: this run records them (no green merge gate run yet today)" at its start, and the box log prints the number of modules recorded at its end.
-6. Each test and assert stays. A test of the hook itself sets the variable and still runs the hook.
-7. Proof: one AWS pair of a tip that skips the hook against main. bob runs it; testcut sends the modules, the two shas and the controls.
+- `module_run.start_watch` starts the hook only when `RECORD_USED_READS=1`.
+- `gate_record.used_reads_due(connection, day_start)` is true until a green, not aborted AWS merge gate run (`cloud-gate`, step `gate`, selection `full`, modules run > 0) has started since `day_start`. `gate.used_reads_due()` reads the report index with the user-zone day start.
+- `cloud_gate.prepare_request` sets `record_used_reads` on a `SuiteMode.GATE` request when due. It prints "used reads: this run records them (no green merge gate run yet today)".
+- The box `CANDIDATE_GUEST` sets `RECORD_USED_READS=1` for such a request. After its suites it prints "used reads: recorded for N of M modules".
+- The `--affected` runs, the natedev runs and the pair runs skip the hook. A run that skips it writes no `used_reads`, so the last recorded day stays the newest record.
+- No config key and no flag.
+- The AWS pair 1134a25cf7 / 962cb8044c (two boxes) measured 92 CPU s less on the 8 hook-heavy modules, about 40 CPU s after the control normalization.
 
 **Files:**
-- `scripts/test_times/module_run.py` — the hook starts only with `RECORD_USED_READS=1`
-- `scripts/test_times/gate_record.py` — `used_reads_due`: the index query of the day's green merge gate
-- `scripts/production/gate.py` — `used_reads_due`: the index read for the request
+- `scripts/test_times/module_run.py` — `RECORD_USED_READS` and the `start_watch` switch
+- `scripts/test_times/gate_record.py` — `used_reads_due`, the index query
+- `scripts/production/gate.py` — `used_reads_due`, the index read
 - `scripts/aws_target/cloud_gate.py` — the `record_used_reads` request field and the start line
-- `scripts/aws_target/gate_box.py` — the box sets the variable and prints the count
-- the tests of each: `test_used_reads.py`, `test_gate_record.py`, `test_cloud_gate.py`, `test_gate_box.py`
+- `scripts/aws_target/gate_box.py` — the box switch and the count line
+- `scripts/test_times/test_used_reads.py`, `test_gate_record.py`, `scripts/aws_target/test_cloud_gate.py`, `test_gate_box.py` — the tests
+
+**Binds later work:**
+- The List 780 selection design (aws) states how old a record can be before a run falls back to all tests. The recommendation to aws is 3 days.
+
+**Gotchas:**
+- A test of the hook sets `RECORD_USED_READS=1`. Without it `start_watch` returns `NoChildReadWatch` and names no `USED_READS_LOG`.
+- The box imports the candidate's own `gate_box.run_guest` and `module_run`, so the switch and the hook come from one tree.
+
+**Ruled out:**
+- A switch that turns the hook off until a new yes from nate: the List 780 log holds nate's yes to the measurement.
+
+### Phase 25 — List 643: one shared test helper runs a tool's main in the test process (lever C)  · status: done
+
+#### Work Order
+
+**Goal:** a test can call a tool's `main` in its own process and get the same result as a child start, at no start cost. verify and resources start their List 643 parts from this helper.
+
+**Spec:**
+1. `scripts/lib/in_process_test_support.py` has `call_main(main, command, *, env, cwd=None, input=None) -> subprocess.CompletedProcess[str]`. The call has the form of `subprocess.run(command, env=env, cwd=cwd, input=input, capture_output=True, text=True)`.
+2. During the call: `os.environ` is `env` only; `sys.argv` is `command`; the working folder is `cwd`; `input` is on descriptor 0 and `sys.stdin`; descriptors 1 and 2 and `sys.stdout` and `sys.stderr` go to private files, so the output of the tool's own children is kept too. All of these are restored after the call.
+3. The exit code: the int that `main` returns, or 0 for `None`. A `SystemExit` gives its code; a text code goes to the error output with exit 1. Any other exception prints its traceback to the error output, with exit 1.
+4. The signal handlers, `sys.path` and the umask are restored after the call.
+5. The helper refuses a call while another thread runs, or while a module of `scripts` holds a mock object in place of one of its names. Such a test keeps its real start.
+6. `mac_test/test_mac_queue_run.py` uses the helper in place of its own `run_in_process`.
+7. Each test and assert stays.
+
+**Files:**
+- `scripts/lib/in_process_test_support.py` — `call_main`
+- `scripts/lib/test_in_process_test_support.py` — its tests
+- `scripts/mac_test/test_mac_queue_run.py` — uses `call_main`
 - `docs/plans/builds-testcut.md` — this phase
 
-**Workers:** none.
+**Workers:** none (Codex workers have no capacity).
 
 **Constraints from prior phases:**
-- builds 09:33 EST Dec 1, from bob's decision: turn off the hook until nate says yes to List 780.
-- testcut stopped before code: the List 780 log has nate's yes to the measuring tool (Nov 30 12:13 and 12:36 EST).
-- bob 09:36 EST Dec 1, option 2: "the hook records in one full run of main each day; each other run skips it. The hook stays." The recording run is green today, not the nightly. No new config key. A day with no record keeps the last good record.
-- The List 780 selection design (aws) states how old a record can be before a run falls back to all tests. testcut recommends 3 days.
-- aws owns the hook code and knows of this order. Before the tip: merge-tree against origin/aws-unit-l1022 and origin/aws-unit-l781c.
-- A tip goes to builds with a green `--affected` log and a checkpoint.
+- builds 10:23 EST Dec 1: push the helper as soon as it is ready and send its sha. verify (part 1) and resources (part 2) start from it.
+- The phase 23 design, lever C: one test in each file keeps the real start of each tool.
+
+### Phase 26 — List 643: lighter tool imports (lever B) and part 3 of the in-process tool calls  · status: todo
+
+#### Work Order
+
+**Goal:** the most-started tools import less at start, and the part 3 test files start each tool for real once per file.
+
+**Spec:**
+1. Lever B: the tools import a module only on the command path that uses it, and type-only names under `TYPE_CHECKING`. What each tool does stays the same.
+2. Part 3: in each file, one test keeps the real start of each tool; the other tests use `call_main`. A file edits no shared test helper or fixture.
+3. Each test and assert stays. No config value changes.
+4. Proof: testcut sends the modules, the two shas and the controls. builds runs the AWS pair.
+
+**Part 3 files (Python start CPU, AWS-scaled, Nov 29 and Nov 30 `module_cost` tables; 13 files, 313 s):** `hooks/test_codex_hooks.py` 56, `direct/test_review_launcher.py` 31, `hooks/test_hook_dispatch.py` 26, `agents/test_agent_exec.py` 26, `agents/test_detached_runs.py` 23, `style/test_style_sync.py` 22, `production/test_staff.py` 21, `message/test_send.py` 21, `direct/test_review_launcher_trees.py` 18, `direct/test_review_launcher_records.py` 18, `direct/test_end_session.py` 18, `production/test_add_unit.py` 17, `direct/test_review_launcher_delivery.py` 16.
+
+**Files:**
+- the lever B tools, in this order: `scripts/direct/verify_helper.py`, `scripts/build_queue/admission_client.py`, `scripts/mac_test/mac_test.py`, `scripts/copies/copies.py`, `scripts/buildlog/record.py` (these five come first: verify.sh, mac_test.sh and the gate start them, so lever C cannot reach them; verify, Dec 1 10:24 EST), then `scripts/lib/models_registry.py`, `scripts/lib/build_folders.py`, `scripts/direct/assign.py`, `scripts/direct/pass_record.py`, `scripts/production/gate.py`
+- the part 3 test files
+- `docs/plans/builds-testcut.md` — this phase
+
+**Workers:** none while Codex workers have no capacity.
+
+**Constraints from prior phases:**
+- builds 10:23 EST Dec 1: part 1 (verify and Mac offload, 16 files) goes to verify; part 2 (gate, Mac route, worktrees and lint, 11 files) goes to resources. testcut keeps the helper, lever B and part 3.
+- builds 10:14 EST Dec 1: direct test runs name single test functions only. A whole module run goes through the queue. No AWS route; builds runs the pairs.
+- A gain counts only with its AWS pair.
