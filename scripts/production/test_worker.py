@@ -4932,6 +4932,38 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.append(pane, "assistant", "Working on the result.")
         self.assert_assign_waits_for_result_reply(assign_next)
 
+    def test_restore_evidence_skips_a_result_the_transcript_proved_without_a_receipt(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        path, record = self.detached_record(row, "proved-result")
+        observed = worker_panes.observe_worker(self.fixture.parent.id, row, staff.snapshot())
+        assert isinstance(observed, worker_panes.OpenWorker)
+        for delivery, expected in (("already delivered: proved-result", detached_runs.NoCurrentResultDelivery.NONE),
+                                   (f"sent: worker {row.name} at {pane}", None)):
+            with self.subTest(delivery=delivery):
+                record.update(pane_dispatch_id=str(passed["instance_id"]), delivery=delivery, completion_pending=True)
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                evidence = detached_runs.restore_result_evidence(self.run_dir, observed, passed, staff.snapshot())
+                if expected is None:
+                    self.assertIsInstance(evidence, detached_runs.UncertainResultDelivery)
+                else:
+                    self.assertIs(evidence, expected)
+
+    def test_end_closes_a_dead_pane_whose_interrupted_pass_waits_only_for_a_done(self) -> None:
+        row, pane, _, assign_next = self.ended_pass_with_result("interrupted", "sent: worker impl at w1:p1")
+        self.agent.append(pane, "user", "Detached run: late-result\nRun finished: private verification")
+        self.assert_assign_waits_for_result_reply(assign_next)
+        self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
+        self.assertIsInstance(worker_panes.observe_worker(self.fixture.parent.id, row, staff.snapshot()),
+                              worker_panes.StoppedWorker)
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertNotIn(pane, self.fixture.world.locations)
+
     def save_stop_canceled_worker_runs(self) -> tuple[staff.StaffRow, str, str]:
         self.agent.without_done = True
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
