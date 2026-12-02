@@ -1203,13 +1203,16 @@ The reader makes one scheduled query each day. Only the hourly account refresh r
 A failed read keeps the last good bill, and the next hourly refresh reads again.
 Alerts row 68 reports the first failed read in each failure streak.
 The machine watch checks for an overdue read each minute on natedev.
-It reads the cost read fields at the start of the ledger and checks the ledger version at the end.
+The account refresh replaces `cost-read-status.json` atomically under the ledger lock.
+The status holds the latest recorded read attempt, the last success, the failure streak, and the UTC read count.
+The watch uses this file for cost reads. An absent file means no recorded read.
 Alerts row 69 sends one notice to `cost_explorer_change_recipient` per overdue streak.
 The due time uses the latest successful or failed read, plus `cost_explorer_interval_seconds` and two ticks.
 The service reads `tick_interval_s` from `hana_aws.conf`.
 The notice names the last read, the due time, and the last successful read in the user's time zone.
 The check skips the notice when AWS is off, the UTC day reaches its read limit, or the refused key record holds calls.
 The watch skips a check during an account refresh. It releases the refresh lock before it reads the receipt or sends a notice.
+After the receipt lookup, the watch reads the status again. It cancels the notice if a new read succeeded.
 The sender records a receipt when it queues a notice. The watch accepts the queued notice and sends one copy per key.
 The next recorded account refresh ends the overdue streak.
 It saves the lookback days before it saves the older days.
