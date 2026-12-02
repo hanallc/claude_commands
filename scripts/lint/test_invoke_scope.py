@@ -477,13 +477,11 @@ buildlog_sample_anon "$1" "$2" "$$"
             return False
         except PermissionError:
             return True
-        stat = Path(f"/proc/{pid}/stat")
-        if stat.exists():
-            try:
-                return stat.read_text().rsplit(") ", 1)[1][0] != "Z"
-            except (FileNotFoundError, ProcessLookupError):
-                return False
-        return True
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            # With procfs, a missing stat file means that the process was reaped after the signal check.
+            return not Path("/proc/self/stat").exists()
 
     def test_unreserved_scoped_step_removes_cgroup_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
