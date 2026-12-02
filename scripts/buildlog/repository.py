@@ -205,22 +205,23 @@ def repository_git_timeout() -> float:
 
 def word_from_git_directory(git_directory: Path) -> str:
     """Read the origin and apply its alias for the specified Git directory."""
-    return _read_repository_word(git_directory, location_option="--git-dir")
+    return _read_repository_word(git_directory, source="git-directory")
 
 
 def word_from_checkout(repository: Path) -> str:
     """Read the origin and apply its alias using Git discovery from this path."""
-    return _read_repository_word(repository, location_option="-C")
+    return _read_repository_word(repository, source="checkout")
 
 
-def _read_repository_word(directory: Path, *, location_option: Literal["--git-dir", "-C"]) -> str:
+def _read_repository_word(directory: Path, *, source: Literal["git-directory", "checkout"]) -> str:
     try:
         timeout = repository_git_timeout()
     except (OSError, ValueError) as error:
         raise InvalidFolderForm(f"{directory}: cannot read the Git timeout setting for the origin URL: {error}") from error
+    git_location = ["--git-dir", str(directory)] if source == "git-directory" else ["-C", str(directory)]
     try:
         origin = subprocess.run(
-            ["git", location_option, str(directory), "remote", "get-url", "origin"],
+            ["git", *git_location, "remote", "get-url", "origin"],
             env=checkout_git_environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
             timeout=timeout,
         ).stdout.rstrip("\n")
