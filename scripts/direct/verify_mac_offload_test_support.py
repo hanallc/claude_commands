@@ -388,7 +388,9 @@ if arguments[:2] == ["nextest", "run"] and os.environ.get("TEST_CARGO_HOLD") == 
     root = Path(os.environ["TEST_RUNNER_STATE"])
 
     def stop(signal_number: int, _frame: object) -> None:
-        (root / "cargo-stopped").write_text(str(signal_number), encoding="utf-8")
+        # Publish by rename: verify.sh can end the call before this handler ends.
+        (root / "cargo-stopped.new").write_text(str(signal_number), encoding="utf-8")
+        os.replace(root / "cargo-stopped.new", root / "cargo-stopped")
         raise SystemExit(128 + signal_number)
 
     signal.signal(signal.SIGTERM, stop)
@@ -1684,6 +1686,12 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
     def resume_routing_sleep(self, step: int) -> None:
         _ = (self.runner_state / f"continue-sleep-{step}").write_text("continue\n")
         self.wait_for_path(self.runner_state / f"routing-sleep-{step + 1}")
+
+    def natedev_stop_signal(self) -> str:
+        """Read the signal that stopped the natedev cargo; its handler can end after verify.sh exits."""
+        stopped = self.runner_state / "cargo-stopped"
+        self.wait_until(stopped.exists, "the natedev cargo stop record", directory=self.runner_state)
+        return stopped.read_text()
 
     def wait_until(self, condition: Callable[[], bool], what: str,
                    processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]] = (),
