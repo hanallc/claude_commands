@@ -64,6 +64,7 @@ from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRu
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
 from scripts.lib import atomic_file, conf, limit_stops, process_stop
+from scripts.lib.build_folders import TEST_RUN_FOLDER_ENV
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
 from scripts.lib.file_lock import LockResult
@@ -5323,21 +5324,32 @@ class GateDispatchJournalTests(unittest.TestCase):
         run_slice = 'builds-detached-fixture.slice'
         cgroup = Path('/builds.slice/builds-detached.slice') / run_slice / 'fixture.scope'
         invocation = 'b' * 32
-        for started, live in ((True, False), (False, False), (True, True)):
-            with self.subTest(started=started, live=live), TemporaryDirectory() as directory:
+        for started, live, module_folder, run_folder, registry_root in (
+            (True, False, '', '', 'old-runtime'),
+            (False, False, '', '', 'old-runtime'),
+            (True, True, '', '', 'old-runtime'),
+            (True, False, '', 'gate-test-runs/r', 'old-runtime'),
+            (True, False, '', 'test-runs/r', 'test-runs/r'),
+            (True, False, 'module', 'gate-test-runs/r', 'module'),
+        ):
+            with self.subTest(started=started, live=live, module=module_folder, run=run_folder), TemporaryDirectory() as directory:
                 root = Path(directory)
                 dispatch = self.dispatch_fixture(root)
                 folder = root / ('a' * 32)
                 unit = cloud_gate.gate_unit(folder)
                 dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
                 runtime = root / 'old-runtime'
-                with (mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': str(runtime),
-                           process_stop.DETACHED_SLICE_ENV: run_slice}),
+                environment = {'XDG_RUNTIME_DIR': str(runtime), process_stop.DETACHED_SLICE_ENV: run_slice,
+                               gate.GATE_MODULE_TEMP_DIR: str(root / module_folder) if module_folder else '',
+                               TEST_RUN_FOLDER_ENV: str(root / run_folder) if run_folder else ''}
+                with (mock.patch.dict(os.environ, environment),
                       mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup)):
                     controller = process_stop.GateController.register(unit, 10, folder)
                 self.assertEqual(controller.record.parent, folder)
                 self.assertFalse(controller.record.is_symlink())
-                index = runtime / 'claude-gate-controllers' / run_slice / controller.record.name
+                if root / registry_root != runtime:
+                    self.assertFalse((runtime / 'claude-gate-controllers').exists())
+                index = root / registry_root / 'claude-gate-controllers' / run_slice / controller.record.name
                 self.assertEqual(index.resolve(strict=True), controller.record)
                 index.unlink()
                 if started:

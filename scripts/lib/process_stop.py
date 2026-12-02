@@ -19,6 +19,7 @@ from typing import TypeGuard, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import atomic_file, cancellation, file_lock, process_start
+from scripts.lib.build_folders import TEST_RUN_FOLDER_ENV, TEST_RUNS_NAME
 
 
 PROC = Path("/proc")
@@ -204,7 +205,15 @@ def read_user_unit(unit: str, timeout: float) -> UserUnitReading:
 def _gate_controllers(slice_name: str) -> Path:
     if not _is_run_slice_name(slice_name):
         raise SliceStopFailed(f"invalid run slice {slice_name!r}")
-    return Path(_user_runtime_directory(), "claude-gate-controllers", slice_name)
+    runtime = Path(_user_runtime_directory())
+    module_folder = os.environ.get("GATE_MODULE_TEMP_DIR")
+    run_folder = Path(os.environ.get(TEST_RUN_FOLDER_ENV, ""))
+    # An affected gate also has a run folder. Only a direct test has this parent name.
+    test_root = Path(module_folder) if module_folder else run_folder
+    if (test_root.is_absolute() and (module_folder or run_folder.parent.name == TEST_RUNS_NAME)
+            and not runtime.resolve().is_relative_to(test_root.resolve())):
+        runtime = test_root
+    return runtime / "claude-gate-controllers" / slice_name
 
 
 def _gate_controller_records(slice_name: str) -> list[Path]:
