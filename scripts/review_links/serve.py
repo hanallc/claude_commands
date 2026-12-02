@@ -162,9 +162,14 @@ def capture_matches_page(root: Path, place: str, page: str) -> bool:
     return capture_page_key(root, place) == ("list" if new_item_dialog.is_list_submission_page(page) else page)
 
 
+def with_image_tools(content: bytes) -> bytes:
+    """Add image paste and zoom to a console document."""
+    return page_frame.with_zoom(pasted_image.with_assets(content))
+
+
 def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> bytes:
     """Read the current owner when serving a console document."""
-    content = page_frame.with_zoom(pasted_image.with_assets(content))
+    content = with_image_tools(content)
     try:
         members = staff.local_snapshot()
         owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
@@ -3390,6 +3395,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
                                        query=query, review_records=reviews, version_item=entry)
+            content = with_image_tools(content)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:

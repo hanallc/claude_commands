@@ -8355,6 +8355,67 @@ addEventListener('DOMContentLoaded', async () => {
   banner(504).click();
   await until(()=>item(504),'The source item did not reopen after Close.');
   check(wordsBox(504).value===words,'Closing the overlay keeps the Tell draft.');
+
+  const studio=document.querySelector('iframe[data-console-page="studio"]');
+  studio.src=banner(504).href;
+  const studioWords=()=>studio.contentDocument?.querySelector('textarea[name="words"][id$="-L504"]');
+  await until(studioWords,'The Studio did not open the same item.');
+  const pasteImage=async box=>{
+   const win=box.ownerDocument.defaultView;
+   const canvas=box.ownerDocument.createElement('canvas');
+   canvas.width=canvas.height=4;
+   const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+   const clipboard=new win.DataTransfer();
+   clipboard.items.add(new win.File([png],'pasted.png',{type:'image/png'}));
+   const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
+   Object.defineProperty(paste,'clipboardData',{value:clipboard});
+   box.focus();
+   box.setSelectionRange(box.value.length,box.value.length);
+   box.dispatchEvent(paste);
+   return paste.defaultPrevented;
+  };
+  for (const [view,box] of [['Studio',studioWords()],['New version loaded',wordsBox(504)]]) {
+   check(await pasteImage(box),view+' did not handle the image paste.');
+   const preview=()=>box.nextElementSibling?.querySelector('img');
+   await until(preview,view+' did not show the pasted image preview.');
+   const saved=await fetch(preview().src);
+   const image=await createImageBitmap(await saved.blob());
+   check(saved.ok && box.value.includes('Image: ') && image.width===4,view+' did not add the saved image.');
+   image.close();
+  }
+
+  const uploading=frame(),realm=uploading.contentWindow,send=realm.fetch.bind(realm);
+  const savedImage=Promise.withResolvers(),releaseUpload=Promise.withResolvers();
+  realm.fetch=async (url,init)=>{
+   const response=await send(url,init);
+   if(url==='/console/pasted-image' && init?.method==='POST'){
+    savedImage.resolve(await response.clone().json());
+    await releaseUpload.promise;
+   }
+   return response;
+  };
+  const draft=wordsBox(504).value;
+  const close=uploading.contentDocument.querySelector('[data-version-list-dialog] [data-close]');
+  check(await pasteImage(wordsBox(504)),'The card did not handle the second image paste.');
+  await step('The image upload did not reach the server.');
+  const {path}=await savedImage.promise;
+  check(typeof path==='string','The server did not save the second image.');
+  try{
+   close.click();
+   const hidden=uploading.isConnected && uploading.hidden;
+   banner(504).click();
+   await until(()=>item(504) && !frame().hidden,'The card did not reopen during the image upload.');
+   check(hidden && frame()===uploading,'Close discarded the item while the image was uploading.');
+   close.click();
+  }finally{
+   releaseUpload.resolve();
+  }
+  await until(()=>!uploading.isConnected,'The hidden card did not close after the image upload.');
+  banner(504).click();
+  await until(()=>item(504),'The card did not reopen after the image upload.');
+  const restored=wordsBox(504).value;
+  check(restored.startsWith(draft) && restored.slice(draft.length).split('\n').includes('Image: '+path),
+        'Reopening the card did not restore the draft with the second image.');
 """), linked_items=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")

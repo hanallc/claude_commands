@@ -92,11 +92,11 @@ SCRIPT_SUFFIXES = frozenset({".awk", ".bash", ".fish", ".js", ".lua", ".mjs", ".
                              ".sh", ".ts", ".zsh"})
 VERIFY_VERBS = frozenset({"check", "test", "lint", "doc", "build", "example", "final", "example-test"})
 RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "taplo", "rust-analyzer",
-    "targeted-test", "merge-gate", "gate", "integrate", "test-all", "test-modules",
+    "gate", "integrate", "test-all", "test-modules",
     "test-affected", "test-nightly", "fast-track", "toolchain-trial", "promote", HAND_MADE.step}
 QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
-GATE_STEPS = frozenset({"gate", "test-affected", "merge-gate", "targeted-test"})
+GATE_STEPS = frozenset({"gate", "test-affected"})
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.
 GATE_PRELAUNCH_REFUSED_STATUS = 79
 # The assigned target could have started tests and supplied no verdict.
