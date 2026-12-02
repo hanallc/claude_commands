@@ -1434,11 +1434,13 @@ def _read_output_lines(reader: selectors.PollSelector, streams: Mapping[int, Run
 
 
 class FixedOffloadClearance(Enum):
-    """Track clearance of the fixed folder after the remote run."""
+    """Track fixed folder clearance and a confirmed launch refusal."""
 
     PENDING = "the holder must keep the folder"
     PERMITTED = "the holder can clear the folder"
+    LAUNCH_REFUSED = "the holder can check clearance after a confirmed launch refusal"
     CONFIRMED = "the holder confirmed clearance"
+    RETAINED_AFTER_LAUNCH_REFUSAL = "the holder exited after a confirmed launch refusal and kept the folder"
 
 
 class CaptureStopped(RuntimeError):
@@ -2300,7 +2302,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                     yield folder
                 finally:
                     offload_fixed_folder.reset(token)
-                    if (controller.fixed_clearance is FixedOffloadClearance.PERMITTED
+                    if (controller.fixed_clearance in (FixedOffloadClearance.PERMITTED,
+                                                      FixedOffloadClearance.LAUNCH_REFUSED)
                             and isinstance(controller.pending, SettledDispatchOperations)):
                         deadline = time.monotonic() + config.leftover_timeout_s
                         with suppress(BrokenPipeError, TimeoutError):
@@ -2309,17 +2312,22 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                             _, reply = next(replies, (RunStream.RUNNER, b""))
                             cleared = reply == b"build_folder_cleared\n"
         finally:
+            holder_exited = False
             try:
                 with suppress(BrokenPipeError):
                     holder.stdin.close()
                 try:
-                    _ = holder.wait(timeout=config.leftover_timeout_s)
+                    holder_status = holder.wait(timeout=config.leftover_timeout_s)
+                    holder_exited = 0 <= holder_status < 255
                 except subprocess.TimeoutExpired:
                     holder.kill()
                     _ = holder.wait()
             finally:
                 if cleared:
                     controller.fixed_clearance = FixedOffloadClearance.CONFIRMED
+                elif holder_exited and controller.fixed_clearance is FixedOffloadClearance.LAUNCH_REFUSED:
+                    # Claim release still has to settle the exact dispatch fence.
+                    controller.fixed_clearance = FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL
                 elif armed:
                     controller.pending = PendingStartOperation()
                     controller.attempt_evidence.cleanup = "unconfirmed"
@@ -4352,6 +4360,8 @@ def claimed_run(
         if isinstance(remote_status, MirrorBusyRefusal):
             # The launcher ended before it could start work in this checkout.
             controller.pending = SettledDispatchOperations()
+            if fixed_folder:
+                controller.fixed_clearance = FixedOffloadClearance.LAUNCH_REFUSED
             evidence.execution = execution_identity.ExecutionNotStarted()
             observe_cleanup(evidence, LeftoversEnded())
             release_allowed = True
@@ -4482,7 +4492,8 @@ def claimed_run(
             evidence.evidence_at = time.time()
         if release_allowed:
             if fixed_folder:
-                controller.fixed_clearance = FixedOffloadClearance.PERMITTED
+                if controller.fixed_clearance is FixedOffloadClearance.PENDING:
+                    controller.fixed_clearance = FixedOffloadClearance.PERMITTED
             else:
                 _ = finish_offload_claim(controller, request.target)
 
@@ -5177,10 +5188,12 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 return DeclinedMacRun("state", elapsed_seconds(started), str(error))
             result = claimed_run(controller, config, selected, repository, started)
     finally:
-        if controller.fixed_clearance is FixedOffloadClearance.CONFIRMED:
+        release_ready = controller.fixed_clearance in (
+            FixedOffloadClearance.CONFIRMED, FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL)
+        if release_ready:
             released = finish_offload_claim(controller, request.target,
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
-    if controller.fixed_clearance is not FixedOffloadClearance.CONFIRMED:
+    if not release_ready:
         # These results already keep the claim with their own cause, such as a saved outage fence.
         if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage)):
             return result
