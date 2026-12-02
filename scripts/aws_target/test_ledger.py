@@ -2444,6 +2444,91 @@ class LedgerTests(CostFixture):
         self.assertIs(event.delivery, ledger.DeliveryState.PENDING)
         self.assertIsInstance(event.owner, ledger.DeliveryUnowned)
 
+    def test_notice_reloads_settings_outside_the_ledger_lock_and_bounds_retries(self) -> None:
+        event = ledger.LimitEvent("daily:2026-01-15", self.start, "daily", Decimal(20), Decimal(20),
+                                  "fixture-recipient", 10)
+        self.assertTrue(self.book.save_limit_events((event,)))
+        recipients: list[str] = []
+
+        def change_settings_after_read(source: Path | conf.ConfigRead) -> config.SpendingSettings:
+            with (self.state / "cost-ledger.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                settings = config.read_settings(source)
+                recipients.append(settings.notification_recipient)
+                self.text_setting("notification_recipient", f"fixture-recipient-{len(recipients)}")
+            return settings
+
+        notify = mock.Mock(return_value=True)
+        with mock.patch.object(ledger, "read_settings", side_effect=change_settings_after_read):
+            self.book.deliver_limit_notices(self.settings, self.start, notify)
+
+        self.assertEqual(len(recipients), 3)
+        self.assertEqual(self.book.read_snapshot().events, [event])
+        notify.assert_not_called()
+        self.book.deliver_limit_notices(self.settings, self.start, notify)
+        notify.assert_called_once()
+        sent = cast(ledger.LimitEvent, notify.call_args.args[0])
+        self.assertEqual(sent.recipient, "fixture-recipient-3")
+
+    def test_failed_send_clears_its_owner_if_settings_become_invalid(self) -> None:
+        midnight = instant("2026-01-16T00:00:00+00:00")
+        self.text_setting("accounting_zone", "UTC")
+        settings = config.read_settings(self.settings)
+        event = ledger.LimitEvent("daily:2026-01-15", midnight - 1, "daily", Decimal(20), Decimal(20),
+                                  settings.notification_recipient, settings.notification_timeout_s)
+        self.assertTrue(self.book.save_limit_events((event,)))
+
+        def invalidate_settings(_event: ledger.LimitEvent) -> bool:
+            self.replace("daily_limit_usd", "invalid")
+            return False
+
+        self.book.deliver_limit_notices(self.settings, midnight - 1, invalidate_settings)
+
+        failed, = self.book.read_snapshot().events
+        self.assertIs(failed.delivery, ledger.DeliveryState.PENDING)
+        self.assertIsInstance(failed.owner, ledger.DeliveryUnowned)
+        self.assertGreaterEqual(failed.retry_after, midnight)
+        self.replace("daily_limit_usd", str(settings.daily_limit_usd))
+        notify = mock.Mock(return_value=True)
+        self.book.deliver_limit_notices(self.settings, failed.retry_after, notify)
+        notify.assert_not_called()
+        expired, = self.book.read_snapshot().events
+        self.assertIs(expired.delivery, ledger.DeliveryState.EXPIRED)
+
+    def test_first_and_interrupted_notices_check_settings_after_claim_write(self) -> None:
+        midnight = instant("2026-01-16T00:00:00+00:00")
+        self.text_setting("accounting_zone", "UTC")
+        settings = config.read_settings(self.settings)
+        first = ledger.LimitEvent("daily:2026-01-14", midnight - 86401, "daily", Decimal(20), Decimal(20),
+                                  settings.notification_recipient, settings.notification_timeout_s)
+        interrupted = replace(first, event_id="daily:2026-01-15", at=midnight - 1,
+                              owner=ledger.DeliveryOwner("fixture-interruption"), retry_after=midnight)
+        self.assertTrue(self.book.save_limit_events((first, interrupted)))
+        edits: list[str] = []
+
+        def edit_after_claim(path: Path, text: str) -> None:
+            write_text_atomic(path, text)
+            events = ledger.rows(ledger.mapping(cast(object, json.loads(text))), "events")
+            for event in events:
+                event_id = cast(str, event["event_id"])
+                if event["owner"] in ("", "fixture-interruption") or event_id in edits:
+                    continue
+                edits.append(event_id)
+                self.text_setting("notification_recipient", f"fixture-recipient-{len(edits)}")
+                self.replace("notification_timeout_s", str(10 + len(edits)))
+
+        notify = mock.Mock(return_value=True)
+        with mock.patch.object(ledger, "write_text_atomic", side_effect=edit_after_claim):
+            self.book.deliver_limit_notices(self.settings, midnight, notify)
+
+        self.assertEqual(edits, [first.event_id, interrupted.event_id])
+        sent = [cast(ledger.LimitEvent, call.args[0]) for call in notify.call_args_list]
+        self.assertEqual([(event.event_id, event.recipient, event.timeout_s) for event in sent],
+                         [(first.event_id, "fixture-recipient-1", 11),
+                          (interrupted.event_id, "fixture-recipient-2", 12)])
+        self.assertEqual([event.delivery for event in self.book.read_snapshot().events],
+                         [ledger.DeliveryState.DELIVERED, ledger.DeliveryState.DELIVERED])
+
     def test_guard_sends_the_first_notice_if_the_attempt_write_crosses_midnight(self) -> None:
         _ = self.reach_limit()
         midnight = instant("2026-01-16T00:00:00+00:00")
