@@ -558,11 +558,16 @@ def pending_start_path(target: str, identity: claim_state.ClaimIdentity, *, scop
     return claim_state.pending_start_path(claim_state.state_paths(target), identity, scope_key=scope_key)
 
 
-def start_fence_relative(identity: claim_state.ClaimIdentity, target: str, *, scope_key: str = "run") -> Path:
+def start_fence_directory(target: str) -> Path:
+    """Name the remote directory for all claim scopes on a target."""
     state = (Path(".local/state/mac-test") if target in ("", "mac")
              else Path(".local/state/build-targets") / target)
+    return state / "dispatch-fences"
+
+
+def start_fence_relative(identity: claim_state.ClaimIdentity, target: str, *, scope_key: str = "run") -> Path:
     scope, _, _ = scope_key.partition("/")
-    return state / "dispatch-fences" / scope / claim_state.start_fence_name(identity, scope_key)
+    return start_fence_directory(target) / scope / claim_state.start_fence_name(identity, scope_key)
 
 
 MAC_MACHINE_ID_PROGRAM = r'''import re, subprocess
@@ -642,7 +647,7 @@ def clean_start_fences_command(identity: claim_state.ClaimIdentity, target: str,
     program = '''import fcntl, pathlib, sys
 base = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
 for path in base.parent.glob("*.lock"):
-    if path == base.with_suffix(".lock"):
+    if path == base.with_suffix(".lock") or path.with_suffix(".folder").exists():
         continue
     try:
         with path.open("r") as lock:
@@ -650,7 +655,8 @@ for path in base.parent.glob("*.lock"):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue
-            path.unlink(missing_ok=True)
+            if not path.with_suffix(".folder").exists():
+                path.unlink(missing_ok=True)
     except FileNotFoundError:
         continue
 for suffix in (".verdict", ".verdict.new"):
@@ -680,7 +686,8 @@ base.with_suffix(".lock").touch()
 
 def start_fence_command(identity: claim_state.ClaimIdentity, target: str, *, settle: bool = False,
                         scope_key: str = "run", report_holders: bool = False,
-                        leftover_observation: tuple[str, float, str] | None = None) -> str:
+                        leftover_observation: tuple[str, float, str] | None = None,
+                        wait_for_fence: bool = True) -> str:
     """Use the prepared identity without permitting recreation after release."""
     key = pending_start_key(identity)
     relative = str(start_fence_relative(identity, target, scope_key=scope_key))
@@ -774,7 +781,7 @@ with lock:
         return shlex.join(arguments)
     program = '''import fcntl, os, pathlib, sys
 base = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
-fcntl.flock(8, fcntl.LOCK_EX)
+fcntl.flock(8, fcntl.LOCK_EX''' + ("" if wait_for_fence else " | fcntl.LOCK_NB") + ''')
 try:
     current = base.with_suffix(".lock").stat()
 except FileNotFoundError:
@@ -835,9 +842,10 @@ DISPATCH_FENCE_DESCRIPTORS = floor_claims.MIRROR_LEASE_FDS
 INHERIT_DISPATCH_FENCE = f'export {DISPATCH_FENCE_DESCRIPTORS}="${{{DISPATCH_FENCE_DESCRIPTORS}:+${DISPATCH_FENCE_DESCRIPTORS},}}8"\n'
 
 
-def dispatch_fence_setup(identity: claim_state.ClaimIdentity, target: str, scope_key: str) -> str:
+def dispatch_fence_setup(identity: claim_state.ClaimIdentity, target: str, scope_key: str, *,
+                         wait_for_fence: bool = True) -> str:
     """Require the current fence and any fixed folder record."""
-    setup = start_fence_command(identity, target, scope_key=scope_key)
+    setup = start_fence_command(identity, target, scope_key=scope_key, wait_for_fence=wait_for_fence)
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
         record = fixed_folder_record(identity, target, scope_key)
         setup += f"test -f {remote_home_path(str(record.path))} || exit 75\n"
@@ -2146,16 +2154,13 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         assert holder.stdin is not None and holder.stdout is not None
         deadline = time.monotonic() + config.probe_timeout_s
         armed = False
-        clear_requested = False
-        holder_status = 1
+        cleared = False
         try:
             with closing(bounded_output_lines(holder.stdout, lambda: deadline - time.monotonic())) as replies:
                 _, line = next(replies, (RunStream.RUNNER, b""))
+                if line.startswith(b"build_folder_held="):
+                    raise BlockingIOError("the fixed build folder is held")
                 if not line.startswith(b"build_folder="):
-                    holder.stdin.close()
-                    status = holder.wait(timeout=max(0.0, deadline - time.monotonic()))
-                    if status == os.EX_TEMPFAIL:
-                        raise BlockingIOError("the fixed build folder is held")
                     raise ValueError("the remote host did not report its build folder")
                 value = cast(object, json.loads(line.removeprefix(b"build_folder=")))
                 if not isinstance(value, str) or not Path(value).is_absolute() or "\n" in value:
@@ -2173,31 +2178,35 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 _, confirmation = next(replies, (RunStream.RUNNER, b""))
                 if confirmation != b"build_folder_confirmed\n":
                     raise ValueError("the remote host did not confirm the build folder lease")
-            copies.record_remote_holder(folder)
-            _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
-            token = offload_fixed_folder.set(HeldOffloadFolder(path))
-            try:
-                yield
-            finally:
-                offload_fixed_folder.reset(token)
-                if (controller.fixed_clearance is FixedOffloadClearance.PERMITTED
-                        and isinstance(controller.pending, SettledDispatchOperations)):
-                    with suppress(BrokenPipeError):
-                        _ = holder.stdin.write(b"\n")
-                        holder.stdin.flush()
-                        clear_requested = True
+                copies.record_remote_holder(folder)
+                _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
+                token = offload_fixed_folder.set(HeldOffloadFolder(path))
+                try:
+                    yield
+                finally:
+                    offload_fixed_folder.reset(token)
+                    if (controller.fixed_clearance is FixedOffloadClearance.PERMITTED
+                            and isinstance(controller.pending, SettledDispatchOperations)):
+                        deadline = time.monotonic() + config.leftover_timeout_s
+                        with suppress(BrokenPipeError, TimeoutError):
+                            _ = holder.stdin.write(b"\n")
+                            holder.stdin.flush()
+                            _, reply = next(replies, (RunStream.RUNNER, b""))
+                            cleared = reply == b"build_folder_cleared\n"
         finally:
             try:
                 with suppress(BrokenPipeError):
                     holder.stdin.close()
                 try:
-                    holder_status = holder.wait(timeout=config.leftover_timeout_s)
+                    _ = holder.wait(timeout=config.leftover_timeout_s)
                 except subprocess.TimeoutExpired:
                     holder.kill()
                     _ = holder.wait()
             finally:
-                if clear_requested and holder_status == 0:
+                if cleared:
                     controller.fixed_clearance = FixedOffloadClearance.CONFIRMED
+                    if controller.attempt_evidence.completion == "confirmed":
+                        observe_cleanup(controller.attempt_evidence, LeftoversEnded())
                 elif armed:
                     controller.pending = PendingStartOperation()
                     controller.attempt_evidence.cleanup = "unconfirmed"
@@ -3478,15 +3487,36 @@ def clear_fixed_folder_record(record: SavedOffloadFolder, *, fence_checked: bool
         record.path.unlink(missing_ok=True)
 
 
+class SavedFolderRecovery(Enum):
+    OBSERVE = "observe"
+    CLEAR = "clear"
+
+
+@dataclass(frozen=True)
+class ReclaimIdleFixedFolder:
+    """Recover an exact folder only when no work remains."""
+    checkout: Path
+
+
 def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorScope, target: str, slot: int,
-                                 checks: str, *, observe: bool) -> int:
+                                 checks: str, *, recovery: SavedFolderRecovery | ReclaimIdleFixedFolder) -> int:
     """Select, stop, and clear work only while the saved attempt owns the folder."""
     try:
         folder = read_fixed_folder_record(record)
     except FileNotFoundError:
+        if isinstance(recovery, ReclaimIdleFixedFolder):
+            raise BlockingIOError(f"{record.path}: the saved attempt disappeared") from None
         print("leftovers=0\nrc=0", flush=True)
         return 0
-    with build_folders.fixed_folder_cleanup_lease(folder.path, record.path) as lease:
+    if isinstance(recovery, ReclaimIdleFixedFolder) and recovery.checkout != folder.path:
+        raise BlockingIOError(f"{record.path}: the saved attempt names a different folder")
+    with ExitStack() as locks:
+        lease = locks.enter_context(build_folders.fixed_folder_cleanup_lease(folder.path, record.path))
+        fence = record.path.with_suffix(".lock")
+        if isinstance(recovery, ReclaimIdleFixedFolder):
+            if not isinstance(lease, build_folders.HeldFixedFolderCleanup):
+                raise BlockingIOError(f"{record.path}: the keep file changed")
+            _ = locks.enter_context(retire_fixed_offload_fence(fence))
         output = "leftovers=0\nrc=0\n"
         if isinstance(lease, build_folders.HeldFixedFolderCleanup):
             selector = mirror_selector_script(repository, target, slot, saved_checkout=folder)
@@ -3495,15 +3525,40 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorS
                                     pass_fds=build_folders.held_build_folder_descriptors())
             output = result.stdout
             if result.returncode or not isinstance(parse_leftover_check(output), LeftoversEnded):
+                if isinstance(recovery, ReclaimIdleFixedFolder):
+                    raise BlockingIOError(f"{record.path}: the saved attempt can still have work")
                 print(output, end="", flush=True)
                 return result.returncode
-        if not observe:
-            with retire_fixed_offload_fence(record.path.with_suffix(".lock")):
-                if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-                    lease.clear_keep()
-                record.path.unlink(missing_ok=True)
-        print(output, end="", flush=True)
+        if recovery is not SavedFolderRecovery.OBSERVE:
+            if recovery is SavedFolderRecovery.CLEAR:
+                _ = locks.enter_context(retire_fixed_offload_fence(fence))
+            if isinstance(lease, build_folders.HeldFixedFolderCleanup):
+                lease.clear_keep()
+            record.path.unlink(missing_ok=True)
+        if isinstance(recovery, SavedFolderRecovery):
+            print(output, end="", flush=True)
         return 0
+
+
+SELECT_LEFTOVERS = 'leftover_pids=$(select_leftovers) || exit "$?"\n'
+COUNT_LEFTOVERS = r'''leftover_count=$(printf '%s\n' "$leftover_pids" | awk 'NF { count++ } END { print count+0 }') || exit 1
+printf 'leftovers=%s\nrc=0\n' "$leftover_count"
+'''
+
+
+def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
+    """Recover the saved attempt under the local folder and fence locks."""
+    kept = build_folders.read_fixed_folder_keep(checkout)
+    if isinstance(kept, build_folders.FixedFolderKeepAbsent):
+        return False
+    root = Path.home() / start_fence_directory(target)
+    record = Path(kept.reason)
+    if (record.parent.parent != root or record.suffix != ".folder" or not record.is_file()
+            or record.resolve() != record):
+        return False
+    return recover_fixed_offload_folder(SavedOffloadFolder(record), KnownRepository(checkout.parent.name), target, 1,
+                                        SELECT_LEFTOVERS + COUNT_LEFTOVERS,
+                                        recovery=ReclaimIdleFixedFolder(checkout)) == 0
 
 
 def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: int = 1, *,
@@ -3523,7 +3578,7 @@ printf '%s\n' "$leftover_pids" | while IFS= read -r leftover_pid; do
     [ -n "$leftover_pid" ] && kill -9 "$leftover_pid" 2>/dev/null
 done
 '''
-    checks += 'leftover_pids=$(select_leftovers) || exit "$?"\n'
+    checks += SELECT_LEFTOVERS
     if fence is not None:
         program = FENCE_HOLDER_PROGRAM + '''import pathlib, sys
 path = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
@@ -3537,26 +3592,25 @@ except OSError as error:
         checks += f"fence_pids=$({command}) || exit 1\n"
         checks += r'''leftover_pids=$(printf '%s\n%s\n' "$leftover_pids" "$fence_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }') || exit 1
 '''
-    checks += r'''leftover_count=$(printf '%s\n' "$leftover_pids" | awk 'NF { count++ } END { print count+0 }') || exit 1
-'''
-    checks += '''printf 'leftovers=%s\\nrc=0\\n' "$leftover_count"\n'''
+    checks += COUNT_LEFTOVERS
     script = mirror_selector_script(repository, target, slot, mirror_root=mirror_root) + "\n" + checks
     if isinstance(saved_folder, SavedOffloadFolder) and isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
         program = """import sys
 from pathlib import Path
 from scripts.mac_test import offload
-record, repo, target, slot, checks, observe = sys.argv[1:]
+record, repo, target, slot, checks, recovery = sys.argv[1:]
 repository = offload.KnownRepository(repo) if repo else offload.ALL_MIRRORS
 try:
     status = offload.recover_fixed_offload_folder(offload.SavedOffloadFolder(Path(record)),
-        repository, target, int(slot), checks, observe=observe == "observe")
+        repository, target, int(slot), checks, recovery=offload.SavedFolderRecovery(recovery))
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 sys.exit(status)
 """
         path = remote_home_path(str(saved_folder.path))
         name = repository.name if isinstance(repository, KnownRepository) else ""
-        arguments = shlex.join([name, target, str(slot), checks, "observe" if observe else "clear"])
+        recovery = SavedFolderRecovery.OBSERVE if observe else SavedFolderRecovery.CLEAR
+        arguments = shlex.join([name, target, str(slot), checks, recovery.value])
         script = (f"if [ -e {path} ] || [ -L {path} ]; then\n"
                   + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(program)} {path} {arguments} || exit $?\n'
                   + "else\n" + script + "fi\n")
@@ -3778,6 +3832,21 @@ def check_current_leftovers(
     if isinstance(saved_folder, NoFixedOffloadFolder) and not fence_setup:
         return check_leftovers(connection, host, repository, target, slot)
     return check_leftovers(connection, host, repository, target, slot, saved_folder=saved_folder, fence_setup=fence_setup)
+
+
+def check_finished_fixed_offload(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
+                                 repository: KnownRepository) -> LeftoverCheckResult:
+    """Check for work when a verdict arrives without a complete cleanup stream."""
+    identity = controller.claim_identity
+    if not isinstance(identity, claim_state.ClaimIdentity):
+        return LeftoverCheckFailed("the exact start identity is unavailable")
+    try:
+        connection = eligibility.read_connection_settings(config.source)
+    except (OSError, ValueError) as error:
+        return LeftoverCheckFailed(f"cleanup settings unavailable: {error}")
+    setup = dispatch_fence_setup(identity, request.target, controller.claim_scope_key, wait_for_fence=False)
+    checks = leftover_check_script(repository, request.target, request.slot, observe=True)
+    return read_leftovers(connection, config.host, setup + checks, request.target).result
 
 
 def check_taken_over_claim(
@@ -4096,7 +4165,16 @@ def claimed_run(
         report_cleanup(remote_status.cleanup, request.target,
                        path=output if Path(output).is_absolute() else f"~/{output}",
                        free_floor_gib=config.free_floor_gib)
-        if recovered_pending:
+        if fixed_folder and (recovered_pending
+                             or isinstance(remote_status.cleanup, (CleanupUnconfirmed, CleanupStreamTimedOut))):
+            checked = check_finished_fixed_offload(controller, config, request, repository)
+            release_allowed = isinstance(checked, LeftoversEnded)
+            if release_allowed:
+                controller.pending = SettledDispatchOperations()
+            else:
+                observe_cleanup(evidence, checked)
+            report_leftover_check(checked, request)
+        elif recovered_pending:
             release_allowed = False
         elif (post_fetch_cleanup and not fixed_folder and isinstance(identity, claim_state.ClaimIdentity)
                 and pending_start_path(request.target, identity, scope_key=controller.claim_scope_key).exists()
@@ -4148,7 +4226,9 @@ def claimed_run(
             if fixed_folder:
                 controller.fixed_clearance = FixedOffloadClearance.PERMITTED
             else:
-                _ = finish_offload_claim(controller, request.target)
+                released = finish_offload_claim(controller, request.target)
+                if isinstance(released, ClaimReleaseConfirmed) and evidence.completion == "confirmed":
+                    observe_cleanup(evidence, LeftoversEnded())
 
 
 def finish_offload_claim(controller: ProcessController, target: str, *,

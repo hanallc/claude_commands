@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 import re
@@ -1067,7 +1068,9 @@ print("build_folder=" + json.dumps(sys.argv[1]), flush=True)
 if sys.stdin.read(1) != "+":
     sys.exit(1)
 print("build_folder_confirmed", flush=True)
-sys.exit(0 if sys.stdin.read(1) == "\\n" else 1)
+if sys.stdin.read(1) != "\\n":
+    sys.exit(1)
+print("build_folder_cleared", flush=True)
 """
 
         def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, text: bool) -> subprocess.Popen[bytes]:
@@ -1343,6 +1346,46 @@ class FixedFolderRouteTests(unittest.TestCase):
         self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
         self.assertFalse((Path.home() / "other").exists())
 
+    def test_new_holder_recovers_a_dead_attempt_from_a_different_scope(self) -> None:
+        identity = claim_state.ClaimIdentity("old", "episode", "attempt")
+        old_state = offload.fixed_folder_record(identity, "mac", "old-scope").path
+        new_state = offload.fixed_folder_record(
+            claim_state.ClaimIdentity("new", "episode", "attempt"), "mac", "new-scope").path
+        record = Path.home() / old_state
+        marker = build_folders.copy_keep_file(self.checkout)
+        fence = record.with_suffix(".lock")
+        with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
+            self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", old_state), 1)
+        warm = self.checkout / "warm"
+        _ = warm.write_text("build output")
+
+        for lock in (self.checkout.with_suffix(".lock"), fence):
+            with self.subTest(lock=lock), lock.open("r") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (self.assertRaises(BlockingIOError),
+                      mock.patch.object(offload, "mirror_selector_script") as selector):
+                    _ = mac_queue_worker.hold_offload_folder("mac", "hana", "other", new_state)
+                selector.assert_not_called()
+                self.assertEqual(marker.read_text().strip(), str(record))
+                self.assertTrue(record.exists())
+
+        with (mock.patch.object(offload, "mirror_selector_script",
+                                return_value="select_leftovers() { echo 1; }"),
+              self.assertRaises(BlockingIOError)):
+            _ = mac_queue_worker.hold_offload_folder("mac", "hana", "other", new_state)
+        self.assertTrue(fence.exists())
+        self.assertTrue(record.exists())
+        self.assertTrue(marker.exists())
+
+        with (mock.patch.object(offload, "mirror_selector_script", return_value="select_leftovers() { :; }"),
+              mock.patch.object(sys, "stdin", io.StringIO("+\n")), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "other", new_state), 0)
+        self.assertEqual(output.getvalue().splitlines()[-1], "build_folder_cleared")
+        self.assertFalse(record.exists())
+        self.assertFalse(fence.exists())
+        self.assertFalse(marker.exists())
+        self.assertEqual(warm.read_text(), "build output")
+
     def test_offload_recovery_waits_for_delayed_folder_registration(self) -> None:
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         state = offload.fixed_folder_record(identity, "mac", "run").path
@@ -1412,7 +1455,7 @@ class FixedFolderRouteTests(unittest.TestCase):
                   mock.patch.object(offload, "mirror_selector_script", wraps=offload.mirror_selector_script) as select):
                 with self.assertRaises(BlockingIOError):
                     _ = offload.recover_fixed_offload_folder(record, eligibility.KnownRepository("hana"),
-                                                             "mac", 1, "", observe=False)
+                                                             "mac", 1, "", recovery=offload.SavedFolderRecovery.CLEAR)
             select.assert_not_called()
             self.assertFalse(record.path.exists())
 
@@ -1432,8 +1475,9 @@ class FixedFolderRouteTests(unittest.TestCase):
 
         checks = "printf 'leftovers=0\\nrc=0\\n'\n"
         with mock.patch.object(offload, "mirror_selector_script", side_effect=selector), redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(offload.recover_fixed_offload_folder(record, eligibility.KnownRepository("hana"),
-                                                                 "mac", 1, checks, observe=False), 0)
+            status = offload.recover_fixed_offload_folder(record, eligibility.KnownRepository("hana"),
+                                                         "mac", 1, checks, recovery=offload.SavedFolderRecovery.CLEAR)
+            self.assertEqual(status, 0)
         self.assertEqual(output.getvalue(), "leftovers=0\nrc=0\n")
         self.assertFalse(record.path.exists())
         self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
@@ -1850,7 +1894,8 @@ if sys.stdin.read(1) != "\\n":
 if not Path({str(self.claim_file)!r}).exists():
     sys.exit("the provider claim disappeared before clearance")
 Path({str(holder)!r}).write_text("clearance lost" if {drop_clearance!r} else "released")
-sys.exit(255 if {drop_clearance!r} else 0)
+if not {drop_clearance!r}:
+    print("build_folder_cleared", flush=True)
 """)
         return checkout, holder
 
@@ -1867,6 +1912,64 @@ sys.exit(255 if {drop_clearance!r} else 0)
         claim = cast(claim_state.RunRecord, json.loads(self.claim_file.read_text()))
         self.assertTrue(claim_state.claim_pending_start(
             claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim).exists())
+
+    def test_fixed_mac_holder_reports_held_when_ssh_exits_zero(self) -> None:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
+        identity = claim_state.ClaimIdentity("old", "episode", "attempt")
+        state = offload.fixed_folder_record(identity, "mac", "another-scope").path
+        command = shlex.join(["py", "mac_queue_run.py", "hold-offload-folder", "mac", "hana", "verify", str(state)])
+        holder = self.stub_directory / "fixed-folder-holder"
+        first = RUN_SUBPROCESS([str(holder), command], input="+", text=True, capture_output=True,
+                               env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        record = Path(self.environment["HOME"]) / state
+        with record.with_suffix(".lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            reply = RUN_SUBPROCESS([str(self.bin_directory / "ssh"), "mac", command],
+                                   input="", text=True, capture_output=True,
+                                   env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
+            self.assertTrue(reply.stdout.startswith("build_folder_held="), reply.stdout)
+            result = self.command()
+        self.assert_declined(result, "busy")
+        self.assertTrue(record.exists())
+        self.assertEqual(self.events_for("rsync"), [])
+
+    def test_passed_mac_build_without_cleanup_report_releases_the_fixed_folder(self) -> None:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
+        self.fixture["run_cleanup_line"] = ""
+        self.sync_fixture()
+
+        result = self.command(verb="build", call_id="fixed-build", runner_options=("--target", "mac"))
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        self.assertTrue((self.stub_directory / "cleanup-called").exists())
+        self.assertNotIn("the fixed build folder clearance is unconfirmed", result.stdout)
+        checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+        self.assertFalse(build_folders.copy_keep_file(checkout).exists())
+        self.assertFalse(self.claim_file.exists())
+        rows = [cast(dict[str, object], json.loads(line))
+                for path in (self.root / "buildlog").glob("*/*.jsonl")
+                for line in path.read_text().splitlines()]
+        attempt, = (row for row in rows if row.get("kind") == "ssh_attempt" and row.get("call_id") == "fixed-build")
+        self.assertEqual(attempt["cleanup"], "confirmed")
+        self.assertEqual(attempt["unresolved_count"], 0)
+
+    def test_passed_mac_build_can_clear_after_cleanup_times_out(self) -> None:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
+        self.fixture["hold_run"] = True
+        self.sync_fixture()
+
+        with mock.patch.object(offload, "after_verdict_seconds", return_value=0.1):
+            result = self.command(verb="build")
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        self.assertIn("build output cleanup timed out", result.stdout)
+        self.assertTrue((self.stub_directory / "cleanup-called").exists())
+        self.assertNotIn("the fixed build folder clearance is unconfirmed", result.stdout)
+        self.assertFalse(self.claim_file.exists())
 
     def test_fixed_mac_holder_accepts_and_ignores_the_old_mirror_suffix(self) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
@@ -1894,7 +1997,7 @@ sys.exit(255 if {drop_clearance!r} else 0)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["build_folder=" + json.dumps(str(fixed.parent)),
-                                                    "build_folder_confirmed"])
+                                                    "build_folder_confirmed", "build_folder_cleared"])
         self.assertEqual(list(legacy.iterdir()), [legacy / "warm"])
         self.assertEqual((legacy / "warm").read_bytes(), b"Mirror output")
         self.assertEqual(list(fixed.iterdir()), [fixed / "current"])

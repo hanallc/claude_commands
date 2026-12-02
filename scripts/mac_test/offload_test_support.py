@@ -75,13 +75,14 @@ def record_checkout(path, text, **kwargs):
 
 with patch.object(remote, "this_machine", return_value=machine), \
      patch.object(mac_queue_worker, "write_text_atomic", side_effect=record_checkout):
-    sys.exit(mac_queue_worker.hold_offload_folder(machine, repository, unit, record))
+    status = mac_queue_worker.main(["hold-offload-folder", machine, repository, unit, str(record)])
+    sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
 '''
 
 SETTLE_FENCE_STUB = """        python3 - "$claim_file" <<'SETTLE_FENCE'"""
 OFFLOAD_COMMAND_STUB = r'''
 if [[ ${0##*/} == ssh && ${!#} == *'mac_queue_run.py hold-offload-folder '* ]]; then
-    exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
+    MAC_TEST_ZERO_HELD_STATUS=1 exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
 fi
 ''' + COMMAND_STUB.replace(SETTLE_FENCE_STUB, r'''        # The fixed folder holder retires its own fence.
         if [[ $remote == *$'\ntest -f "$HOME"/'*'.folder || exit 75'* ]]; then exit "$run_ssh_status"; fi
