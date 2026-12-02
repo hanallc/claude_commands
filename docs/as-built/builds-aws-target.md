@@ -1054,6 +1054,13 @@ The regional template contains network, launch, scaler policy, and expiry resour
 The regional scaler policy keeps the home tag, type, Spot, and launch-template restrictions.
 The regional expiry function terminates expired boxes in that region.
 
+Run `scripts/lib/py scripts/aws_target/gate_instances.py` to list gate boxes that AWS still shows as not terminated.
+The command is read-only and sends one `describe-instances` call per configured region, plus calls for additional pages.
+It lists boxes in launch order and prints each box's region, type, state, and launch time in the local time zone.
+The last line counts the boxes and the regions read.
+For a failed region, it prints only the region and error class to stderr.
+It exits 0 for a complete empty list, 1 when it lists boxes, or 2 when any region fails.
+
 The deployment resolves the pinned image by Name and owner or copies it when no matching image exists.
 It records copies before it waits for image readiness.
 The deployment record stores ordered regional launch resources and keeps artifact resources at the top level.

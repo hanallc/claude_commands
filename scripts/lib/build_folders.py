@@ -4984,13 +4984,6 @@ def cargo_target_argument(words: Sequence[str]) -> str:
     return target
 
 
-LEGACY_TARGET_MOVE_REFUSED_STATUS = os.EX_CANTCREAT
-
-
-class LegacyTargetMoveRefused(ValueError):
-    """The populated mirror target cannot move to the fixed folder."""
-
-
 def fixed_cargo_folder(checkout: Path, output: Path | str = "target") -> Path:
     """Keep the Cargo output in the fixed folder."""
     root = checkout.resolve()

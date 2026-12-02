@@ -3442,6 +3442,39 @@ sys.exit(status)
         sleep.assert_not_called()
         reap.assert_called_once_with(str(self.session.resolve()))
 
+    def test_stop_finds_the_record_of_a_bare_run_id_supervised_from_a_scripts_copy(self) -> None:
+        # List 1194: widget passed the bare run id of a run that verify.sh supervised from a session copy.
+        run_id = "20261202T033446-1415667-f9b8"
+        path = self.record([sys.executable, "-c", "pass"], run_id=run_id)
+        _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+        copy = self.root / "tmp" / "verify-scripts.Lc8kjzG0" / "scripts" / "agents" / "detached_runs.py"
+        supervisor = [sys.executable, str(copy), "supervise", str(path.resolve())]
+        with patch.object(detached_run_process, "process_args", return_value=supervisor):
+            self.assertIs(detached_run_process.supervisor_match(os.getpid(), path), True)
+
+        for argument in (run_id, f"{run_id}.json"):
+            with (self.subTest(argument=argument), patch.object(detached_runs, "stop_command", return_value=True) as stop,
+                  contextlib.chdir(self.root), contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(detached_runs.main(["stop", "--reason", "fixture stop", argument]), 0)
+                stop.assert_called_once_with(path.resolve(), "fixture stop")
+                self.assertIn(f"stopped {run_id}", output.getvalue())
+
+    def test_stop_names_each_folder_it_searched_for_an_unknown_run_id(self) -> None:
+        _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+        searched = self.session / detached_runs.DETACHED_RUNS_DIR
+        cases = (
+            ("unknown id", "20261202T000000-0-none",
+             f"no record for run 20261202T000000-0-none in the open runs of the staff file; searched:\n  {searched}\n"),
+            ("missing path", str(self.session / "missing.json"),
+             f"no run record at {(self.session / 'missing.json').resolve()}\n"),
+        )
+        for name, argument, expected in cases:
+            with (self.subTest(case=name), patch.object(detached_runs, "stop_command") as stop,
+                  contextlib.chdir(self.root), contextlib.redirect_stderr(io.StringIO()) as error):
+                self.assertEqual(detached_runs.main(["stop", "--reason", "fixture stop", argument]), 1)
+                self.assertEqual(error.getvalue(), f"detached_runs: {expected}")
+                stop.assert_not_called()
+
     def test_stop_refuses_a_record_without_a_current_command_group(self) -> None:
         path = self.record([sys.executable, "-c", "pass"])
         pending_stop = path.with_suffix(detached_runs.PENDING_STOP_SUFFIX)

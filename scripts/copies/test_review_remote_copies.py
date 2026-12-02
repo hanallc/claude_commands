@@ -1078,10 +1078,10 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
     def test_remote_removal_bounds_claim_readers_and_receipt_checks(self) -> None:
         _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
         config = conf.path("copies")
-        # The receiver deadline stays 6 s. The sender keeps 6 s, not 2 s, for the start of the fixture ssh and
-        # receiver interpreters, which a loaded gate makes slow (8.019 s of 8.0 s on Dec 1).
+        # Keep the 6 s reserve for the sender. A loaded gate can delay the fixture ssh and receiver starts.
+        reply_reserve = 6.0
         _ = write_config_fixture(config, "git_timeout_seconds=12\n")
-        _ = self.enterContext(mock.patch.object(copies, "MIRROR_REMOVAL_REPLY_RESERVE_SECONDS", 6.0))
+        _ = self.enterContext(mock.patch.object(copies, "MIRROR_REMOVAL_REPLY_RESERVE_SECONDS", reply_reserve))
         allowance = copies.load_config().git_timeout_seconds
         with self.subTest(wait="mixed receiver versions"):
             mirror = self.mirror_record(path=self.root / "wire-test")
@@ -1122,7 +1122,7 @@ def record(name):
     (case / name).write_text(str(os.getpid()))
 
 def hold():
-    time.sleep(12)
+    time.sleep(24 if case.name == "receipt" else 12)
     raise SystemExit(1)
 
 if program == "copies.py" and arguments[1:] and arguments[1] == "mirror-remove":
@@ -1138,7 +1138,7 @@ if os.environ.get("REMOVAL_RECEIVER"):
         reader = "local" if program == "floor_claims.py" else "remote"
         record(reader + ".pid")
         if case.name == "combined":
-            time.sleep(2 if reader == "local" else 4.5)
+            time.sleep(6 if reader == "local" else 9)
         elif case.name == "partial" and reader == "local":
             os.write(1, b'{"repositories":')
             hold()
@@ -1161,15 +1161,21 @@ os.execv(original, [original, *arguments])
         receipt = staff.RetiredUnitCopyCleanup("a" * 32, "natedev", (owner,), (owner,), parent)
         request = staff.RetiredCopyCleanupRequest(owner, receipt.token, receipt.machine)
         staff_file = Path(os.environ["STAFF_FILE"])
-        for name, started, refusal in (
-            ("combined", "remote", "claim evidence unavailable"),
-            ("partial", "local", "claim evidence unavailable"),
-            ("exit", "local", "claim evidence unavailable"),
-            ("record", "remote", "timed out acquiring lock"),
-            ("receipt", "receipt", "staff remote deadline expired"),
-            ("fits", "receipt", ""),
+        # Allow eight times the measured work before the block or the end of a successful removal.
+        # The combined case took 0.963 s of work before the remote reader started, after the local fixture wait.
+        # Its 6 s and 9 s waits together pass 14 s. Each wait alone leaves room for a slow reader.
+        # The record estimate adds 0.342 s from the receipt case to the 1.023 s remote reader start.
+        for name, receiver_seconds, started, refusal in (
+            ("combined", 14, "remote", "claim evidence unavailable"),
+            ("partial", 6, "local", "claim evidence unavailable"),
+            ("exit", 6, "local", "claim evidence unavailable"),
+            ("record", 11, "remote", "timed out acquiring lock"),
+            ("receipt", 17, "receipt", "staff remote deadline expired"),
+            ("fits", 15, "receipt", ""),
         ):
             with self.subTest(wait=name):
+                _ = write_config_fixture(config, f"git_timeout_seconds={receiver_seconds + reply_reserve:g}\n")
+                allowance = copies.load_config().git_timeout_seconds
                 case = self.root / name
                 case.mkdir()
                 tree = self.mirror.with_name(name)

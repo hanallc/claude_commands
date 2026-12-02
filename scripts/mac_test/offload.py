@@ -53,7 +53,7 @@ else:
             return cast(object, getattr(import_module("scripts.build_queue.placement"), name))
 
     placement = _DeferredPlacement()
-from scripts.lib import process_group
+from scripts.lib import cancellation, process_group
 from scripts.lib import process_start as process_identity
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test import fix_return
@@ -904,21 +904,12 @@ class MacMirrorProcess:
     start_time: str
 
 
-class MacMirrorSetup(Enum):
-    """The result of preparing a mirror for a step."""
-
-    READY = "ready"
-    FAILED = "failed"
-    UNREPORTED = "unreported"
-
-
 @dataclass(frozen=True)
 class MacHostProbeSnapshot:
-    """Disk space, mirror setup, and mirror processes from one SSH command."""
+    """Disk space and mirror processes from one SSH command."""
 
     disk: ProbeSnapshot
     processes: dict[str, MacMirrorProcess]
-    setup: dict[eligibility.LegacyMirrorName, MacMirrorSetup]
 
 
 @dataclass(frozen=True)
@@ -1354,35 +1345,41 @@ def bounded_output_lines(output: CommandOutputStream, remaining: Callable[[], fl
     streams = {output.fileno(): RunStream.RUNNER}
     if ssh_errors is not None:
         streams[ssh_errors.fileno()] = RunStream.SSH
-    partial = {fd: bytearray() for fd in streams}
     with selectors.PollSelector() as reader:
-        for fd in streams:
-            _ = reader.register(fd, selectors.EVENT_READ)
-        while reader.get_map():
-            timeout = remaining()
-            if timeout is not None and timeout <= 0:
-                raise TimeoutError
-            ready = reader.select(timeout)
-            if not ready:
-                raise TimeoutError
-            for key, _events in ready:
-                fd = key.fd
-                chunk = os.read(fd, 65536)
-                tail = partial[fd]
-                if not chunk:
-                    if tail:
-                        yield streams[fd], bytes(tail)
-                    _ = reader.unregister(fd)
-                    continue
-                *lines, last = chunk.split(b"\n")
-                if not lines:
-                    tail.extend(last)
-                    continue
-                tail.extend(lines[0])
-                yield streams[fd], bytes(tail) + b"\n"
-                for line in lines[1:]:
-                    yield streams[fd], line + b"\n"
-                partial[fd] = bytearray(last)
+        yield from _read_output_lines(reader, streams, remaining)
+
+
+def _read_output_lines(reader: selectors.PollSelector, streams: Mapping[int, RunStream],
+                       remaining: Callable[[], float | None]) -> Generator[tuple[RunStream, bytes]]:
+    """Read lines while the caller owns selector cleanup."""
+    tails = {fd: bytearray() for fd in streams}
+    for fd in streams:
+        _ = reader.register(fd, selectors.EVENT_READ)
+    while reader.get_map():
+        timeout = remaining()
+        if timeout is not None and timeout <= 0:
+            raise TimeoutError
+        ready = reader.select(timeout)
+        if not ready:
+            raise TimeoutError
+        for key, _events in ready:
+            fd = key.fd
+            chunk = os.read(fd, 65536)
+            tail = tails[fd]
+            if not chunk:
+                if tail:
+                    yield streams[fd], bytes(tail)
+                _ = reader.unregister(fd)
+                continue
+            *lines, last = chunk.split(b"\n")
+            if not lines:
+                tail.extend(last)
+                continue
+            tail.extend(lines[0])
+            yield streams[fd], bytes(tail) + b"\n"
+            for line in lines[1:]:
+                yield streams[fd], line + b"\n"
+            tails[fd] = bytearray(last)
 
 
 class FixedOffloadClearance(Enum):
@@ -2106,7 +2103,7 @@ def remote_mirror(repository: KnownRepository, target: str = "mac", slot: int = 
     if isinstance(fixed := offload_fixed_folder.get(), HeldOffloadFolder):
         return str(fixed.path)
     if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
-        return f"{mac_mirror_root().relative}/{repository.legacy_mirror_name}"
+        return f"{mac_mirror_root().relative}/{repository.name}"
     if slot < 1:
         raise ValueError("slot must be positive")
     name = build_folders.repository_key_for(repository.policy_name, repository.key or repository.name)
@@ -2139,12 +2136,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         raise ValueError("a fixed build folder needs an exact claim")
     target = request.target or "mac"
     state = fixed_folder_record(identity, target, controller.claim_scope_key)
-    repository_request = str(repository.policy_name)
-    if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target).platform):
-        mirror = f"{mac_mirror_root().relative}/{repository.legacy_mirror_name}"
-        repository_request += "/" + mirror
     command = ("~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
-               + shlex.join(["hold-offload-folder", target, repository_request, request.owner, str(state.path)]))
+               + shlex.join(["hold-offload-folder", target, repository.policy_name, request.owner, str(state.path)]))
     with (
         ExitStack() as inventory,
         subprocess.Popen([*ssh_prefix(config), command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2161,8 +2154,6 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 if not line.startswith(b"build_folder="):
                     holder.stdin.close()
                     status = holder.wait(timeout=max(0.0, deadline - time.monotonic()))
-                    if status == build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS:
-                        raise build_folders.LegacyTargetMoveRefused
                     if status == os.EX_TEMPFAIL:
                         raise BlockingIOError("the fixed build folder is held")
                     raise ValueError("the remote host did not report its build folder")
@@ -2181,11 +2172,6 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 holder.stdin.flush()
                 _, confirmation = next(replies, (RunStream.RUNNER, b""))
                 if confirmation != b"build_folder_confirmed\n":
-                    if not confirmation and holder.wait(timeout=max(0.0, deadline - time.monotonic())) == (
-                            build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS):
-                        pending.unlink(missing_ok=True)
-                        armed = False
-                        raise build_folders.LegacyTargetMoveRefused
                     raise ValueError("the remote host did not confirm the build folder lease")
             copies.record_remote_holder(folder)
             _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
@@ -2628,7 +2614,7 @@ def _probe_failure_reason(result: CapturedCommandResult, timeout_s: float) -> st
 
 
 def prepare_mac_probe_mirrors(root: str, wait_seconds: float, mirrors: Sequence[str]) -> None:
-    """Prepare mirrors under leases with one deadline for the batch."""
+    """Serve mirror setup requests from older coordinators during rollout."""
     from scripts.copies import copies
 
     deadline = build_folders.MacFloorWaitDeadline(time.monotonic() + wait_seconds)
@@ -2653,34 +2639,11 @@ def prepare_mac_probe_mirrors(root: str, wait_seconds: float, mirrors: Sequence[
 
 
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
-                   mirrors: Sequence[str], *, setup_mirrors: Sequence[eligibility.LegacyMirrorName] = (),
+                   mirrors: Sequence[str],
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
-    """Read disk space, prepare step mirrors, and scan saved mirrors in one SSH command."""
-    script: list[str] = []
+    """Read disk space and scan saved mirrors in one SSH command."""
+    script = [_MAC_DISK_PROBE]
     timeout = config.probe_timeout_s
-    if setup_mirrors:
-        from scripts.copies import copies
-
-        # Admission keeps a reading for one probe time limit, so the floor wait stays inside it.
-        # Half of the limit is for the wait; the other half is for the disk and process readings.
-        wait_seconds = min(config.configuration.number("floor_sweep_timeout_s"), timeout / 2)
-        root = mac_mirror_root().relative
-        script.append("set --")
-        for index, mirror in enumerate(setup_mirrors):
-            mark = copies.mac_mirror_shell_path(str(Path(root) / mirror / floor_claims.MIRROR_MARK))
-            request = shlex.quote(f"{index}:{mirror}")
-            script.append(f'test -f {mark} && printf \'mirror_setup={index}\\tready\\n\' || set -- "$@" {request}')
-        program = ("import sys; from scripts.mac_test.offload import prepare_mac_probe_mirrors; "
-                   + "prepare_mac_probe_mirrors(bytes.fromhex(sys.argv[1]).decode(), float(sys.argv[2]), sys.argv[3:])")
-        setup = "~/.claude/scripts/lib/py " + shlex.join([
-            "-B", "-c", program, root.encode().hex(), str(wait_seconds),
-        ])
-        script.extend((
-            f'if [ "$#" -gt 0 ] && ! {setup} "$@"; then',
-            'for request in "$@"; do printf \'mirror_setup=%s\\tfailed\\n\' "${request%%:*}"; done',
-            "fi",
-        ))
-    script.append(_MAC_DISK_PROBE)
     if mirrors:
         script.append('if mac_cwd_records=$(lsof -a -u "$(id -u)" -d cwd -Fpn); then')
         script.append('lsof() { printf "%s\\n" "$mac_cwd_records"; }')
@@ -2693,32 +2656,24 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
         script.append("fi")
     started_ns = time.time_ns()
     result = controller.capture([*ssh_prefix(config), "\n".join(script)], CommandTimeLimit(timeout))
-    if isinstance(result, CommandOutput):
-        for line in result.stderr.splitlines():
-            if line.startswith(("mac_test: waiting for the Mac floor sweep", build_folders.MAC_FLOOR_WAIT_TIMEOUT)):
-                print(line, file=sys.stderr, flush=True)
     if isinstance(result, CommandOutput) and result.status == 0:
         disk = parse_probe(result.stdout)
         if isinstance(disk, ProbeSnapshot):
             record_reachable(target, probe_started_ns=started_ns)
             processes: dict[str, MacMirrorProcess] = {}
-            setups = dict.fromkeys(setup_mirrors, MacMirrorSetup.UNREPORTED)
             for line in result.stdout.splitlines():
                 label, _, payload = line.partition("=")
-                if label not in ("mirror_setup", "mirror_process"):
+                if label != "mirror_process":
                     continue
                 index_text, tab, payload = payload.partition("\t")
                 if not (tab and index_text.isascii() and index_text.isdecimal()):
                     continue
                 index = int(index_text)
-                if label == "mirror_setup":
-                    if index < len(setup_mirrors) and payload in ("ready", "failed"):
-                        setups[setup_mirrors[index]] = MacMirrorSetup(payload)
-                elif index < len(mirrors):
+                if index < len(mirrors):
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         _ = processes.setdefault(mirrors[index], MacMirrorProcess(int(pid_text), start_time.strip()))
-            return MacHostProbeSnapshot(disk, processes, setups)
+            return MacHostProbeSnapshot(disk, processes)
     return _record_probe_failure(target, _probe_failure_reason(result, timeout))
 
 
@@ -3008,9 +2963,11 @@ def copy_tree(
                 arguments = mac_floor_rsync(mirror.path, arguments, fence_setup=receiver_setup)
             result = controller.capture_copy(arguments)
             if isinstance(result, CommandOutput):
-                for line in result.stderr.splitlines():
-                    if line.startswith("mac_test: waiting for the Mac floor sweep"):
-                        print(line, file=sys.stderr, flush=True)
+                with cancellation.deferred_stops():
+                    for line in result.stderr.splitlines():
+                        cancellation.check()
+                        if line.startswith("mac_test: waiting for the Mac floor sweep"):
+                            print(line, file=sys.stderr, flush=True)
             return isinstance(result, CommandOutput) and result.status == 0
     except OSError as error:
         controller.copy_failure_detail = f"copy: {error}"
@@ -3280,12 +3237,14 @@ def fetch_folder(
     try:
         fetched.mkdir(parents=True, exist_ok=True)
         oldest = time.time() - config.fetch_retention_days * 24 * 60 * 60
-        for entry in fetched.iterdir():
-            if entry.lstat().st_mtime < oldest:
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
+        with cancellation.deferred_stops():
+            for entry in fetched.iterdir():
+                cancellation.check()
+                if entry.lstat().st_mtime < oldest:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
         if destination.exists() or destination.is_symlink() or partial.exists() or partial.is_symlink():
             return FetchFailed("the fetched destination already exists")
         mirror = remote_mirror(repository, request.target, request.slot)
@@ -3855,7 +3814,7 @@ def mac_cleanup_lease(saved: claim_state.SavedMacRepository,
     from scripts.copies import copies
 
     scope = mac_cleanup_scope(saved)
-    path = (f"{mirror_root.relative}/{scope.legacy_mirror_name}"
+    path = (f"{mirror_root.relative}/{scope.name}"
             if mirror_root is not None and isinstance(scope, KnownRepository) else None)
     lease = (copies.remote_host_lease(host, exclusive=True) if isinstance(scope, AllMirrors) else
              copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(scope.name), host,
@@ -4478,78 +4437,85 @@ def hana_claimed_run(controller: ProcessController, transport: hana_placement.Ha
             evidence.execution = state.evidence
         if isinstance(state, (execution.DispatchFenced, execution.DispatchSettled)):
             accepted = execution.replay_accepted_result(lifecycle.directory, prepared)
-        while (not isinstance(state, (execution.DispatchFenced, execution.DispatchSettled,
-                                     execution_identity.HanaCommandAdmissionRefused))
-                and execution.dispatch_publication_attempted(lifecycle.directory, prepared)):
-            evidence.launch_authorized = True
-            if time.monotonic() + control_timeout + settlement_seconds >= deadline:
-                reason = short_window_reason
-                result_transfer_lost = True
-                break
-            evidence.execution = execution.observe_execution(lifecycle.directory, prepared, objects)
-            observation = execution.read_dispatch_observation(lifecycle.directory, prepared)
-            if (isinstance(observation, hana_protocol.HanaExecutionObservation)
-                    and isinstance(hana_protocol.command_admission_refusal(observation),
-                                   execution_identity.HanaCommandAdmissionRefused)):
-                break
-            if isinstance(observation, hana_protocol.HanaCommandObservation) and observation.terminated and observation.lease_free:
-                if (observation.accepted and not observation.fenced
-                        and isinstance(observation.evidence, execution_identity.ExecutionEvidenceUnavailable)
-                        and observation.evidence.reason.startswith((
-                            hana_result.RESULT_UPLOAD_TIMEOUT + ': ', hana_result.RESULT_UPLOAD_FAILED + ': '))):
-                    reason = observation.evidence.reason
-                    result_transfer_lost = True
-                    break
-                if observation.source_updated:
-                    from scripts.aws_target.hana_protocol import SourceIdentity
-
-                    sender.acknowledge(SourceIdentity(prepared.manifest.repository, prepared.manifest.commit,
-                                                     prepared.manifest.toolchain))
-                    reason = 'The captured Hana source was repaired without another command'
-                    break
-                basis = execution.missing_basis(observation, prepared)
-                if isinstance(basis, execution.NoMissingBasis):
-                    pass
-                elif source_update_sent:
-                    time.sleep(control_poll)
-                    continue
-                else:
-                    reason = 'The captured Hana source needs a complete bundle'
-                    source_update_sent = True
-                    try:
-                        with ExitStack() as repair:
-                            complete, upload = sender.retry_complete(request.source_root, prepared.manifest, basis,
-                                                                     staging=repair)
-                            if not execution.publish_source_update(lifecycle.directory, prepared, complete, objects,
-                                                                  upload_source=upload):
-                                raise hana_protocol.SourceRefused('The Hana source update was not published')
-                    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError,
-                            copies.CopyError) as error:
-                        label = ('The Hana source update publication is unresolved'
-                                 if isinstance(error, subprocess.SubprocessError)
-                                 or isinstance(error.__cause__, subprocess.SubprocessError)
-                                 else 'The Hana full-payload repair failed')
-                        cause = ' '.join(str(error).splitlines())
-                        admission_refusal = execution_identity.HanaCommandAdmissionRefused(f'{label}: {cause}')
-                        break
-                    time.sleep(control_poll)
-                    continue
-                if time.monotonic() + result_timeout + settlement_seconds >= deadline:
+        with cancellation.deferred_stops():
+            while (not isinstance(state, (execution.DispatchFenced, execution.DispatchSettled,
+                                         execution_identity.HanaCommandAdmissionRefused))
+                    and execution.dispatch_publication_attempted(lifecycle.directory, prepared)):
+                cancellation.check()
+                evidence.launch_authorized = True
+                if time.monotonic() + control_timeout + settlement_seconds >= deadline:
                     reason = short_window_reason
                     result_transfer_lost = True
                     break
-                try:
-                    decision = execution.accept_result(lifecycle.directory, prepared, objects.execution_result(prepared.key),
-                        transport.host, lambda: hana_source_key(request.source_root))
-                    accepted = decision
-                    reason = decision.reason if isinstance(decision, hana_result.RejectedHanaResult) else 'The Hana command completed'
-                except hana_result.HanaResultDownloadTimedOut as error:
-                    reason = str(error)
-                    result_transfer_lost = True
-                except (OSError, ValueError, RuntimeError, ConnectionError):
-                    reason = 'The Hana terminal result transfer failed'
-                break
-            time.sleep(control_poll)
+                evidence.execution = cancellation.interruptible(partial(
+                    execution.observe_execution, lifecycle.directory, prepared, objects))
+                observation = cancellation.interruptible(partial(
+                    execution.read_dispatch_observation, lifecycle.directory, prepared))
+                if (isinstance(observation, hana_protocol.HanaExecutionObservation)
+                        and isinstance(hana_protocol.command_admission_refusal(observation),
+                                       execution_identity.HanaCommandAdmissionRefused)):
+                    break
+                if isinstance(observation, hana_protocol.HanaCommandObservation) and observation.terminated and observation.lease_free:
+                    if (observation.accepted and not observation.fenced
+                            and isinstance(observation.evidence, execution_identity.ExecutionEvidenceUnavailable)
+                            and observation.evidence.reason.startswith((
+                                hana_result.RESULT_UPLOAD_TIMEOUT + ': ', hana_result.RESULT_UPLOAD_FAILED + ': '))):
+                        reason = observation.evidence.reason
+                        result_transfer_lost = True
+                        break
+                    if observation.source_updated:
+                        from scripts.aws_target.hana_protocol import SourceIdentity
+
+                        sender.acknowledge(SourceIdentity(prepared.manifest.repository, prepared.manifest.commit,
+                                                         prepared.manifest.toolchain))
+                        reason = 'The captured Hana source was repaired without another command'
+                        break
+                    basis = execution.missing_basis(observation, prepared)
+                    if isinstance(basis, execution.NoMissingBasis):
+                        pass
+                    elif source_update_sent:
+                        cancellation.interruptible(partial(time.sleep, control_poll))
+                        continue
+                    else:
+                        reason = 'The captured Hana source needs a complete bundle'
+                        source_update_sent = True
+                        try:
+                            with ExitStack() as repair:
+                                complete, upload = cancellation.interruptible(partial(
+                                    sender.retry_complete, request.source_root, prepared.manifest, basis, staging=repair))
+                                if not cancellation.interruptible(partial(
+                                        execution.publish_source_update, lifecycle.directory, prepared, complete, objects,
+                                        upload_source=upload)):
+                                    raise hana_protocol.SourceRefused('The Hana source update was not published')
+                        except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError,
+                                copies.CopyError) as error:
+                            label = ('The Hana source update publication is unresolved'
+                                     if isinstance(error, subprocess.SubprocessError)
+                                     or isinstance(error.__cause__, subprocess.SubprocessError)
+                                     else 'The Hana full-payload repair failed')
+                            cause = ' '.join(str(error).splitlines())
+                            admission_refusal = execution_identity.HanaCommandAdmissionRefused(f'{label}: {cause}')
+                            break
+                        cancellation.interruptible(partial(time.sleep, control_poll))
+                        continue
+                    if time.monotonic() + result_timeout + settlement_seconds >= deadline:
+                        reason = short_window_reason
+                        result_transfer_lost = True
+                        break
+                    try:
+                        content = cancellation.interruptible(partial(objects.execution_result, prepared.key))
+                        cancellation.check()
+                        decision = execution.accept_result(lifecycle.directory, prepared, content,
+                            transport.host, lambda: hana_source_key(request.source_root))
+                        accepted = decision
+                        reason = decision.reason if isinstance(decision, hana_result.RejectedHanaResult) else 'The Hana command completed'
+                    except hana_result.HanaResultDownloadTimedOut as error:
+                        reason = str(error)
+                        result_transfer_lost = True
+                    except (OSError, ValueError, RuntimeError, ConnectionError):
+                        reason = 'The Hana terminal result transfer failed'
+                    break
+                cancellation.interruptible(partial(time.sleep, control_poll))
     except OffloadInterrupted:
         cancelled = True
         reason = 'The user cancelled the Hana command'
@@ -4849,7 +4815,7 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     if not isinstance(saved, claim_state.MacRepositoryIdentity):
         _ = release_claim(controller, request.target)
         return declined("state", started)
-    if repository.legacy_mirror_name != saved.mirror_name:
+    if repository.name != saved.mirror_name:
         _ = release_claim(controller, request.target)
         return DeclinedMacRun("state", elapsed_seconds(started), "The claim has a different mirror than the lease")
     repository = KnownRepository(saved.mirror_name, saved.key)
@@ -4865,9 +4831,6 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                     controller.fixed_clearance = FixedOffloadClearance.PENDING
                     _ = remote_folder.enter_context(remote_fixed_folder(controller, config, selected, repository))
                     fixed = True
-            except build_folders.LegacyTargetMoveRefused:
-                _ = release_claim(controller, request.target)
-                return declined("disk", started)
             except (OSError, ValueError, subprocess.SubprocessError, copies.CopyError) as error:
                 if isinstance(controller.pending, SettledDispatchOperations):
                     _ = release_claim(controller, request.target)
@@ -4909,7 +4872,7 @@ def interrupt_handlers(controller: ProcessController) -> Generator[None, None, N
         if controller.defer_claim_interrupt(signal_number):
             return
         controller.stop()
-        raise OffloadInterrupted(signal_number)
+        cancellation.stop(OffloadInterrupted(signal_number))
 
     _ = signal.signal(signal.SIGINT, stop_for_signal)
     _ = signal.signal(signal.SIGTERM, stop_for_signal)

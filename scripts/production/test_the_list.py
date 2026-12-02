@@ -2561,6 +2561,50 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with the_list.require_no_open_producer_items(MORTY.id, OTHER.id):
             self.assertEqual(notes.read_text(), "# Notes\n")
 
+    def test_owner_move_dry_run_lists_only_items_with_removed_staff_ids(self) -> None:
+        removed = the_list.add(MORTY.id, "Owner was removed", owner=OWNER.id, source="fixture", changes={})
+        _ = self.add("Current owner")
+        _ = the_list.add(MORTY.id, "Legacy owner name", owner=staff.StaffId("old-name"),
+                         source="fixture", changes={})
+        _ = (the_list.folder(MORTY.id) / "L-notes.md").write_text("# Notes\n")
+        _ = staff.record_path().write_text(staff.StaffSnapshot((MORTY, RUNNER)).encode())
+        path = the_list.folder(MORTY.id) / f"{removed.id}.md"
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        assignment = f"{OWNER.id}={RUNNER.name}"
+        self.assertEqual(self.command("owner-move", "--to", assignment),
+                         (0, f"{removed.id}  {removed.state}  {removed.title}  {OWNER.id} -> {RUNNER.name} ({RUNNER.id})\n", ""))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_owner_move_writes_one_log_and_keeps_closed_state_and_items_without_targets(self) -> None:
+        removed = the_list.add(MORTY.id, "Closed item", owner=OWNER.id, source="fixture", changes={})
+        removed = the_list.close(MORTY.id, removed.id, "Checked.", source="fixture")
+        missing = the_list.add(MORTY.id, "No assignment", owner=OTHER.id, source="fixture", changes={})
+        _ = staff.record_path().write_text(staff.StaffSnapshot((MORTY, RUNNER)).encode())
+        assignment = f"{OWNER.id}={RUNNER.id}"
+        no_target = f"{missing.id}  {missing.state}  {missing.title}  {OTHER.id} -> no target\n"
+        with patch.object(the_list, "now", return_value=START + timedelta(days=1)):
+            code, output, errors = self.command("owner-move", "--to", assignment, "--write")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(output, f"{removed.id}  Closed  {removed.title}  {OWNER.id} -> {RUNNER.name} ({RUNNER.id})\n"
+                         + no_target)
+        entry = the_list.ItemChange(START + timedelta(days=1), the_list.FieldChange("Updated", {"owner": RUNNER.id}),
+                                    "owner-move")
+        moved = replace(removed, owner=RUNNER.id, log=(*removed.log, entry))
+        self.assertEqual(the_list.load(MORTY.id, removed.id), moved)
+        self.assertEqual(the_list.load(MORTY.id, missing.id), missing)
+        self.assertEqual(self.command("owner-move", "--to", assignment, "--write"), (0, no_target, ""))
+        self.assertFalse(the_list.move_owner(MORTY.id, removed.id, OWNER.id, OTHER.id, source="fixture"))
+        self.assertEqual(the_list.load(MORTY.id, removed.id), moved)
+
+    def test_owner_move_refuses_a_target_that_is_not_a_showrunner(self) -> None:
+        removed = the_list.add(MORTY.id, "Owner was removed", owner=OWNER.id, source="fixture", changes={})
+        _ = staff.record_path().write_text(staff.StaffSnapshot((MORTY, RUNNER, OTHER)).encode())
+        code, output, errors = self.command("owner-move", "--write", "--to", f"{OWNER.id}={RUNNER.name}",
+                                            "--to", f"{OWNER.id}={OTHER.name}")
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn(f"{OTHER.name}: choose a live showrunner.", errors)
+        self.assertEqual(the_list.load(MORTY.id, removed.id), removed)
+
     def test_assignment_sends_both_notices_after_save(self) -> None:
         item = self.add("Old title", changes={"latest_status": "The build is complete."})
         _ = the_list.park(MORTY.id, item.id, START + timedelta(days=1), source="morty")
@@ -3505,6 +3549,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(reported, [(the_list.folder(MORTY.id) / f"{held.id}.md", error,
                                      the_list.SavedHandoffMatch.KNOWN)])
         self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
+
+    def test_unreadable_handoff_row_matches_the_index_that_selected_it(self) -> None:
+        item = self.add("Report item")
+        key = "runner/C11"
+        _ = the_list.file_change_verdict_report(item.id, key, "Check the margin.", title=item.title)
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", the_list.ListError)
+        index = the_list.handoff_index_path()
+        row_key = f"{MORTY.id}/{item.id}"
+        self.assertIn(row_key, index.read_text(encoding="utf-8"))
+        error = the_list.ListError("damaged row")
+
+        def replace_handoff_then_fail(*_args: object, **_kwargs: object) -> the_list.ListItem:
+            with store.locked():
+                the_list._save(store, item)  # pyright: ignore[reportPrivateUsage]
+            self.assertNotIn(row_key, index.read_text(encoding="utf-8"))
+            raise error
+
+        report = Mock()
+        with (patch.object(the_list, "load", side_effect=replace_handoff_then_fail) as load,
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(the_list.handoff_list_records({key}, on_read_error=report), [])
+        load.assert_called_once_with(MORTY.id, item.id, sources=None)
+        report.assert_called_once_with(store.path(item.id), error, the_list.SavedHandoffMatch.KNOWN)
 
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")

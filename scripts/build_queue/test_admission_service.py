@@ -2441,7 +2441,7 @@ def mac_cycle_probe_ok(_fixture: MacBackoffTestFixture) -> Callable[[Sequence[st
     from scripts.mac_test import offload
 
     return lambda _arguments: offload.CommandOutput(
-        0, "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
+        0, "free_gib=60\nhost=fixture-mac\nrc=0\n", "")
 
 
 @dataclass(frozen=True)
@@ -3432,37 +3432,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.Assignment)
             self.assertEqual(reply.assignment.destination, keys[0].destination)
 
-    def test_mac_cycle_applies_each_mirrors_setup_result(self) -> None:
-        from scripts.mac_test import floor_claims, offload
-
-        setup_reports: list[str] = []
-
-        def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
-            root = fixture.admission.root
-            ready = root / offload.mac_mirror_root().relative / "hana"
-            ready.mkdir(parents=True)
-            (ready / floor_claims.MIRROR_MARK).touch()
-            runner = root / ".claude/scripts/lib/py"
-            runner.parent.mkdir(parents=True)
-            _ = runner.write_text("#!/bin/sh\nexit 1\n")
-            runner.chmod(0o700)
-            commands = "osascript() { printf '64424509440\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
-
-            def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-                result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
-                                        text=True, timeout=5, check=False)
-                setup_reports.extend(line for line in result.stdout.splitlines() if line.startswith("mirror_setup="))
-                return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
-
-            return capture
-
-        with self.mac_cycle_fixture(keys=2, repositories=("hana", "other"),
-                                    configure_probe=configure_probe) as (fixture, keys):
-            evidence = [fixture.admission.server.host_evidence(key) for key in keys]
-            results = [reading.eligibility for reading in evidence if isinstance(reading, placement.FreshHostEvidence)]
-            self.assertEqual(results, [placement.AllowedHost(), placement.TemporaryExclusion("copy")])
+    def test_mac_cycle_allows_both_repositories_without_old_mirrors(self) -> None:
+        with self.mac_cycle_fixture(keys=2, repositories=("hana", "other")) as (fixture, keys):
+            for key in keys:
+                evidence = fixture.admission.server.host_evidence(key)
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertEqual(evidence.eligibility, placement.AllowedHost())
             self.assertEqual(fixture.probe.call_count, 1)
-            self.assertEqual(setup_reports, ["mirror_setup=0\tready", "mirror_setup=1\tfailed"])
 
     @contextmanager
     def mac_disk_sweep_fixture(self) -> Generator[MacDiskSweepFixture]:
@@ -3924,6 +3900,29 @@ class LocalHoldPlacementTests(unittest.TestCase):
             released = replace(evidence, observed_at=fixture.clock.now(), cleanup_claims=(), executions=())
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
+
+    def test_settled_guest_without_start_allows_an_earlier_claim_free_reading(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            destination = mac_linux_candidate().destination
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(placement.PlacementCandidate(destination),)))
+            key = self.open_assignment(fixture, request, request.episode, destination)
+            saved = server.assignments[key]
+            claim = placement.assigned_claim_reference(saved.assignment)
+            allowed = placement.AllowedHost()
+            evidence = placement.FreshHostEvidence(server.host_evidence_key(request, destination),
+                fixture.clock.now(), "fixture-generation", allowed)
+            fixture.clock.advance(1)
+            outcome = service.GUEST_SETTLED_WITHOUT_START
+            report = placement.TerminalAttemptReport(outcome, placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(saved, state=placement.ClosedAssignment(outcome.reason),
+                permission=placement.PermissionConsumed(evidence.observed_at), provider=claim, terminal_report=report)
+
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, allowed), allowed)
 
     def test_a_reading_older_than_a_recovered_outage_starts_a_reader(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker

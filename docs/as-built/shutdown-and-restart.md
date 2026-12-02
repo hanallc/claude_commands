@@ -429,6 +429,8 @@ An early exit or failed resume uses the existing showrunner failure report.
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
+Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+The move keeps each item in its List and adds one `agents retire` log entry.
 A retry uses the journal to finish checkout and pane cleanup.
 Cleanup excludes the proved idle shell from the process check.
 It closes the idle pane as the last step on the pane's machine.
@@ -1160,6 +1162,8 @@ The record saves the command's process group.
 The supervisor uses default TERM, INT, and HUP dispositions.
 It installs no signal handler.
 `detached_runs.py stop` checks the supervisor and the command identity before it signals the command group.
+`stop` takes the record path or a bare run id. It finds a bare id in the `detached_runs` folder of each open run in the staff file.
+When no record matches, it names each folder it searched.
 The supervisor stays alive to record the exit status and deliver the result.
 A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.
