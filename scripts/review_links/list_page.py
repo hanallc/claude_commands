@@ -10,7 +10,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import Counter
+from collections import ChainMap, Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
@@ -32,6 +32,7 @@ from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
+from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
@@ -1190,16 +1191,6 @@ def review_card_link(key: str, label: str) -> str:
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
-def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
-    """Name the Review records an item shows. A question item shows only item numbers, so it shows none."""
-    if item.question_kind is not the_list.NoQuestionItem.ORDINARY:
-        return ()
-    origin = item.native_question
-    if isinstance(origin, the_list.NativeQuestionItem) and origin.kind is the_list.QuestionItemKind.TO_NATE:
-        return tuple(key for key in item.reviews if key != origin.source_key)
-    return item.reviews
-
-
 def review_summary(item: the_list.ListItem, reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
                    change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     """Describe the current turn for the linked reviews without storing their states."""
@@ -2268,16 +2259,8 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def _review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_CHANGE_KEYS) -> tuple[str, ...]:
-    keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
-    report = item.report
-    if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
-        return (*keys, report.evidence_key)
-    return keys
-
-
 def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
-    return all(key in reviews for key in _review_detail_keys(item))
+    return all(key in reviews for key in review_detail_keys(item))
 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
@@ -2368,7 +2351,7 @@ def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateR
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
                    disk_cache: LinkedReviewCache | None = None,
                    sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
-    keys = {key for item in items for key in _review_detail_keys(item)}
+    keys = {key for item in items for key in review_detail_keys(item)}
     if records is not LinkedReviewRead.FROM_DISK and (defer_missing or keys <= records.keys()):
         return records
     if disk_cache is None:
@@ -2428,7 +2411,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                           disk_cache: LinkedReviewCache | None = None) -> str:
     """Render Review links and report details for items on the List."""
     failures = record_store.RecordReadFailures()
-    entries = [entry for entry in records(sources=failures) if _review_detail_keys(entry.item)]
+    entries = [entry for entry in records(sources=failures) if review_detail_keys(entry.item)]
     notice = list_read_notice(f'List record {path.name}' for path in sorted(failures.unavailable))
     if not entries:
         return notice
@@ -2441,7 +2424,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     updates: list[str] = []
     for entry in entries:
         incomplete = bool(sources.notices) and not _has_all_review_details(entry.item, reviews)
-        if incomplete and not any(key in reviews for key in _review_detail_keys(entry.item)):
+        if incomplete and not any(key in reviews for key in review_detail_keys(entry.item)):
             continue
         flag = ' data-list-review-read-incomplete' if incomplete else ''
         change_keys = item_changes(entry, changes).keys
@@ -2642,8 +2625,10 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
     change_answers = changes.unread_answers()
+    if isinstance(review_records, review_page.PublishedReviewRecords) and item.state is not the_list.ItemState.CLOSED:
+        review_records = ChainMap(review_records, review_records.list_only)
     reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
-                              if _review_detail_keys(item, change_keys=changes.keys) else {})
+                              if review_detail_keys(item, change_keys=changes.keys) else {})
     visibility = (the_list.question_visibility(entry.keeper, item, status)
                   if item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
                   else the_list.QuestionAttention())
@@ -2822,7 +2807,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
-    if reviews is LinkedReviewRead.AFTER_RENDER and _review_detail_keys(item, change_keys=change_keys):
+    if reviews is LinkedReviewRead.AFTER_RENDER and review_detail_keys(item, change_keys=change_keys):
         attrs += f' data-list-review-version="{review_version(item)}"'
     if any(identity not in change_keys for identity in keys):
         if reviews is LinkedReviewRead.AFTER_RENDER:
@@ -3117,7 +3102,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         saved["next_step_sort"] = progress.next_step.casefold()
     read_closed = read_closed_detail and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
-    if (has_detail and _review_detail_keys(item)) or (read_closed and report):
+    if (has_detail and review_detail_keys(item)) or (read_closed and report):
         try:
             reviews = linked_reviews(reading.root, members, review_records, (item,))
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
@@ -4309,7 +4294,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     reviews: ReviewDisplay = {}
     review_links_unavailable = False
     review_sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
-    if any(_review_detail_keys(entry.item) for entry in items):
+    if any(review_detail_keys(entry.item) for entry in items):
         try:
             reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
                        else linked_reviews(root, members, review_records, (entry.item for entry in items),
@@ -4391,7 +4376,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
         row_reviews = reviews
-        detail_keys = _review_detail_keys(entry.item, change_keys=change_keys)
+        detail_keys = review_detail_keys(entry.item, change_keys=change_keys)
         if detail_keys and (
             reviews is LinkedReviewRead.AFTER_RENDER
             or (include_counts and defer_counts and review_records is not LinkedReviewRead.FROM_DISK

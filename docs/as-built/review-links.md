@@ -1016,6 +1016,12 @@ The refresh keeps the open form when its body has the same version as the new in
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
 All includes active Review records and open For you actions.
+The Review build also retains the records that open List items need for their details.
+The build uses the saved Review keys to read those records from their existing stores.
+List detail uses the retained records when it opens.
+The browser index contains only its Review rows.
+A List handoff refresh reads the current List links and updates the retained records.
+The Review build watches the source files and updates the records when a source changes.
 Old completed Change and Investigation links open the saved result or history.
 The filters-hide notice clears when the current filters include the item.
 Older Changes and Questions pages clear save notices when the item leaves the pending set.

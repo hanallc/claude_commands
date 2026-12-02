@@ -3044,6 +3044,59 @@ function installCardTransport(view){
                                      producer=keeper, unit='', source='test')
         return the_list.folder(keeper) / f'L{saved.number}.md'
 
+    def done_change_and_list_item(self) -> tuple[staff.StaffId, str, str]:
+        with patch.object(change_review, '_commit'):
+            _ = change_review.save_verdict(self.fixture.review_list, 'C1', 'works', self.fixture.production)
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Follow up on the change', owner=self.fixture.unit.id, source='test', changes={})
+        return keeper, item.id, 'page-owner/C1'
+
+    def test_linked_only_review_is_absent_from_the_browser_index(self) -> None:
+        keeper, identity, key = self.done_change_and_list_item()
+        before = review_page.build_snapshot(self.root)
+        _ = the_list.link(keeper, identity, (key,), source='test')
+        after = review_page.build_snapshot(self.root)
+        list_only = cast(Mapping[str, review_items.ReviewItem], getattr(after.records, 'list_only', {}))
+        self.assertIn(key, list_only)
+        self.assertEqual(list_only[key].state, review_items.ReviewState.DONE)
+        self.assertNotIn(key, after.records)
+        self.assertEqual(json.loads(before.index_response())['index'], json.loads(after.index_response())['index'])
+
+    def test_linked_only_review_tracks_link_and_source_changes(self) -> None:
+        class FixtureCache(review_page.ReviewSnapshotCache):
+            def rebuild(self, snapshot: review_page.ReviewSnapshot, source: Path) -> review_page.ReviewSnapshot:
+                return self._rebuild(snapshot, {source: review_page.source_stamp(source)}, requested=False)
+
+        keeper, identity, key = self.done_change_and_list_item()
+        cache = FixtureCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        path = the_list.folder(keeper) / f'{identity}.md'
+        review_list = self.fixture.review_list
+        build = review_page.build_snapshot
+
+        def list_only(snapshot: review_page.ReviewSnapshot) -> Mapping[str, review_items.ReviewItem]:
+            return cast(Mapping[str, review_items.ReviewItem], getattr(snapshot.records, 'list_only', {}))
+
+        _ = the_list.link(keeper, identity, (key,), source='test')
+        with patch.object(review_page, 'build_snapshot', wraps=build) as full:
+            linked = cache.rebuild(before, path)
+        full.assert_not_called()
+        self.assertIn(key, list_only(linked))
+        original = list_only(linked)[key].title
+        self.assertIn(review_list, linked.source_stamps)
+
+        replacement = 'Updated title for the completed change'
+        _ = review_list.write_text(review_list.read_text().replace(original, replacement))
+        changed = cache.rebuild(linked, review_list)
+        self.assertEqual(list_only(changed)[key].title, replacement)
+
+        _ = the_list.unlink(keeper, identity, (key,), source='test')
+        with patch.object(review_page, 'build_snapshot', wraps=build) as full:
+            unlinked = cache.rebuild(changed, path)
+        full.assert_not_called()
+        self.assertNotIn(key, list_only(unlinked))
+
     def test_snapshot_worker_updates_review_for_new_changed_and_removed_list_handoffs(self) -> None:
         keeper = self.prepare_list_handoff('C1', 'C2')
         reported = threading.Event()
