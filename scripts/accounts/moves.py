@@ -246,10 +246,12 @@ class MoveFailureKind(Enum):
     MOVE_IN_PROGRESS = "move in progress"
     NO_SAVED_SESSION = "no saved session"
     ROW_HELD = "row held"
+    MOVE_ENDED = "move ended"
     OTHER = "other"
 
 
 ROW_HELD_REASON = "Another operation held this row."
+MOVE_ENDED_REASON = "The move process ended before this row moved."
 
 
 @dataclass(frozen=True)
@@ -554,17 +556,21 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
     for row in progress.members:
         if isinstance(row.state, (MoveQueued, MemberMoving)):
             began = row.state.started if isinstance(row.state, MemberMoving) else progress.started
-            state = MemberMoveFailed(record.updated, max(timedelta(), record.updated - began),
-                                     "The move ended before it recorded a result.",
-                                     row.state.target if isinstance(row.state, MemberMoving) else progress.target)
+            state = MemberMoveFailed(record.updated, max(timedelta(), record.updated - began), MOVE_ENDED_REASON,
+                                     row.state.target if isinstance(row.state, MemberMoving) else progress.target,
+                                     failure_kind=MoveFailureKind.MOVE_ENDED)
             row = replace(row, state=state)
         members.append(row)
     return replace(progress, members=tuple(members))
 
 
-def _row_held(row: MoveMemberProgress) -> bool:
+_SETTLED_LATER = frozenset({MoveFailureKind.ROW_HELD, MoveFailureKind.MOVE_ENDED})
+
+
+def _unfinished_row(row: MoveMemberProgress) -> bool:
+    """The move did not finish this staff row: a held row, or a move process that ended first."""
     return (row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
-            and row.state.failure_kind is MoveFailureKind.ROW_HELD)
+            and row.state.failure_kind in _SETTLED_LATER)
 
 
 def _staff_accounts() -> dict[str, str]:
@@ -577,11 +583,11 @@ def _staff_accounts() -> dict[str, str]:
 
 
 def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveProgress:
-    """A member that the move skipped for a held row shows as moved when its row started on the target later."""
+    """A member that the move did not finish shows as moved when its row started on the target later."""
     members: list[MoveMemberProgress] = []
     for row in progress.members:
         state = row.state
-        if _row_held(row) and isinstance(state, MemberMoveFailed) and accounts.get(row.member.reference) == state.target:
+        if _unfinished_row(row) and isinstance(state, MemberMoveFailed) and accounts.get(row.member.reference) == state.target:
             row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True))
         members.append(row)
     return replace(progress, members=tuple(members))
@@ -595,7 +601,7 @@ def read_move_progress() -> tuple[MoveProgress, ...]:
             records.append(visible_move_progress(read_tracked_move(path.stem)))
         except (OSError, ValueError):
             continue
-    if any(_row_held(row) for record in records for row in record.members):
+    if any(_unfinished_row(row) for record in records for row in record.members):
         accounts = _staff_accounts()
         records = [_settle_held_rows(record, accounts) for record in records]
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))

@@ -492,7 +492,9 @@ def _document_rename_paths(document: Path, owner: staff.StaffId, sources: list[P
             return ()
         history = document_history_file(checkout, owner)
     if sources is not None:
-        sources.append(history)
+        dot_git = checkout.toplevel / ".git"
+        # Only the kind of a .git entry is read. A .git folder changes often, so its parent shows a swap.
+        sources.extend((checkout.toplevel if dot_git.is_dir() else dot_git, history))
     with review_scan_input(history, enabled=review_scan):
         return former_live_documents(history)
 
