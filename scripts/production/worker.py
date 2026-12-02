@@ -3050,7 +3050,8 @@ def end(parent: StaffId, name: WorkerName, *,
                 print(f"{row.name}: completion recovery failed: {' '.join(str(error).splitlines())}", file=sys.stderr)
                 return ExitCode.KEPT
         if recovery is not CompletionRecovery.RECOVERED:
-            result = worker_panes.close(parent, name, lock=hold)
+            # A dead worker sends no DONE: a stopped pane closes when that wait is its only hold.
+            result = worker_panes.close(parent, name, lock=hold, park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
             if isinstance(result, worker_panes.Kept):
                 print(_end_refusal(row, record, result.reason), file=sys.stderr)
                 return ExitCode.KEPT
