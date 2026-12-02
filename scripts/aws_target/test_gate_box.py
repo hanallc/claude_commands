@@ -35,26 +35,6 @@ TRANSFER_MARKER = 'fixture-transfer-query-marker'
 
 
 class GateBoxTests(unittest.TestCase):
-    def test_old_candidate_reads_both_wire_modes_from_its_commit(self) -> None:
-        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = gate.checked_git(repo, 'init', '-q')
-        runner = repo / 'scripts/production/gate.py'
-        runner.parent.mkdir(parents=True)
-        _ = runner.write_text('''from enum import Enum
-
-class SuiteMode(Enum):
-    MERGE_GATE = "merge-gate"
-    TARGETED_TEST = "targeted-test"
-''')
-        _ = gate.checked_git(repo, 'add', '.')
-        _ = gate.checked_git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
-                             'commit', '-qm', 'Add the old gate layout')
-        candidate = gate.checked_git(repo, 'rev-parse', 'HEAD')
-        runner.unlink()
-        for mode in gate.SuiteMode:
-            with self.subTest(mode=mode):
-                self.assertTrue(cloud_gate.accepts_suite_mode(repo, candidate, mode))
-
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
@@ -470,7 +450,7 @@ subprocess.run = fail_log_put
     def test_candidate_accepts_the_new_suite_mode_values(self) -> None:
         for mode in gate.SuiteMode:
             with self.subTest(mode=mode):
-                self.production_boot_stubs(('transient result upload',), mode=mode, wire=False)
+                self.production_boot_stubs(('transient result upload',), mode=mode)
 
     def test_candidate_without_entry_point_publishes_named_refusal(self) -> None:
         self.production_boot_stubs(('',), candidate_change='missing')
@@ -492,7 +472,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE, wire: bool = True) -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE) -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -575,12 +555,11 @@ def run_guest(root, links, result):
     raise subprocess.CalledProcessError(22, ['curl', url])
 ''')
                 _ = (root / 'source.py').write_text(gate_box.GUEST)
-                request_mode = mode.wire if wire else mode.value
                 source_fields = ({'source_form': 'current-files', 'origin_main_tree': 'e' * 40}
                                  if failure == 'source rejection upload' else {})
                 _ = (root / 'request.json').write_text(json.dumps({
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
-                    'mode': request_mode, 'type_dirs': ['scripts'], 'type_checker': 'basedpyright==1.39.10',
+                    'mode': mode.value, 'type_dirs': ['scripts'], 'type_checker': 'basedpyright==1.39.10',
                     'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields,
                     # Only a merge gate request asks the box to record used reads.
                     **({'record_used_reads': True} if mode is gate.SuiteMode.GATE else {})}))
@@ -722,7 +701,7 @@ elif name == 'runuser':
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
-                         'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': request_mode,
+                         'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': mode.value,
                          'origin': 'https://example.invalid/repo.git', 'guest': 'https://fixture.invalid/requests/attempt.guest.py',
                          'source': 'https://fixture.invalid/source/snapshot.bundle',
                          'request': 'https://fixture.invalid/requests/attempt.json',
@@ -942,10 +921,10 @@ elif name == 'runuser':
         job = gate.GateJobResult("fixture", "test_one.py", 0, 2, "")
         run = gate.GateRun((job,), 2, 0, coverage=ModuleCoverage.SUBSET)
         affected = gate_box.completion_record(
-            run, "attempt", "commit", "tree", "remote-host", 9, 15, "targeted-test")
+            run, "attempt", "commit", "tree", "remote-host", 9, 15, "test-affected")
         self.assertEqual(affected["selection"], "affected")
         self.assertEqual(affected["step"], "test-affected")
-        for mode in ("targeted-test", "merge-gate"):
+        for mode in ("test-affected", "gate"):
             with self.subTest(mode=mode):
                 record = gate_box.completion_record(
                     run, "attempt", "commit", "tree", "remote-host", 9, 15, mode, split=True)
@@ -957,16 +936,15 @@ elif name == 'runuser':
             job = gate.GateJobResult("fixture", "test_one.py", 0, 2, "")
             run = gate.GateRun((job,), 2, 0)
             keys = {"attempt": "attempt", "commit": "commit", "tree": "tree"}
-            guest_record = gate_box.completion_record(run, "attempt", "commit", "tree", "remote-host", 9, 15, "merge-gate")
+            guest_record = gate_box.completion_record(run, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
             self.assertEqual(guest_record["selection"], "full")
-            guest_record["step"] = "merge-gate"
             row: dict[str, object] = {
                 **keys, "host": "remote-host", "verdict": "pass", "gate": gate_box.encode_run(run),
                 "record": guest_record,
             }
             cloud_gate.save(folder / "outcome.json", {"status": "complete", "result": row})
             _ = (folder / "gate.log").write_text("")
-            for mode, split, selection in (("merge-gate", True, "subset"), ("targeted-test", False, "affected")):
+            for mode, split, selection in (("gate", True, "subset"), ("test-affected", False, "affected")):
                 with self.subTest(mode=mode, split=split):
                     request: dict[str, object] = {
                         **keys, "head": "head", "mode": mode, "modules": ["scripts/fixture/test_one.py"], "split": split,

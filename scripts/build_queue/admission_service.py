@@ -6153,7 +6153,7 @@ class AdmissionServer:
                 eligibility = placement.FixedExclusion(str(error))
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
-                mode = SuiteMode.TARGETED if SuiteMode.step(key.step) == SuiteMode.TARGETED.value else SuiteMode.GATE
+                mode = SuiteMode.TARGETED if key.step == SuiteMode.TARGETED.value else SuiteMode.GATE
                 reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
