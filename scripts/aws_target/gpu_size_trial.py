@@ -1334,9 +1334,12 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
 
 
 def stop_assigned_gpu_service(trial: str) -> int:
-    if not assigned_gpu_cleanup_pending(trial) or assigned_gpu_cleanup_confirmed(trial):
+    command = ['systemctl', '--user']
+    if not assigned_gpu_cleanup_pending(trial):
+        command.append('--no-block')
+    elif assigned_gpu_cleanup_confirmed(trial):
         return 0
-    return cloud_gate.run_user_service(['systemctl', '--user', 'stop', gpu_service_name(trial)])
+    return cloud_gate.run_user_service([*command, 'stop', gpu_service_name(trial)])
 
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
@@ -2520,6 +2523,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
 
         directory = target_config.ssh_target_state_directory('aws')
         settings = conf.path('aws_target')
+        error = folder / 'run-error.json'
         cleanup_pending = False
         if isinstance(launch, AssignedHanaGpuLaunch):
             status = start_service(folder, directory, settings, service, assigned=True)
@@ -2527,6 +2531,8 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
                 cleanup_pending = assigned_gpu_cleanup_pending(launch.trial)
                 if not cleanup_pending:
                     remove_unstarted_inputs()
+                    if error.is_file():
+                        raise ValueError(ledger.text(read_json(error), 'reason'))
                     raise ValueError(f'The Hana GPU service did not start (status {status})')
         else:
             status = start_service(folder, directory, settings, service)
@@ -2550,7 +2556,6 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
             raise ValueError('The Hana GPU service has no cleanup confirmation')
         if outcome is not None:
             raise ValueError(str(outcome.get('reason', 'The Hana GPU worker did not complete')))
-        error = folder / 'run-error.json'
         if error.is_file():
             raise ValueError(ledger.text(read_json(error), 'reason'))
         remove_unstarted_inputs()

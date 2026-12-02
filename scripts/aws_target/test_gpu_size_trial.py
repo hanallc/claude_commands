@@ -3089,16 +3089,60 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
         args = ['--worker', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings), '--assigned']
         with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
-              mock.patch.object(cloud_gate, 'run_user_service') as stop,
+              mock.patch.object(cloud_gate, 'run_user_service', return_value=0) as stop,
               mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
               mock.patch.object(self.worker.gates, 'pause', side_effect=cancel) as pause,
               redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
             self.assertEqual(trial.online_main(args), 1)
         self.assertIn('The Hana GPU service has no live claim', errors.getvalue())
         pause.assert_called_once()
-        stop.assert_not_called()
+        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)])
         self.assertEqual(self.fake.events, [])
         self.assertEqual([row.attempt for row in self.book.read_snapshot().gate_reservations], [earlier.attempt])
+
+    def test_hana_cancel_requests_a_stop_after_claim_release(self) -> None:
+        claim = 'a' * 32
+        paths = claim_state.state_paths('hana-gpu')
+        self.assertFalse(paths.run.exists())
+        with mock.patch.object(cloud_gate, 'run_user_service', return_value=7) as stop:
+            self.assertEqual(trial.stop_assigned_gpu_service(claim), 7)
+        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)])
+
+    def test_assigned_hana_caller_reports_the_saved_booking_refusal(self) -> None:
+        _ = self.prepare_assigned_trial()
+        claim = 'a' * 32
+        request = trial.HanaGpuRequest(('--test', 'shader_variants'), ('g6.2xlarge',))
+        now = int(self.fake.clock())
+        earlier = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.2'), Decimal(0),
+            region=self.fake.region, instance_type=self.fake.types[0], mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget('earlier-trial', Decimal('6')))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, earlier), ledger.GateReserved)
+
+        def prepare(_repo: Path, _commit: str, folder: Path, _request: trial.HanaGpuRequest) -> None:
+            _ = shutil.copytree(self.folder, folder, dirs_exist_ok=True)
+            trial.write_json(folder / 'manifest.json', {**self.fake.manifest, 'trial': claim})
+
+        def service(folder: Path, directory: Path, settings: Path, _execute: Callable[[Sequence[str]], int], *,
+                    assigned: bool) -> int:
+            self.assertTrue(assigned)
+            args = ['--worker', str(folder), '--directory', str(directory), '--settings', str(settings), '--assigned']
+            status = trial.online_main(args)
+            self.assertEqual(status, 1)
+            self.assertFalse(trial.cleanup_receipt(folder).exists())
+            self.assertFalse(trial.assigned_gpu_cleanup_pending(claim))
+            return status
+
+        with (mock.patch.object(trial, 'prepare_locked', new=prepare),
+              mock.patch.object(trial, 'start_service', new=service),
+              mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+              mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()),
+              self.assertRaises(ValueError) as refusal):
+            _ = trial.run_nextest(self.root, 'a' * 40, request, launch=trial.AssignedHanaGpuLaunch(claim, lambda: None))
+        self.assertEqual(str(refusal.exception), trial.EARLIER_GPU_BOOKING_OPEN)
+        error = trial.read_json(trial.trial_root() / claim / 'run-error.json')
+        self.assertEqual(error['reason'], trial.EARLIER_GPU_BOOKING_OPEN)
+        self.assertEqual(self.fake.events, [])
 
     def test_gpu_booking_wait_allows_stop_cleanup_before_the_controller_lock(self) -> None:
         running = shutil.copytree(self.folder, self.folder.with_name('a' * 32))
