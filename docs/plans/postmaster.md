@@ -426,3 +426,12 @@ Follow-on tips, all on main:
 3. 4a590d7189: in a test run, `record_path()` raises `LiveRecordInTest` for this account's live record. `build_folders.active_test_run_folder()` gives the test run marker to both live checks.
 
 Follow-up: use `machines.this_machine` when l846m reaches main.
+
+### Phase 1124c — limit_stops reads this machine through machines.py (List 1124 follow-up)  · status: done (on main 35b1602805)
+linus 21:24 EST Dec 1 order: use `machines.this_machine` when l846m is on main. l846m is on main (d5600239e8).
+
+Workers: 1 writer (`impl`: scripts/lib/limit_stops.py and scripts/lib/test_limit_stops.py).
+
+1. `_this_machine` calls `machines.this_machine()`. It keeps the read with no warning and the fallback to `sys.platform`.
+2. The `--since` print reads the other workstations from `machines.workstations()`.
+3. No behavior change. The existing limit_stops tests pass unchanged.
