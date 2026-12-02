@@ -116,6 +116,36 @@ class RemoteCopiesTests(unittest.TestCase):
         self.assertEqual(output.read_text(), "Cargo output\n")
         remove.assert_called_once_with(mirror)
 
+    def assert_floor_claim_refusal(self, reply: dict[str, object], expected: str, *, remote: bool = False) -> None:
+        mirror = replace(self.remote(path=str(self.mirror)), session="removal-request")
+        self.mirror.mkdir(parents=True)
+        copies.mark_mirror(self.mirror, mirror.owner, mirror.repository.name, mirror.session)
+        empty: dict[str, object] = {"repositories": [], "mirrors": []}
+        replies = (empty, reply) if remote else (reply, empty)
+        with (mock.patch.object(floor_claims, "claim_reader_reply", side_effect=replies),
+              self.assertRaises(copies.CopyError) as error):
+            _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
+        self.assertEqual(str(error.exception), f"{self.mirror}: busy; {expected}")
+        self.assertTrue((self.mirror / floor_claims.MIRROR_RECORD).is_file())
+
+    def test_mirror_removal_names_the_repository_claim_holder(self) -> None:
+        name = self.source.name
+        self.assert_floor_claim_refusal({
+            "repositories": [name],
+            "holders": {name: {"session": "claim-holder", "what": "mac-linux test-affected"}},
+            "mirrors": [],
+        }, "held by session claim-holder (mac-linux test-affected)", remote=True)
+
+    def test_mirror_removal_names_the_matching_mirror_session(self) -> None:
+        self.assert_floor_claim_refusal({
+            "repositories": [],
+            "mirrors": [{"host": "host", "path": str(self.mirror.parent), "session": "other-mirror"}],
+        }, "held by session other-mirror")
+
+    def test_mirror_removal_with_an_old_claim_reply_has_no_holder_session(self) -> None:
+        self.assert_floor_claim_refusal({"repositories": [self.source.name], "mirrors": []},
+                                        "held by a live claim")
+
     def test_mirror_remove_refuses_an_idle_fixed_folder(self) -> None:
         with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="alpha") as folder:
             output = build_folders.fixed_cargo_folder(folder) / "compiled"

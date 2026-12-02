@@ -3265,9 +3265,19 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
             if (not tree.exists() and not authority.exists() and not scratch.removal_mark(tree).exists()
                     and not scratch.cargo_removal_mark(tree).exists()):
                 return 0
-            if tree.exists() and claims.holds(str(tree), tree.parent,
-                    exemption=floor_claims.MirrorIdentity(args.host, args.path)):
-                raise CopyError(f"{tree}: busy; held by session {args.session}")
+            if tree.exists():
+                holder = claims.matching_claim(str(tree), tree.parent,
+                    exemption=floor_claims.MirrorIdentity(args.host, args.path))
+                match holder:
+                    case floor_claims.RepositoryClaimHolder(session=session, what=what):
+                        label = " ".join(what.splitlines())
+                        raise CopyError(f"{tree}: busy; held by session {session} ({label})")
+                    case floor_claims.HeldMirror(session=session):
+                        raise CopyError(f"{tree}: busy; held by session {session}")
+                    case floor_claims.UnknownClaimHolder():
+                        raise CopyError(f"{tree}: busy; held by a live claim")
+                    case floor_claims.NoMatchingClaim():
+                        pass
             record = tree / floor_claims.MIRROR_RECORD
             raw = floor_claims.read_mirror_record(record if record.exists() else authority)
             marker_owner = raw.get("owner")

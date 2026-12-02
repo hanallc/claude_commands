@@ -1233,7 +1233,7 @@ class MacReconnectUnconfirmed:
 class MirrorBusyRefusal:
     """A receiver or runner could not acquire the mirror."""
 
-    holder: RecordedMirrorSession | UnreadableMacHolder
+    holder: KnownMacJob | RecordedMirrorSession | UnreadableMacHolder
 
 
 @dataclass(frozen=True)
@@ -2059,14 +2059,18 @@ def write_mirror_busy(config: OffloadConfig, repository: str, target: str) -> No
 def mirror_busy_refusal(detail: str) -> MirrorBusyRefusal | NoMirrorBusyRefusal:
     """Read the receiver or runner diagnostic, including older receivers."""
     match = re.search(
-        r"(?:^copy: rsync: |^|; )copies: [^\r\n]+?: busy; held by session"
-        + r"(?: (?P<session>[^;\r\n]*?))?(?: \((?P<check>mirror (?:lease|process check))\))?(?=; |$)",
+        r"(?:^copy: rsync: |^|; )copies: [^\r\n]+?: busy; "
+        + r"(?:held by a live claim|held by session(?: (?P<session>[^;\r\n]*?))?"
+        + r"(?: \((?P<what>[^\r\n]*)\))?)(?=; |$)",
         detail.rstrip(),
     )
     if match is None:
         return NoMirrorBusyRefusal()
     session = (match["session"] or "").strip()
-    check = MirrorBusyCheck(match["check"] or "")
+    what: str | None = match["what"]
+    if what is not None and what not in (MirrorBusyCheck.LEASE.value, MirrorBusyCheck.PROCESS.value):
+        return MirrorBusyRefusal(KnownMacJob(f"session {session} ({what})"))
+    check = MirrorBusyCheck(what or "")
     holder = RecordedMirrorSession(session, check) if session and session != "unreadable" else UnreadableMacHolder(check)
     return MirrorBusyRefusal(holder)
 

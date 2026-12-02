@@ -1218,6 +1218,16 @@ class MacPlacementWaitTests(unittest.TestCase):
 
 @final
 class BusyHolderTests(unittest.TestCase):
+    def test_mirror_busy_refusal_reads_the_repository_claim_holder(self) -> None:
+        detail = ("copy: rsync: copies: /mirror/hana: busy; "
+                  "held by session claim-holder (test (workspace); retry); rsync error: code 12")
+        self.assertEqual(offload.mirror_busy_refusal(detail),
+                         offload.MirrorBusyRefusal(offload.KnownMacJob("session claim-holder (test (workspace); retry)")))
+
+    def test_mirror_busy_refusal_reads_a_live_claim_without_a_holder(self) -> None:
+        detail = "copies: /mirror/hana: busy; held by a live claim"
+        self.assertEqual(offload.mirror_busy_refusal(detail), offload.MirrorBusyRefusal(offload.UnreadableMacHolder()))
+
     def test_claim_reply_preserves_other_output_and_decodes_only_known_checks(self) -> None:
         output = "claim child output\n"
         unknown = "cannot adopt the Mac claim: unknown check\n"
