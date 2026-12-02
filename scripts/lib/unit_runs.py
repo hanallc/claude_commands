@@ -305,7 +305,11 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
     missing_owner = cast(type[ValueError], admission.RunOwnerUnavailable)
     try:
         snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
-        if isinstance(recorded_run_owner(read_run_fields(run), snapshot), RunOwnerRetired):
+        try:
+            fields = read_run_fields(run)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{run / STATE_FILE}: {error}") from error
+        if isinstance(recorded_run_owner(fields, snapshot), RunOwnerRetired):
             return ""
         find_parent = cast(Callable[..., staff.StaffRow], admission.parent)
         return find_parent(snapshot, run=run).current_session

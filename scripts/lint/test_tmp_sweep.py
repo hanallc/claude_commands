@@ -2557,7 +2557,7 @@ class PaneRunTests(TmpSweepCase):
         self.assertIn(worker.current_session, observed.threads)
         self.assertEqual(observed.unreadable_records, ())
 
-    def test_missing_run_member_keeps_the_folder_and_names_the_reference(self) -> None:
+    def test_a_recent_run_of_a_retired_owner_stays_without_a_line(self) -> None:
         payload = write(self.unit / "missing-member" / "payload")
         missing = fixture_runtime_id("absent-sweep-parent")
         write_text_atomic(payload.parent / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: missing}))
@@ -2565,8 +2565,8 @@ class PaneRunTests(TmpSweepCase):
         with redirect_stderr(error):
             result = self.sweep()
         self.assertTrue(payload.exists())
-        self.assertIn(missing, error.getvalue())
-        self.assertIn(str(payload.parent), result.kept[tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value])
+        self.assertNotIn(missing, error.getvalue())
+        self.assertNotIn(str(payload.parent), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
 
     def test_malformed_staff_keeps_the_folder_and_names_the_cause(self) -> None:
         payload = write(self.unit / "bad-record" / "payload")

@@ -175,12 +175,12 @@ class UnitRunsTest(StaffTestCase):
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             for run in (first, second, first, second):
                 self.assertEqual(unit_runs.director(run, record=record), "")
-            write_text_atomic(first / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: "gone"}))
+            write_text_atomic(first / unit_runs.STATE_FILE, "[]")
             self.assertEqual(unit_runs.director(first, record=record), "")
         self.assertEqual(errors.getvalue().splitlines(), [
             f"anomaly: {first}: this run has no owner because {unit_runs.STATE_FILE} names no staff row",
             f"anomaly: {second}: this run has no owner because {unit_runs.STATE_FILE} names no staff row",
-            f"anomaly: {first}: run owner gone: unit staff row is unavailable"])
+            f"anomaly: {first}: {first}: invalid recorder state"])
 
     def test_each_command_prints_an_anomaly_once(self) -> None:
         # verify_helper.py runs each call in a copy of its context, as a new process starts a new context.
