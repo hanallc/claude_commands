@@ -125,12 +125,33 @@ class LateBillData(TypedDict):
 NO_LATE_BILL: LateBillData = {'summary': '', 'rows': []}
 
 
+class MachineSizeRunGroup(TypedDict):
+    runs: int
+    time: str
+    cost: str
+    total_time: str
+    total_cost: str
+
+
+class MachineSizeRow(TypedDict):
+    size: str
+    latest_test_all: bool
+    groups: list[MachineSizeRunGroup]
+
+
+class MachineSizesData(TypedDict):
+    days: int
+    minimum: int
+    rows: list[MachineSizeRow]
+
+
 class SpendData(TypedDict):
     # Empty when the spend is available.
     unavailable: str
     # Today, yesterday and the month to date, in that order.
     tiles: list[SpendTile]
     forecast: str
+    machine_sizes: NotRequired[MachineSizesData]
 
 
 class NormalLaunchRefusal(StrEnum):
@@ -747,6 +768,47 @@ def waiting_quota_requests(directory: Path) -> str:
             + '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div></section>')
 
 
+def machine_size_group(seconds: list[Decimal], price: Decimal | run_cost.NoPricedGateVariant) -> MachineSizeRunGroup:
+    total = sum(seconds, Decimal(0))
+    middle = median(seconds) if seconds else Decimal(0)
+    minutes, secs = divmod(round(middle), 60)
+    return {
+        'runs': len(seconds),
+        'time': f'{minutes}m {secs:02d}s' if seconds else '—',
+        'cost': f'${price * middle / 3600:.4f}' if seconds and isinstance(price, Decimal) else '—',
+        'total_time': f'{total / 3600:.1f} h' if total >= 3600 else f'{round(total / 60)} min',
+        'total_cost': f'${price * total / 3600:.2f}' if isinstance(price, Decimal) else '—',
+    }
+
+
+def machine_sizes_data(journal: ledger.GateLaunchHistory, prices: Mapping[run_cost.GateLaunchVariant, Decimal],
+                       now: int, values: conf.ConfigRead, policy: conf.ConfigRead) -> MachineSizesData:
+    """Summarize finished runs across regions at the cheapest deployed Spot price for each size."""
+    days = policy.whole('run_cost_days')
+    start = now - days * 86400
+    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size), size))
+    step_order = ('test-all', 'test-affected', 'test-modules')
+    by_size: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
+    for run in cloud_gate.recorded_gate_outcomes(journal, start, now, policy.text('region')):
+        if run.finished and isinstance(run.box_s, Decimal):
+            by_size[run.instance_type, run.step].append(run.box_s)
+    cheapest: dict[str, Decimal] = {}
+    for variant, price in prices.items():
+        size = variant.instance_type
+        cheapest[size] = min(cheapest.get(size, price), price)
+    latest_test_all = max(((at, str(row.get('instance_type'))) for at, row in journal.window(start, now)
+                           if row.get('result') == 'launched' and cloud_gate.recorded_gate_step(row) == 'test-all'),
+                          default=(0, ''))[1]
+    rows: list[MachineSizeRow] = []
+    for size in sizes:
+        groups = [by_size[size, step] for step in step_order]
+        price = cheapest[size] if size in cheapest else run_cost.NoPricedGateVariant()
+        rows.append({'size': size, 'latest_test_all': size == latest_test_all,
+                     'groups': [machine_size_group(records, price)
+                                for records in (*groups, [at for group in groups for at in group])]})
+    return {'days': days, 'minimum': values.whole('min_runs_per_instance_type'), 'rows': rows}
+
+
 def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | None = None) -> Path:
     """Write the page with the tables of the local snapshot and run ledger."""
     started = time.perf_counter()
@@ -769,6 +831,8 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
         placement = ()
     values = cloud_gate.settings()
     gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, values, configuration)
+    journal = ledger.GateSpendingReader(directory).read_launch_history()
+    spend['machine_sizes'] = machine_sizes_data(journal, gate_pricing.prices, now, values, configuration)
     tables = spot_table.spot_tables(directory, now, settings_path=settings_path, gate_pricing=gate_pricing)
     try:
         saved_amounts = quota_amounts.read(directory)

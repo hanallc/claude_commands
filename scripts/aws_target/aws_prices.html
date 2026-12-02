@@ -124,6 +124,18 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .tile-row.sub { padding-left: 16px; color: var(--ink-3); }
 .tile-row.total { border-top: 1px solid var(--line); padding-top: 3px; margin-top: 2px; font-weight: 700; color: var(--ink); }
 #spend .note { margin-top: 12px; }
+#machine-sizes h3 { margin: 14px 0 6px; font-size: 1rem; }
+#machine-sizes table { margin-top: 0; }
+#machine-sizes th, #machine-sizes td { padding: 5px 8px; white-space: nowrap; }
+#machine-sizes tbody th { color: var(--ink); font-weight: 400; }
+#machine-sizes thead tr:first-child th { border-bottom: 0; text-align: center; color: var(--ink); }
+#machine-sizes .run-group { border-inline-start: 1px solid var(--line); }
+#machine-sizes .run-group:first-child { position: static; box-shadow: none; }
+#machine-sizes .evidence { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+  margin-inline-start: 6px; vertical-align: middle; background: #e0453a; }
+#machine-sizes .evidence.enough { background: #1baf7a; }
+#machine-sizes .latest { margin-inline-start: 6px; padding: 1px 7px; border-radius: 999px;
+  background: var(--accent); color: #fff; font-size: 0.75rem; font-weight: 700; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
 #late-bill summary { cursor: pointer; margin-top: 6px; }
@@ -151,6 +163,7 @@ __PAGE_TITLE__
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
   <div id="limit-notes"></div>
+  <section id="machine-sizes" aria-labelledby="machine-sizes-title" hidden></section>
 </section>
 <nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
@@ -480,7 +493,62 @@ function drawSpend() {
   document.getElementById("spend-note").textContent = data.spend.unavailable || data.spend.forecast;
   const limits = (data.limit_notes ?? []).map(note => element("p", note, "note"));
   document.getElementById("limit-notes").replaceChildren(...limits);
+  drawMachineSizes();
   drawLateBill();
+}
+
+function drawMachineSizes() {
+  const section = document.getElementById("machine-sizes");
+  const table = data.spend.machine_sizes;
+  section.hidden = !table?.rows.length;
+  if (section.hidden) return;
+  const heading = element("h3", `Machine sizes, last ${table.days} days`);
+  heading.id = "machine-sizes-title";
+  const grid = element("table");
+  grid.setAttribute("aria-labelledby", heading.id);
+  const head = grid.createTHead();
+  const groups = head.insertRow();
+  groups.append(element("th"));
+  const columns = head.insertRow();
+  columns.append(element("th", "Size"));
+  for (const label of ["Test all", "Test affected", "Test named", "Total"]) {
+    const group = element("th", label, "run-group");
+    group.colSpan = 3;
+    group.scope = "colgroup";
+    groups.append(group);
+    columns.append(element("th", "Runs", "n run-group"), element("th", "Time", "n"), element("th", "Cost", "n"));
+  }
+  for (const column of columns.children) column.scope = "col";
+  const body = grid.createTBody();
+  for (const row of table.rows) {
+    const line = body.insertRow();
+    const size = element("th", row.size);
+    size.scope = "row";
+    if (row.latest_test_all) size.append(element("span", "gate now", "latest"));
+    line.append(size);
+    row.groups.forEach((group, index) => {
+      const runs = element("td", String(group.runs), "n run-group");
+      runs.title = `${table.days} days: ${group.runs} runs`;
+      if (index === 0) {
+        const ball = element("span", undefined, group.runs >= table.minimum ? "evidence enough" : "evidence");
+        ball.title = `${group.runs} test all runs. ${table.minimum} are needed to judge this size.`;
+        ball.setAttribute("role", "img");
+        ball.setAttribute("aria-label", ball.title);
+        runs.append(ball);
+      }
+      const time = element("td", group.time, "n");
+      time.title = `${table.days} days: ${group.total_time}`;
+      const cost = element("td", group.cost, "n");
+      cost.title = `${table.days} days: ${group.total_cost}`;
+      line.append(runs, time, cost);
+    });
+  }
+  const scroll = element("div", undefined, "scroll");
+  scroll.append(grid);
+  const note = element("p", `All regions together. Time is the median box time of one run, boot included. `
+    + `Cost is one run at the cheapest region Spot price. Point at a cell for its ${table.days}-day sum. `
+    + `The ball is green at ${table.minimum} or more test all runs, red below.`, "note");
+  section.replaceChildren(heading, scroll, note);
 }
 
 function drawLateBill() {

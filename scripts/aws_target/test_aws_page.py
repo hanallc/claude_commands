@@ -20,6 +20,7 @@ from unittest import mock
 from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.aws_cli import AwsCli
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.lib import conf
 from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom
@@ -1052,6 +1053,50 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
 
 
 class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
+    def test_machine_sizes_show_each_step_and_the_full_run_threshold(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        east, west = 'us-east-2', 'us-west-2'
+        small, large = 'c7a.4xlarge', 'c7a.8xlarge'
+        self.configure_gate(f'instance_types.default={large} {small}\nmin_runs_per_instance_type=2\n')
+        regions = [{'region': region, 'subnets': [{'id': region, 'zone': region + 'a'}]} for region in (east, west)]
+        cloud_gate.save(self.state / 'gate-deployment.json', {'regions': regions})
+        ledger.write_spot_prices(self.state, [
+            ledger.RegionalSpotPrice(east, east + 'a', small, Decimal('.72'), now),
+            ledger.RegionalSpotPrice(west, west + 'a', small, Decimal('.36'), now),
+        ])
+        for index, (size, step, seconds, finished) in enumerate((
+                (small, 'test-all', 420, now - 7 * 86400 + 1), (small, 'test-nightly', 660, now - 900),
+                (small, 'test-affected', 240, now - 800), (small, 'test-modules', 60, now - 600),
+                (large, 'test-all', 900, now - 1400), (large, 'test-modules', 30, now - 210),
+                (large, '', 60, now - 200), (large, 'test-all', 60, now - 7 * 86400 - 1))):
+            row = {'attempt': str(index), 'mode': 'gate', 'region': east, 'instance_type': size}
+            job = StepJob(step) if step else GATE_JOB_NOT_RECORDED
+            cloud_gate.append_launch(self.state, {**row, 'time': finished - seconds, 'result': 'launched'}, gate_job=job)
+            cloud_gate.append_launch(self.state, {**row, 'time': finished, 'result': 'finished', 'gate_s': seconds},
+                                     gate_job=GATE_JOB_NOT_RECORDED)
+
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        result = chrome_page_dom('google-chrome-stable', page.as_uri(), (1400, 1000),
+                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+        result.check_returncode()
+        section = result.stdout.split('<section id="machine-sizes"', 1)[1].split('</section>', 1)[0]
+        for label in ('Test all', 'Test affected', 'Test named', 'Total'):
+            self.assertIn(f'scope="colgroup">{label}</th>', section)
+        rows = [match[1] for match in re.finditer(r'<tr>(.*?)</tr>', section.split('<tbody>', 1)[1])]
+        self.assertEqual(len(rows), 2)
+        summary = [[unescape(re.sub('<[^>]+>', '', match[1])) for match in re.finditer(r'<td[^>]*>(.*?)</td>', row)]
+                   for row in rows]
+        self.assertEqual(summary, [
+            ['2', '9m 00s', '$0.0540', '1', '4m 00s', '$0.0240', '1', '1m 00s', '$0.0060', '4', '5m 30s', '$0.0330'],
+            ['1', '15m 00s', '—', '0', '—', '—', '1', '0m 30s', '—', '2', '7m 45s', '—'],
+        ])
+        self.assertIn('class="evidence enough" title="2 test all runs. 2 are needed to judge this size."', rows[0])
+        self.assertIn('class="evidence" title="1 test all runs. 2 are needed to judge this size."', rows[1])
+        self.assertIn('class="latest">gate now</span>', rows[0])
+        self.assertNotIn('gate now', rows[1])
+        self.assertIn('title="7 days: 18 min">9m 00s', rows[0])
+        self.assertIn('title="7 days: $0.11">$0.0540', rows[0])
+
     def test_page_compares_the_lowest_run_cost_for_each_size_in_each_region(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         east, west, north = 'us-east-2', 'us-west-2', 'eu-north-1'

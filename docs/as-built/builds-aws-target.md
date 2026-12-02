@@ -1599,17 +1599,24 @@ The request and every launch history row for the attempt use that saved job.
 An attempt uses `GateJobNotRecorded` if its saved job is missing or unreadable.
 Resumed launches keep the saved ranking and evidence without another live read.
 Placement skips a type and region when the median box time, including boot, exceeds `max_gate_minutes=20`.
+For the gate mode, the median uses `test-all` and `test-nightly` only. The affected mode uses `test-affected`.
+Rows without a recorded step supply no placement time evidence.
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
 Placement can try a type without run history.
-A type with fewer than `min_runs_per_instance_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
-Among those types, price decides; a run outside the daily limit keeps the price order.
+A full run prefers a type with fewer than `min_runs_per_instance_type=5` finished full runs in `run_cost_days`, after capacity.
+Price decides among those types. A named run, an affected run, or a run outside the daily limit keeps the price order.
 nate, 2026-12-01 (List 1062): each size gets run evidence while the day's spend is under the limit.
 A box that expires without a final result writes an `expired` launch history row.
-Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
+Placement skips a type and region if the latest outcome for the sampled step is an expiry.
 A later finish restores eligibility when the median box time meets the limit.
 Pricing and reports use measured box times from launch to finish or expiry.
 The run window includes a finish or expiry even when its launch is before the window.
+The Spend card lists finished runs by size for the last `run_cost_days` days.
+The table shows Test all, Test affected, Test named, and Total. Test all includes nightly runs.
+Each group shows its count, median box time, and the cost of that time at the cheapest deployed Spot price.
+The cell tooltips show the totals for the window. The Test all indicator turns green at `min_runs_per_instance_type`.
+The mark identifies the latest Test all launch. Runs without a recorded step supply no table data.
 The break-even report and the run table use the same run history for each page.
 The billed run list keeps only finished runs.
 The worker ranks alternatives by recent quota refusals, estimated live quota use, and recent zone refusals.
