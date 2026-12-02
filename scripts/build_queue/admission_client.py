@@ -75,7 +75,6 @@ from scripts.build_queue.system_clock import SystemClock
 
 from scripts.lib import conf, process_stat
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
-from scripts.lib.user_zone import user_zone
 
 BUILDS_SESSION = "builds"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
@@ -1630,6 +1629,7 @@ def wait_for_launch(refresh: Callable[[], wire.LaunchRequest],
 
 
 def _silence_notice(last_valid: float) -> None:
+    from scripts.lib.user_zone import user_zone
     since = datetime.fromtimestamp(CLOCK.now() - (CLOCK.monotonic() - last_valid), user_zone()).strftime("%H:%M")
     print(f"admission service not answering since {since}", file=sys.stderr)
 
@@ -1883,6 +1883,8 @@ class WaitOutput:
                 self.announced_retries.add(retry.target)
 
     def provider_diagnostics(self, diagnostics: tuple[placement.BusyProviderDiagnostic, ...]) -> None:
+        from scripts.lib.user_zone import user_zone
+
         for diagnostic in diagnostics:
             if diagnostic not in self.last_provider_diagnostics:
                 since = datetime.fromisoformat(diagnostic.since).astimezone(user_zone()).strftime("%H:%M")
@@ -1951,6 +1953,7 @@ class WaitOutput:
 
     def __call__(self, reply: wire.Wait, *, since: float | None = None) -> None:
         from scripts.build_queue import admission_records as records
+        from scripts.lib.user_zone import user_zone
         if isinstance(self.last_resource, wire.PlacementResourceWait):
             self.on_event("done")
             self.held = False

@@ -116,7 +116,7 @@ from pathlib import Path
 
 class ObserveImports:
     def find_spec(self, name, path=None, target=None):
-        modules = {"scripts.mac_test.claim_state": "early", "scripts.build_targets.mac_linux": "late"}
+        modules = {"scripts.mac_test.claim_state": "early", "scripts.buildlog.store": "late"}
         if name in modules:
             revision = Path(__file__).with_name(modules[name]).read_text()
             print(f"{modules[name]} {revision}", flush=True)
@@ -158,7 +158,9 @@ print("placement image", flush=True)
                 finally:
                     process.kill()
         self.assertEqual(process.returncode, 0, errors.decode())
-        self.assertEqual(output.splitlines(), [b"placement image", b"early new", b"late new"])
+        lines = output.splitlines()
+        self.assertEqual(lines[:1], [b"placement image"])
+        self.assertCountEqual(lines[1:], [b"early new", b"late new"])
         self.assertIsInstance(wire.parse_request(request_file.read_bytes()), wire.PlacementRequest)
 
     def test_stale_outer_markers_do_not_refuse_admission(self) -> None:

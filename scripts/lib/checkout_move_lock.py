@@ -17,12 +17,10 @@ def _path() -> Path:
 def _hold(operation: int) -> Generator[int]:
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, operation)
-        yield fd
-    finally:
-        os.close(fd)
+    with path.open("a") as lock:
+        os.chmod(lock.fileno(), 0o600)
+        fcntl.flock(lock, operation)
+        yield lock.fileno()
 
 
 @contextmanager
