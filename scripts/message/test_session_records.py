@@ -98,6 +98,25 @@ class SessionRegistryFolderTests(unittest.TestCase):
                 with self.subTest(identity=identity):
                     self.assertEqual(session_records.session_processes(identity), unknown)
 
+    def test_a_starting_record_of_another_conversation_leaves_liveness_known(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        other = "0b7f5bc1-0fd4-4c0a-9c38-6f0f4a5c3d21"
+        # A Claude process writes its name and socket after its first record.
+        _ = (directory / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": other, "procStart": "77"}))
+        _ = (directory / "123.json").write_text(json.dumps({
+            "pid": 123, "sessionId": "known", "name": "fixture", "messagingSocketPath": "", "updatedAt": 1,
+        }))
+        with (patch.object(session_records, "sessions_dir", return_value=directory),
+              patch.object(session_records, "retry_policy", return_value=session_records.SessionRetryPolicy(2, 0)),
+              patch.object(session_records, "process_start", return_value="77"),
+              patch.object(os, "kill"),
+              patch.object(session_records, "running_session", return_value=True)):
+            self.assertEqual(session_records.session_liveness("known"), session_records.LiveSessionProcess(123))
+            self.assertEqual(session_records.session_liveness("absent"), session_records.SessionNotLive())
+            self.assertEqual(session_records.session_processes("known"), session_records.SessionProcesses((123,)))
+            unknown = session_records.session_liveness(other)
+        self.assertIsInstance(unknown, session_records.SessionLivenessUnknown)
+
     def test_unreadable_registry_preserves_unknown_evidence(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory()))
         with (patch.object(session_records, "sessions_dir", return_value=directory),
