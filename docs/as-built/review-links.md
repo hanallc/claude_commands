@@ -1228,7 +1228,11 @@ A moved timestamp starts a build only when a read can change (List 1104).
 A moved folder with the same entry names and inodes reads the same, so the worker keeps the snapshot with the new timestamp.
 A moved Git ref reads the same when the commits that it adds or drops do not change the document.
 Another moved Git input runs the history read again, and a changed result starts a build.
-Each other moved timestamp starts a build.
+When only List handoff inputs change, the worker reads the handoff index and its List records.
+The worker compares those links with the last read and applies the shared handoff rules to affected Review cards.
+It keeps the other Review records and their assets. It prepares the same index and version as a full build.
+The timing line includes `list handoffs` for this update.
+A change to another source or a failed handoff read starts a full build.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
