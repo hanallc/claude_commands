@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.lib import build_steps
-from scripts.lint.memory_admit import NATEMERGE_STAFF_ID
+from scripts.production.land_runs import NATEMERGE_STAFF_ID
 from scripts.production import staff
 
 

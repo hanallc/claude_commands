@@ -402,6 +402,7 @@ class SnapshotCodecTests(unittest.TestCase):
             placement.CargoFolderWait: placement.CargoFolderWait(),
             records.BuildSpaceLow: records.BuildSpaceLow(125, 150),
             records.BuildSpaceUnreadable: records.BuildSpaceUnreadable("fixture disk offline"),
+            records.LandingWait: records.LandingWait(),
             records.ReadyForAdmission: records.ReadyForAdmission(),
         }
         self.assertEqual(set(causes), set(get_args(records.HeadCause)))
@@ -423,7 +424,7 @@ class SnapshotCodecTests(unittest.TestCase):
                         older_cause = (cast(object, getattr(older_reason, "cause"))
                                        if type(older_reason).__name__ == "HeadAdmissionStatus" else older_reason)
                         legacy_wait = (records.GpuSlotWait | records.RunLimitWait | records.HomeHeld | placement.CargoFolderWait
-                                       | records.BuildSpaceHold)
+                                       | records.BuildSpaceHold | records.LandingWait)
                         self.assertEqual(type(older_cause).__name__,
                                          "BehindHead" if isinstance(cause, legacy_wait) else type(cause).__name__)
                         if isinstance(cause, records.BuildSpaceHold):
@@ -431,6 +432,8 @@ class SnapshotCodecTests(unittest.TestCase):
                         if isinstance(cause, records.RunLimitWait):
                             self.assertEqual(cast(str, getattr(older_cause, "head_name")),
                                              "2 of 2 claude_commands runs on natedev")
+                        if isinstance(cause, records.LandingWait):
+                            self.assertEqual(cast(str, getattr(older_cause, "head_name")), "natemerge's landing test")
 
     def test_each_pinned_client_reads_a_machine_choice_row_and_the_current_client_keeps_it(self) -> None:
         reading = head_reading()

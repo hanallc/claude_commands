@@ -54,7 +54,7 @@ from scripts.lib.test_phase import (
 )
 
 from scripts.buildlog import record, store
-from scripts.production import staff
+from scripts.production import land_runs, staff
 
 
 from scripts.build_queue.admission_records import (
@@ -2284,7 +2284,7 @@ def can_use_natedev(row: Waiter) -> bool:
 
 def waits_for_landing(inputs: QueueInputs, row: Waiter) -> bool:
     owner = records.waiter_owner(row)
-    return owner in inputs.landing_waiters and owner not in inputs.pending_remote_starts
+    return owner in inputs.steps_held_for_landing and owner not in inputs.pending_remote_starts
 
 
 def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]],
@@ -3053,25 +3053,6 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     return result
 
 
-def queue_staff_chain(members: staff.StaffSnapshot, session: str) -> Iterator[staff.StaffRow]:
-    """Find the session and its staff parents."""
-    if not session:
-        return
-    member = members.by_current_session(session)
-    seen: set[staff.StaffId] = set()
-    while member is not None and member.id not in seen:
-        seen.add(member.id)
-        yield member
-        member = members.parent_of(member)
-
-
-NATEMERGE_STAFF_ID = staff.StaffId("506b6872-03cb-4a1a-9465-fbd9cf88975e")
-
-
-def is_natemerge(member: staff.StaffRow) -> bool:
-    return member.id == NATEMERGE_STAFF_ID
-
-
 def landing_wait_report(directory: Path, since: float) -> str:
     """Summarize completed memory waits for the selected queue arrivals."""
     try:
@@ -3088,10 +3069,11 @@ def landing_wait_report(directory: Path, since: float) -> str:
         if step.landing_merge == "landing":
             landing.append(wait)
             continue
-        chain = tuple(queue_staff_chain(members, step.session_id))
-        if step.landing_merge == "unmarked" and step.step == "gate" and any(map(is_natemerge, chain)):
+        staff_chain = tuple(land_runs.session_staff_chain(members, step.session_id))
+        if (step.landing_merge == "unmarked" and step.step == "gate"
+                and any(member.id == land_runs.NATEMERGE_STAFF_ID for member in staff_chain)):
             before.append(wait)
-        elif step.unit or any(member.kind == "unit" for member in chain):
+        elif step.unit or any(member.kind == "unit" for member in staff_chain):
             unit.append(wait)
     lines = ["Group\tCount\tMedian (s)\tMax (s)"]
     for group, waits in (("Landing tests", landing), ("Landing tests before (by session)", before), ("Unit steps", unit)):

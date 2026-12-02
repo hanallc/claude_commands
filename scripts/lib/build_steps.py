@@ -12,16 +12,21 @@ from typing import Literal
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE as HAND_MADE, GateJobNotRecorded, StepJob as StepJob
 from scripts.build_queue.snapshot_codec import RAW_ID, public_queue_text
 from scripts.buildlog.parse import CARGO_BUILD_VERBS, CI_CARGO_FRONT, cargo_front_call
-from scripts.lib import conf
+from scripts.lib import conf, process_lineage
 from scripts.lib.proc_text import read_proc_text
+from scripts.production import land_runs
 
 
 @dataclass(frozen=True)
 class StepNames:
     settings: Mapping[str, str]
 
+    def _setting(self, section: str, step: str, default: str = "") -> str:
+        key = f"{section}.{step}"
+        return self.settings.get(key, self.settings.get(key.replace("-", "_"), default))
+
     def shown(self, step: str) -> str:
-        return self.settings.get(f"names.{step}", step)
+        return self._setting("names", step, step)
 
     def queue_name(self, step: str) -> str:
         """Use the configured gate name or the recognized form of another step."""
@@ -37,7 +42,7 @@ class StepNames:
 
     def about(self, job: StepJob) -> str:
         """Describe the job when a template applies."""
-        template = self.settings.get(f"about.{job.step}", "")
+        template = self._setting("about", job.step)
         return template.format(branch=job.branch, modules=job.modules)
 
     def changes(self, job: StepJob) -> str:
@@ -296,17 +301,13 @@ def process_command_job(argv: Sequence[str], process: Path, *, start_time: str =
             or command_program(argv) != "gate.py"):
         return job
 
-    from scripts.build_hold.build_hold import process_start_time
-    from scripts.build_targets import build_targets
-    from scripts.production.land_runs import NoNatemergeLand, natemerge_land
-
     if not process.name.isdecimal():
         return job
     pid = int(process.name)
     proc = process.parent
-    lineage = build_targets.read_caller_lineage(proc, pid, start_time or process_start_time(pid, proc))
-    if (isinstance(lineage, build_targets.ConfirmedCallerLineage)
-            and not isinstance(natemerge_land(proc, lineage.processes), NoNatemergeLand)):
+    lineage = process_lineage.read_caller_lineage(proc, pid, start_time or process_lineage.process_start_time(pid, proc))
+    if (isinstance(lineage, process_lineage.ConfirmedCallerLineage)
+            and not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand)):
         return StepJob("test-landing")
     return job
 

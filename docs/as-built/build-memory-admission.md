@@ -2775,7 +2775,8 @@ The peer must be the request owner or one of its descendants.
 An ancestor of the peer must match a live land record by PID and process start time.
 The shared check reads the land process's session and checks its staff chain for the fixed staff ID of `natemerge`.
 A unit trial without a matching land record keeps its normal place.
-The service repeats the shared check for that land before it changes the order.
+The service checks the land proof on each admission pass.
+A waiting gate returns to ordinary status when its land proof ends.
 
 The first eligible test from each land can move ahead in the natedev memory queue.
 It must fit within the normal memory limits with all current claims in place.
@@ -2785,6 +2786,8 @@ The service saves the land's PID and start time when it admits this test.
 A later request from the same land keeps its normal place.
 A landing test waits behind any waiter that reached the pass limit.
 Admission counts one pass for each waiter that the landing test moved ahead of.
+The count includes steps held for the landing test.
+A step at the pass limit can start on natedev while the landing hold is active.
 The count uses the waiter's PID, process start time, and original queue arrival.
 The count stays with that wait through a reconnect.
 The service removes the count when the owner exits.
@@ -2808,7 +2811,12 @@ The report excludes older sessions because the staff record retains only current
 The hold starts when a verified landing test needs or holds a local reservation.
 The hold ends when the test releases its reservation or no longer needs a local place.
 An AWS run does not hold local steps.
+An AWS candidate with all slots full does not prevent the local hold.
 The queue keeps the waiter in its original place and shows the reason in Builds.
+The placement preview applies landing priority before it checks whether natedev can start the test.
+
+A standalone named landing test on natedev uses the whole machine.
+It must have live land proof. A named test with a parent reservation uses that reservation.
 
 `natedev_reroute_seconds` sets the interval for a fresh check of other eligible gate targets.
 The queue keeps the same request and original arrival during the check.

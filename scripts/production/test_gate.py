@@ -40,7 +40,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, process_group, scratch, testing_folders
+from scripts.lib import build_folders, conf, process_group, process_lineage, scratch, testing_folders
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
@@ -50,7 +50,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import change_review, gate, promotion, staff
+from scripts.production import change_review, gate, land_runs, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
@@ -59,7 +59,7 @@ from scripts.production.staff_test_support import (
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites
 from scripts.production.test_gate_default_placement import placed
-from scripts.test_times.gate_record import GateTimeLimit
+from scripts.test_times.gate_record import GateTimeLimit, NoGateTimeLimit
 
 
 class GateFolderGuardTests(unittest.TestCase):
@@ -532,7 +532,10 @@ class DirectGatePlacementTests(unittest.TestCase):
         (source / script).parent.mkdir(parents=True, exist_ok=True)
         # Keep the fixture launcher out of the placement source key.
         _ = (source / ".git/info/exclude").write_text(f"/{script}\n")
+        repository = Path(__file__).resolve().parents[2]
         _ = (source / script).write_text(dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(repository)!r})
             from scripts.production.gate_handoff_test_support import run_affected_gate_fixture
 
             raise SystemExit(run_affected_gate_fixture(
@@ -541,9 +544,7 @@ class DirectGatePlacementTests(unittest.TestCase):
         events = source / GATE_EVENTS
         events.unlink(missing_ok=True)
         command = [sys.executable, "-B", script, *arguments]
-        repository = Path(__file__).resolve().parents[2]
-        with (mock.patch.dict(os.environ, {"PYTHONPATH": str(repository)}),
-              mock.patch.object(copies, "caller_owner", return_value="fixture"),
+        with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
               mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
               mock.patch.object(copies, "standing", return_value=nullcontext(source)),
               tempfile.TemporaryFile(mode="w+") as diagnostic, redirect_stderr(diagnostic)):
@@ -793,6 +794,25 @@ class DirectGatePlacementTests(unittest.TestCase):
                 self.assertEqual(gate.main(["--tests-only", "--repo", str(source), "--module", module]), 0)
             args, mode, target = cast(tuple[gate.GateArguments, gate.SuiteMode, gate.GateTarget], run.call_args.args)
             self.assertEqual((args.modules, mode, target), ([module], gate.SuiteMode.GATE, "natedev"))
+            with self.subTest(standalone_landing=True):
+                self.check_standalone_named_landing(source, args)
+
+    def check_standalone_named_landing(self, source: Path, args: gate.GateArguments) -> None:
+        land = build_hold.ProcessIdentity(10, "10")
+        with (mock.patch.object(gate, "host_name", return_value="natedev"),
+              mock.patch.object(process_lineage, "read_caller_lineage",
+                                return_value=process_lineage.ConfirmedCallerLineage(frozenset({land}))),
+              mock.patch.object(land_runs, "natemerge_land", return_value=land),
+              mock.patch.object(gate, "outer_reservation", return_value=admission_client.NoOuterReservation()),
+              mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("natedev",))),
+              mock.patch.object(first_step, "admitted_run", side_effect=GateRefused("Fixture placement was called")) as admit,
+              mock.patch.object(gate, "run_suites") as run):
+            with gate.gate_suite_target(args, source, gate.NO_GATE_ASSIGNMENT) as target:
+                _ = gate.run_gate_suites(source, target=target, named=args.modules)
+        admit.assert_not_called()
+        run.assert_called_once_with(source, mode=gate.SuiteMode.GATE, machine=gate.WholeMachine(),
+            local_grant=gate.NO_LOCAL_GATE_GRANT, selected=gate.NamedModules(tuple(f"scripts/{name}" for name in args.modules)),
+            time_limit=NoGateTimeLimit("named modules"))
 
     def test_direct_gate_refuses_an_assignment_for_a_different_source(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

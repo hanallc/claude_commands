@@ -42,7 +42,6 @@ from typing import ClassVar, TYPE_CHECKING, TextIO, cast, override
 from unittest import mock
 
 if TYPE_CHECKING:
-    from scripts.build_queue.placement_test_support import PlacementFixture
     from scripts.mac_test import offload
 
 from scripts.lint.memory_test_support import write_config_fixture, commit_config_fixture
@@ -51,7 +50,7 @@ from scripts.accounts import outage_alerts
 
 from scripts.buildlog import repository, store
 from scripts.buildlog import record as buildlog_record
-from scripts.build_hold import override_guard
+from scripts.build_hold import build_hold, override_guard
 from scripts.build_hold.owning_session import OwningSession
 
 from scripts.lib import atomic_file, conf
@@ -61,7 +60,7 @@ from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
-from scripts.production import staff
+from scripts.production import land_runs, staff
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
@@ -74,6 +73,10 @@ from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
 )
+from scripts.build_queue.placement_test_support import (
+    PlacementFixture, aws_gate_request, local_candidate, read_aws_gate_evidence,
+)
+from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET
 
 
 TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
@@ -2504,6 +2507,8 @@ class LandingWaitTests(unittest.TestCase):
         assert isinstance(request.profile, records.StepProfile)
         if job == self.LANDING_TEST:
             original = service.landing_test
+            original_land = land_runs.natemerge_land
+            land = build_hold.ProcessIdentity(request.owner.pid, request.owner.start_time)
 
             def verify(submitted: wire.AdmitRequest | wire.LaunchRequest, proc: Path,
                        peer: service.Connection | service.NoConnection, *, placed: bool = False
@@ -2513,10 +2518,16 @@ class LandingWaitTests(unittest.TestCase):
                 return original(submitted, proc, peer, placed=placed)
 
             _ = fixture.enter_context(mock.patch.object(service, "landing_test", side_effect=verify))
+
+            def verify_land(proc: Path, lineage: frozenset[build_hold.ProcessIdentity]
+                            ) -> build_hold.ProcessIdentity | land_runs.NoNatemergeLand:
+                return land if land in lineage else original_land(proc, lineage)
+
+            _ = fixture.enter_context(mock.patch.object(land_runs, "natemerge_land", side_effect=verify_land))
         return replace(request, identity=replace(request.identity, job=job), profile=replace(request.profile, repo=repository))
 
     def test_landing_test_checks_the_land_session_and_the_socket_peer_owner(self) -> None:
-        merge_member = staff.StaffRow(gate.NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
+        merge_member = staff.StaffRow(land_runs.NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
                                       current_session=staff.StaffId("merge-session"))
         worker = staff.StaffRow(staff.StaffId("land-worker"), "worker", "land", staff.ReportsTo(merge_member.id),
                                 current_session=staff.StaffId("land-session"))
@@ -2659,11 +2670,13 @@ class LandingWaitTests(unittest.TestCase):
             self.assertIn(merge.episode, fixture.server.reservations)
 
     def test_aws_placement_can_start_when_the_local_candidate_waits(self) -> None:
-        from scripts.build_queue.placement_test_support import (
-            PlacementFixture, aws_gate_request, local_candidate, read_aws_gate_evidence,
-        )
-        from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET
+        with self.subTest(landing=False):
+            self.check_ordinary_aws_placement()
+        for full in (True, False):
+            with self.subTest(landing=True, aws_slots_full=full):
+                self.check_local_landing_placement(aws_slots_full=full)
 
+    def check_ordinary_aws_placement(self) -> None:
         with PlacementFixture() as fixture:
             self.configure_wait(fixture)
             _ = only_admitted(fixture.server.handle_request(self.gate_request(fixture, self.LANDING_TEST)))
@@ -2683,6 +2696,44 @@ class LandingWaitTests(unittest.TestCase):
                     reply, = fixture.server.handle_request(request)
                 assert isinstance(reply, wire.Assignment), reply
                 self.assertEqual(reply.assignment.destination, aws.destination)
+
+    def check_local_landing_placement(self, *, aws_slots_full: bool) -> None:
+        with PlacementFixture() as fixture, mock.patch.dict(os.environ, {
+                "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+            self.configure_wait(fixture, enabled=aws_slots_full)
+            first = "off" if aws_slots_full else "on"
+            _ = write_config_fixture(fixture.root / "build_admission.conf",
+                "# one of: on, off\n"
+                + f"landing_merge_first={first}\n"
+                + "# whole: 0..\nlanding_merge_max_passes=2\ncloud_gate_slots=1\n")
+            _ = fixture.occupy_host()
+            if aws_slots_full:
+                blocker = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
+                _ = only_admitted(fixture.server.handle_request(blocker))
+            fixture.free(0)
+            ordinary = self.gate_request(fixture)
+            self.assertIsInstance(fixture.server.handle_request(ordinary)[0], wire.Wait)
+            fixture.clock.advance(0.25)
+            request = aws_gate_request(fixture)
+            assert isinstance(request.profile, records.StepProfile)
+            aws, = request.constraints.candidates
+            local = local_candidate(fixture)
+            request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                identity=replace(request.identity, step="gate", job=self.ALL_TESTS),
+                profile=replace(request.profile, repo="claude_commands", step="gate"),
+                constraints=replace(request.constraints, candidates=(local, aws)))
+            evidence_request = replace(request, constraints=replace(request.constraints, candidates=(aws,)))
+            _ = read_aws_gate_evidence(fixture, evidence_request)
+            land = wire.Owner(request.owner.pid, request.owner.start_time)
+            fixture.free(60 * GIB)
+            fixture.allow_next_start()
+            with (mock.patch.object(service, "landing_test", return_value=service.LandingTest(land)),
+                  mock.patch.object(land_runs, "natemerge_land",
+                                    return_value=build_hold.ProcessIdentity(land.pid, land.start_time)),
+                  mock.patch.object(fixture.server, "_aws_gate_spending", return_value=placement.AllowedHost())):
+                reply, = fixture.server.handle_request(request)
+            self.assertIsInstance(reply, wire.LocalPlacementGranted, reply)
+            self.assertNotIn(ordinary.episode, fixture.caller_reservations())
 
     def test_route_refresh_keeps_the_same_wait_and_does_not_recheck_an_assigned_gate(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
@@ -10381,9 +10432,10 @@ class ServiceTests(unittest.TestCase):
                                         share_percent: int, *,
                                         cargo_folder: placement.CargoFolder | placement.NoCargoFolder,
                                         verify_slots: Mapping[str, service.VerifyRunSlot],
-                                        room: int | None = None, loan: int | None = None) -> None:
+                                        room: int | None = None, loan: int | None = None,
+                                        landing: service.LandingAdmission | service.NoLandingAdmission = service.NO_LANDING_ADMISSION) -> None:
                 admit(waiters, config, share_percent, cargo_folder=cargo_folder, verify_slots=verify_slots,
-                      room=room, loan=loan)
+                      room=room, loan=loan, landing=landing)
                 labels[older.identity.session_id] = UnitLabels("older", unit="urgent")
                 labels[chosen.identity.session_id] = UnitLabels("chosen", unit="other")
                 del fixture.server.waiters[removed.episode]
@@ -11158,8 +11210,9 @@ class ServiceTests(unittest.TestCase):
                     row_for_request = fixture.server._row  # pyright: ignore[reportPrivateUsage]
 
                     def legacy_row(submitted: wire.AdmitRequest | wire.LaunchRequest,
-                                   saved: service.WaiterPlace | records.NoWaiter) -> records.Waiter:
-                        row = row_for_request(submitted, saved)
+                                   saved: service.WaiterPlace | records.NoWaiter, *,
+                                   landing: service.LandingTest | service.OrdinaryTest = service.ORDINARY_TEST) -> records.Waiter:
+                        row = row_for_request(submitted, saved, landing=landing)
                         if submitted.episode == request.episode:
                             self.assertEqual(submitted.identity.name, "fixture")
                             return {**row, "session_name": "", "session_id": "", "folder": folder}

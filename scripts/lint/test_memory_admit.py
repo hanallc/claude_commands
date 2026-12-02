@@ -6230,7 +6230,7 @@ class StrictTargetLineTests(unittest.TestCase):
         inputs = admission_records.QueueInputs([(Path(str(row["pid"])), row) for row in (held, hana)],
             (), (), admission_records.HostMemory(10 * GIB, 64 * GIB), admission_records.NoPressureHold(),
             admission_records.ReadyToStart(), NOW_EPOCH,
-            landing_waiters=frozenset((admission_records.waiter_owner(held),)))
+            steps_held_for_landing=frozenset((admission_records.waiter_owner(held),)))
         policy = admission_policy_fixture()
         result = gate.admission_pass(inputs, NOW_EPOCH, policy)
         self.assertEqual([row.owner for row in result.rows], [admission_records.waiter_owner(row) for row in (held, hana)])
@@ -6240,7 +6240,7 @@ class StrictTargetLineTests(unittest.TestCase):
         self.assertEqual(reason.cause, admission_records.LandingWait())
         self.assertIsInstance(result.rows[1].admission, gate.ProposedAdmission)
         self.assertEqual(result.rows[1].decision.room.basis, admission_records.StartsAlone())
-        released = gate.admission_pass(replace(inputs, landing_waiters=frozenset()), NOW_EPOCH, policy)
+        released = gate.admission_pass(replace(inputs, steps_held_for_landing=frozenset()), NOW_EPOCH, policy)
         self.assertIsInstance(released.rows[0].admission, gate.ProposedAdmission)
         self.assertIsInstance(released.rows[1].admission, gate.NotAdmitted)
 

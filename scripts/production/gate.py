@@ -96,7 +96,7 @@ from scripts.lib.build_steps import (
     gate_target_kind, read_step_names,
 )
 from scripts.lint import memory_admit
-from scripts.production import affected_modules, showrunners, staff  # noqa: E402
+from scripts.production import affected_modules, land_runs, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
@@ -815,7 +815,6 @@ def slower_than_recorded(seconds: float, recorded: float) -> bool:
 
 
 def gate_state_dir() -> Path:
-    from scripts.production import land_runs
     return land_runs.state_dir()
 
 
@@ -1801,7 +1800,6 @@ class PassedTreeLedger:
 
     @property
     def path(self) -> Path:
-        from scripts.production import land_runs
         selected = os.environ.get("GATE_PASSED_DIR")
         directory = land_runs.default_state_dir() if selected is None else Path(selected).expanduser()
         return directory / "passed-trees.jsonl"
@@ -2911,7 +2909,6 @@ class NoRecordedPush:
 
 
 def push_record_path(repo: Path, operation: str, source: str) -> Path:
-    from scripts.production import land_runs
     selected = os.environ.get("GATE_PASSED_DIR")
     directory = land_runs.default_state_dir() if selected is None else Path(selected).expanduser()
     identity = json.dumps([str(repo.resolve()), operation, source]).encode()
@@ -4424,7 +4421,13 @@ class AwsGateAssignment:
     assignment: placement.PlacementAssignment
 
 
-GateTarget = str | LocalGateAssignment | MacLinuxAssignment | AwsGateAssignment | NoGateAssignment
+@dataclass(frozen=True)
+class NamedLandingOnNatedev:
+    """A verified named landing test can use the whole machine."""
+
+
+GateTarget = (str | LocalGateAssignment | MacLinuxAssignment | AwsGateAssignment | NoGateAssignment
+              | NamedLandingOnNatedev)
 
 
 class GateAssignmentRefused(GateRefused):
@@ -4461,10 +4464,13 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
     if not isinstance(target, NoGateAssignment):
         yield target
         return
-    if args.prepared_copy:
-        yield "natedev"
+    targets = placement.GateTargets((), ()) if args.prepared_copy else gate_placement_targets(args, source)
+    if (args.tests_only and args.modules and host_name() == "natedev"
+            and (not targets.names or "natedev" in targets.names)
+            and not isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)
+            and not isinstance(land_runs.current_natemerge_land(), land_runs.NoNatemergeLand)):
+        yield NamedLandingOnNatedev()
         return
-    targets = gate_placement_targets(args, source)
     if not targets.names:
         yield "natedev"
         return
@@ -4828,6 +4834,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             ACTIVE_ROUTED_GATE_TREE.reset(token)
 
     match gate_target_kind(target) if isinstance(target, str) else target:
+        case NamedLandingOnNatedev():
+            return run_named_modules(repo, named, mode, machine=WholeMachine())
         case LocalGateAssignment() as local_assignment:
             status = 1
             try:
@@ -4949,24 +4957,25 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
 
 
 def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
-                      local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT) -> GateRun:
-    """Run the named modules through shared admission, with the hold exemption for the configured unit.
+                      local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT,
+                      machine: SharedMachine | HoldExemptNamedModuleMachine | WholeMachine = SHARED_MACHINE) -> GateRun:
+    """Run the named modules. Shared admission gives the hold exemption to the configured unit.
 
     The unit identity is not proof against a session that claims to be that unit.
     It is the same trust that the run limit exemption uses, and builds accepts it.
     """
-    try:
-        exempt_unit = admission_records.read_memory_config().policy.repository_runs.exempt_unit
-    except conf.Unusable as error:
-        raise GateRefused(str(error)) from error
-    machine: SharedMachine | HoldExemptNamedModuleMachine = SHARED_MACHINE
-    if exempt_unit:
-        caller = step_identity(mode.value, str(repo))
-        labels: Mapping[str, memory_admit.UnitMembership] = {}
-        if caller.session_id and not caller.unit:
-            labels = memory_admit.priority_labels([caller.session_id])
-        if memory_admit.queue_unit(caller.unit, caller.session_id, labels) == exempt_unit:
-            machine = HoldExemptNamedModuleMachine()
+    if isinstance(machine, SharedMachine):
+        try:
+            exempt_unit = admission_records.read_memory_config().policy.repository_runs.exempt_unit
+        except conf.Unusable as error:
+            raise GateRefused(str(error)) from error
+        if exempt_unit:
+            caller = step_identity(mode.value, str(repo))
+            labels: Mapping[str, memory_admit.UnitMembership] = {}
+            if caller.session_id and not caller.unit:
+                labels = memory_admit.priority_labels([caller.session_id])
+            if memory_admit.queue_unit(caller.unit, caller.session_id, labels) == exempt_unit:
+                machine = HoldExemptNamedModuleMachine()
     return run_suites(repo, mode=mode, machine=machine, local_grant=local_grant,
                       selected=NamedModules(tuple(f"scripts/{name}" for name in names)),
                       time_limit=gate_record.NoGateTimeLimit("named modules"))

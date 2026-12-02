@@ -7,6 +7,8 @@ import json
 import os
 import sys
 import unittest
+from contextlib import ExitStack, contextmanager
+from collections.abc import Generator
 from dataclasses import replace
 from pathlib import Path
 from typing import override
@@ -38,14 +40,27 @@ class LandingMergeOrderTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.fixture = self.enterContext(AdmissionFixture())
+        _ = self.enterContext(self.landing_fixture())
+
+    @contextmanager
+    def landing_fixture(self, *, hold: bool = False) -> Generator[None]:
+        with ExitStack() as scope:
+            self.prepare_fixture(scope, hold=hold)
+            yield
+
+    def prepare_fixture(self, scope: ExitStack, *, hold: bool) -> None:
+        self.fixture = scope.enter_context(AdmissionFixture())
+        self.fixture.server.host = "natedev"
         self.config = self.fixture.root / "build_admission.conf"
         _ = self.config.write_text(self.config.read_text() + "\n[landing]\n"
             + "# one of: on, off\nlanding_merge_first=on\n# whole: 0..\nlanding_merge_max_passes=2\n"
             + "# whole: 1..\nhead_stall.times_tail_bytes=65536\n"
             + "# whole: 1..\nhead_stall_alert_minutes=30\n")
+        if hold:
+            _ = self.config.write_text(self.config.read_text()
+                + f"# one of: on, off\n{gate.LANDING_WAIT_KEY}=on\n")
         self.merge_state = self.fixture.root / "merge-state"
-        self.enterContext(patch.dict(os.environ, {
+        scope.enter_context(patch.dict(os.environ, {
             "GATE_STATE_DIR": str(self.merge_state), "VERIFY_PROC_ROOT": str(self.fixture.proc.path),
         }))
         members = staff.StaffSnapshot((
@@ -56,7 +71,7 @@ class LandingMergeOrderTests(unittest.TestCase):
             staff.StaffRow(staff.StaffId("trial"), "producer", "natemerge", staff.StaffRoot(),
                            current_session=staff.StaffId("trial-session")),
         ))
-        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=members))
+        _ = scope.enter_context(patch.object(staff, "local_snapshot", return_value=members))
         self.host_grant = self.fixture.occupy_host()
         self.fixture.free(0)
 
@@ -69,16 +84,25 @@ class LandingMergeOrderTests(unittest.TestCase):
         _ = (directory / f"{pid}.json").write_text(json.dumps({"pid": pid, "start": start, "commits": ["abc"]}))
 
     def request(self, pid: int, *, step: str = "nextest", parent: int = 1,
-                session: str = "gate-session", need: int = 8 * GIB) -> wire.AdmitRequest:
+                session: str = "gate-session", need: int = 8 * GIB,
+                repository: str = "fixture") -> wire.AdmitRequest:
         owner = self.fixture.fixture_owner(pid, str(pid))
         write_process(self.fixture.proc.path, pid, start=str(pid), parent=parent)
         request = self.fixture.request(owner=owner, step=step, need=need)
+        assert isinstance(request.profile, records.StepProfile)
         job = StepJob("test-all") if step == "gate" else GATE_JOB_NOT_RECORDED
-        return replace(request, identity=replace(request.identity, session_id=session, unit="fixture-unit", job=job))
+        return replace(request, profile=replace(request.profile, repo=repository),
+                       identity=replace(request.identity, session_id=session, unit="fixture-unit", job=job))
 
     def submit(self, pid: int, *, step: str = "nextest", parent: int = 1,
-               session: str = "gate-session", need: int = 8 * GIB) -> wire.AdmitRequest:
-        request = self.request(pid, step=step, parent=parent, session=session, need=need)
+               session: str = "gate-session", need: int = 8 * GIB,
+               repository: str = "fixture", reported_landing: bool = False) -> wire.AdmitRequest:
+        request = self.request(pid, step=step, parent=parent, session=session, need=need, repository=repository)
+        if reported_landing:
+            request = replace(request, identity=replace(request.identity, job=StepJob("test-landing"),
+                                                       what="test landing"))
+            cmdline = self.fixture.proc.path / str(pid) / "cmdline"
+            _ = cmdline.write_bytes(b"python3\0gate.py\0--tests-only\0")
         if step == "gate":
             write_process(self.fixture.proc.path, os.getpid(), start="500", parent=pid)
             replies = self.fixture.connect(request).replies()
@@ -96,14 +120,29 @@ class LandingMergeOrderTests(unittest.TestCase):
         self.assertIsInstance(self.fixture.server.waiters[request.episode].landing, service.OrdinaryTest)
 
     def test_waiting_gate_loses_priority_when_the_land_record_disappears(self) -> None:
+        with self.subTest(hold=False):
+            self.check_missing_land(hold=False)
+        with self.subTest(hold=True), self.landing_fixture(hold=True):
+            self.check_missing_land(hold=True)
+
+    def check_missing_land(self, *, hold: bool) -> None:
         self.land_record(10)
-        _ = self.submit(100)
-        _ = self.submit(101, step="gate", parent=10)
+        ordinary = self.submit(100, repository="claude_commands")
+        landing = self.submit(101, step="gate", parent=10, reported_landing=hold)
+        if hold:
+            reply = self.fixture.server.waiters[ordinary.episode].last_reply
+            assert isinstance(reply, wire.Wait)
+            self.assertEqual(reply.text, records.LANDING_WAIT_TEXT)
         (self.merge_state / "lands" / "10.json").unlink()
         self.fixture.free(60 * GIB)
         _ = self.fixture.run_pass()
         self.assertIn("episode-100", self.fixture.caller_reservations())
         self.assertNotIn("episode-101", self.fixture.caller_reservations())
+        if hold:
+            waiting = self.fixture.server.waiters[landing.episode]
+            self.assertIsInstance(waiting.landing, service.OrdinaryTest)
+            self.assertEqual(waiting.row.get("job"), StepJob("test-all"))
+            self.assertNotIn("what", waiting.row)
 
     def test_oversized_landing_spends_no_pass_and_does_not_start_alone(self) -> None:
         self.land_record(10)
@@ -310,7 +349,13 @@ class LandingMergeOrderTests(unittest.TestCase):
         self.assertIn(unit.episode, self.fixture.caller_reservations())
 
     def test_pass_limit_protects_the_waiter_after_two_different_lands(self) -> None:
-        _ = self.submit(100)
+        with self.subTest(hold=False):
+            self.check_pass_limit()
+        with self.subTest(hold=True), self.landing_fixture(hold=True):
+            self.check_pass_limit(repository="claude_commands")
+
+    def check_pass_limit(self, *, repository: str = "fixture") -> None:
+        _ = self.submit(100, repository=repository)
         for land, gate_pid in ((10, 101), (11, 102)):
             self.land_record(land)
             _ = self.submit(gate_pid, step="gate", parent=land)
