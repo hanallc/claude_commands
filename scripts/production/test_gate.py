@@ -1864,6 +1864,80 @@ class GateRecoveryTests(MergeGateFixture):
         self.assertFalse(recovery.path.exists())
         self.assertEqual(os.read(descriptor, 2), b"t")
 
+    @gate_suites("hooks", "lib")
+    def test_tests_only_sigterm_at_job_loop_back_jumps(self) -> None:
+        lifeline = self.state / "held-module-lifeline"
+        self.enterContext(process_group.fixture_process_lifeline(lifeline))
+        runner = self.bin / "held-module"
+        self.write(runner, f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(lifeline)!r}).read_bytes()\n")
+        runner.chmod(0o700)
+        environment = {**self.environment, "GATE_PYTHON": str(runner)}
+        with mock.patch.dict(os.environ, environment):
+            records = gate.gate_run_directory(self.checkout)
+
+        for sig, has_pending in ((signal.SIGTERM, False), (signal.SIGTERM, True), (signal.SIGHUP, False)):
+            with self.subTest(sig=sig, has_pending=has_pending):
+                folder_file = self.state / "signal-gate-folder"
+                folder_file.unlink(missing_ok=True)
+                preamble = dedent(f'''\
+                    import dis
+                    import inspect
+
+                    run_suites = gate.run_suites
+                    stop_jobs = gate.stop_gate_jobs
+                    loop = gate._run_suites
+                    lines, first = inspect.getsourcelines(loop)
+                    line = first + next(i for i, text in enumerate(lines) if text.strip() == "while pending or running:")
+                    jumps = [i.offset for i in dis.get_instructions(loop)
+                             if i.positions.lineno == line and "JUMP" in i.opname
+                             and isinstance(i.argval, int) and i.argval < i.offset]
+                    assert 1 <= len(jumps) <= 2, jumps
+                    target = jumps[0] if {has_pending} else jumps[-1]
+
+                    def run_one_job_at_a_time(*args, **options):
+                        return run_suites(*args, max_running_jobs=1, **options)
+
+                    def report_stop(jobs):
+                        print(f"stop_gate_jobs ran with {{len(jobs)}} job", flush=True)
+                        stop_jobs(jobs)
+
+                    def trace(frame, event, _argument):
+                        if frame.f_code is not loop.__code__:
+                            return None
+                        frame.f_trace_opcodes = True
+                        if event == "opcode" and frame.f_lasti == target and frame.f_locals["running"]:
+                            assert bool(frame.f_locals["pending"]) == {has_pending}
+                            Path({str(folder_file)!r}).write_text(str(frame.f_locals["temporary"]))
+                            sys.settrace(None)
+                            print(f"{sig.name} at loop back jump {{target}}", flush=True)
+                            signal.raise_signal(signal.{sig.name})
+                        return trace
+
+                    gate.run_suites = run_one_job_at_a_time
+                    gate.stop_gate_jobs = report_stop
+                    sys.settrace(trace)
+                ''')
+                command = [*self.gate_command(preamble=preamble), "--tests-only", "--repo", str(self.checkout),
+                           "--module", "hooks/test_first.py"]
+                if has_pending:
+                    command.extend(("--module", "lib/test_first.py"))
+                with subprocess.Popen(command, cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    try:
+                        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertIn(f"{sig.name} at loop back jump", output, output + errors)
+                self.assertEqual(process.returncode, -sig, output + errors)
+                if sig is signal.SIGHUP:
+                    self.assertNotIn("stop_gate_jobs ran", output, output + errors)
+                    continue
+                self.assertIn("stop_gate_jobs ran with 1 job", output, output + errors)
+                self.assertEqual(list(records.glob(f"{process.pid}-*.json")), [])
+                self.assertFalse(Path(folder_file.read_text()).exists(), output + errors)
+
     def test_tests_only_sigterm_closes_the_active_record(self) -> None:
         self.write(self.state / "hold-module", "hold")
         ready = self.state / "module-held"
@@ -2054,7 +2128,7 @@ class GateRecoveryTests(MergeGateFixture):
                             self.assertIn(leader, cast(dict[str, str], saved["groups"]))
                             path.unlink()
                         else:
-                            self.assertEqual(list(records.glob("*.json")), [])
+                            self.assertEqual(list(records.glob(f"{process.pid}-*.json")), [])
                     finally:
                         if member_fd >= 0:
                             with suppress(ProcessLookupError):

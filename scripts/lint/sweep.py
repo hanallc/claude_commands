@@ -51,22 +51,31 @@ from enum import Enum
 from functools import cache, cached_property
 from pathlib import Path
 from types import FrameType
-from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TypeGuard, cast, overload, override
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TypeGuard, cast
 
 from scripts.alerts import switch
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_folders, conf, removal_guard
+from scripts.lib import build_folders, conf, finished_output, removal_guard
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
-from scripts.lib.cargo_target_config import (
-    NoCargoManifest,
-    cargo_build_folder,
-    cargo_folder_settings,
-    cargo_home_folder,
+from scripts.lib.finished_output import (
+    BuildHoldTarget as BuildHoldTarget, ConfirmedDeletion as ConfirmedDeletion,
+    DELETED_SUFFIX as DELETED_SUFFIX, DOC_DIR as DOC_DIR, DOC_LOCK_NAME as DOC_LOCK_NAME,
+    FINGERPRINT_DIR as FINGERPRINT_DIR,
+    HASHED_DIRS as HASHED_DIRS, INCREMENTAL_DIR as INCREMENTAL_DIR, LOCK_NAMES as LOCK_NAMES,
+    MAC_BUILD_PS as MAC_BUILD_PS, MAC_BUILD_PS_TIMEOUT as MAC_BUILD_PS_TIMEOUT,
+    LeasedCargoGroup as LeasedCargoGroup, PendingUnlink as PendingUnlink,
+    TargetLockBusy as TargetLockBusy, TargetLocksAcquired as TargetLocksAcquired, TargetOwner as TargetOwner,
+    TargetOwnerIndex as TargetOwnerIndex, TargetUse as TargetUse, UnconfirmedReclaim as UnconfirmedReclaim,
+    UnobservedHolderStart, finite_number, folder_file_blocks, form_last_used, has_cargo_tag, lock_trees as lock_trees,
+    mac_build_process_use as mac_build_process_use, mac_process_table_use, NoBuildProcessUse as NoBuildProcessUse,
+    read_mac_process_table, read_target_deletes as read_target_deletes, record_sweep_removal,
+    release as release, remove_checked_entry as remove_checked_entry, removed_entry_account,
+    RUSTC_INFO as RUSTC_INFO, target_deletes_path as target_deletes_path, target_lock_paths, try_lock as try_lock,
 )
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_start import ProcessStart, Started, proc_table_start, process_start
@@ -103,29 +112,16 @@ DAY_SECONDS = 86_400
 BUDGET_ENV = "LINT_SWEEP_BUDGET_GIB"
 BUDGET_KEY = "sweep_budget_gib"
 DOC_INDEX_ENV = "LINT_SWEEP_DOC_INDEX_MIB"
-DOC_DIR = "doc"
-DOC_LOCK_NAME = ".lock"
 # The cross-crate stores every rustdoc run reads and rewrites at its end.
 MERGE_DIRS = ("search.index", "trait.impl", "type.impl")
 TARGET_DIR_FLAG = "--target-dir"
 # natedev's installed ~/.claude reflog first contains 2ae242c18 at this time:
 # 1548db836 HEAD@{2026-11-05T03:31:36-05:00}: merge 1548db8365b32844fb8543dcaa73cfa14a2b8d20: Fast-forward
 TARGET_OVERRIDE_RECORDER_CUT = datetime(2026, 11, 5, 8, 31, 36, tzinfo=UTC)
-LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 PROC_DIR = "/proc"
-# The kernel adds this to an exe, cwd or maps path whose file was removed.
-DELETED_SUFFIX = " (deleted)"
-# cargo runs a subcommand as `cargo-nextest nextest …`; a wrapper may rename argv[0].
-NEXTEST_ARG = "nextest"
-MAC_BUILD_PS = ("ps", "-axww", "-o", "pid=,ppid=,args=")
-MAC_BUILD_PS_TIMEOUT = 10
-MAC_TARGET_ARGUMENT = re.compile(rf"(?:^|\s){TARGET_DIR_FLAG}(?:=|\s+)(\S+)")
-HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
-FINGERPRINT_DIR = ".fingerprint"
 BUILD_DIR = "build"
 # Cargo's newer layout keeps a build script unit in build/<package>/<hash>/, with this fingerprint folder inside.
 UNIT_FINGERPRINT_DIR = "fingerprint"
-INCREMENTAL_DIR = "incremental"
 # The hashed directory a unit's own file stays in, and the directory, relative
 # to the build tree, that cargo copies it up into.
 COPY_DIRS = {"deps": "", "examples": "examples"}
@@ -155,7 +151,6 @@ USE_STAMP = scratch.USE_STAMP
 # ends or never (31 finished scratch targets had none on 2026-10-08). It
 # writes its cache tag at once, but only into a folder it creates (mend's
 # wrapper makes hana worktrees' first), so each marker covers the other's gap.
-RUSTC_INFO = ".rustc_info.json"
 CACHE_TAG = scratch.CACHE_TAG
 CARGO_TAG_LINE = scratch.CARGO_TAG_LINE
 HASH_LENGTH = 16
@@ -1030,7 +1025,6 @@ def cargo_roots(cwd: str) -> list[str]:
 
 
 def build_trees(root: str, *, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[str]:
-    """Directories under root that hold a .fingerprint/ dir."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     return _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings)
@@ -1040,46 +1034,16 @@ def _build_trees(root: str, depth: int, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     profile_markers: tuple[str, ...] = (FINGERPRINT_DIR,),
 ) -> list[str]:
-    if isinstance(lint_settings, UseConfiguredValue):
-        lint_settings = conf.read("lint")
-    trees: list[str] = []
-    frontier = [root]
-    for _ in range(depth + 1):
-        next_frontier: list[str] = []
-        for directory in frontier:
-            check_mac_floor_reader()
-            if directory != root and is_cargo_target(directory, lint_settings=lint_settings):
-                continue
-            if any(os.path.isdir(os.path.join(directory, marker)) for marker in profile_markers):
-                trees.append(directory)
-                continue
-            try:
-                with os.scandir(directory) as entries:
-                    next_frontier.extend(
-                        entry.path for entry in entries if entry.is_dir(follow_symlinks=False)
-                    )
-            except OSError:
-                continue
-        frontier = next_frontier
-    return trees
-
-
-def has_cargo_tag(directory: str) -> bool:
-    """Check whether the cache tag identifies Cargo output."""
-    try:
-        with open(os.path.join(directory, CACHE_TAG), "rb") as handle:
-            return CARGO_TAG_LINE in handle.read(512).decode("utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return False
+    return finished_output.find_build_trees(
+        root, depth, lint_settings=lint_settings, profile_markers=profile_markers,
+        check_cancelled=check_mac_floor_reader,
+    )
 
 
 def is_cargo_target(directory: str, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> bool:
-    """Check whether Cargo built output in this directory."""
-    return (os.path.isfile(os.path.join(directory, RUSTC_INFO))
-            or (os.path.isfile(os.path.join(directory, CACHE_TAG)) and has_cargo_tag(directory)
-                and bool(build_trees(directory, lint_settings=lint_settings))))
+    return finished_output.is_cargo_target(directory, lint_settings=lint_settings, check_cancelled=check_mac_floor_reader)
 
 
 @dataclass(frozen=True)
@@ -1103,25 +1067,6 @@ def enclosing_cargo_target(path: str, *,
     return NoEnclosingCargoTarget()
 
 
-@dataclass(frozen=True)
-class TargetLocksAcquired:
-    held: list[int]
-
-
-@dataclass(frozen=True)
-class TargetLockBusy:
-    path: str
-
-
-def target_lock_paths(trees: list[str]) -> list[str]:
-    """Cargo's locks and the style lock held between Cargo commands."""
-    paths = [os.path.join(tree, name) for tree in trees for name in LOCK_NAMES]
-    style_targets = {parent for tree in trees for parent in (Path(tree), *Path(tree).parents)
-                     if parent.name == scratch.STYLE_TARGET_NAME}
-    paths.extend(str(target / scratch.STYLE_LOCK_NAME) for target in sorted(style_targets))
-    return paths
-
-
 def output_lock_trees(roots: Sequence[str], trees: Sequence[str], paths: Sequence[str] = ()) -> list[str]:
     """Include artifact profile locks even when only intermediates have fingerprints."""
     result = set(trees)
@@ -1139,36 +1084,6 @@ def output_lock_trees(roots: Sequence[str], trees: Sequence[str], paths: Sequenc
     result.update(os.path.dirname(path) for path in paths if any(
         os.path.exists(os.path.join(os.path.dirname(path), name)) for name in LOCK_NAMES))
     return sorted(result)
-
-
-def lock_trees(trees: list[str]) -> TargetLocksAcquired | TargetLockBusy:
-    """Take every regular build folder lock without waiting."""
-    held: list[int] = []
-    with ExitStack() as acquired:
-        for path in target_lock_paths(trees):
-            try:
-                if not stat.S_ISREG(os.lstat(path).st_mode):
-                    return TargetLockBusy(path)
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return TargetLockBusy(path)
-            _ = acquired.callback(os.close, fd)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return TargetLockBusy(path)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return TargetLockBusy(path)
-            held.append(fd)
-        _ = acquired.pop_all()
-    return TargetLocksAcquired(held)
-
-
-def release(held: list[int]) -> None:
-    for fd in held:
-        os.close(fd)
 
 
 def file_key(path: str) -> str:
@@ -1194,20 +1109,6 @@ def held_cargo_lock_files(*, lint_settings: conf.ConfigRead | UseConfiguredValue
         except OSError:
             break
     return held
-
-
-@dataclass(frozen=True)
-class UnobservedHolderStart:
-    """The target record does not contain a process start identity."""
-
-
-@dataclass(frozen=True)
-class TargetUse:
-    """A live process using a target directory, and how."""
-
-    pid: int
-    how: str
-    start: ProcessStart | UnobservedHolderStart = field(default=UnobservedHolderStart(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -1300,163 +1201,8 @@ class FloorHolder:
     start: ProcessStart | UnobservedHolderStart = field(default=UnobservedHolderStart(), compare=False)
 
 
-@dataclass(frozen=True)
-class TargetOwner:
-    target: str
-
-
-@dataclass(frozen=True)
-class OutsideTargets:
-    """No scanned target owns this path."""
-
-
-class TargetOwnerIndex(Sequence[str]):
-    """One pass's resolved targets and memo of the deepest owner of each path."""
-
-    def __init__(self, targets: Sequence[str], *, identify_holders: bool = False) -> None:
-        self.targets: tuple[str, ...] = tuple(targets)
-        self.checked_targets: tuple[str, ...] = self.targets
-        self.rechecking: bool = False
-        self.identify_holders: bool = identify_holders
-        self.by_path: dict[str, TargetOwner] = {
-            os.path.realpath(target): TargetOwner(target) for target in targets
-        }
-        self.prefixes: tuple[str, ...] = tuple(path.rstrip(os.sep) + os.sep for path in self.by_path)
-        self.path_owners: dict[str, TargetOwner | OutsideTargets] = dict(self.by_path)
-        self.source_owners: dict[str, TargetOwner | OutsideTargets] = {}
-
-    @overload
-    def __getitem__(self, index: int) -> str: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> tuple[str, ...]: ...
-
-    @override
-    def __getitem__(self, index: int | slice) -> str | tuple[str, ...]:
-        return self.targets[index]
-
-    @override
-    def __len__(self) -> int:
-        return len(self.targets)
-
-    def owner(self, path: str) -> TargetOwner | OutsideTargets:
-        """Resolve a path from a build tree or another source once per pass."""
-        owner = self.source_owners.get(path)
-        if owner is None:
-            owner = self.process_owner(os.path.realpath(path))
-            self.source_owners[path] = owner
-        return owner
-
-    def process_owner(self, path: str) -> TargetOwner | OutsideTargets:
-        """Use a kernel-resolved /proc path directly; look up each distinct path once."""
-        owner = self.path_owners.get(path)
-        if owner is not None:
-            return owner
-        if not path.startswith(self.prefixes):
-            owner = OutsideTargets()
-            self.path_owners[path] = owner
-            return owner
-        parent = path
-        while True:
-            owner = self.by_path.get(parent)
-            if owner is not None:
-                self.path_owners[path] = owner
-                return owner
-            parent = os.path.dirname(parent)
-
-
-def mapped_files(maps: bytes) -> Iterator[str]:
-    """Read each named file from a process's maps once, including paths with spaces."""
-    for line in maps.splitlines():
-        fields = line.split(None, 5)
-        if len(fields) == 6 and fields[5].startswith(b"/"):
-            yield fields[5].decode(errors="replace")
-
-
-class BuildRunner(Enum):
-    VERIFY = "verify.sh"
-    NEXTEST = "cargo-nextest"
-    OTHER = ""
-
-
-def build_runner(argv: Sequence[str]) -> BuildRunner:
-    if not argv:
-        return BuildRunner.OTHER
-    command = os.path.basename(argv[0])
-    if command == BuildRunner.VERIFY.value:
-        return BuildRunner.VERIFY
-    if command in ("bash", "sh", "zsh", "dash") and os.path.basename(
-            next((arg for arg in argv[1:] if not arg.startswith("-")), "")) == BuildRunner.VERIFY.value:
-        return BuildRunner.VERIFY
-    if command == BuildRunner.NEXTEST.value or NEXTEST_ARG in argv[1:2]:
-        return BuildRunner.NEXTEST
-    return BuildRunner.OTHER
-
-
 def process_uses(targets: Sequence[str], proc: str = PROC_DIR) -> dict[str, TargetUse]:
-    """Find one live process that uses each target, with one scan of /proc.
-
-    A process uses a target when its executable, working directory, or a mapped file lies under it.
-    A cargo-nextest or verify.sh process also uses the targets of its workspace.
-    This keeps targets busy between test binaries and while verify.sh waits in the build queue.
-    Without /proc, as on the Mac, the scan finds no use.
-
-    Ignore executable and mapped paths that end with "(deleted)".
-    Their blocks remain until the process exits, and the sweep cannot remove or damage those files.
-    A process with only deleted files under a target does not keep it busy if its working directory is outside.
-    """
-    owners = targets if isinstance(targets, TargetOwnerIndex) else TargetOwnerIndex(targets)
-    found: dict[str, TargetUse] = {}
-    checked = owners.checked_targets
-    restricted = owners.rechecking
-    prefixes = tuple(path.rstrip(os.sep) + os.sep for path, owner in owners.by_path.items()
-                     if owner.target in checked) if restricted else ()
-    exact_roots = tuple(prefix[:-1] for prefix in prefixes)
-    encoded_prefixes = tuple(os.fsencode(prefix) for prefix in prefixes)
-    proc_root = Path(proc)
-
-    try:
-        names = [name for name in os.listdir(proc) if name.isdigit()]
-    except OSError:
-        return found
-
-    for name in names:
-        if len(found) == len(checked):
-            break
-        pid = int(name)
-        start = proc_table_start(pid, proc_root) if owners.identify_holders else UnobservedHolderStart()
-        base = os.path.join(proc, name)
-        try:
-            exe = os.readlink(os.path.join(base, "exe"))
-            cwd = os.readlink(os.path.join(base, "cwd"))
-            with open(os.path.join(base, "maps"), "rb") as handle:
-                maps = handle.read()
-            with open(os.path.join(base, "cmdline"), "rb") as handle:
-                argv = [arg.decode(errors="replace") for arg in handle.read().split(b"\0") if arg]
-        except OSError:
-            continue
-        for path, how in ((exe, "runs"), (cwd, "works in")):
-            if path.endswith(DELETED_SUFFIX) and how == "runs":
-                continue
-            if restricted and path not in exact_roots and not path.startswith(prefixes):
-                continue
-            owner = owners.process_owner(path)
-            if isinstance(owner, TargetOwner) and owner.target in checked:
-                _ = found.setdefault(owner.target, TargetUse(pid, f"{how} {path}", start))
-        matching_maps = not restricted or any(prefix in maps for prefix in encoded_prefixes)
-        for path in mapped_files(maps) if matching_maps else ():
-            if path.endswith(DELETED_SUFFIX):
-                continue
-            owner = owners.process_owner(path)
-            if isinstance(owner, TargetOwner) and owner.target in checked:
-                _ = found.setdefault(owner.target, TargetUse(pid, f"maps {path}", start))
-        runner = build_runner(argv)
-        if runner is not BuildRunner.OTHER:
-            for target in workspace_targets(
-                    argv, cwd, os.path.join(base, "environ"), owners, verify_runner=runner is BuildRunner.VERIFY):
-                if target in checked:
-                    _ = found.setdefault(target, TargetUse(pid, f"runs {runner.value} in {cwd}", start))
-    return {target: found[target] for target in owners if target in found}
+    return finished_output.process_uses(targets, proc, read_start=proc_table_start)
 
 
 def process_use(target: str, owners: TargetOwnerIndex, proc: str = PROC_DIR) -> dict[str, TargetUse]:
@@ -1487,7 +1233,7 @@ def floor_lock_holder(path: str, pid: int, command: bytes, *,
         if isinstance(raw, dict):
             data = cast(dict[str, object], raw)
             started = data.get("started_at")
-            if data.get("pid") == pid and _finite_number(started) and started >= 0:
+            if data.get("pid") == pid and finite_number(started) and started >= 0:
                 if command.rstrip(b"\0") and lock_holder(path, lint_settings=lint_settings) == pid:
                     return KnownFloorLockHolder(pid, float(started))
     except (OSError, ValueError):
@@ -1680,32 +1426,6 @@ def floor_holders(busy: Mapping[str, FloorProtection], sizes: dict[str, int],
     holders = [replace(holder, session=sessions.get(holder.pid)) if holder.pid is not None else holder
                for holder in holders]
     return sorted(holders, key=lambda holder: (-holder.bytes, holder.path))
-
-
-def workspace_targets(argv: list[str], cwd: str, environ: str, targets: Sequence[str], *,
-                      verify_runner: bool) -> list[str]:
-    """Resolve Cargo's artifact and intermediate folders through one busy check."""
-    try:
-        with open(environ, "rb") as handle:
-            entries = handle.read().decode(errors="replace").split("\0")
-    except OSError:
-        entries = []
-    environment = dict(entry.split("=", 1) for entry in entries if "=" in entry)
-    settings = cargo_folder_settings(argv, cwd, environment)
-    cargo_home = cargo_home_folder(cwd, environment)
-    try:
-        chosen = {cargo_build_folder(setting, argv, cwd, cargo_home) if key == "build-dir"
-                  else os.path.realpath(setting.base / setting.value) for key, setting in settings.items()}
-    except NoCargoManifest:
-        return [] if verify_runner else list(targets)
-    except (OSError, ValueError):
-        return list(targets)
-    owners = targets if isinstance(targets, TargetOwnerIndex) else TargetOwnerIndex(targets)
-    chosen_owners = {owner.target for path in chosen
-                     if isinstance(owner := owners.process_owner(path), TargetOwner)}
-    return [owner.target for path, owner in owners.by_path.items() if owner.target in chosen_owners
-            or ("target-dir" not in settings
-                and (cwd + os.sep).startswith(os.path.dirname(path) + os.sep))]
 
 
 def newest_times(directory: os.DirEntry[str], observations: ScanDirectoryObservations) -> tuple[float, float]:
@@ -1970,56 +1690,10 @@ class ReclamationEstimate:
 
 
 @dataclass(frozen=True)
-class ConfirmedDeletion:
-    """Blocks freed, failed attempts, and successful unlinks or directory removals."""
-
-    bytes: int
-    failures: int
-    removed: int = 0
-    device_bytes: dict[int, int] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class UnconfirmedReclaim:
-    """Old names are gone, but their blocks may still belong to a renamed or linked inode."""
-
-    removed: int
-    paths: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class PairedTrimDeferred:
     """The saved trim stays because one of its outputs is in use."""
 
     roots: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class PendingUnlink:
-    path: str
-    device: int
-    inode: int
-    blocks: int
-    links: int
-    directory: bool
-    modified_ns: int = 0
-    size: int = 0
-
-
-@overload
-def removed_entry_account(entry: PendingUnlink, confirmed: Literal[True]) -> ConfirmedDeletion: ...
-
-
-@overload
-def removed_entry_account(entry: PendingUnlink, confirmed: Literal[False]) -> UnconfirmedReclaim: ...
-
-
-def removed_entry_account(entry: PendingUnlink, confirmed: bool) -> ConfirmedDeletion | UnconfirmedReclaim:
-    """Only a returned unlink of the last link proves reclaimed blocks."""
-    if not confirmed:
-        return UnconfirmedReclaim(1, (entry.path,))
-    freed = entry.blocks if not entry.directory and entry.links == 1 else 0
-    return ConfirmedDeletion(freed, 0, 1, {entry.device: freed})
 
 
 @dataclass
@@ -2137,7 +1811,7 @@ def read_trim_intent(path: Path) -> TrimTake:
     output_roots = raw.get("output_roots", [])
     if (not isinstance(target, str) or not os.path.isabs(target) or trim_intent_path(target) != path
             or cause not in ("budget take", "floor take") or stage not in ("deleting", "publishing")
-            or not all(isinstance(value, int) and value >= 0 for value in counts) or not _finite_number(at)
+            or not all(isinstance(value, int) and value >= 0 for value in counts) or not finite_number(at)
             or not isinstance(pending, list) or not isinstance(group_paths, list)
             or not isinstance(unconfirmed, list) or not isinstance(output_roots, list)
             or not all(isinstance(root, str) and os.path.isabs(root) for root in cast(list[object], output_roots))
@@ -2317,43 +1991,6 @@ def unit_age(group: Group, now: float) -> tuple[float, float]:
     return (-int((now - group.last_used) // DAY_SECONDS), group.compiled)
 
 
-class LeasedCargoGroup(Enum):
-    MAC_OUTPUT = "the caller holds the output locks for this group"
-
-
-def remove_checked_entry(checked: removal_guard.CheckedEntry,
-                         lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup) -> ConfirmedDeletion:
-    freed = removed = 0
-    device_bytes: dict[int, int] = {}
-
-    def account(path: str, before: os.stat_result) -> None:
-        nonlocal freed, removed
-        entry = PendingUnlink(path, before.st_dev, before.st_ino, before.st_blocks * 512,
-                              before.st_nlink, stat.S_ISDIR(before.st_mode))
-        result = removed_entry_account(entry, True)
-        freed += result.bytes
-        removed += result.removed
-        device_bytes[entry.device] = device_bytes.get(entry.device, 0) + result.bytes
-
-    def delete(staged: build_folders.CheckedRemovalTree) -> None:
-        removal_guard.remove(replace(checked, path=staged.path, parent=staged.parent, name=staged.path.name),
-                             account=account)
-
-    failures = 0
-    try:
-        if isinstance(lease, LeasedCargoGroup):
-            removal_guard.remove(checked, account=account)
-        elif not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete):
-            failures = 1
-    except (OSError, removal_guard.Refused) as error:
-        if isinstance(lease, LeasedCargoGroup):
-            print(display_field(f"{error} (kept {checked.path})"))
-        else:
-            print(f"kept {checked.path}: {removal_guard.single_line(error)}")
-        failures = 1
-    return ConfirmedDeletion(freed, failures, removed, device_bytes)
-
-
 def remove(groups: Sequence[FloorTake], *, recovery_roots: Sequence[str] = (),
            lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
            ) -> ConfirmedDeletion:
@@ -2383,161 +2020,12 @@ def reclaim(group: FloorTake, scan: Scan, remaining: dict[InodeKey, int],
     return ReclamationEstimate(0)
 
 
-@contextmanager
-def form_folder_locks(path: Path) -> Generator[str | build_folders.FreeFolderRemovalLease]:
-    """Check existing leases, busy marks, and Cargo locks without adding files."""
-    with build_folders.folder_removal_lease(path, children=True, wait=False) as lease:
-        if isinstance(lease, build_folders.RefusedRemovalLease):
-            yield "the folder or a child holds a lease"
-            return
-        with scratch.busy_locks(path, create=False) as idle:
-            if not idle:
-                yield "the folder is busy"
-                return
-            doc = path / DOC_DIR
-            has_doc = removal_guard.is_real_directory(doc)
-            doc_lock = try_lock(str(doc / DOC_LOCK_NAME), create=False) if has_doc else None
-            if has_doc and doc_lock is None:
-                yield "the rustdoc lock is held or missing"
-                return
-            try:
-                locks = lock_trees([str(path), *build_trees(str(path))])
-                if isinstance(locks, TargetLockBusy):
-                    yield f"the Cargo lock is busy: {locks.path}"
-                    return
-                try:
-                    yield lease
-                finally:
-                    release(locks.held)
-            finally:
-                if doc_lock is not None:
-                    os.close(doc_lock)
-
-
-@dataclass(frozen=True)
-class BuildProcessScanUnavailable:
-    reason: str
-
-
-@dataclass(frozen=True)
-class NoBuildProcessUse:
-    """No process names this target."""
-
-
-@dataclass(frozen=True)
-class MacProcess:
-    parent_pid: int
-    arguments: str
-
-
-MacProcessTable = Mapping[int, MacProcess]
-
-
-def mac_build_process_use(path: Path) -> TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse:
-    """Find the folder path in the Mac process list."""
-    return mac_process_table_use(read_mac_process_table(), path)
-
-
-def read_mac_process_table() -> MacProcessTable | BuildProcessScanUnavailable:
-    """Read the Mac process list once."""
-    try:
-        result = subprocess.run(MAC_BUILD_PS, capture_output=True, text=True, check=True,
-                                timeout=MAC_BUILD_PS_TIMEOUT)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
-        return BuildProcessScanUnavailable(f"cannot read the Mac process list: {removal_guard.single_line(error)}")
-    processes: dict[int, MacProcess] = {}
-    for line in result.stdout.splitlines():
-        fields = line.split(maxsplit=2)
-        if len(fields) != 3 or any(not re.fullmatch(r"[0-9]{1,10}", value) for value in fields[:2]):
-            return BuildProcessScanUnavailable("invalid Mac process list from ps")
-        pid = int(fields[0])
-        if pid in processes:
-            return BuildProcessScanUnavailable("duplicate PID in the Mac process list from ps")
-        processes[pid] = MacProcess(int(fields[1]), fields[2])
-    if not processes:
-        return BuildProcessScanUnavailable("empty Mac process list from ps")
-    return processes
-
-
-def mac_process_table_use(processes: MacProcessTable | BuildProcessScanUnavailable,
-                          path: Path) -> TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse:
-    """Find the folder path in one read of the Mac process list."""
-    if isinstance(processes, BuildProcessScanUnavailable):
-        return processes
-    caller = os.getpid()
-    excluded = {caller}
-    caller_row = processes.get(caller)
-    parent = caller_row.parent_pid if caller_row is not None else os.getppid()
-    while parent and parent not in excluded:
-        excluded.add(parent)
-        ancestor = processes.get(parent)
-        if ancestor is None:
-            break
-        parent = ancestor.parent_pid
-
-    # ps can print paths with spaces without quotes.
-    folder = str(path).casefold()
-    target = re.compile(re.escape(folder) + r"(?=$|[/ ])")
-    for pid, process in processes.items():
-        if pid in excluded:
-            continue
-        if target.search(process.arguments.casefold()):
-            return TargetUse(pid, "names this folder in its arguments")
-        for token in process.arguments.split():
-            argument = token.partition("=")[2] if token.startswith("--") else token
-            argument = argument.strip("\"'")
-            if not os.path.isabs(argument):
-                continue
-            normalized = os.path.normpath(argument).casefold()
-            if normalized == folder or normalized.startswith(folder + "/"):
-                return TargetUse(pid, "names this folder in its arguments")
-            if os.path.exists(argument):
-                resolved = os.path.realpath(argument).casefold()
-                if resolved == folder or resolved.startswith(folder + "/"):
-                    return TargetUse(pid, "names this folder in its arguments")
-        # ps does not report the working folder for a relative target.
-        for argument in MAC_TARGET_ARGUMENT.finditer(process.arguments):
-            named = argument[1].lstrip("\"'")
-            if named and not named.startswith("/"):
-                return BuildProcessScanUnavailable(f"Mac process {pid} names a relative target with an unknown working folder")
-    return NoBuildProcessUse()
-
-
 def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     uses: Mapping[str, TargetUse] | None = None) -> str:
-    """Give the reason that a whole build folder is in use, or an empty text.
-
-    A caller that checks many folders passes one process scan for all of them in uses.
-    """
-    from scripts.lint import tmp_sweep
-
-    target = str(path)
-    if sys.platform == "darwin":
-        settings = conf.read("mac_test")
-        claims = floor_claims.read_claims(settings.number("probe_timeout_s"))
-        if path.relative_to(guard.root).parts[0] in claims.repositories or claims.holds(
-                target, MacMirrorRoot.read(settings).local_path()):
-            return "a Mac claim protects this folder"
-    elif build_hold_targets([target], {}):
-        return "a build hold protects this folder"
-    if use := tmp_sweep.live_entry_use(path):
-        return use
-    if sys.platform == "darwin":
-        mac_use = mac_build_process_use(path)
-        if isinstance(mac_use, BuildProcessScanUnavailable):
-            return mac_use.reason
-        if isinstance(mac_use, TargetUse):
-            return f"pid {mac_use.pid} {mac_use.how}"
-    elif use := (process_uses([target]) if uses is None else uses).get(target):
-        return f"pid {use.pid} {use.how}"
-    return ""
-
-
-def form_last_used(path: Path, mtime: float) -> float:
-    try:
-        return max(mtime, (path / USE_STAMP).lstat().st_mtime)
-    except FileNotFoundError:
-        return mtime
+    return finished_output.form_folder_use(
+        path, guard, uses, platform=sys.platform, check_hold=lambda target: bool(build_hold_targets([target], {})),
+        read_linux_uses=process_uses, read_mac_use=mac_build_process_use,
+    )
 
 
 def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.RemovalList | removal_guard.ListMode,
@@ -2577,63 +2065,15 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                 if inner.is_dir(follow_symlinks=False):
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
-        assess_whole_folder(guard, path, plan, "idle build folder")
-
-
-def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
-                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
-                        uses: Mapping[str, TargetUse] | None = None) -> None:
-    """List one whole folder that passes the guard, the folder locks and the use check."""
-    try:
-        with guard.check(path) as checked, form_folder_locks(path) as lease:
-            checked.recheck()
-            kept = lease if isinstance(lease, str) else form_folder_use(path, guard, uses)
-            if kept:
-                print(f"kept {str(path)!r}: {kept}")
-                return
-            size = directory_blocks(str(path))
-            stamp = removal_guard.fingerprint(path, checked)
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_checked(checked, size, reason, stamp)
-            print(f"would remove {path}: {gib(size)}" + ("" if reason == "idle build folder" else f" ({reason})"))
-    except (OSError, removal_guard.Refused) as error:
-        print(f"kept {path}: {removal_guard.single_line(error)}")
+        finished_output.assess_whole_folder(guard, path, plan, "idle build folder", check_use=form_folder_use)
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
-    if row.path != row.anchor:
-        return removal_guard.Kept("a whole build folder must match the selected path")
-    path = str(row.path)
-    settings = conf.read("lint")
-    with guard.check(row.path) as checked, form_folder_locks(row.path) as lease:
-        checked.recheck()
-        if isinstance(lease, str):
-            return removal_guard.Kept(lease)
-        if reason := form_folder_use(row.path, guard):
-            return removal_guard.Kept(reason)
-        if form_last_used(row.path, checked.info.st_mtime) > row.assessed_ns / 1_000_000_000:
-            return removal_guard.Kept("the build folder was used after assessment")
-        row.verify(checked)
-        account = remove_checked_entry(checked, lease)
-        cause: Literal["budget take", "floor take", "finished worktree"] = (
-            "floor take" if row.reason == "below the free-space floor"
-            else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
-        extent = "partial" if account.failures else "whole"
-        stamp_error = ""
-        if account.removed and not account.failures:
-            try:
-                record_target_deletes([path], known_targets=[path], lint_settings=settings)
-            except OSError as error:
-                stamp_error = f"cannot save the deletion stamp: {removal_guard.single_line(error)}"
-        if account.removed and not record_sweep_removal(path, cause, account.bytes, extent, time.time()):
-            if not account.failures:
-                detail = "cannot save the removal in the build log"
-                return removal_guard.Removed(f"{stamp_error}. {detail}" if stamp_error else detail)
-            return removal_guard.Kept("cannot save the partial removal in the build log")
-        if account.failures or not account.removed:
-            return removal_guard.Kept("removal did not complete")
-        return removal_guard.Removed(stamp_error)
+    return finished_output.remove_listed_output(
+        row, guard, check_use=form_folder_use,
+        record_delete=lambda path: record_target_deletes([path], known_targets=[path]),
+    )
 
 
 def directory_blocks(directory: str, seen: set[InodeKey] | None = None,
@@ -2655,49 +2095,14 @@ def measure_directory(directory: str, walk: CacheFolderWalk,
         return DirectoryMeasurement(0, walk.folders[directory].folder_bytes)
     total = 0
     folder_total = 0
-    frontier = [directory]
-    while frontier:
-        try:
-            with os.scandir(frontier.pop()) as entries:
-                listed = list(entries)
-        except OSError:
+    for key, size in folder_file_blocks(directory, excluded):
+        first = key not in walk.first_folder
+        if not walk.observe(key, directory, size):
             continue
-        for entry in listed:
-            try:
-                stat = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if entry.is_dir(follow_symlinks=False):
-                if entry.path not in excluded:
-                    frontier.append(entry.path)
-                continue
-            key = (stat.st_dev, stat.st_ino)
-            size = stat.st_blocks * 512
-            first = key not in walk.first_folder
-            if not walk.observe(key, directory, size):
-                continue
-            folder_total += size
-            if first and key not in counted_inodes:
-                total += size
+        folder_total += size
+        if first and key not in counted_inodes:
+            total += size
     return DirectoryMeasurement(total, folder_total)
-
-
-def try_lock(path: str, *, create: bool = True) -> int | None:
-    """An exclusive lock on path, created if missing, without waiting; None when
-    another process holds it."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    if create:
-        flags |= os.O_CREAT
-    try:
-        fd = os.open(path, flags, 0o600)
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    return fd
 
 
 def prune_doc_index(roots: list[str], budget: int, dry_run: bool, *,
@@ -3320,27 +2725,6 @@ def floor_record_path() -> Path:
     return tmp_sweep.state_dir() / f"{stem}.json"
 
 
-def _finite_number(value: object) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def target_deletes_path() -> Path:
-    from scripts.lint import tmp_sweep
-
-    return tmp_sweep.state_dir() / tmp_sweep.TARGET_DELETES_NAME
-
-
-def read_target_deletes(path: Path, now: float) -> dict[str, float]:
-    try:
-        raw = cast(object, json.loads(path.read_text()))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    return {root: float(at) for root, at in cast(dict[str, object], raw).items()
-            if _finite_number(at) and now - DAY_SECONDS <= at <= now}
-
-
 def record_target_deletes(paths: Sequence[str], *, known_targets: Sequence[str] = (),
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> None:
@@ -3353,16 +2737,7 @@ def record_target_deletes(paths: Sequence[str], *, known_targets: Sequence[str] 
         target = enclosing_cargo_target(path, lint_settings=lint_settings)
         if isinstance(target, EnclosingCargoTarget):
             roots.add(target.folder)
-    if not roots:
-        return
-    path = target_deletes_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        now = time.time()
-        deleted = read_target_deletes(path, now)
-        deleted.update(dict.fromkeys(roots, now))
-        write_text_atomic(path, json.dumps(deleted) + "\n")
+    finished_output.record_deleted_targets(roots)
 
 
 def floor_record_or_new(previous: NoFloorRecord | FloorRecord, free: int) -> FloorRecord:
@@ -3388,11 +2763,11 @@ def read_floor_record(path: Path) -> NoFloorRecord | FloorRecord:
     caches = data.get("build_cache_bytes")
     alert = data.get("last_alert_at")
     push = data.get("last_push_at")
-    if not _finite_number(measured) or not _finite_number(free) or not _finite_number(caches):
+    if not finite_number(measured) or not finite_number(free) or not finite_number(caches):
         return NoFloorRecord()
-    if alert is not None and not _finite_number(alert):
+    if alert is not None and not finite_number(alert):
         return NoFloorRecord()
-    if push is not None and not _finite_number(push):
+    if push is not None and not finite_number(push):
         return NoFloorRecord()
     history = DeliveredAlert(float(alert)) if alert is not None else NoDeliveredAlert()
     push_history = DeliveredAlert(float(push)) if push is not None else NoDeliveredAlert()
@@ -3406,11 +2781,11 @@ def read_floor_record(path: Path) -> NoFloorRecord | FloorRecord:
         saved = cast(dict[str, object], saved_alert)
         pid, started = saved.get("pid"), saved.get("started_at")
         if _valid_pid(pid):
-            if _finite_number(started):
+            if finite_number(started):
                 lock_alert = DeliveredFloorLockAlert(pid, float(started))
             observed = saved.get("first_observed_at")
             delivered = saved.get("alert_delivered")
-            if _finite_number(observed) and observed >= 0 and isinstance(delivered, bool):
+            if finite_number(observed) and observed >= 0 and isinstance(delivered, bool):
                 lock_alert = (ReportedUnreadableFloorHold(pid, float(observed)) if delivered
                               else ObservedUnreadableFloorHold(pid, float(observed)))
     filesystem = data.get("filesystem", "")
@@ -3427,7 +2802,7 @@ def read_floor_record(path: Path) -> NoFloorRecord | FloorRecord:
         identity = saved_channels.get("identity")
         if isinstance(identity, str) and identity:
             since = saved_channels.get("rearm_since")
-            rearm = AboveRearmLine(float(since)) if _finite_number(since) else BelowRearmLine()
+            rearm = AboveRearmLine(float(since)) if finite_number(since) else BelowRearmLine()
             try:
                 if saved_channels.get("retiring") is True or "recovery" in saved_channels:
                     # Old recovery records can already have retired the fall key.
@@ -4137,15 +3512,6 @@ def retire_floor_fall(identity: str, *, machine: FloorMachine,
     return dropped is not None
 
 
-from scripts.message import sessions
-
-
-@dataclass(frozen=True)
-class BuildHoldTarget:
-    """A target reserved for a named build hold holder, including between steps."""
-
-    holder: str
-
 
 RootProtection = TargetUse | LockHeld | BuildHoldTarget | NoRecordedEvidence | UnverifiedCopyLease
 
@@ -4178,62 +3544,15 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     proc: str = PROC_DIR,
 ) -> dict[str, BuildHoldTarget]:
-    """Protect session workspaces and recently written build trees without reading build output."""
-    from scripts.build_hold import build_hold
-    if isinstance(lint_settings, UseConfiguredValue):
-        lint_settings = conf.read("lint")
-    state = build_hold.read_holders(build_hold.holder_directory())
-    if isinstance(state, build_hold.NoHolders):
-        return {}
-    records = sessions.live_sessions()
-    own_deletes = read_target_deletes(target_deletes_path(), time.time())
-    protected: dict[str, BuildHoldTarget] = {}
-    lookback = lint_settings.number("sweep_holder_lookback_seconds")
-    delete_grace = lint_settings.number("sweep_delete_stamp_grace_seconds")
-    tree_depth = lint_settings.whole("sweep_max_tree_depth")
-    for holder in state.holders:
-        folders: list[Path] = []
-        for record in records:
-            if record["sessionId"] != holder.key:
-                continue
-            try:
-                folder = Path(os.readlink(Path(proc) / str(record["pid"]) / "cwd")).resolve(strict=True)
-            except OSError:
-                continue
-            if folder.is_dir():
-                folders.append(folder)
-        if not folders:
-            print(f"lint sweep: {holder.name} holds natedev builds; its working folder was not found")
-        # Allow the configured interval for clock and filesystem differences.
-        changed_since = holder.since.timestamp() - lookback
-        for root in targets:
-            if root in protected:
-                continue
-            index = OUTPUT_ROOTS.get()
-            mapped_hold = any(
-                any(folder == mapping.workspace_root or folder.is_relative_to(mapping.workspace_root)
-                    for folder in folders)
-                for position in index.output_owners.get(Path(root), ())
-                for mapping in (index.workspaces[position],))
-            if mapped_hold or any(Path(root).resolve().is_relative_to(folder) for folder in folders):
-                protected[root] = BuildHoldTarget(holder.name)
-                continue
-            if root not in known_trees:
-                known_trees[root] = _build_trees(root, tree_depth, lint_settings=lint_settings)
-            own_delete = own_deletes.get(str(Path(root).resolve()), float("-inf"))
-            paths = [os.path.join(root, USE_STAMP)]
-            for tree in known_trees[root]:
-                paths.extend([tree, *(os.path.join(tree, name) for name in (*HASHED_DIRS, INCREMENTAL_DIR))])
-            for path in paths:
-                try:
-                    changed = os.stat(path).st_mtime
-                except OSError:
-                    continue
-                # A delete changes its parent folder's mtime; allow the configured timestamp tolerance.
-                if changed >= changed_since and changed > own_delete + delete_grace:
-                    protected[root] = BuildHoldTarget(holder.name)
-                    break
-    return protected
+    return finished_output.build_hold_targets(
+        targets, known_trees, lint_settings=lint_settings, proc=proc, mapped_workspaces=hold_workspaces,
+        read_trees=lambda root, depth, settings: _build_trees(root, depth, lint_settings=settings),
+    )
+
+
+def hold_workspaces(target: Path) -> tuple[Path, ...]:
+    index = OUTPUT_ROOTS.get()
+    return tuple(index.workspaces[position].workspace_root for position in index.output_owners.get(target, ()))
 
 
 def floor_roots(*, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> tuple[str, ...]:
@@ -4589,7 +3908,7 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
             if not isinstance(record, dict):
                 raise ValueError("invalid mirror record")
             run = cast(Mapping[str, object], record).get("last_use")
-            if _finite_number(run):
+            if finite_number(run):
                 last_use = max(last_use, run)
     return MacOutputObservation(removal_guard.identity(checked.info), accessed, last_use, tuple(sorted(locks)))
 
@@ -5959,24 +5278,10 @@ def parse_sweep_removals(rows: Iterable[dict[str, object]]) -> list[SweepRemoval
     events: list[SweepRemoval] = []
     for row in rows:
         at, path, cause = row.get("at"), row.get("path"), row.get("cause")
-        if (_finite_number(at) and isinstance(path, str) and os.path.isabs(path)
+        if (finite_number(at) and isinstance(path, str) and os.path.isabs(path)
                 and cause in ("budget take", "floor take")):
             events.append(SweepRemoval(float(at), path, cast(RebuildCause, cause)))
     return events
-
-
-def record_sweep_removal(target: str,
-                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree", "copy release"],
-                         bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
-    """One build-log row per target take, including when stdout is discarded."""
-    from scripts.buildlog import record
-
-    try:
-        record.sweep_trim(os.path.abspath(target), bytes_freed, extent, cause, at)
-    except OSError as error:
-        print(f"lint sweep: could not record removal of {target}: {error}", file=sys.stderr)
-        return False
-    return True
 
 
 def read_sweep_removals() -> list[SweepRemoval]:
@@ -6074,13 +5379,13 @@ def read_rebuild_evidence(root: Path) -> RebuildEvidence:
         ended = datetime.fromisoformat(end).timestamp() if isinstance(end, str) else started
         crates = row.get("crates_compiled")
         seconds = row.get("finished_s")
-        if not _finite_number(seconds):
+        if not finite_number(seconds):
             seconds = row.get("duration_s")
         workspace = row.get("worktree")
         workspace = workspace if isinstance(workspace, str) and workspace else folder
         steps.append(RebuildStep(os.path.normpath(folder), os.path.normpath(workspace), started, ended,
-                                 int(crates) if _finite_number(crates) else 0,
-                                 max(0.0, float(seconds)) if _finite_number(seconds) else 0.0))
+                                 int(crates) if finite_number(crates) else 0,
+                                 max(0.0, float(seconds)) if finite_number(seconds) else 0.0))
     return RebuildEvidence(sorted(steps, key=lambda step: step.started_at), sorted(trims, key=lambda trim: trim.at))
 
 
@@ -6205,9 +5510,6 @@ def rebuilds_main(argv: list[str]) -> int:
     return 0
 
 
-FINISHED_REASON = "finished build folder"
-
-
 FINISHED_WORKTREE_REASON = "finished worktree"
 
 
@@ -6302,84 +5604,6 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
     return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
 
 
-def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
-    """Check that the worktree of an output folder is gone while its repository folder stays."""
-    repository = copy_record.worktree_root() / form.repo
-    return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
-            and not os.path.lexists(repository / form.unit / form.short_name))
-
-
-@dataclass(frozen=True)
-class FinishedNumberedCopy:
-    """A numbered copy selected for the guarded removal check."""
-
-    path: Path
-
-
-@dataclass(frozen=True)
-class FinishedBuildFolders:
-    worktree_outputs: tuple[Path, ...] = ()
-    numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
-
-
-def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
-                           cutoff: float) -> FinishedBuildFolders:
-    """List saved copy removals and expired folders for review, and assess finished worktree output."""
-    copy_paths: set[Path] = set()
-    for record in build_folders.numbered_copy_records():
-        if isinstance(record, build_folders.NumberedCopyRemovalPending):
-            path = record.copy.path
-            copy_paths.add(path)
-            print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
-    finished: list[Path] = []
-    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
-        if isinstance(form, build_folders.WorktreeOutput) and worktree_removed(form):
-            finished.append(path)
-            continue
-        if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
-            continue
-        if isinstance(form, build_folders.BuildCopy):
-            copy_paths.add(path)
-        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-        if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
-    if finished:
-        try:
-            guard = removal_guard.read()
-        except removal_guard.Refused as error:
-            print(f"kept {len(finished)} finished build folders: {removal_guard.single_line(error)}")
-        else:
-            uses = process_uses([str(path) for path in finished])
-            for path in finished:
-                assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
-
-
-def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float) -> int:
-    """Use the numbered copy claim to check a listed copy again before removal."""
-    from scripts.lib import build_copies
-
-    path = str(row.path)
-    status = 0
-    try:
-        size = directory_blocks(path)
-        try:
-            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
-        except build_copies.CopyGitFailure as error:
-            print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
-            status = 1
-    except build_copies.CopyNoLongerExpired as error:
-        print(f"kept {path!r}: {error}")
-        return 0
-    except (build_copies.BuildFolderInUse, OSError, subprocess.SubprocessError) as error:
-        print(f"kept {path!r}: {removal_guard.single_line(error)}")
-        return 1
-    print(f"removed numbered copy {path!r}")
-    return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1
-
-
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
 
@@ -6391,7 +5615,8 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else FinishedBuildFolders()
+    finished = (finished_output.finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root)
+                else finished_output.FinishedBuildFolders())
     worktree_rows = finished_worktree_rows(plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
@@ -6406,7 +5631,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     for row in worktree_rows:
         status |= remove_finished_worktree(row)
     for copy in finished.numbered_copies:
-        status |= remove_finished_numbered_copy(copy, cutoff=cutoff)
+        status |= finished_output.remove_finished_numbered_copy(copy, cutoff=cutoff)
     return status
 
 
