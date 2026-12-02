@@ -2097,7 +2097,7 @@ def remote_mirror(repository: KnownRepository, target: str = "mac", slot: int = 
     if isinstance(fixed := offload_fixed_folder.get(), HeldOffloadFolder):
         return str(fixed.path)
     if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
-        return f"{mac_mirror_root().relative}/{repository.name}"
+        raise ValueError("a Mac source checkout needs a fixed folder holder")
     if slot < 1:
         raise ValueError("slot must be positive")
     name = build_folders.repository_key_for(repository.policy_name, repository.key or repository.name)
@@ -2121,7 +2121,7 @@ def fixed_folder_record(identity: claim_state.ClaimIdentity, target: str, scope_
 
 @contextmanager
 def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
-                        repository: KnownRepository) -> Generator[None]:
+                        repository: KnownRepository) -> Generator[copies.RemoteFixedFolder]:
     """Hold the remote folder from source transfer through result transfer."""
     from scripts.copies import copies
 
@@ -2155,7 +2155,7 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 if not isinstance(value, str) or not Path(value).is_absolute() or "\n" in value:
                     raise ValueError("the remote host reported an invalid build folder")
                 path = Path(value)
-                scope = request_mirror(config, request, repository).repository
+                scope = request_repository_scope(request, repository)
                 folder = copies.RemoteFixedFolder(request.owner, scope, config.host, value, request.holder_session)
                 _ = inventory.enter_context(copies.remote_lease(folder))
                 pending = pending_start_path(target, identity, scope_key=controller.claim_scope_key)
@@ -2171,7 +2171,7 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
             _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
             token = offload_fixed_folder.set(HeldOffloadFolder(path))
             try:
-                yield
+                yield folder
             finally:
                 offload_fixed_folder.reset(token)
                 if (controller.fixed_clearance is FixedOffloadClearance.PERMITTED
@@ -2605,31 +2605,6 @@ def _probe_failure_reason(result: CapturedCommandResult, timeout_s: float) -> st
         return next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
                     f"SSH probe exited with status {result.status}")
     return "the probe answer could not be read"
-
-
-def prepare_mac_probe_mirrors(root: str, wait_seconds: float, mirrors: Sequence[str]) -> None:
-    """Serve mirror setup requests from older coordinators during rollout."""
-    from scripts.copies import copies
-
-    deadline = build_folders.MacFloorWaitDeadline(time.monotonic() + wait_seconds)
-    directory = MacMirrorRoot(root).local_path()
-    timed_out = False
-    for request in mirrors:
-        index, _, mirror = request.partition(":")
-        path = directory / mirror
-        try:
-            with build_folders.mac_mirror_hold(path, build_folders.MacMirrorHold.SHARED, deadline=deadline, root=directory):
-                copies.probe_remote_folder(str(path))
-        except TimeoutError as error:
-            if not timed_out:
-                print(error, file=sys.stderr)
-                timed_out = True
-            print(f"mirror_setup={index}\tfailed")
-        except (copies.CopyError, OSError) as error:
-            print(error, file=sys.stderr)
-            print(f"mirror_setup={index}\tfailed")
-        else:
-            print(f"mirror_setup={index}\tready")
 
 
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
@@ -3799,16 +3774,14 @@ def mac_cleanup_scope(saved: claim_state.SavedMacRepository) -> MirrorScope:
 
 @contextmanager
 def mac_cleanup_lease(saved: claim_state.SavedMacRepository,
-                      host: str, target: str, *, mirror_root: MacMirrorRoot | None = None) -> Generator[None, None, None]:
+                      host: str, _target: str, *, mirror_root: MacMirrorRoot | None = None) -> Generator[None, None, None]:
     """Protect the saved mirror or all mirrors on the recorded host during cleanup."""
     from scripts.copies import copies
 
     scope = mac_cleanup_scope(saved)
-    path = (f"{mirror_root.relative}/{scope.name}"
-            if mirror_root is not None and isinstance(scope, KnownRepository) else None)
     lease = (copies.remote_host_lease(host, exclusive=True) if isinstance(scope, AllMirrors) else
              copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(scope.name), host,
-                                                      path if path is not None else remote_mirror(scope, target), "")))
+                 f"{(mirror_root if mirror_root is not None else mac_mirror_root()).relative}/{scope.name}", "")))
     with lease:
         yield
 
@@ -3925,8 +3898,7 @@ def claimed_run(
         if isinstance(copied, TreeCopyFailed):
             return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
         copy_seconds = elapsed_seconds(copy_started)
-        if not fixed_folder:
-            copies.register_remote(request_mirror(config, request, repository))
+        copies.precheck_copy_owner(request.owner)
         identity = controller.claim_identity
         native_verdict = (NativeMacVerdictChannel(
             start_fence_relative(identity, request.target, scope_key=controller.claim_scope_key),
@@ -4644,6 +4616,7 @@ def run_offload(
     repository = decision
     try:
         with ExitStack() as admission_leases:
+            copies.precheck_copy_owner(request.owner)
             root_token = offload_mirror_root.set(mac_mirror_root())
             _ = admission_leases.callback(offload_mirror_root.reset, root_token)
             try:
@@ -4674,25 +4647,34 @@ def run_offload(
         return DeclinedMacRun("copy", elapsed_seconds(started), str(error))
 
 
-def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> copies.RemoteMirror:
+def request_repository_scope(request: OffloadRequest, repository: KnownRepository) -> copies.SelectedRepository:
     from scripts.copies import copies
 
     scope = request.repository_scope
-    if isinstance(scope, copies.AllRepositories):
-        scope = copies.SelectedRepository(repository.name)
-    return copies.RemoteMirror(request.owner, scope, config.host,
-                               remote_mirror(repository, request.target, request.slot),
-                               request.holder_session)
+    return copies.SelectedRepository(repository.name) if isinstance(scope, copies.AllRepositories) else scope
+
+
+def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> copies.RemoteMirror:
+    """Name the coordinator lease that excludes historical Mac cleanup."""
+    from scripts.copies import copies
+
+    target = request.target or "mac"
+    path = (f"{mac_mirror_root().relative}/{repository.name}"
+            if eligibility.configured_ssh_target(target).platform == "macos"
+            else remote_mirror(repository, target, request.slot))
+    return copies.RemoteMirror(request.owner, request_repository_scope(request, repository),
+                               config.host, path, request.holder_session)
 
 
 def request_remote_folder(config: OffloadConfig, request: OffloadRequest,
                           repository: KnownRepository) -> copies.RemoteFolderRegistration:
     from scripts.copies import copies
 
-    mirror = request_mirror(config, request, repository)
+    scope = request_repository_scope(request, repository)
+    path = remote_mirror(repository, request.target, request.slot)
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
-        return copies.RemoteFixedFolder(mirror.owner, mirror.repository, mirror.host, mirror.path, mirror.session)
-    return mirror
+        return copies.RemoteFixedFolder(request.owner, scope, config.host, path, request.holder_session)
+    return copies.RemoteMirror(request.owner, scope, config.host, path, request.holder_session)
 
 
 def cleanup_taken_over_claim(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
@@ -4803,17 +4785,12 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
         return DeclinedMacRun("state", elapsed_seconds(started), "The claim has a different mirror than the lease")
     repository = KnownRepository(saved.mirror_name, saved.key)
     selected = replace(request, slot=claim.slot)
-    target = request.target or "mac"
-    fixed = False
     released: ClaimReleaseConfirmed | ClaimReleaseUnconfirmed = ClaimReleaseConfirmed()
     try:
         with ExitStack() as remote_folder:
             try:
-                if target == "mac" and isinstance(
-                        build_folders.build_folder_form(target), build_folders.FixedRepositoryBuildFolders):
-                    controller.fixed_clearance = FixedOffloadClearance.PENDING
-                    _ = remote_folder.enter_context(remote_fixed_folder(controller, config, selected, repository))
-                    fixed = True
+                controller.fixed_clearance = FixedOffloadClearance.PENDING
+                _ = remote_folder.enter_context(remote_fixed_folder(controller, config, selected, repository))
             except (OSError, ValueError, subprocess.SubprocessError, copies.CopyError) as error:
                 if isinstance(controller.pending, SettledDispatchOperations):
                     _ = release_claim(controller, request.target)
@@ -4824,20 +4801,19 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 return DeclinedMacRun("state", elapsed_seconds(started), str(error))
             result = claimed_run(controller, config, selected, repository, started)
     finally:
-        if fixed and controller.fixed_clearance is FixedOffloadClearance.CONFIRMED:
+        if controller.fixed_clearance is FixedOffloadClearance.CONFIRMED:
             released = finish_offload_claim(controller, request.target,
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
-    if fixed:
-        if controller.fixed_clearance is not FixedOffloadClearance.CONFIRMED:
-            # These results already keep the claim with their own cause, such as a saved outage fence.
-            if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage)):
-                return result
-            if isinstance(result, (PassedOnMac, FailedOnMac)):
-                print("mac_test: the fixed build folder clearance is unconfirmed", file=sys.stderr, flush=True)
-                return result
-            return MacCleanupUnconfirmed(elapsed_seconds(started), "the fixed build folder clearance is unconfirmed")
-        if isinstance(released, ClaimReleaseUnconfirmed):
-            return MacCleanupUnconfirmed(elapsed_seconds(started), released.reason)
+    if controller.fixed_clearance is not FixedOffloadClearance.CONFIRMED:
+        # These results already keep the claim with their own cause, such as a saved outage fence.
+        if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage)):
+            return result
+        if isinstance(result, (PassedOnMac, FailedOnMac)):
+            print("mac_test: the fixed build folder clearance is unconfirmed", file=sys.stderr, flush=True)
+            return result
+        return MacCleanupUnconfirmed(elapsed_seconds(started), "the fixed build folder clearance is unconfirmed")
+    if isinstance(released, ClaimReleaseUnconfirmed):
+        return MacCleanupUnconfirmed(elapsed_seconds(started), released.reason)
     return result
 
 

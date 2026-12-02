@@ -464,7 +464,6 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(len(path.parts), 6)
             self.assertEqual(path.name, f"linux-s{slot}")
             self.assertNotIn("..", path.parts)
-        self.assertEqual(offload.remote_mirror(first_id), ".local/state/mac-test/test-mirror/project")
 
     def test_invalid_legacy_numbers_never_confirm_a_claim(self) -> None:
         for output in ("claimed\nslot: 0\n", "claimed\nslot: -1\n", "claimed\nslot: x\n",
@@ -482,7 +481,9 @@ class RepositoryClaimTests(unittest.TestCase):
             self.fail("The repository must have a known identity")
         self.assertEqual(identity.name, ".claude")
         self.assertEqual(identity.key, "https://github.com/nate/claude_commands")
-        self.assertEqual(offload.remote_mirror(identity), ".local/state/mac-test/test-mirror/.claude")
+        saved = claim_state.mac_repository_identity(str(root))
+        assert isinstance(saved, claim_state.MacMirrorIdentity)
+        self.assertEqual(saved.mirror_name, ".claude")
         paths = mac_test.state_paths("mac")
         path = paths.claims / ".claude.json"
         path.parent.mkdir(parents=True)
@@ -522,7 +523,8 @@ class RepositoryClaimTests(unittest.TestCase):
         identity = eligibility.repository_identity(root)
         if not isinstance(identity, eligibility.KnownRepository):
             self.fail("The repository must have a known identity")
-        self.assertEqual(offload.remote_mirror(identity, "darwin"), ".local/state/mac-test/test-mirror/project")
+        with self.assertRaisesRegex(ValueError, "needs a fixed folder holder"):
+            _ = offload.remote_mirror(identity, "darwin")
         self.assertEqual(self.claim("darwin", root, 101)[0], 0)
         self.assertEqual(self.claim("darwin", root, 102)[0], 11)
         saved = claim_state.mac_repository_identity(str(root))

@@ -1610,7 +1610,7 @@ class OffloadCommandTests(OffloadCommandFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-unit\n",
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
                                  template="build_folders")
 
     def install_real_fixed_folder_transport(self, *, hold_receiver: bool = False, delay_cleanup: bool = False) -> None:
@@ -1868,39 +1868,21 @@ sys.exit(255 if {drop_clearance!r} else 0)
         self.assertTrue(claim_state.claim_pending_start(
             claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim).exists())
 
-    def test_fixed_mac_holder_accepts_and_ignores_the_old_mirror_suffix(self) -> None:
+    def test_fixed_mac_holder_refuses_the_old_mirror_suffix(self) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
-        home = Path(self.environment["HOME"])
-        legacy = home / FIXTURE_MIRROR_ROOT / self.mac_repository().mirror_name / "target"
-        legacy.parent.mkdir(parents=True)
-        _ = (legacy.parent / floor_claims.MIRROR_MARK).write_text("registered remote mirror\n")
-        fixed = self.build_root / "hana/mac/target"
-        legacy.mkdir()
-        fixed.mkdir(parents=True)
-        _ = (legacy / "warm").write_bytes(b"Mirror output")
-        _ = (fixed / "current").write_bytes(b"Fixed output")
-        repository = f"hana/{FIXTURE_MIRROR_ROOT}/{legacy.parent.name}"
         state = Path("dispatch/old-coordinator.folder")
-        command = shlex.join(["py", "mac_queue_run.py", "hold-offload-folder", "mac", repository, "verify", str(state)])
+        command = shlex.join(["py", "mac_queue_run.py", "hold-offload-folder", "mac",
+                              f"hana/{FIXTURE_MIRROR_ROOT}/hana", "verify", str(state)])
 
-        with (mock.patch.dict(os.environ, self.environment, clear=True),
-              build_folders.mac_mirror_hold(
-                  legacy.parent, build_folders.MacMirrorHold.EXCLUSIVE, root=legacy.parent.parent,
-              ) as lease):
-            self.assertIsInstance(lease, int)
-            result = RUN_SUBPROCESS([str(self.stub_directory / "fixed-folder-holder"), command],
-                                    input="+\n", text=True, capture_output=True, env=self.environment,
-                                    timeout=TEST_HANG_GUARD_SECS)
+        result = RUN_SUBPROCESS([str(self.stub_directory / "fixed-folder-holder"), command],
+                               input="+\n", text=True, capture_output=True, env=self.environment,
+                               timeout=TEST_HANG_GUARD_SECS)
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["build_folder=" + json.dumps(str(fixed.parent)),
-                                                    "build_folder_confirmed"])
-        self.assertEqual(list(legacy.iterdir()), [legacy / "warm"])
-        self.assertEqual((legacy / "warm").read_bytes(), b"Mirror output")
-        self.assertEqual(list(fixed.iterdir()), [fixed / "current"])
-        self.assertEqual((fixed / "current").read_bytes(), b"Fixed output")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("the offload request must name only a repository", result.stderr)
+        self.assertEqual(result.stdout, "")
         self.assertFalse((Path(self.environment["HOME"]) / state).exists())
-        self.assertFalse(build_folders.copy_keep_file(fixed.parent).exists())
+        self.assertFalse((self.build_root / "hana/mac").exists())
 
     def test_fixed_mac_holder_saves_no_record_without_acknowledgement(self) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
@@ -1980,6 +1962,18 @@ sys.exit(255 if {drop_clearance!r} else 0)
         ran = next(event["args"][-1] for event in self.events_for("ssh") if "lint nextest" in event["args"][-1])
         self.assertIn(f"cd {shlex.quote(str(checkout))}", ran)
         self.assertIn(f"CARGO_BUILD_BUILD_DIR={shlex.quote(str(checkout / 'target'))}", ran)
+
+    def test_offload_uses_the_fixed_holder_when_the_local_form_is_per_unit(self) -> None:
+        checkout, holder = self.install_fixed_folder_ssh(drop_clearance=False)
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-unit\n")
+
+        result = self.command()
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(holder.read_text(), "released")
+        copied, = self.events_for("rsync")
+        self.assertIn(f":{shlex.quote(str(checkout))}/", copied["args"][-1])
+        self.assertFalse(self.claim_file.exists())
 
     def test_source_copy_interrupt_releases_claim_after_fixed_folder_clearance(self) -> None:
         _, holder = self.install_fixed_folder_ssh(drop_clearance=False)
@@ -2521,7 +2515,7 @@ select.select([], [], [], 2)
         self.sync_fixture()
         self.assert_declined(self.command(), "copy")
         probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
+        self.assertIn(".folder || exit 75", probe["args"][-1])
         self.assertIn("dispatch_start_settled=", settlement["args"][-1])
         self.assertIn("claim", probe)
         assert "claim" in probe
@@ -2635,7 +2629,6 @@ select.select([], [], [], 2)
 
                 with (mock.patch.object(remote, "local_machine", return_value="natedev"),
                       mock.patch.object(copies, "source_owner", return_value=owner.id),
-                      mock.patch.object(offload, "remote_mirror", return_value=str(mirror_path)),
                       mock.patch.object(offload, "copy_tree_with_key", side_effect=transfer),
                       mock.patch.object(copies, "remove_remote_mirror") as remove_peer):
                     result = self.command(direct_placement=True)
@@ -2643,7 +2636,6 @@ select.select([], [], [], 2)
                     if reused or fresh:
                         self.assertEqual(result.returncode, 75, result.stdout)
                         self.assertIn("copy owner is absent from staff", result.stdout)
-                        self.assertIn(f":{mirror_path}", result.stdout)
                         self.assertEqual(contents.read_text(), "new mirror contents" if fresh else "existing mirror contents")
                         self.assertEqual(copies.owned_remote_mirrors(owner.id), [])
                         remove_peer.assert_not_called()
@@ -2653,8 +2645,7 @@ select.select([], [], [], 2)
                             self.assertEqual(staff.authority_snapshot().by_id(owner.id),
                                              replace(owner, current_session=replacement))
                         else:
-                            self.assertEqual([mirror.path for mirror in copies.owned_remote_mirrors(owner.id)],
-                                             [str(mirror_path)])
+                            self.assertEqual(copies.owned_remote_mirrors(owner.id), [])
                 self.assertFalse(self.claim_file.exists())
 
     def test_copy_refusal_records_cleanup_without_receiver_proof_as_unconfirmed(self) -> None:
@@ -3004,10 +2995,12 @@ select.select([], [], [], 2)
             self.repository, "hana", "call", offload.NO_RESULT_FILE, (), owner="verify",
             holder_session="fixture-session", fetch=offload.FetchFolder("output"),
             environment=(("CLICOLOR", "call-value"),))
+        folder = offload.HeldOffloadFolder(self.root / "build/hana/mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
         with mock.patch.dict(os.environ, self.environment, clear=True):
             config = eligibility.read_config(self.config_path)
             remote = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
-            mirror = self.root / offload.remote_mirror(eligibility.KnownRepository("hana"))
+            mirror = folder.path
         mirror.mkdir(parents=True, exist_ok=True)
         _ = install_nextest_log_writer(self.root)
         lint = self.root / ".claude/scripts/lint/lint"
@@ -3033,10 +3026,12 @@ select.select([], [], [], 2)
         request = offload.OffloadRequest(
             self.repository, "hana", "call", offload.NO_RESULT_FILE, (), owner="verify", holder_session="fixture-session")
         repository = eligibility.KnownRepository("hana")
+        folder = offload.HeldOffloadFolder(self.root / "build/hana/mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
         with mock.patch.dict(os.environ, self.environment, clear=True):
             config = eligibility.read_config(self.config_path)
             cleanup = offload.remote_cleanup_command(config, request, repository)
-            mirror = self.root / offload.remote_mirror(repository, request.target, request.slot)
+            mirror = folder.path
         self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, cleanup)
         self.assertNotIn("rm -rf", cleanup)
         self.assertIn("MacRunTrim.LEASED_MIRROR", cleanup)
@@ -3072,7 +3067,9 @@ select.select([], [], [], 2)
         self.assert_claimed_commands()
 
         events = self.events()
-        self.assertEqual([event["command"] for event in events], ["ssh", "rsync", "ssh"])
+        self.assertEqual([event["command"] for event in events], ["ssh", "rsync", "ssh", "ssh"])
+        checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+        self.assertEqual(checkout, self.build_root / "hana/mac")
         ssh_arguments = [
             "-o",
             "BatchMode=yes",
@@ -3099,47 +3096,21 @@ select.select([], [], [], 2)
         self.assertNotIn("pmset", probe_script)
 
         copy = events[1]
-        exclude_argument = next(
-            argument
-            for argument in copy["args"]
-            if argument.startswith("--exclude-from=")
-        )
         session = (self.environment.get("CLAUDE_CODE_SESSION_ID")
                    or self.environment.get("CODEX_THREAD_ID") or f"pid-{os.getpid()}")
-        receiver_command = (
-            "~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py mirror-receive "
-            + "--path '.local'/'state'/'mac-test'/'test-mirror'/'hana' "
-            + shlex.join(["--owner", "verify",
-                          "--repository", "hana", "--session", session, "--", "rsync"])
-        )
-        receiver_argument = "--rsync-path=" + offload.after_mac_floor_group(
-            ".local/state/mac-test/test-mirror/hana", receiver_command)
-        self.assertEqual(
-            copy["args"],
-            [
-                "-rlpc",
-                "--stats",
-                "--compress",
-                "--delete",
-                receiver_argument,
-                "--exclude=/.mac-test-mirror",
-                "--exclude=/.copy-record.json",
-                "--exclude=/.copy-session",
-                exclude_argument,
-                "-e",
-                "ssh -o BatchMode=yes -o ConnectTimeout=6 "
-                + "-o ServerAliveInterval=15 -o ServerAliveCountMax=3",
-                "--timeout=120",
-                f"{self.repository}/",
-                "mac:.local/state/mac-test/test-mirror/hana/",
-            ],
-        )
-        self.assertEqual(copy.get("exclude"), "/.git\n/target\n/generated/\n")
+        receiver_argument = next(word for word in copy["args"] if word.startswith("--rsync-path="))
+        for fragment in ("run_after_mac_floor_group", "mirror-receive", "dispatch_start_settled=",
+                         checkout.as_posix().encode().hex(), copies.quote_shell_path_parts(str(checkout)),
+                         shlex.join(["--owner", "verify", "--repository", "hana", "--session", session])):
+            self.assertIn(fragment, receiver_argument)
+        self.assertIn("--exclude=/mac.keep", copy["args"])
+        self.assertEqual(copy["args"][-2:], [f"{self.repository}/", f"mac:{shlex.quote(str(checkout))}/"])
+        self.assertEqual(copy.get("exclude"), "/.git\n/target\n/generated/\n/.linux-run.json\n")
 
         run = events[2]["args"]
         self.assertEqual(run[: len(ssh_arguments)], ssh_arguments)
         raw_events = (self.stub_directory / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        raw_run = cast(CommandEvent, json.loads(raw_events[-1]))
+        raw_run = cast(CommandEvent, json.loads(raw_events[2]))
         launch = next(line for line in raw_run["args"][-1].splitlines() if "copies.py mirror-use " in line)
         wrapper, payload_start, _ = launch.partition(" -- sh -c ")
         self.assertEqual(payload_start, " -- sh -c ")
@@ -3147,7 +3118,7 @@ select.select([], [], [], 2)
         self.assertEqual([launcher, bytecode_mode, script_mode], ["~/.claude/scripts/lib/py", "-B", "-c"],
                          "the Mac launch must carry the floor lease wrapper")
         self.assertIn("run_after_mac_floor_group(", program)
-        self.assertEqual(bytes.fromhex(encoded_mirror).decode(), f"{FIXTURE_MIRROR_ROOT}/hana")
+        self.assertEqual(bytes.fromhex(encoded_mirror).decode(), str(checkout))
         remote = run[-1]
         remote_words, cleanup = split_mac_run_command(remote)
         self.assertIn("mac_cleanup=", cleanup)
@@ -3171,7 +3142,7 @@ select.select([], [], [], 2)
             ("", 0, 0, False),
         ):
             with self.subTest(stats=stats):
-                ssh = self.events_for("ssh")[-1]
+                ssh = events[2]
                 self.assertIn("claim", ssh)
                 assert "claim" in ssh
                 claim = ssh["claim"]

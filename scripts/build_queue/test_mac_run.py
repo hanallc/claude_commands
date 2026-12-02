@@ -402,7 +402,7 @@ sys.exit(71)
         assert isinstance(saved, claim_state.MacRepositoryIdentity)
         self.assertEqual(saved.mirror_name, "checkout")
         mac_test.write_json(held.path, {**held.record, "proc_start": "ended"})
-        ran = self.root / offload.remote_mirror(eligibility.KnownRepository(saved.mirror_name, saved.key))
+        ran = self.root / mirror_root / saved.mirror_name
         other = self.root / mirror_root / ".claude"
         ran.mkdir(parents=True)
         other.mkdir()
