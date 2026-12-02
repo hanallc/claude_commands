@@ -33,7 +33,7 @@ from scripts.alerts import switch
 from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
-from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, read_settings
+from scripts.aws_target.config import AwsOff, AwsOn, allowed_gate_types, aws_switch, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
@@ -196,7 +196,7 @@ def gpu_price_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
 
 def gate_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
     """Every type a cloud gate can launch or compare."""
-    return tuple(dict.fromkeys((*values.words('instance_types'), *values.words('price_compare_instance_types'),
+    return tuple(dict.fromkeys((*allowed_gate_types(values), *values.words('price_compare_instance_types'),
                                 *gpu_price_sizes(values))))
 
 
@@ -216,7 +216,7 @@ def spot_placement_requests(values: conf.ConfigRead) -> tuple[ledger.SpotPlaceme
     """Use the same ordered batches for each hour of the collection."""
     regions = tuple(dict.fromkeys(values.words('regions')))
     batches = tuple(regions[start:start + 10] for start in range(0, len(regions), 10))
-    gate_types = tuple(dict.fromkeys(values.words('instance_types')))
+    gate_types = tuple(dict.fromkeys(default_gate_types(values)))
     gate_32_vcpu = tuple(size for size in gate_types if ledger.gate_vcpus(size) == 32)
     pair, all_types = ledger.SpotPlacementTypeSet.GATE_32_VCPU, ledger.SpotPlacementTypeSet.ALL_GATE_TYPES
     regional, zonal = ledger.SpotPlacementScope.REGION, ledger.SpotPlacementScope.ZONE
