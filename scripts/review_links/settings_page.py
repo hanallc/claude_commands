@@ -374,8 +374,9 @@ def unlock_card() -> str:
             + setting_controls.go_button("github-unlock-go", "Go", page=console_tune.SETTINGS_PAGE,
                                          key=github_unlock.UNLOCK_DAYS_KEY)
             + '</div>' + (f'<ul class="unlock-machines">{machines}</ul>' if machines else '')
-            + '<p class="unlock-note">The new time applies now on both machines. '
-            + 'You do not need to run github-warmup now.</p>'
+            + '<p class="unlock-note">Each machine uses the new time at its next relock check, '
+            + 'a few minutes later. A Go does not need github-warmup. '
+            + 'A machine that is locked stays locked until you run github-warmup on it.</p>'
             + '<p class="unlock-note">One day before a machine locks, the Accounts page shows a warning on its '
             + 'GitHub unlock row. When a machine locks, your phone gets a message that names the machine '
             + 'and tells you to run github-warmup in a terminal there.</p></section>')

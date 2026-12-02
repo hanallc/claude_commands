@@ -18,7 +18,7 @@ from typing import Literal, TypedDict, cast
 
 from scripts.lib.user_zone import user_zone
 from scripts.production import producer_map, staff, the_list
-from scripts.review_links import change_page, list_page, review_actions, staff_names, studio_page
+from scripts.review_links import change_page, list_page, page_frame, review_actions, staff_names, studio_page
 
 QUEUE_ACTIONS = frozenset(("queue-bottom", "queue-top", "queue-move", "queue-start"))
 _ITEM_ID = re.compile(r"L[1-9]\d*")
@@ -214,7 +214,7 @@ def _row_html(row: QueueItem, context: QueueContext) -> str:
         number_html = f'<a class="org-num" href="{list_page.item_link(entry.keeper, entry.item.number)}">#{number}</a>'
         producer = (f'<span class="org-by"{context.names.style(entry.item.producer)}>'
                     + html.escape(context.members.page_name(entry.item.producer)) + '</span>')
-        kind = list_page.type_icon(the_list.item_type(entry.item))
+        kind = list_page.type_icon(the_list.item_type(entry.item), draw_icon=page_frame.icon_svg)
     else:
         number_html, producer, kind = f'<span class="org-num">#{number}</span>', '<span class="org-by"></span>', ''
     end = ''
