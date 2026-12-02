@@ -1095,9 +1095,12 @@ class GateWorker:
             pool.shutdown(wait=False, cancel_futures=True)
 
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
-                      live_prices: Sequence[ledger.RegionalSpotPrice] = ()) -> list[GateLaunchVariant]:
-        """Prefer available capacity, then the lowest Spot USD per hour, then the configured type order.
+                      live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
+                      outside_daily_limit: bool = False) -> list[GateLaunchVariant]:
+        """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
+        A type with fewer than min_runs_per_type finished runs of this kind in run_cost_days comes first, so
+        each type gets run evidence. A run outside the daily limit keeps the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
         types = values.words('instance_types')
@@ -1123,21 +1126,26 @@ class GateWorker:
             snapshot = ledger.LedgerEvidence()
         quotas = gate_quota_capacity(self.book.directory, snapshot, now,
                                      max_age=max_age, cooldown=cooldown)
-        def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool]:
+        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_type')
+        type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
+        def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
             fit = quotas.fit(variant)
-            return fit.recently_refused, fit.full, key in zones
+            return fit.recently_refused, fit.full, key in zones, type_runs[variant.instance_type] >= min_runs
         zone_prices = run_cost.current_zone_prices(self.book.directory, now, max_age)
         zone_prices.update({(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices})
         prices = run_cost.deployed_gate_prices(eligibility.variants, zone_prices)
-        if not prices:
-            return sorted(eligibility.variants, key=capacity_order)
         # The lowest Spot USD per hour wins; a full or refused region falls to the next cheapest.
-        def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool], bool, Decimal, int, int]:
+        def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool, bool], bool, Decimal, int, int]:
             position, variant = item
             price = prices.get(variant)
             return capacity_order(variant), price is None, price or Decimal(0), type_rank(variant), position
-        return [variant for _, variant in sorted(enumerate(eligibility.variants), key=order)]
+        ranked = ([variant for _, variant in sorted(enumerate(eligibility.variants), key=order)] if prices
+                  else sorted(eligibility.variants, key=capacity_order))
+        if ranked and type_runs[first := ranked[0].instance_type] < min_runs:
+            print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished {mode} runs '
+                  + f'in run_cost_days; min_runs_per_type={min_runs}.', flush=True)
+        return ranked
 
     def launch_switch(self, request: dict[str, object]) -> AwsOn | CloudDeclined:
         """Read the live switches before a worker sends a launch."""
@@ -1222,7 +1230,8 @@ class GateWorker:
             else:
                 readings = self.live_spot_prices(variants)
                 live_prices = [price for reading in readings if reading.used for price in reading.prices]
-                variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices)
+                variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices,
+                                              outside_daily_limit=OUTSIDE_DAILY_LIMIT in request)
                 if not variants:
                     self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                     return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
@@ -2638,7 +2647,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     if counted_interruption != folder.name:
                         attempt.interruptions += 1
                         counted_interruption = folder.name
-                        lost_boxes.append(lost_box(folder, aws_ended=True))
+                        lost_boxes.append(box := lost_box(folder, aws_ended=True))
+                        print(f'AWS ended a box; its passes were kept: {len(ledger.rows(box, "kept"))} modules.', flush=True)
                 else:
                     last_box_failure = outcome.reason
                     if counted_box_failure != folder.name:

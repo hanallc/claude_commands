@@ -64,6 +64,11 @@ class ScalerReadingFailed(Exception):
     """The child process gave no answer."""
 
 
+def no_answer_in(seconds: float) -> str:
+    """Name the time limit that ended a child without an answer."""
+    return f"the AWS child process gave no answer in {seconds:g} s"
+
+
 def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
                       daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                       spending_reader: GateSpendingReader | None = None) -> Eligibility:
@@ -110,10 +115,11 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
 
 
 class _Child:
-    """Keep one child process that answers one request at a time."""
+    """Keep one child process that answers one request at a time, each within the time limit of one AWS call."""
 
-    def __init__(self, provider_module: str) -> None:
+    def __init__(self, provider_module: str, answer_limit: Callable[[], float]) -> None:
         self.provider_module: str = provider_module
+        self.answer_limit: Callable[[], float] = answer_limit
         self.lock: threading.Lock = threading.Lock()
         self.process: subprocess.Popen[bytes] | None = None
         self.closed: threading.Event = threading.Event()
@@ -133,14 +139,30 @@ class _Child:
                     # close() ran while this request started the child.
                     _end(self.process)
             process = self.process
+            limit = self.answer_limit()
+            # A child without an answer in the limit ends, so its pipe read returns and the next request starts a new child.
+            expired = threading.Event()
+
+            def expire() -> None:
+                expired.set()
+                _ = process.kill()
+
+            late = threading.Timer(limit, expire)
+            late.daemon = True
+            late.start()
             try:
                 pickle.dump(request, cast(IO[bytes], process.stdin))
                 cast(IO[bytes], process.stdin).flush()
                 answer = cast(Eligibility | _Failure, pickle.load(cast(IO[bytes], process.stdout)))
             except Exception as error:
                 # After any fault the pipe can hold a part of a request, so the child ends.
+                late.cancel()
+                late.join()
                 _end(process)
+                if expired.is_set():
+                    raise ScalerReadingFailed(no_answer_in(limit)) from error
                 raise ScalerReadingFailed(str(error) or "the AWS process ended") from error
+            late.cancel()
         if isinstance(answer, _Failure):
             raise ScalerReadingFailed(answer.error)
         return answer
@@ -155,10 +177,10 @@ class _Child:
 class ScalerChild:
     """Read AWS availability in one child process and check AWS spending in a second one."""
 
-    def __init__(self, provider_module: str = PROVIDER_MODULE) -> None:
-        self.availability: _Child = _Child(provider_module)
+    def __init__(self, provider_module: str = PROVIDER_MODULE, *, answer_limit: Callable[[], float]) -> None:
+        self.availability: _Child = _Child(provider_module, answer_limit)
         # A spending check never waits for an availability reading of an evidence worker.
-        self.spending_child: _Child = _Child(provider_module)
+        self.spending_child: _Child = _Child(provider_module, answer_limit)
         self.spending_thread: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aws-spending")
 
     def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,

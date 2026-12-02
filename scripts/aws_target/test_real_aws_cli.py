@@ -373,6 +373,9 @@ def run_fixtures(names: Sequence[str], collection: CommandCollection, endpoint: 
         cast(Callable[..., None], original_init_process)(process, args, *extra, **kwargs)
 
     output = StringIO()
+    # The first test load in a process starts its test run folder and sets TMPDIR (python_startup/sitecustomize.py).
+    # Load before the fixture environment, so that start cannot move tempfile out of the fixture root.
+    suites = [(name, unittest.TestLoader().loadTestsFromName(name)) for name in names]
     with (mock.patch.dict(os.environ, environment, clear=True),
             mock.patch.object(tempfile, 'tempdir', str(collection.root)),
             mock.patch.object(subprocess.Popen, '__init__', new=guarded_init),
@@ -384,9 +387,8 @@ def run_fixtures(names: Sequence[str], collection: CommandCollection, endpoint: 
             mock.patch.object(test_test_identity.IdentityCommands, 'execute',
                               new=collection.fixture_executor(test_test_identity.IdentityCommands.execute)),
             redirect_stdout(output), redirect_stderr(output)):
-        for name in names:
+        for name, tests in suites:
             collection.fixture = name
-            tests = unittest.TestLoader().loadTestsFromName(name)
             result = unittest.TextTestRunner(stream=output, verbosity=0).run(tests)
             if collection.refusals:
                 raise AssertionError('\n'.join(collection.refusals))
