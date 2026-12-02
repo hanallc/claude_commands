@@ -3879,6 +3879,53 @@ class RefusalWatchTests(unittest.TestCase):
             _ = accounts.set_group_account("units", "claude2", why="forwarded move")
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
+    def test_forwarded_move_by_hand_waits_for_the_quota_check_and_refuses_for_a_move(self) -> None:
+        path = self.groups()
+        _ = write_config_fixture(conf.path("accounts"), "role_map_busy_retry_seconds=0.1\n")
+        refusals: list[str] = []
+        held = [accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK)]
+
+        def transport(arguments: tuple[str, ...]) -> str:
+            if held:
+                self.assertEqual(moves.read_move_progress(), ())
+                with held.pop():
+                    return self.forwarded(arguments, refusals)
+            waiting, = moves.read_move_progress()
+            row, = waiting.members
+            self.assertIsInstance(row.state, moves.MemberWaiting)
+            self.assertEqual(cast(moves.MemberWaiting, row.state).holder, "the quota check")
+            return self.forwarded(arguments, refusals)
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=transport)):
+            _ = accounts.set_group_account("units", "claude2", why="forwarded move",
+                                           hand_wait=moves.HandMoveWait("units", "claude2", moves.MoveInitiator.HAND))
+        self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON])
+        self.assertEqual(moves.read_move_progress(), ())
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+
+        def move_holds(arguments: tuple[str, ...]) -> str:
+            return self.forwarded(arguments, refusals)
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=move_holds),
+              accounts.claim_group_selection("units"), self.assertRaises(accounts.GroupMoveBusy)):
+            _ = accounts.set_group_account("units", "claude3", why="forwarded move",
+                                           hand_wait=moves.HandMoveWait("units", "claude3", moves.MoveInitiator.HAND))
+        self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON, moves.GROUP_MOVE_BUSY_REASON])
+        self.assertEqual(moves.read_move_progress(), ())
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+
+    def forwarded(self, arguments: tuple[str, ...], refusals: list[str]) -> str:
+        """Run the forwarded command as the role map host; keep and raise its refusal as ssh does."""
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error):
+            code = accounts.main(list(arguments))
+        if code:
+            refusals.append(error.getvalue().strip())
+            raise role_map.RemoteCommandRefused(refusals[-1])
+        return output.getvalue()
+
     def test_a_due_queue_head_waits_for_a_hand_group_move(self) -> None:
         path = self.groups()
         _ = self.owner("unit", host="unit")

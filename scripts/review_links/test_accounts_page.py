@@ -172,7 +172,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("by hand · brain session · started Sun 07:00 PST", board)
         self.assertIn('aria-label="1 of 4 moved"', board)
         self.assertIn("about 1 min left", board)
-        self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
+        self.assertIn('<span class="next-muted">Now:</span> fastest stops.', board)
         self.assertIn('<span class="next-muted">Next:</span> report.', board)
         self.assertIn("<summary>All 4 units</summary>", board)
         self.assertIn("praxis did not start on claude1.", board)
@@ -182,6 +182,42 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn(f'data-retry-move="{move.batch_id}" data-move-member="member-2">Move praxis again', board)
         self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
         self.assertNotIn("Earlier moves", board)
+
+    def test_a_running_move_counts_stopped_members_apart_from_stopping_members(self) -> None:
+        move = move_progress_fixture()
+        stopped = replace(move.members[2], state=moves.MemberMoving(AT, "claude1", stopped=True))
+        stopping = replace(move.members[3], state=moves.MemberMoving(AT, "claude1"))
+        move = replace(move, members=(*move.members[:2], stopped, stopping))
+        board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn('aria-label="1 of 4 moved, 1 stopped"', board)
+        self.assertIn('<span class="next-muted">1 stopped</span>', board)
+        self.assertIn('class="mv-stopped" style="width:25.000%"', board)
+        self.assertIn('class="mv-now" style="width:25.000%"', board)
+        self.assertIn('<span class="next-muted">Now:</span> report stops.', board)
+        self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
+        self.assertIn('<td class="left">report</td><td class="left"><span class="mv-starting">stops</span>', board)
+        self.assertIn('<td class="left">fastest</td><td class="left"><span class="mv-starting">starts on claude1</span>',
+                      board)
+        self.assertIn('<div class="mv-current" data-move-active>', board)
+
+    def test_an_ended_move_does_not_ask_for_the_move_refresh(self) -> None:
+        move = move_progress_fixture()
+        ended = replace(move, members=move.members[:2])
+        board = accounts_page.moves_board((ended,), AT + timedelta(minutes=2), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn('<div class="mv-current">', board)
+        self.assertNotIn("data-move-active", board)
+
+    def test_a_move_by_hand_that_waits_for_the_quota_check_says_so(self) -> None:
+        row = moves.MoveMemberProgress(moves.MoveMember("producers", "producers"),
+                                       moves.MemberWaiting(AT, "the quota check", "claude7"), moves.MoveMemberKind.REQUEST)
+        waiting = moves.MoveProgress("d" * 32, "producers", "claude7", "", moves.MoveInitiator.CONSOLE, AT, (row,))
+        board = accounts_page.moves_board((waiting,), AT + timedelta(seconds=5), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn("data-move-active", board)
+        self.assertIn('<span class="next-muted">Now:</span> Waits for the quota check to end.', board)
+        self.assertNotIn("Another move is in progress", board)
 
     def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -239,7 +275,7 @@ class MovesBoardTests(unittest.TestCase):
 
     def test_now_uses_moving_when_the_destination_is_unknown(self) -> None:
         move = move_progress_fixture()
-        row = replace(move.members[2], state=moves.MemberMoving(AT))
+        row = replace(move.members[2], state=moves.MemberMoving(AT, stopped=True))
         move = replace(move, target=moves.MoveDestinationUnselected(), members=(row,))
         board = accounts_page.moves_board((move,), AT, timezone.utc, 75)
         self.assertIn('<span class="next-muted">Now:</span> fastest is moving.', board)
@@ -4023,7 +4059,9 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(accounts.main(["console-group-move", "--log", str(output),
                                                 "--requester", "", "units", "claude2"]), 0)
             select.assert_called_once_with("units", "claude2", why="units moved by hand",
-                                           keep_claim=ANY, reuse_current=True, prepare=ANY)
+                                           keep_claim=ANY, reuse_current=True, prepare=ANY, hand_wait=ANY)
+            wait = cast(moves.HandMoveWait, select.call_args.kwargs["hand_wait"])
+            self.assertEqual((wait.group, wait.target, wait.initiator), ("units", "claude2", moves.MoveInitiator.CONSOLE))
             self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
 
     def test_two_detached_group_starts_refuse_the_second_before_selection(self) -> None:
@@ -4191,7 +4229,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             write_machine_config(Path(temporary))
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
-                    _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\n")
+                    _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
                           patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
                         page = accounts_page.page().decode()
@@ -4204,9 +4242,10 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(page.count(page_frame.BUTTON_STATES), 1)
                     self.assertIn('<h1 class="page-title">Accounts</h1>', page)
                     self.assertIn("'console-shown'", page)
-                    self.assertIn(f'data-refresh-seconds="{float(seconds)}"', page)
+                    self.assertIn(f'data-refresh-seconds="{float(seconds)}" data-move-refresh-seconds="3.0"', page)
                     self.assertEqual(page.count(page_frame.REFRESH_SCRIPT), 1)
-                    self.assertIn("createPageRefresh(refresh, () => document.querySelector('main').dataset.refreshSeconds, hold)", page)
+                    self.assertIn("createPageRefresh(refresh, movePeriod, hold)", page)
+                    self.assertIn("view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds", page)
                     self.assertNotIn('<input type="color"', page)
                     self.assertNotIn('showPicker', page)
                     self.assertIn('data-color-area role="slider"', page)

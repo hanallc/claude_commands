@@ -723,23 +723,36 @@ class MissingUsageStore(Enum):
     ABSENT = "usage store absent"
 
 
-class UsageStoreRevisionUnavailable(OSError):
-    """The server cannot check for a change in the usage store."""
+@dataclass(frozen=True)
+class AccountsRevision:
+    """The usage store and the move progress records; a change in either renders the page again."""
+
+    usage: UsageStoreRevision | MissingUsageStore
+    moves: tuple[tuple[str, int, int], ...]
 
 
-def _usage_store_revision() -> UsageStoreRevision | MissingUsageStore:
+class AccountsRevisionUnavailable(OSError):
+    """The server cannot check for a change in the Accounts data."""
+
+
+def _accounts_revision() -> AccountsRevision:
     try:
         info = usage_store.store_file().stat()
     except FileNotFoundError:
-        return MissingUsageStore.ABSENT
+        usage: UsageStoreRevision | MissingUsageStore = MissingUsageStore.ABSENT
     except OSError as error:
-        raise UsageStoreRevisionUnavailable("Cannot check the usage store file.") from error
-    return UsageStoreRevision(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        raise AccountsRevisionUnavailable("Cannot check the usage store file.") from error
+    else:
+        usage = UsageStoreRevision(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    try:
+        return AccountsRevision(usage, moves.progress_revision())
+    except OSError as error:
+        raise AccountsRevisionUnavailable("Cannot check the move progress files.") from error
 
 
 @dataclass(frozen=True)
 class AccountsRenderAttempt:
-    revision: UsageStoreRevision | MissingUsageStore
+    revision: AccountsRevision
     response: Future[bytes]
     following_response: Future[bytes] = field(default_factory=Future[bytes])
 
@@ -754,7 +767,7 @@ class AccountsPageCache:
 
     page: bytes = b""
     rendered_at: float = 0.0
-    page_revision: UsageStoreRevision | MissingUsageStore = MissingUsageStore.ABSENT
+    page_revision: AccountsRevision | None = None
     render_failed: bool = False
     recent_times: deque[float] = field(default_factory=lambda: deque(maxlen=10))
     rendering: bool = False
@@ -769,13 +782,13 @@ class AccountsPageCache:
                 return self._read_error(error, "The Accounts refresh setting could not be read.")
         try:
             return self._get_for_period(refresh_seconds)
-        except UsageStoreRevisionUnavailable as error:
+        except AccountsRevisionUnavailable as error:
             with self.condition:
-                return self._read_error(error, "The Accounts usage store could not be checked.")
+                return self._read_error(error, "The Accounts data could not be checked.")
 
     def _get_for_period(self, refresh_seconds: float) -> bytes:
         with self.condition:
-            revision = _usage_store_revision()
+            revision = _accounts_revision()
             previous = self.render_attempt
             current = (bool(self.page) and self.page_revision == revision
                        and time.monotonic() - self.rendered_at <= refresh_seconds)
@@ -797,20 +810,20 @@ class AccountsPageCache:
             return self._render(attempt)
         if attempt.revision == revision:
             page = attempt.response.result()
-            if revision == _usage_store_revision():
+            if revision == _accounts_revision():
                 return page
         return self._render_after(attempt)
 
     def _render_after(self, previous: AccountsRenderAttempt) -> bytes:
         with self.condition:
             _ = self.condition.wait_for(lambda: not self.rendering or self.render_attempt is not previous)
-            attempt = (self._begin_render(_usage_store_revision()) if self.render_attempt is previous
+            attempt = (self._begin_render(_accounts_revision()) if self.render_attempt is previous
                        else NoAccountsRender.YET)
         if isinstance(attempt, AccountsRenderAttempt):
             return self._render(attempt)
         return previous.following_response.result()
 
-    def _begin_render(self, revision: UsageStoreRevision | MissingUsageStore) -> AccountsRenderAttempt:
+    def _begin_render(self, revision: AccountsRevision) -> AccountsRenderAttempt:
         previous = self.render_attempt
         # Give requests that waited for the previous attempt this render's response.
         response = previous.following_response if isinstance(previous, AccountsRenderAttempt) else Future[bytes]()
@@ -848,7 +861,7 @@ class AccountsPageCache:
         print(f"review-links accounts: {error}", file=sys.stderr)
         return self._page_with_error(message)
 
-    def _replace(self, revision: UsageStoreRevision | MissingUsageStore) -> bytes:
+    def _replace(self, revision: AccountsRevision) -> bytes:
         try:
             rendered = accounts_page.render_with_facts()
             with self.condition:
