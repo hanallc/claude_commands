@@ -26,7 +26,6 @@ hana_catalyst-assembly
 hana_catalyst-cables
 hana_catalyst-inspectors
 hana_catalyst-lfo
-hana_catalyst-merge-gate
 hana_catalyst-research
 hana_catalyst-review-build
 hana_demo

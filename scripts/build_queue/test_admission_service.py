@@ -8648,6 +8648,7 @@ class QueueLifecycleTests(unittest.TestCase):
             fixture.free(60 * GIB)
             _ = fixture.server.run_pass()
             granted = only_admitted([fixture.server.ledger[request.episode].reply])
+            self.assertEqual(fixture.server.reservations[request.episode].shape, gate.GATE_TESTS)
             rows = self.events(fixture, "admitted")
             self.assertEqual(len(rows), 1)
             row = rows[0]

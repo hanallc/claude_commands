@@ -306,7 +306,7 @@ A user systemd service uses the scaler profile and removes inherited AWS key, pr
 The user alone runs the administrator deployment command:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 The existing Rust foundation stack must exist first.
@@ -866,7 +866,7 @@ An unassigned red result never sends a user push.
 `gate.py nightly-check` alerts the production owner when an unassigned result reaches its deadline.
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
-The alert uses the key `merge-gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
+The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
 A failed alert stays due, and the next check sends it again.
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
@@ -1660,6 +1660,32 @@ Tree watcher scope coverage remains in `scripts/direct/test_tree_watch.py`, with
 
 2026-11-11: Dailies input, rendering, and their dedicated test fixtures were retired.
 Use [/showrunner:units](../../commands/showrunner/units.md) to read current unit status.
+
+## List 527 run word migration
+
+`scripts/production/migrate_gate_words.py` rewrites saved run words before the new readers start.
+It changes AWS modes and recorded step names.
+It also moves progress profiles whose old keys can be recovered from the host or saved peaks.
+It preserves buildlog byte offsets and prints a count for each store.
+The AWS charge files have no run word field.
+The AWS prices page reads the `runs` URL parameter and uses its default scope for unknown values.
+
+1. Preview a state copy with `./scripts/lib/py -m scripts.production.migrate_gate_words /path/to/state-copy --dry-run`.
+2. Block new builds and gates. Let active builds, AWS gate workers, and buildlog writers finish.
+3. Stop `build-admission.socket` and `build-admission.service` on natedev.
+4. Stop the user units `aws-target.service`, `buildlog.timer`, and `buildlog.service`.
+5. Pause peer buildlog synchronization during the migration.
+6. Run `./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state` on natedev.
+7. If buildlog history changes, run `buildlog reindex` after the migration.
+8. Copy changed host logs to their peers and rebuild their indexes before synchronization resumes.
+9. Install the new readers and start the units.
+10. Release the build hold.
+
+Run the command again if deployment stops during the migration.
+Rebuild the indexes if any attempt changed history.
+The fixture parent in each test run is `gate-tests`.
+Nightly notices use the `gate-nightly:`, `gate-nightly-unassigned:`, and `gate-nightly-not-run:` keys.
+One notice can repeat at deployment.
 
 ## Cloud gate resource names
 
