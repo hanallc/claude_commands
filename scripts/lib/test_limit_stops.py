@@ -4,6 +4,7 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -13,6 +14,7 @@ from typing import cast, final, override
 from unittest.mock import patch
 
 from scripts.lib import limit_stops
+from scripts.lint.memory_test_support import write_config_fixture
 
 ZONE = "America/New_York"
 LIVE_THIS_MACHINE = limit_stops._this_machine  # pyright: ignore[reportPrivateUsage]
@@ -64,13 +66,15 @@ class LimitStopsTests(unittest.TestCase):
         self.assertEqual((line["limit"], line["value"], line["work"]),
                          ("shutdown.conf start_seconds", 20, "resume of Codex session a: start not confirmed"))
 
-    def test_this_machine_is_a_configured_alias_read_with_no_warning(self) -> None:
-        from scripts.lib import conf
-
+    def test_this_machine_is_the_configured_alias_of_this_platform_read_with_no_warning(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "machines.conf",
+                                 "aliases=desk laptop\ndesk.platform=linux\nlaptop.platform=darwin\n")
         errors = io.StringIO()
-        with patch.object(limit_stops, "_this_machine", new=LIVE_THIS_MACHINE), redirect_stderr(errors):
+        with (patch.dict(os.environ, {"CONF_DIR": str(config)}), redirect_stderr(errors),
+              patch.object(limit_stops, "_this_machine", new=LIVE_THIS_MACHINE)):
             alias = limit_stops._this_machine()  # pyright: ignore[reportPrivateUsage]
-        self.assertIn(alias, conf.read("machines").words("aliases"))
+        self.assertEqual(alias, "laptop" if sys.platform == "darwin" else "desk")
         self.assertEqual(errors.getvalue(), "")
 
     def test_a_failed_write_prints_one_anomaly_and_returns(self) -> None:
