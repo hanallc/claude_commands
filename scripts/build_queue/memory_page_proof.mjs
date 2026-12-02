@@ -2881,12 +2881,11 @@ try {
         // The values share one column, so the longest line is the larger of the title with its status
         // and the widest label plus the widest value. The charts and captions are not lines.
         const longestTipLine = `((card, labels) => {
-          // A value that wraps at the width limit is measured on one line, as its full length.
-          const natural = cell => { const range = document.createRange(); range.selectNodeContents(cell);
-            const wrap = cell.style.whiteSpace; cell.style.whiteSpace = 'nowrap';
-            const width = range.getBoundingClientRect().width; cell.style.whiteSpace = wrap; return width; };
+          // A cell is measured at its max-content width with its padding, so a value that wraps at the width limit
+          // counts at its full length. A Range with white-space: nowrap is not enough: Chrome still breaks a folder at its <wbr>.
+          const size = cell => { const width = cell.style.width; cell.style.width = 'max-content';
+            const full = cell.getBoundingClientRect().width; cell.style.width = width; return full; };
           const pad = cell => parseFloat(getComputedStyle(cell).paddingLeft) + parseFloat(getComputedStyle(cell).paddingRight);
-          const size = cell => natural(cell) + pad(cell);
           const [title, ...fields] = labels.filter(label => label.nextElementSibling?.tagName === 'DD');
           const titleLine = size(title) + size(title.nextElementSibling);
           const fieldLine = Math.max(...fields.map(size)) + Math.max(...fields.map(label => size(label.nextElementSibling)));
