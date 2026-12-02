@@ -21,7 +21,7 @@ from unittest import mock
 
 from scripts.agents import worker_lifecycle
 from scripts.mac_test import eligibility, offload
-from scripts.lib import conf, free_space
+from scripts.lib import conf, free_space, test_hang_guard
 from scripts.lint import sweep
 from scripts.mac_test.offload_test_commands import write_shell
 from scripts.mac_test.offload_test_support import OFFLOAD_COMMAND_STUB, OffloadCommandFixture
@@ -428,7 +428,7 @@ class FloorSweepCommandTests(OffloadCommandFixture):
                 self.fail(f"Timed out acquiring {path}.")
 
     def test_cancel_during_sweep_releases_the_sweep_and_claim_locks(self) -> None:
-        self.config["floor_sweep_timeout_s"] = "10"
+        self.config["floor_sweep_timeout_s"] = str(test_hang_guard.TEST_HANG_GUARD_SECS + 10)
         self.sync_config()
         os.mkfifo(self.stub_directory / "continue-sweep")
         state_lock = self.state_directory / "state.lock"
@@ -443,6 +443,7 @@ class FloorSweepCommandTests(OffloadCommandFixture):
                 process.kill()
                 _ = process.communicate(timeout=20)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
+        self.assertNotIn("mac_test: floor sweep", output)
         self.assertFalse(self.claim_file.exists())
         locks = list(self.state_directory.glob("floor-sweep-*.lock"))
         self.assertEqual(len(locks), 1)
