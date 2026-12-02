@@ -890,31 +890,53 @@ class WorkerCommandTests(unittest.TestCase):
         parent = self.fixture.parent.id
         world = self.fixture.world
         self.agent.finish_after = 1
-        for pane_state in ("stopped", "closed"):
-            with self.subTest(pane_state=pane_state):
-                name = "result-" + pane_state
+        cases = (("stopped", "stopped"), ("closed", "closed"), ("stopped", "live"),
+                 ("closed", "replacement"), ("stopped", "retry"))
+        for pane_state, scenario in cases:
+            with self.subTest(pane_state=pane_state, scenario=scenario):
+                name = f"result-{scenario}"
+                result_id = f"{name}-finished"
                 self.assertIs(self.dispatch(name), worker.DispatchSubmission.SUBMITTED)
                 pane, assignment = self.agent.submitted[-1]
                 row = self.agent.row(pane)
                 passed = worker_panes.worker_pass(row, self.run_dir)
                 instance = str(passed["instance_id"])
                 completion = pass_recorder.dispatch_delivery(passed).completion_id
-                path, record = self.detached_record(row, name)
+                path, record = self.detached_record(row, result_id)
                 record.update(pane_dispatch_id=instance, exit_code=0, delivery="deferred: the worker was busy",
                               finished_at=datetime.now(timezone.utc).isoformat())
                 atomic_file.write_text_atomic(path, json.dumps(record))
                 world.locations[pane]["agent_status"] = "idle"
 
+                reject_resume = stall_resume = scenario == "retry"
+
                 def accept_input(*arguments: str, deadline: float = math.inf) -> str:
+                    nonlocal reject_resume
+                    prompt = arguments[:2] == ("agent", "prompt")
+                    resume_prompt = prompt and f"DONE {completion}" in arguments[3]
+                    if resume_prompt and reject_resume:
+                        reject_resume = False
+                        raise herdr.HerdrCommandNotStarted("fixture transport failed before input")
                     result = world_run(*arguments, deadline=deadline)
-                    if arguments[:2] == ("agent", "prompt") and (
-                            f"Detached run: {name}\n" in arguments[3] or f"DONE {completion}" in arguments[3]):
+                    if resume_prompt and stall_resume:
+                        if "--wait" in arguments[4:]:
+                            raise herdr_types.HerdrFailure("fixture worker did not start", "agent_prompt_stalled")
+                        return result
+                    if prompt and (resume_prompt or f"Detached run: {result_id}\n" in arguments[3]
+                                   or f"Detached run: {name}\n" in arguments[3]):
                         self.agent.append(arguments[2], "user", arguments[3])
                         world.locations[arguments[2]]["agent_status"] = "working"
                     return result
 
                 world_run = world.run
-                with patch.object(world, "run", new=accept_input):
+                with patch.object(world, "run", new=accept_input), ExitStack() as live:
+                    sibling_path = path.with_name(f"{name}.json")
+                    sibling: dict[str, object] = {}
+                    if scenario == "live":
+                        _ = live.enter_context(pane_fixtures.live_detached_run(self.run_dir, row))
+                        sibling = worker_lifecycle.read_json_object(sibling_path)
+                        sibling["pane_dispatch_id"] = instance
+                        atomic_file.write_text_atomic(sibling_path, json.dumps(sibling))
                     self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(0)),
                                      f"sent: worker {name} at {pane}")
                     self.assertIsInstance(detached_runs.read_worker_result_receipt(worker_lifecycle.read_json_object(path)),
@@ -925,19 +947,58 @@ class WorkerCommandTests(unittest.TestCase):
                         world.remove_pane(pane)
                     before = len(self.fixture.prompts())
                     started: dict[staff.StaffId, str] = {}
+                    if scenario == "retry":
+                        failed = worker.RestoreReport()
+                        self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=failed),
+                                      worker.ExitCode.UNCERTAIN)
+                        self.assertIn("transport failed before input", failed.failures[row.id][1])
+                        self.assertEqual(failed.restored, set())
+                        self.assertTrue(herdr.AgentStatus.decode(world.locations[pane]["agent_status"]).idle)
+                        stalled = worker.RestoreReport()
+                        self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=stalled),
+                                      worker.ExitCode.UNCERTAIN)
+                        self.assertIn("worker did not start", stalled.failures[row.id][1])
+                        self.assertEqual(stalled.restored, set())
+                        stall_resume = False
+                        before = len(self.fixture.prompts())
+
                     report = worker.RestoreReport()
                     self.assertIs(worker.restore(parent, only=frozenset({row.id}), started_panes=started, report=report),
                                   worker.ExitCode.OK, report.failures)
+                    if scenario == "live":
+                        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
+                        live.close()
+                        sibling.update(status="finished", exit_code=0,
+                                       finished_at=datetime.now(timezone.utc).isoformat())
+                        atomic_file.write_text_atomic(sibling_path, json.dumps(sibling))
+                        world.locations[started[row.id]]["agent_status"] = "idle"
+                        self.assertEqual(detached_runs.main(["deliver", str(sibling_path)]), 0)
+                        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
 
                 self.assertEqual(report.restored, {row.id})
-                reopened = started[row.id]
+                reopened = pane if scenario == "retry" else started[row.id]
                 self.assertEqual(self.agent.row(reopened).current_session, row.current_session)
                 prompts = [command for command in self.fixture.prompts()[before:]
-                           if f"DONE {completion}" in command[3] or f"Detached run: {name}\n" in command[3]]
+                           if f"DONE {completion}" in command[3] or f"Detached run: {result_id}\n" in command[3]]
                 continuation, = prompts
                 self.assertEqual(continuation[2], reopened)
                 self.assertIn(f"DONE {completion}", continuation[3])
+                self.assertIn("A reply that waits on a detached run is not final.", continuation[3])
                 self.assertEqual(self.agent.submitted[-1], (pane, assignment))
+                if scenario == "replacement":
+                    self.assertNotEqual(reopened, pane)
+                    with patch.object(world, "run", new=accept_input), redirect_stdout(io.StringIO()) as output:
+                        self.assertIs(worker.restore(parent, only=frozenset({row.id})), worker.ExitCode.OK)
+                        self.assertIn("workers unchanged", output.getvalue())
+                        self.assertTrue(world.stop(row, world))
+                        second = worker.RestoreReport()
+                        before = len(self.fixture.prompts())
+                        self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=second),
+                                      worker.ExitCode.OK, second.failures)
+                        self.assertEqual(second.restored, {row.id})
+                        continuation, = [command for command in self.fixture.prompts()[before:]
+                                         if f"DONE {completion}" in command[3]]
+                        self.assertEqual(continuation[2], reopened)
                 self.agent.append(reopened, "assistant", f"The result passed.\nDONE {completion}")
                 world.locations[reopened]["agent_status"] = "done"
                 self.assertIs(self.finish(name), turn_end.TurnOutcome.DONE)

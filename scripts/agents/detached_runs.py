@@ -2294,7 +2294,7 @@ def restore_result_evidence(
     passed: dict[str, object], membership: staff.StaffSnapshot,
 ) -> WorkerResultReceipt | UncertainResultDelivery | NoCurrentResultDelivery:
     """Read current result evidence while restore holds the worker lock."""
-    from scripts.herdr import herdr_types, worker_panes
+    from scripts.herdr import herdr, herdr_types, worker_panes
     from scripts.message import send
 
     instance = passed.get("instance_id")
@@ -2343,11 +2343,17 @@ def restore_result_evidence(
         has_pane = isinstance(pane, (worker_panes.OpenWorker, worker_panes.StoppedWorker))
         if (isinstance(receipt, WorkerResultReceipt) and saved_pass == current
                 and path.name == f"{record['run_id']}.json" and receipt.identifies(record, worker, run)
-                and delivery.startswith("sent: worker ")):
+                and delivery.startswith("sent: worker ") and delivery.endswith(f" at {receipt.pane}")):
             try:
+                # Restore verifies the current pane independently of the saved result.
+                replacement = (has_pane and receipt.pane != pane.pane
+                               and (receipt.park_acceptance is ParkedAssignmentAcceptance.UNRECORDED
+                                    or isinstance(pane, worker_panes.StoppedWorker)
+                                    or pane.status in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING)))
                 same_input = send.worker_result_input_matches(worker, membership, receipt.run_id,
                                                               receipt.cursor, receipt.input_digest)
-                if same_input and (not has_pane or (receipt.pane, receipt.terminal) == (pane.pane, pane.terminal)):
+                if same_input and (not has_pane or replacement
+                                   or (receipt.pane, receipt.terminal) == (pane.pane, pane.terminal)):
                     confirmed = receipt
                     continue
             except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
