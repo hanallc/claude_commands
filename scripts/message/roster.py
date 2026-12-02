@@ -516,9 +516,12 @@ def _snapshot_string(values: Mapping[str, object], key: str) -> str:
 def _decode_state(value: object) -> SnapshotState:
     values = _snapshot_object(value)
     tag = _snapshot_string(values, "tag")
-    if tag == "HeldDesignRole" or (tag == "WorkerAssignment"
-            and values.get("slot_role") in ("astra-designer", "astra-reviewer")):
-        if set(values) != {"tag", "slot_role", "session_dir"}:
+    assignment_fields = {"tag", "slot_role", "session_dir"}
+    # Older snapshots used the short WorkerAssignment form for held roles.
+    legacy_held_role = (tag == "WorkerAssignment" and values.keys() == assignment_fields
+                        and values.get("slot_role") in ("astra-designer", "astra-reviewer"))
+    if tag == "HeldDesignRole" or legacy_held_role:
+        if values.keys() != assignment_fields:
             raise ValueError("invalid fields for snapshot held design role")
         label = _snapshot_string(values, "slot_role")
         if label not in ("astra-designer", "astra-reviewer"):
@@ -526,8 +529,7 @@ def _decode_state(value: object) -> SnapshotState:
         return HeldDesignRole("designer" if label == "astra-designer" else "reviewer",
                               _snapshot_string(values, "session_dir"))
     if tag == "WorkerAssignment":
-        required = {"tag", "slot_role", "session_dir"}
-        if not required <= set(values) or set(values) - required - {"role", "slot"}:
+        if not assignment_fields <= values.keys() or values.keys() - assignment_fields - {"role", "slot"}:
             raise ValueError("invalid fields for snapshot worker assignment")
         role: WorkerRoleState = AssignmentUnrecorded()
         if "role" in values:
@@ -607,7 +609,7 @@ def _decode_entry(value: object) -> RosterEntry:
 
 @dataclass(frozen=True)
 class RosterSnapshot:
-    """Lossless states exchanged between the two workstations."""
+    """Roster data for exchange between the two workstations."""
 
     result: Roster
 
@@ -625,12 +627,23 @@ class RosterSnapshot:
 
     @classmethod
     def decode(cls, text: str) -> RosterSnapshot:
+        """Decode a snapshot and reject any unreadable entry."""
+        return cls._decode(text, keep_readable_entries=False)
+
+    @classmethod
+    def decode_peer(cls, text: str) -> RosterSnapshot:
+        """Decode a peer snapshot and report each unreadable entry."""
+        return cls._decode(text, keep_readable_entries=True)
+
+    @classmethod
+    def _decode(cls, text: str, *, keep_readable_entries: bool) -> RosterSnapshot:
         values = _snapshot_object(cast(object, json.loads(text)))
         entries, problems = values.get("entries"), values.get("problems")
         warnings = values.get("warnings", [])
         if (values.get("tag") != "RosterSnapshot" or not isinstance(entries, list)
                 or not isinstance(problems, list)):
             raise ValueError("not a roster snapshot")
+        raw_entries = cast(list[object], entries)
         raw_problems = cast(list[object], problems)
         if not all(isinstance(problem, str) for problem in raw_problems):
             raise ValueError("snapshot problems must be strings")
@@ -644,17 +657,28 @@ class RosterSnapshot:
             decoded_problems[index] = UnreadableSessionRecordProblem(decoded_problems[index])
         if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
             raise ValueError("snapshot warnings must be strings")
-        rows = [_decode_entry(entry) for entry in cast(list[object], entries)]
         closed_workers = values.get("closed_workers", [])
         if not isinstance(closed_workers, list):
             raise ValueError("snapshot closed workers must be a list")
+        closed_indices: set[int] = set()
         for index in cast(list[object], closed_workers):
-            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(rows):
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
                 raise ValueError("snapshot closed worker index is invalid")
-            row = rows[index]
-            if row.role != "worker" or not isinstance(row.reach, CannotReceiveMessages):
-                raise ValueError("snapshot closure requires an unreachable worker")
-            rows[index] = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+            closed_indices.add(index)
+        rows: list[RosterEntry] = []
+        for index, entry in enumerate(raw_entries):
+            try:
+                row = _decode_entry(entry)
+                if index in closed_indices:
+                    if row.role != "worker" or not isinstance(row.reach, CannotReceiveMessages):
+                        raise ValueError("snapshot closure requires an unreachable worker")
+                    row = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+            except ValueError as error:
+                if not keep_readable_entries:
+                    raise
+                decoded_problems.append(f"roster snapshot entry {index + 1}: {error}")
+                continue
+            rows.append(row)
         return cls(Roster(rows, decoded_problems, cast(list[str], warnings)))
 
 
@@ -1630,7 +1654,7 @@ def peer_snapshot(environment: Mapping[str, str],
         lines = why.splitlines()
         return PeerNotReached(host, lines[0] if lines else type(error).__name__)
     try:
-        result = RosterSnapshot.decode(ssh_text.unpack(done.stdout)).result
+        result = RosterSnapshot.decode_peer(ssh_text.unpack(done.stdout)).result
     except (ValueError, TypeError):
         detail = (done.stderr or "invalid roster snapshot").strip().splitlines()
         return PeerNotReached(host, detail[0] if detail else "invalid roster snapshot")
