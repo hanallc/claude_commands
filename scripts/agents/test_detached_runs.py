@@ -53,7 +53,9 @@ from scripts.lib import (atomic_file, conf, process_group, process_start, proces
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR
 from scripts.lib.test_models_registry import write_registry
+from scripts.lib.testing_folders import gate_controller_test_environment
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr import herdr, herdr_types, pane_launch, pass_notices, turn_end, worker_panes
 from scripts.herdr.worker_panes import worker_run
@@ -2291,13 +2293,14 @@ sys.exit(1)
                         "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop",
                         "gone controller folders"):
             with (self.subTest(outcome=outcome), tempfile.TemporaryDirectory(dir=self.root) as runtime,
-                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}), contextlib.ExitStack() as descriptors):
+                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime, **gate_controller_test_environment(Path(runtime))}),
+                  contextlib.ExitStack() as descriptors):
                 if outcome == "gone controller folders":
                     path, cgroups, events = self.record_populated_slice()
                     _ = events.write_text("populated 0\n")
                     self.update_record(path, pid=DEAD_PID, exit_code=0, slice_cleanup_pending=True,
                                        slice_leftovers=True, completion_after_slice_cleanup=True)
-                    registry = Path(runtime) / "claude-gate-controllers" / events.parent.name
+                    registry = Path(runtime) / GATE_CONTROLLER_REGISTRY_DIR / events.parent.name
                     registry.mkdir(parents=True)
                     with tempfile.TemporaryDirectory(dir=self.root) as target_folder:
                         for name in ("first.controller", "second.controller"):

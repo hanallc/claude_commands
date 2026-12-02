@@ -412,6 +412,7 @@ class GateControllerLockTests(unittest.TestCase):
 
     def test_a_record_its_holder_removed_after_the_listing_has_ended(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root), **gate_controller_test_environment(root)}))
         slice_name = "builds-detached-fixture.slice"
         registry = root / GATE_CONTROLLER_REGISTRY_DIR / slice_name
         registry.mkdir(parents=True)
@@ -419,11 +420,9 @@ class GateControllerLockTests(unittest.TestCase):
         dangling = registry / "dangling.controller"
         dangling.symlink_to(root / "missing.controller")
         identity: process_stop.RunSliceIdentity = {"path": "/fixture", "unit": slice_name, "device": 0, "inode": 0}
-        with (patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}),
-              patch("scripts.lib.process_stop._gate_controller_records", return_value=[removed])):
+        with patch("scripts.lib.process_stop._gate_controller_records", return_value=[removed]):
             process_stop.stop_gate_controllers(identity)
-        with (patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}),
-              patch("scripts.lib.process_stop._gate_controller_records", return_value=[dangling]),
+        with (patch("scripts.lib.process_stop._gate_controller_records", return_value=[dangling]),
               self.assertRaisesRegex(process_stop.GateControllerStopFailed, "missing.controller")):
             process_stop.stop_gate_controllers(identity)
         dangling.unlink()
@@ -442,7 +441,6 @@ class GateControllerLockTests(unittest.TestCase):
             return read(record)
 
         with (self.subTest(folder_removed_after_listing=True),
-              patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}),
               patch.object(process_stop.GateController, "read", side_effect=read_after_removal),
               redirect_stderr(StringIO())):
             process_stop.stop_gate_controllers(identity)
