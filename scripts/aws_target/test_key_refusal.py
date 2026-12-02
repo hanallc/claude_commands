@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr
 from io import StringIO
+import os
 import subprocess
 from typing import override
 from unittest import mock
@@ -60,6 +61,9 @@ class KeyRefusalTests(CostFixture):
         self.assertEqual(self.events, ['lifecycle'])
 
     def test_a_refused_key_in_the_account_refresh_stops_every_later_call(self) -> None:
+        credentials = self.root / 'credentials'
+        _ = credentials.write_text('[build-cost-reader]\naws_access_key_id=fixture-reader-key\n')
+        credentials.chmod(0o600)
         calls: list[str] = []
 
         def refuse(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
@@ -70,12 +74,13 @@ class KeyRefusalTests(CostFixture):
                 'An error occurred (UnrecognizedClientException) when calling the GetCostAndUsage operation: Fixture')
 
         refresh = aws_target.AccountRefresh(self.settings, self.state, execute=refuse).tick
-        self.assertEqual(self.tick(refresh=refresh), 1)
-        self.assertEqual(key_refusal.read(self.state),
-                         key_refusal.KeyRefused('UnrecognizedClientException', 1000, off_seen=False))
-        made = len(calls)
-        self.assertEqual(self.tick(refresh=refresh), 0)
-        self.assertEqual((self.events, len(calls)), (['lifecycle'], made))
+        with mock.patch.dict(os.environ, {'AWS_SHARED_CREDENTIALS_FILE': str(credentials)}):
+            self.assertEqual(self.tick(refresh=refresh), 1)
+            self.assertEqual(key_refusal.read(self.state),
+                             key_refusal.KeyRefused('UnrecognizedClientException', 1000, off_seen=False))
+            made = len(calls)
+            self.assertEqual(self.tick(refresh=refresh), 0)
+            self.assertEqual((self.events, len(calls)), (['lifecycle'], made))
 
     def test_a_refused_key_on_a_start_stops_every_later_call(self) -> None:
         self.lifecycle_error = ProviderStartRefused('AuthFailure')
