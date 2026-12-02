@@ -1,4 +1,4 @@
-# Render the assignment, path, account, model, usage, and cached counts.
+# Render the assignment, path, account, model, usage, actions and the adhoc review count.
 # The shell or assignment.py supplies the session fields.
 # Direct callers can supply the input payload through stdin.
 
@@ -107,7 +107,7 @@ def usage($config; $label; $window; $fmt):
 | (if $ARGS.named | has("render") then $ARGS.named.render else $ARGS.named end) as $render
 | if ($ARGS.named | has("render")) and
      ($render | type != "object" or
-      any(.assignment, .role, .branch, .counts, .adhoc, .for_you, .rebuild;
+      any(.assignment, .role, .branch, .adhoc, .for_you, .rebuild;
           type != "string" or index("\u0000") != null) or
       (.for_you | test("\\A(unavailable|[0-9]+)\\z") | not))
   then error("Invalid session fields") else . end
@@ -151,23 +151,12 @@ def usage($config; $label; $window; $fmt):
       | usage($colors; "5-hour"; $five_hour; "%H:%M")),
      usage($colors; "weekly"; window("weekly"; .rate_limits.seven_day?); "%a %H:%M")
    ] | join(" | ")) as $second_line
-# assignment.py associates each unit cache with its current session before this selection.
-| ((.session_id // "") as $id
-   | ([$render.counts // "" | split("\n")[]
-       | select($id != "" and startswith($id + " ")) | .[($id | length) + 1:]
-       # Older caches can still use the former heading.
-       | ltrimstr("Review: ") | ltrimstr("For you: ") | split(", ")[]] ) as $parts
-   | ((if ($render.adhoc // "") == "" then [] else [$render.adhoc] end)
-      + ($parts | map(select(test("^[0-9]+ (question|change)s?$"))))
-      + ($parts | map(select(test("^[0-9]+ (question|change)s?$") | not))))
-   | if length == 0 then "" else "Review: " + join(", ") end
-      # Use the plural key with underscores: counts.adhoc_items; efficiency stays singular.
-      | gsub("(?<count>[0-9]+)(?: (?<word>adhoc item|question|change|efficiency|proposal|project)(?<s>s?))?";
-             . as $part | "\u001b[1m\($part.count)\u001b[22m"
-             | if $part.word == null then .
-               else (. + " " + $part.word + $part.s)
-                 | color($colors; "counts." + ($part.word | gsub(" "; "_")) + (if $part.word == "efficiency" then "" else "s" end))
-               end)) as $counts_row
+# List 1096 (nate, 2026-12-01): the Review row shows only the adhoc review items.
+| ($render.adhoc // ""
+   | if . == "" then ""
+     else "Review: " + (sub("(?<count>[0-9]+) (?<word>adhoc items?)";
+                            "\u001b[1m\(.count)\u001b[22m \(.word)" | color($colors; "counts.adhoc_items")))
+     end) as $review_row
 | ($render.for_you // "") as $actions
 | ([($render.rebuild // ""),
     (if $actions == "unavailable" then "Unavailable"
@@ -176,4 +165,4 @@ def usage($config; $label; $window; $fmt):
      else "" end)]
    | map(select(. != ""))
    | if length == 0 then "" else "For you: " + join(", ") end) as $action_row
-| [$first_line, $second_line, $action_row, $counts_row] | map(select(. != "")) | join("\n")
+| [$first_line, $second_line, $action_row, $review_row] | map(select(. != "")) | join("\n")
