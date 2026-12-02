@@ -81,6 +81,7 @@ import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
 
 from scripts.agents import remote
+from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, NO_PIN, REGION_FLAG, GatePin, gate_pin
@@ -536,11 +537,19 @@ def gate_memory_limit_gib() -> float:
     return value
 
 
+# The Gate memory stop, Gate time limit and Nightly build sweep rows on the Alerts page (scripts/alerts/registry.py).
+MEMORY_STOP_ALERT = 61
+GATE_TIME_ALERT = 62
+NIGHTLY_SWEEP_ALERT = 63
+
+
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
                      mode: SuiteMode, rerun: bool) -> None:
     """Report each memory stop without changing the gate result on delivery failure."""
     from scripts.message import send_budget, session_send
 
+    if not switch.allowed(MEMORY_STOP_ALERT):
+        return
     try:
         branch = checked_git(repo, "branch", "--show-current")
         checkpoint = checked_git(repo, "rev-parse", "--short", "HEAD")
@@ -4899,6 +4908,8 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     """Use the failed gate owner message path for a stopped run."""
     from scripts.message import send_budget, session_send
 
+    if not switch.allowed(GATE_TIME_ALERT):
+        return
     try:
         # The text goes on stdin: an argument has a size limit that a long report passes.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
@@ -4990,6 +5001,8 @@ def _sweep_nightly_build_folders() -> None:
                 # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
                 detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
             print(detail, flush=True)
+            if not switch.allowed(NIGHTLY_SWEEP_ALERT):
+                continue
             try:
                 _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
                                    check=True, capture_output=True, text=True, timeout=send_budget.seconds())
