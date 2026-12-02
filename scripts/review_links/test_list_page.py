@@ -5613,6 +5613,27 @@ document.body.append(result);
             self.assertEqual((timed_key[0], dated_key[0]), (0, 0))
             self.assertLess(timed_key, dated_key)
 
+    def test_list_detail_uses_a_published_done_review(self) -> None:
+        root = self.root / 'reviews'
+        report = investigation.file(OWNER.id, 'Find the cause', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(OWNER.id, report.id, 'The cause is known.')
+        _ = investigation.mark_read(OWNER.id, report.id)
+        key = f'investigation/{OWNER.id}/{report.id}'
+        item = self.add('Follow up on the investigation')
+        item = the_list.link(MORTY.id, item.id, (key,), source='morty')
+        entry = list_page.ListRecord(MORTY.id, item)
+        status = change_page.DeliveryStatus(root)
+        snapshot = review_page.build_snapshot(root)
+        with patch('secrets.token_hex', return_value='a' * 32):
+            expected = list_page.render_item_detail(root, entry, status=status,
+                                                    review_records=list_page.LinkedReviewRead.FROM_DISK)
+            with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                actual = list_page.render_item_detail(root, entry, status=status, review_records=snapshot.records)
+        self.assertIn(b'Reviews done', expected)
+        self.assertEqual(actual, expected)
+        read.assert_not_called()
+
     def test_linked_reviews_share_one_current_read_and_link_to_the_review_cards(self) -> None:
         reviews: list[review_items.ReviewItem] = []
 
