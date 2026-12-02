@@ -1189,6 +1189,15 @@ After the command ends, the supervisor starts a new Python process to deliver th
 The supervisor waits for delivery before it marks the run finished.
 The result goes to the worker's fixed staff row and its current conversation.
 A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
+The relay uses the sender's saved staff ID to read its current account, even after a restart.
+If the role has no account selection, the relay uses the caller account path.
+An account refusal uses the result retry and alert path.
+A failed alert send waits for `result_push_retry_seconds` before it tries to claim the transport again.
+If another caller records a failure during that pause, the next attempt requires a new pause.
+The alert can retry up to `result_push_retries` times after its first send.
+The run record saves failed alert sends across restarts.
+When the alert reaches this limit, the run retains the failed result and reports the exhausted alert in its log.
+A result in the message queue counts as accepted.
 
 `verify.sh final` detaches by itself only for a registered Codex worker.
 A bare call from a Claude director stays attached.
