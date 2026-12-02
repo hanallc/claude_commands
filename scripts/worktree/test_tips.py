@@ -154,6 +154,17 @@ class TipTests(unittest.TestCase):
         _ = build_folders.lease_path(copy).write_text("{", encoding="utf-8")
         return copy
 
+    def test_copy_use_skips_a_free_build_copy_without_a_prepared_source(self) -> None:
+        spec = build_folders.BuildFolderSpec(kind="copy", parent=build_folders.build_root(), suffix_length=0,
+                                             repository="sample", unit="example", number=1,
+                                             copy_checkout=build_folders.CopyCheckout(self.checkout, self.first))
+        with build_folders.copy_build_folder(spec) as path:
+            self.assertIn(f"numbered copy {path} holds the commit", tips.copy_use(self.first))
+        fields = build_folders.folder_lease_fields(path)
+        self.assertIs(fields["ready"], False)
+        self.assertIs(fields["released"], True)
+        self.assertEqual(tips.copy_use(self.first), "")
+
     def test_free_copy_sidecars_without_a_folder_do_not_keep_a_tip(self) -> None:
         copy = self.write_copy_sidecars("sample")
         _ = self.push("disk", self.first)

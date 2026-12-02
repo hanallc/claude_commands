@@ -425,6 +425,8 @@ A failed detached start sends the push with its original key.
 A confirmed start clears the pending push.
 Each completed member records its outcome without waiting for other resumes.
 An early exit or failed resume uses the existing showrunner failure report.
+Each detached `stay` command holds a session lock from the start of its check until it closes the log.
+A second `stay` command for the same session writes one line and exits with status zero without checking the session.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Retirement reads process facts on the worktree host.
@@ -497,6 +499,12 @@ Watchdog recovery uses the retained pane launch and staff row.
 An ended pane launch keeps an intentionally stopped session down.
 A unit with no pane launch record stays down.
 The watchdog does not read shutdown session records.
+A reported exit after a move or a manual resume starts recovery at once when the unit has no hold.
+An early exit after a watchdog resume records a hold for that session.
+The watchdog reports the hold once and stops new recovery attempts while the target account and installed Git revision match.
+An unreadable Git revision does not release the hold.
+A change to the target account or Git revision releases the hold.
+A confirmed live session clears the hold.
 Unit recovery writes its completion receipt and discards the parked facts before it restores workers.
 It returns the worker restore exit code.
 A completed recovery rerun restores the workers again.

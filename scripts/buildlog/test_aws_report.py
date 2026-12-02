@@ -271,20 +271,21 @@ class AwsReportTests(MeasurementFixture):
         self.assertIn('32-CPU gate compute is 67% of the spend on those days.', lines)
         self.assertEqual(report.spend_analysis(spends[:1], Decimal(100), date(2026, 1, 15), 2), [])
 
-    def test_daily_spend_shows_estimates_after_the_newest_bill(self) -> None:
+    def test_daily_spend_shows_every_month_estimate_day(self) -> None:
         spends = tuple(
             ledger.DailySpend(day, source, (ledger.SpendGroupCost('storage', Decimal('1')),), 1, Decimal(0))
             for day, source in (
                 ('2026-01-12', 'AWS bill'),
                 ('2026-01-14', 'estimated from the newest bill'),
                 ('2026-01-10', 'estimated from the newest bill'),
+                ('2025-12-30', 'estimated from the newest bill'),
                 ('2026-01-15', 'estimated from the newest bill'),
                 ('2026-01-13', 'AWS bill'),
             ))
         with mock.patch.object(ledger.CostLedger, 'spend_days', return_value=spends):
             for day, expected_days in (
-                (DAY, ('2026-01-15', '2026-01-14', '2026-01-13', '2026-01-12')),
-                ('2026-01-14', ('2026-01-14', '2026-01-13', '2026-01-12')),
+                (DAY, ('2026-01-15', '2026-01-14', '2026-01-13', '2026-01-12', '2026-01-10')),
+                ('2026-01-14', ('2026-01-14', '2026-01-13', '2026-01-12', '2026-01-10')),
             ):
                 with self.subTest(day=day):
                     output = self.render(day)
@@ -292,9 +293,9 @@ class AwsReportTests(MeasurementFixture):
                     rows = [line for line in table.splitlines() if line.startswith('| 2026-')]
                     self.assertEqual(rows, [
                         f'| {at} | $1.00 | $0.00 | $0.00 | $0.00 | $1.00 | $0.00 | 1 | '
-                        + ('estimate' if at > '2026-01-13' else 'bill') + ' |'
+                        + ('bill' if at in ('2026-01-12', '2026-01-13') else 'estimate') + ' |'
                         for at in expected_days])
-                    self.assertNotIn('2026-01-10', table)
+                    self.assertNotIn('2025-12-30', table)
                     self.assertEqual(output.count('Spot compute can include the older Spot builder.'), 1)
                     self.assertNotIn('Spot cost can include the older builder', output)
                     if day == DAY:
