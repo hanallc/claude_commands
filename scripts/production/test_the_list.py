@@ -5386,6 +5386,41 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertNotIn(item.title, self.command("list")[1])
             self.assertFalse(any(isinstance(entry.what, the_list.Unparked) for entry in delivered.log))
 
+    def test_load_decodes_an_item_again_only_after_a_change(self) -> None:
+        item = self.add("Keep the decoded item")
+        first = the_list.load(MORTY.id, item.id)
+        with patch.object(the_list, "_decode_item", side_effect=AssertionError("an unchanged item was decoded again")):
+            self.assertIs(the_list.load(MORTY.id, item.id), first)
+            self.assertIs(next(row for row in the_list.records(MORTY.id) if row.id == item.id), first)
+        _ = the_list.update(MORTY.id, item.id, {"title": "Keep the new title"}, source="nate")
+        self.assertEqual(the_list.load(MORTY.id, item.id).title, "Keep the new title")
+        # A date with no time takes the user zone, so a new zone decodes the item again.
+        with (patch.object(the_list, "user_zone", return_value=ZoneInfo("Asia/Tokyo")),
+              patch.object(the_list, "_decode_item", side_effect=AssertionError("decoded again")),
+              self.assertRaisesRegex(AssertionError, "decoded again")):
+            _ = the_list.load(MORTY.id, item.id)
+
+    def test_legacy_repeat_reads_its_allowance_at_each_load(self) -> None:
+        code, output, errors = self.add_scheduled(datetime(2026, 11, 30, 17, tzinfo=UTC).isoformat(),
+                                                  "--repeat", "FREQ=DAILY;COUNT=4")
+        self.assertEqual((code, errors), (0, ""))
+        identity = output.splitlines()[-1]
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", the_list.ListError)
+        fields, body = store.read(identity)
+        legacy = cast(dict[str, object], json.loads(fields["schedule"]))
+        del legacy["run_allowance"]
+        fields["schedule"] = json.dumps(legacy)
+        store.write(identity, fields, body)
+        allowances: list[int] = []
+        settings = self.list_config.read_text()
+        for limit in (4, 2):
+            _ = self.list_config.write_text(settings.replace("series_run_limit=730", f"series_run_limit={limit}"))
+            series = the_list.load(MORTY.id, identity).schedule
+            assert isinstance(series, the_list.ScheduledSeries)
+            allowances.append(series.run_allowance)
+        # The text stays the same, so only a fresh decode reads the new setting.
+        self.assertEqual(allowances, [4, 2])
+
     def test_unpark_clears_active_parking_and_saves_one_notice(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         parked = the_list.park(MORTY.id, item.id, START + timedelta(days=1), source="nate")

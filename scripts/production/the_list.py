@@ -2679,10 +2679,48 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
     return ItemChange(_required_time(date + "T" + clock), _read_legacy_note(note, source, number, read_schedule), source)
 
 
+@dataclass(frozen=True)
+class _DecodedItem:
+    """An item with the saved text and the user zone that it was read from."""
+    text: str
+    zone: ZoneInfo
+    item: ListItem
+
+
+# The process keeps each item it reads, so a page read decodes only the files that changed.
+_decoded_items: dict[Path, _DecodedItem] = {}
+
+
+class _AllowanceRead:
+    """Note when a legacy repeat takes its run allowance from the settings."""
+
+    def __init__(self) -> None:
+        self.read: bool = False
+
+    def __call__(self) -> int:
+        self.read = True
+        return series_run_limit()
+
+
 def load(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> ListItem:
-    store = _store(keeper)
-    fields, body = store.read(identity, sources=sources)
-    return _read_item(store, identity, fields, body)
+    return _load(_store(keeper), identity, user_zone(), sources=sources)
+
+
+def _load(store: record_store.NumberedRecords, identity: str, zone: ZoneInfo, *,
+          sources: list[Path] | None = None) -> ListItem:
+    """Decode a saved item again only when its text or the user zone changed."""
+    path = store.path(identity)
+    text = store.text(identity, sources=sources, path=path)
+    kept = _decoded_items.get(path)
+    if kept is not None and kept.text == text and kept.zone == zone:
+        return kept.item
+    fields, body = store.parse_text(identity, text)
+    allowance = _AllowanceRead()
+    item = _read_item(store, identity, fields, body, allowance=allowance)
+    # The settings can change the allowance with no change to the text, so that item is not kept.
+    if not allowance.read:
+        _decoded_items[path] = _DecodedItem(text, zone, item)
+    return item
 
 
 def _read_report(value: str, review_key: str = "") -> ListReport | NoListReport:
@@ -2762,11 +2800,12 @@ def _item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
 
 def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], body: str,
                  exchanges: tuple[list_exchange.FiledExchange, ...],
-                 origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
+                 origin: NativeQuestionItem | NoQuestionItem, *,
+                 allowance: Callable[[], int] | None = None) -> ListItem:
     texts, body = _item_sections(fields, body)
     log_lines = body.removesuffix("\n").split("\n") if body else []
     number = int(fields["number"])
-    legacy_allowance = cache(series_run_limit)
+    legacy_allowance = cache(series_run_limit if allowance is None else allowance)
     schedule = _read_schedule(cast(object, json.loads(fields.get("schedule", "null"))), legacy_allowance)
 
     def read_log_schedule(raw: object) -> Schedule:
@@ -2805,13 +2844,14 @@ def _checked_item(identity: str, item: ListItem) -> ListItem:
     return item
 
 
-def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str) -> ListItem:
+def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str, *,
+               allowance: Callable[[], int] | None = None) -> ListItem:
     try:
         if "question_kind" in fields and "question_source_key" not in fields:
-            return _read_keyless_question(store, identity, fields, body).item
+            return _read_keyless_question(store, identity, fields, body, allowance=allowance).item
         exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
         origin = _read_native_question(fields, exchanges)
-        return _checked_item(identity, _decode_item(store, fields, body, exchanges, origin))
+        return _checked_item(identity, _decode_item(store, fields, body, exchanges, origin, allowance=allowance))
     except (ValueError, KeyError, TypeError) as error:
         raise store.invalid(identity, error) from None
 
@@ -2914,10 +2954,11 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
             on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
     """Read the available rows for display."""
     store = _store(keeper)
+    zone = user_zone()
 
     def read(identity: str) -> ListItem | None:
         try:
-            return load(keeper, identity)
+            return _load(store, identity, zone)
         except (OSError, ListError) as error:
             if on_read_error is not None:
                 on_read_error(store.folder() / f"{identity}.md", error)
@@ -4299,10 +4340,10 @@ class KeylessQuestionItem:
 
 
 def _read_keyless_question(store: record_store.NumberedRecords, identity: str, fields: dict[str, str],
-                           body: str) -> KeylessQuestionItem:
+                           body: str, *, allowance: Callable[[], int] | None = None) -> KeylessQuestionItem:
     exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
     kind = QuestionItemKind(fields["question_kind"])
-    item = _decode_item(store, fields, body, exchanges, NoQuestionItem.ORDINARY)
+    item = _decode_item(store, fields, body, exchanges, NoQuestionItem.ORDINARY, allowance=allowance)
     return KeylessQuestionItem(_checked_item(identity, replace(item, keyless_question_kind=kind)))
 
 
