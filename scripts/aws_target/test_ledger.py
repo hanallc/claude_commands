@@ -2425,6 +2425,7 @@ class LedgerTests(CostFixture):
             state.charge_refresh_at = good
             state.charge_read_failures.append(ledger.ChargeReadFailure(failed, 'fixture', Decimal(0)))
             state.cost_explorer_reads.extend((good, failed))
+        os.utime(self.book.path, (good, good))
         status = self.state / 'cost-read-status.json'
         self.assertFalse(status.exists())
         original_read = Path.read_text
@@ -2447,6 +2448,7 @@ class LedgerTests(CostFixture):
               mock.patch.object(send, 'once_accepted', side_effect=[False, True]),
               mock.patch.object(ledger, '_send_cost_notice', side_effect=send_notice) as notice):
             self.assertTrue(self.book.check_cost_read_overdue(self.settings, now))
+            os.utime(status, (failed, failed))
             self.assertTrue(self.book.check_cost_read_overdue(self.settings, now + 60))
         self.assertEqual(ledger_reads, [self.book.path])
         notice.assert_called_once()
