@@ -590,10 +590,10 @@ def cleanup_error_message(operation: str, error: Exception) -> str:
     return f'paired cleanup: {operation}: {code or type(error).__name__}'
 
 
-def cleanup_folder(folder: Path, worker: GateWorker) -> bool:
+def cleanup_folder(folder: Path, worker: GateWorker, *, defer_completed_cleanup: bool = False) -> bool:
     """Clean one gate folder or all module folders in a trial."""
     paths = [folder / 'request.json'] if (folder / 'request.json').exists() else sorted(folder.glob('*/request.json'))
-    complete = cleanup_requests(paths, worker)
+    complete = cleanup_requests(paths, worker, defer_completed_cleanup=defer_completed_cleanup)
     if complete and paths:
         discard_source_archive(folder)
     return complete
@@ -615,15 +615,22 @@ def discard_settled_source_archive(folder: Path, book: ledger.CostLedger, attemp
         print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)
 
 
-def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
+def cleanup_requests(paths: Sequence[Path], worker: GateWorker, *, defer_completed_cleanup: bool = False) -> bool:
     """Clean only the attempts in the selected request files."""
     attempts: list[GateCleanupAttempt] = []
     complete = True
+    deferred = False
     for path in paths:
         try:
             attempt = ledger.text(read(path), 'attempt')
             reservation = next((row for row in worker.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
             if reservation is not None:
+                if (defer_completed_cleanup and ledger.gate_is_open(reservation)
+                        and isinstance(reservation.cleanup, ledger.GateCleanupPending)):
+                    with suppress(OSError, ValueError, RecursionError):
+                        if read(path.parent / 'outcome.json').get('status') == 'complete':
+                            deferred = True
+                            continue
                 launch_path = path.parent / 'launch.json'
                 launch = (read(launch_path)
                           if isinstance(reservation.cleanup, ledger.GateCleanupNotStarted) and launch_path.exists() else {})
@@ -631,7 +638,9 @@ def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
         except (OSError, ValueError, KeyError, TypeError) as error:
             print('gate cleanup: ' + str(error), file=sys.stderr)
             complete = False
-    return cleanup_attempts(attempts, worker) and complete
+    if deferred and not attempts:
+        return False
+    return cleanup_attempts(attempts, worker) and complete and not deferred
 
 
 def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker) -> bool:
@@ -1088,14 +1097,24 @@ class GateWorker:
         A failed service start cleans up in this process, as before.
         """
         now = int(self.clock())
-        if not any(cleanup_due(row, now) for row in self.book.read_snapshot().gate_reservations):
-            return
+        if any(cleanup_due(row, now) for row in self.book.read_snapshot().gate_reservations):
+            self._start_reconcile(fallback_inline=True)
+
+    def start_reconcile_after_outcome(self, attempt: str) -> None:
+        """Request cleanup of a completed attempt after its outcome is saved."""
+        with suppress(OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            if any(row.attempt == attempt and isinstance(row.cleanup, ledger.GateCleanupPending)
+                   and self.cleanup_due(row) for row in self.book.read_snapshot().gate_reservations):
+                self._start_reconcile(fallback_inline=False)
+
+    def _start_reconcile(self, *, fallback_inline: bool) -> None:
         try:
             start_reconcile_service(reconcile_command(self.book.directory, start_only=True, account=self.settings_path),
                                     settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print('The cloud gate reconcile did not start: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
-            self.reconcile()
+            if fallback_inline:
+                self.reconcile()
 
     def reconcile(self) -> None:
         """Clean expired or dead attempts while preserving live workers."""
@@ -1679,6 +1698,7 @@ class GateWorker:
             log_key = prefix + 'gate.log'
             boot_error_key = prefix + 'boot-error.json'
             result_key = prefix + 'result.json'
+            result_ready = False
             try:
                 arguments = ledger.mapping(read(folder / 'launch.json')['arguments'])
                 self.size_vcpus = int(ledger.text(arguments, 'InstanceType').split('.')[1].removesuffix('xlarge')) * 4
@@ -1805,10 +1825,16 @@ class GateWorker:
                                        'The instance expired without a final result')
                     record_lifetime_stop(request, 'box stopped without a final result')
                     raise ValueError('The instance expired without a final result')
+                result_ready = True
             finally:
                 with cancellation.defer_cleanup_signals():
-                    self.terminate(attempt, instance, owner, result_seen_at=result_seen_at)
-                    interruption_confirmed = bool(interruption_code)
+                    try:
+                        self.terminate(attempt, instance, owner, result_seen_at=result_seen_at)
+                    except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError):
+                        if not result_ready:
+                            raise
+                    else:
+                        interruption_confirmed = bool(interruption_code)
             return {'status': 'complete', 'instance': instance, 'result_file': RESULT_FILE}
         except ledger.GateCleanupInProgress as error:
             return {'status': 'fallback', 'reason': str(error)}
@@ -2955,7 +2981,10 @@ def main() -> int:
             return 1
         if cleanup is not None:
             with cancellation.defer_cleanup_signals():
-                if not cleanup_folder(folder, gate_worker()):
+                cleanup_worker = gate_worker()
+                complete = (cleanup_folder(folder, cleanup_worker) if cleanup_submission
+                            else cleanup_folder(folder, cleanup_worker, defer_completed_cleanup=True))
+                if not complete:
                     return 1
                 process_stop.record_gate_controller_cleanup()
                 return 0
@@ -2972,7 +3001,8 @@ def main() -> int:
 
 
 def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
-    if (folder / 'outcome.json').exists() and read(folder / 'outcome.json').get('status') != 'pending':
+    outcome_path = folder / 'outcome.json'
+    if outcome_path.exists() and read(outcome_path).get('status') != 'pending':
         return 0
     request = read(folder / 'request.json')
     word = request.get('mode', '')
@@ -2980,16 +3010,18 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
         _ = gate.SuiteMode(word)
     except ValueError:
         reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
-        save(folder / 'outcome.json', {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+        save(outcome_path, {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
         print(reason, file=sys.stderr, flush=True)
         return 0
-    outcome: dict[str, object]
     if (request.get('source_form') == gate_source.SOURCE_FORM and not (folder / 'launch.json').exists()
             and not (folder / gate_source.SOURCE_ARCHIVE).is_file()):
-        outcome = {'status': 'fallback', 'reason': 'The gate source archive is absent'}
-    else:
-        outcome = worker().execute(folder, request, read(folder / 'deployment.json'))
-    save(folder / 'outcome.json', outcome)
+        save(outcome_path, {'status': 'fallback', 'reason': 'The gate source archive is absent'})
+        return 0
+    controller = worker()
+    outcome = controller.execute(folder, request, read(folder / 'deployment.json'))
+    save(outcome_path, outcome)
+    if outcome.get('status') == 'complete' and 'instance' in outcome:
+        controller.start_reconcile_after_outcome(ledger.text(request, 'attempt'))
     return 0
 
 
