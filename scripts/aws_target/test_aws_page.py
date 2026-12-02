@@ -1123,12 +1123,23 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         _ = deployment.write_text(json.dumps({'instance_types': deployed_types, 'regions': deployed_regions}))
         history: list[dict[str, object]] = []
         prices: list[ledger.RegionalSpotPrice] = []
-        for size, rate, seconds in (('c7a.4xlarge', '0.6', 600), (slow_type, '0.6', 780),
-                                    ('c7a.8xlarge', '2.4', 360), ('m7a.8xlarge', '1.8', 300)):
-            base = {'attempt': size, 'instance_type': size, 'region': east, 'mode': 'gate'}
+        for size, rate, seconds, step in (('c7a.4xlarge', '0.6', 600, 'test-all'),
+                                         (slow_type, '0.6', 780, 'test-nightly'),
+                                         ('c7a.8xlarge', '2.4', 360, 'test-all'),
+                                         ('m7a.8xlarge', '1.8', 300, 'test-all')):
+            base = {'attempt': size, 'instance_type': size, 'region': east, 'mode': 'gate',
+                    'gate_job': {'step': step}}
             history.extend(({**base, 'result': 'launched', 'time': now - 1000},
                             {**base, 'result': 'finished', 'time': now - 1000 + seconds, 'gate_s': seconds - 60}))
             prices.append(ledger.RegionalSpotPrice(east, east + 'a', size, Decimal(rate), now))
+        full_history = tuple(history)
+        for attempt, size, seconds, job in (
+            ('named', slow_type, 90, {'step': 'test-modules'}),
+            ('old', 'c7a.4xlarge', 900, {'kind': 'GateJobNotRecorded'}),
+        ):
+            base = {'attempt': attempt, 'instance_type': size, 'region': east, 'mode': 'gate', 'gate_job': job}
+            history.extend(({**base, 'result': 'launched', 'time': now - 1600},
+                            {**base, 'result': 'finished', 'time': now - 1600 + seconds, 'gate_s': seconds - 60}))
         prices.extend((
             ledger.RegionalSpotPrice(east, east + 'b', 'c7a.4xlarge', Decimal('0.006'), now),
             ledger.RegionalSpotPrice(east, east + 'c', 'c7a.4xlarge', Decimal('0.72'), now),
@@ -1173,7 +1184,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         prices_by_region = {row[0]: row[column] for row in gate_prices['rows']}
         end = datetime.fromtimestamp(now, UTC)
         days = conf.read(self.settings).whole('run_cost_days')
-        evidence = run_cost.run_evidence(history, end - timedelta(days=days), end, east)
+        evidence = run_cost.run_evidence(full_history, end - timedelta(days=days), end, east)
         pricing = run_cost.GateRunPricing.from_config(conf.read(config), evidence, east, ('gate',))
         for row in table['rows'][:2]:
             region = row[0]
@@ -1238,7 +1249,8 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
 
         with self.subTest(history='launch before the cutoff and finish inside it'):
             cutoff = now - days * 86400
-            crossing = {'attempt': 'cutoff', 'instance_type': size, 'region': east, 'mode': 'gate'}
+            crossing = {'attempt': 'cutoff', 'instance_type': size, 'region': east, 'mode': 'gate',
+                        'gate_job': {'step': 'test-nightly'}}
             recent = [{**row, 'time': now - 460, 'gate_s': 480}
                       if row['attempt'] == slow_type and row['result'] == 'finished' else row for row in history]
             ordered = sorted(recent, key=lambda row: int(str(row['time'])))
@@ -1296,13 +1308,15 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         policy = conf.read(self.settings)
         start = now - 86400 * policy.whole('run_cost_days')
         rows: list[dict[str, object]] = []
-        for attempt, size, launched, duration, result in (
-            ('small-finished', small, start + 30, 900, 'finished'),
-            ('large-finished', large, now - 2300, 600, 'finished'),
-            ('small-expired', small, start - 60, 1170, run_cost.EXPIRED_RESULT),
+        for attempt, size, launched, duration, result, job_fields in (
+            ('small-finished', small, start + 30, 900, 'finished', {'gate_job': {'step': 'test-all'}}),
+            ('large-finished', large, now - 2300, 600, 'finished', {'gate_job': {'step': 'test-nightly'}}),
+            ('small-expired', small, start - 60, 1170, run_cost.EXPIRED_RESULT, {'gate_job': {'step': 'test-all'}}),
+            ('small-named', small, now - 1800, 120, 'finished', {'gate_job': {'step': 'test-modules'}}),
+            ('large-old', large, now - 1700, 900, 'finished', {}),
         ):
             launch: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'region': region, 'mode': 'gate',
-                                        'time': launched, 'result': 'launched'}
+                                        'time': launched, 'result': 'launched', **job_fields}
             outcome = {**launch, 'time': launched + duration, 'result': result}
             if result == 'finished':
                 outcome['gate_s'] = duration - 60

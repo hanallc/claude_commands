@@ -789,7 +789,7 @@ def machine_sizes_data(journal: ledger.GateLaunchHistory, prices: Mapping[run_co
     sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size), size))
     step_order = ('test-all', 'test-affected', 'test-modules')
     by_size: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
-    for run in cloud_gate.recorded_gate_outcomes(journal, start, now, policy.text('region')):
+    for run in run_cost.recorded_gate_outcomes(journal, start, now, policy.text('region')):
         if run.finished and isinstance(run.box_s, Decimal):
             by_size[run.instance_type, run.step].append(run.box_s)
     cheapest: dict[str, Decimal] = {}
@@ -797,7 +797,7 @@ def machine_sizes_data(journal: ledger.GateLaunchHistory, prices: Mapping[run_co
         size = variant.instance_type
         cheapest[size] = min(cheapest.get(size, price), price)
     latest_test_all = max(((at, str(row.get('instance_type'))) for at, row in journal.window(start, now)
-                           if row.get('result') == 'launched' and cloud_gate.recorded_gate_step(row) == 'test-all'),
+                           if row.get('result') == 'launched' and run_cost.recorded_gate_step(row) == 'test-all'),
                           default=(0, ''))[1]
     rows: list[MachineSizeRow] = []
     for size in sizes:

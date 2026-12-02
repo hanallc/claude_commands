@@ -1617,7 +1617,10 @@ The table shows Test all, Test affected, Test named, and Total. Test all include
 Each group shows its count, median box time, and the cost of that time at the cheapest deployed Spot price.
 The cell tooltips show the totals for the window. The Test all indicator turns green at `min_runs_per_instance_type`.
 The mark identifies the latest Test all launch. Runs without a recorded step supply no table data.
-The break-even report and the run table use the same run history for each page.
+Gate price estimates, the break-even report, and placement use the same full-run box times.
+Only `test-all` and `test-nightly` supply those times. The Both scope adds the targeted run times.
+Named runs and runs without a recorded step supply no full-run box time.
+The gate run table uses those same times for its median and count.
 The billed run list keeps only finished runs.
 The worker ranks alternatives by recent quota refusals, estimated live quota use, and recent zone refusals.
 The quota check adds the new box to known live gate vCPUs.
@@ -1657,7 +1660,7 @@ After the first run in a region, its own median box time replaces the borrowed t
 `gate_wait_usd_per_minute=0` disables the wait cost until the delay trial and builds review set it.
 It also includes the expected refusals: refused requests per launch for the type and region, times the median wait of one refusal, times `gate_wait_usd_per_minute`.
 Refusals count the zone and quota codes below over the last `run_cost_days` days; `UnauthorizedOperation` does not count.
-Expected box time is the median measured box time for the type, region, and mode over the last `run_cost_days` days.
+Expected box time is the median measured box time for the type, region, and selected runs over the last `run_cost_days` days.
 A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".

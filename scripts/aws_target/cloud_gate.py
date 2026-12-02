@@ -7,14 +7,13 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections import Counter, defaultdict
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import copy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from enum import StrEnum
 from functools import cache, partial
 from hashlib import sha256
@@ -266,8 +265,8 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
         now = int(checked_at)
         cooldown = values.whole('capacity_cooldown_seconds')
         journal = snapshot.launch_history
-        history = _placement_gate_history(journal, checked_at, policy)
-        eligible = run_cost.gate_variant_eligibility(variants, history.evidence, _sample_step(mode.value),
+        history = run_cost.read_gate_timing(journal, checked_at, policy)
+        eligible = run_cost.gate_variant_eligibility(variants, history.evidence, mode.value,
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         if not eligible.variants:
             return Unavailable(NO_GATE_RUN_TIME_VARIANT)
@@ -340,104 +339,6 @@ def _saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
             snapshot_codec.parse_snapshot_value(record.get('gate_job'), StepJob | GateJobNotRecorded))
     except (ValueError, OverflowError):
         return GATE_JOB_NOT_RECORDED
-
-
-def recorded_gate_step(row: Mapping[str, object]) -> str:
-    """Return the recorded step. An empty string means the row has no step."""
-    job = row.get('gate_job')
-    if isinstance(job, Mapping):
-        step = cast(Mapping[str, object], job).get('step')
-        if isinstance(step, str):
-            return 'test-all' if step == 'test-nightly' else step
-    return ''
-
-
-@dataclass(frozen=True)
-class RecordedGateOutcome:
-    instance_type: str
-    region: str
-    step: str
-    ended_at: Decimal
-    box_s: Decimal | run_cost.NoBoxTimeMeasurement
-    finished: bool
-
-
-def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end: float,
-                           home: str) -> Iterator[RecordedGateOutcome]:
-    """Match recent outcomes to their launches, including launches before the window."""
-    for at, row in journal.window(start, end):
-        result = row.get('result')
-        if at >= end or result not in ('finished', run_cost.EXPIRED_RESULT):
-            continue
-        launch = journal.launches.get(str(row.get('attempt', '')), {})
-        step = recorded_gate_step(launch) or recorded_gate_step(row)
-        size = launch.get('instance_type') or row.get('instance_type')
-        if step not in ('test-all', 'test-affected', 'test-modules') or not isinstance(size, str) or not size:
-            continue
-        ended_at = Decimal(str(row['time']))
-        box: Decimal | run_cost.NoBoxTimeMeasurement = run_cost.NoBoxTimeMeasurement()
-        if launch:
-            try:
-                seconds = ended_at - Decimal(str(launch['time']))
-                if seconds.is_finite() and seconds >= 0:
-                    box = seconds
-            except (InvalidOperation, KeyError):
-                pass
-        region = str(launch.get('region') or row.get('region') or home)
-        yield RecordedGateOutcome(size, region, step, ended_at, box, result == 'finished')
-
-
-@dataclass(frozen=True)
-class _PlacementGateHistory:
-    journal: ledger.GateLaunchHistory
-    span: tuple[int, int]
-    home: str
-    evidence: run_cost.RunEvidence
-    full_runs_by_type: Counter[str]
-
-
-class _PlacementGateHistoryCache(local):
-    def __init__(self) -> None:
-        self.latest: _PlacementGateHistory | None = None
-
-
-_placement_gate_history_cache = _PlacementGateHistoryCache()
-
-
-def _placement_gate_history(journal: ledger.GateLaunchHistory, now: float,
-                            policy: conf.ConfigRead) -> _PlacementGateHistory:
-    start = now - policy.whole('run_cost_days') * 86400
-    span = journal.span(start, now)
-    home = policy.text('region')
-    cached = _placement_gate_history_cache.latest
-    if cached is not None and cached.journal is journal and cached.span == span and cached.home == home:
-        return cached
-    by_region: dict[tuple[str, str, str], list[Decimal]] = defaultdict(list)
-    by_type: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
-    counts: Counter[str] = Counter()
-    last_finished: dict[tuple[str, str, str], Decimal] = {}
-    last_expired: dict[tuple[str, str, str], run_cost.ExpiredGateRun] = {}
-    for run in recorded_gate_outcomes(journal, start, now, home):
-        key = run.instance_type, run.region, run.step
-        if run.finished:
-            last_finished[key] = max(run.ended_at, last_finished.get(key, run.ended_at))
-            if run.step == 'test-all' and isinstance(run.box_s, Decimal):
-                counts[run.instance_type] += 1
-        elif key not in last_expired or last_expired[key].ended_at < run.ended_at:
-            last_expired[key] = run_cost.ExpiredGateRun(run.ended_at, run.box_s)
-        if isinstance(run.box_s, Decimal):
-            by_region[key].append(run.box_s)
-            by_type[run.instance_type, run.step].append(run.box_s)
-    expiries = {key: expiry for key, expiry in last_expired.items()
-                if last_finished.get(key, expiry.ended_at) <= expiry.ended_at}
-    evidence = run_cost.RunEvidence(by_region, by_type, {}, {}, {}, Decimal(0), expiries)
-    history = _PlacementGateHistory(journal, span, home, evidence, counts)
-    _placement_gate_history_cache.latest = history
-    return history
-
-
-def _sample_step(mode: str) -> str:
-    return 'test-affected' if mode == gate.SuiteMode.TARGETED.value else 'test-all'
 
 
 def _cooling_zones(journal: ledger.GateLaunchHistory, now: float, cooldown: int) -> frozenset[tuple[str, str, str]]:
@@ -1317,11 +1218,10 @@ class GateWorker:
         journal = (reader.read_launch_history() if request_expiry is None else
                    reader.read_ranking_launch_history(request_expiry, self.clock))
         now = self.clock()
-        history = _placement_gate_history(journal, now, policy)
+        history = run_cost.read_gate_timing(journal, now, policy)
         zones = _cooling_zones(journal, now, cooldown)
         cap = values.whole('max_gate_minutes')
-        step = _sample_step(mode)
-        eligibility = run_cost.gate_variant_eligibility(variants, history.evidence, step, max_gate_minutes=cap)
+        eligibility = run_cost.gate_variant_eligibility(variants, history.evidence, mode, max_gate_minutes=cap)
         for size, region in sorted(eligibility.expired_types):
             print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
         for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
@@ -1333,7 +1233,7 @@ class GateWorker:
             snapshot = ledger.LedgerEvidence()
         quotas = gate_quota_capacity(self.book.directory, snapshot, now,
                                      max_age=max_age, cooldown=cooldown)
-        full_run = gate_job.step in ('test-all', 'test-nightly') if isinstance(gate_job, StepJob) else step == 'test-all'
+        full_run = run_cost.is_full_gate_step(gate_job.step) if isinstance(gate_job, StepJob) else mode == 'gate'
         min_runs = values.whole('min_runs_per_instance_type') if full_run and not outside_daily_limit else 0
         type_runs = history.full_runs_by_type
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
