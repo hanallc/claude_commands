@@ -1,7 +1,7 @@
 """Measure finished cloud gate runs and their billed cost by machine type and kind."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -546,6 +546,12 @@ class PlacementRunHistory:
     """Zone cooldowns and run evidence for placement."""
     cooling_zones: frozenset[tuple[str, str, str]]
     run_history: GateRunHistory
+
+
+def finished_runs_by_type(history: GateRunHistory, mode: str) -> Counter[str]:
+    """Count the finished runs of each instance type for the run kind of mode."""
+    kind = _run_kind(mode)
+    return Counter(run.instance_type for run in history.report.runs if run.mode == kind)
 
 
 def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
