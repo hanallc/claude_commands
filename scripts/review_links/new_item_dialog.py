@@ -39,6 +39,8 @@ class PageDataLimits:
 class LivePageCaptureLimits:
     compressed_bytes: int
     document_bytes: int
+    max_width: int
+    max_height: int
 
     @property
     def base64_chars(self) -> int:
@@ -106,7 +108,8 @@ def _new_item_limits(read: Callable[[str], int], upper_bound: Callable[[str], in
     return NewItemLimits(
         read("new_item.max_words_chars"), read("new_item.max_images"), read("new_item.max_image_bytes"),
         total_image_bytes, page_data, read("new_item.max_page_url_chars"), read("page_capture.max_active"),
-        LivePageCaptureLimits(read(capture_bytes_key), read("new_item.max_capture_document_bytes")),
+        LivePageCaptureLimits(read(capture_bytes_key), read("new_item.max_capture_document_bytes"),
+                              read("new_item.max_capture_width"), read("new_item.max_capture_height")),
         _base64_chars(upper_bound(capture_bytes_key)),
         body_bytes, body_read_bytes)
 
@@ -709,8 +712,6 @@ def read_evidence(value: object, limits: PageDataLimits | None = None) -> Eviden
 
 
 PAGE_CAPTURE_KEY = re.compile(r"(?:[0-9a-f]{32}|r[26]-[0-9a-f]{64})")
-CAPTURE_MAX_WIDTH = 4096
-CAPTURE_MAX_HEIGHT = 2160
 
 
 def read_capture_key(value: object) -> str:
@@ -726,12 +727,12 @@ def capture_key_matches_draft(key: str, draft: str) -> bool:
     return len(key) == 67 and key[:35] == draft and PAGE_CAPTURE_KEY.fullmatch(key) is not None
 
 
-def read_capture_viewport(value: object) -> PageViewport:
+def read_capture_viewport(value: object, *, limits: LivePageCaptureLimits) -> PageViewport:
     """Check the viewport dimensions for a screenshot."""
     data = _mapping(value, "Capture viewport")
     width, height, dark = data.get("width"), data.get("height"), data.get("dark")
-    if (type(width) is not int or not 240 <= width <= CAPTURE_MAX_WIDTH
-            or type(height) is not int or not 200 <= height <= CAPTURE_MAX_HEIGHT or not isinstance(dark, bool)):
+    if (type(width) is not int or not 240 <= width <= limits.max_width
+            or type(height) is not int or not 200 <= height <= limits.max_height or not isinstance(dark, bool)):
         raise SubmissionError("The page size is outside the screenshot limits.")
     return PageViewport(width, height, dark)
 
@@ -743,10 +744,10 @@ def _capture_place(data: dict[str, object]) -> str:
     return place
 
 
-def read_page_capture(value: object) -> PageCaptureRequest:
+def read_page_capture(value: object, *, limits: LivePageCaptureLimits) -> PageCaptureRequest:
     """Check the source address and viewport of a screenshot."""
     data = _mapping(value, "Page capture")
-    viewport = read_capture_viewport(data)
+    viewport = read_capture_viewport(data, limits=limits)
     place = _capture_place(data)
     return PageCaptureRequest(place, viewport.width, viewport.height, viewport.dark)
 
@@ -754,7 +755,7 @@ def read_page_capture(value: object) -> PageCaptureRequest:
 def read_live_page_capture(value: object, *, limits: LivePageCaptureLimits) -> LivePageCapture:
     """Read a gzip snapshot within both size limits."""
     data = _mapping(value, "Live page capture")
-    request = read_page_capture(data)
+    request = read_page_capture(data, limits=limits)
     encoded = data.get("document_gzip")
     if not isinstance(encoded, str) or not encoded:
         raise SubmissionError("Supply a compressed live page.")
@@ -946,7 +947,8 @@ def _read_capture_intent(value: object) -> DeferredCaptureIntent:
     draft = read_request_id(row.get("submitted_draft_id"))
     if not capture_key_matches_draft(key, draft):
         raise SubmissionError("The screenshot belongs to another draft.")
-    request = read_page_capture(row["request"]) if "request" in row else UnavailableCapture.UNAVAILABLE
+    request = (read_page_capture(row["request"], limits=read_saved_item_limits().capture)
+               if "request" in row else UnavailableCapture.UNAVAILABLE)
     return DeferredCaptureIntent(key, draft, request)
 
 
@@ -1130,7 +1132,7 @@ def render() -> str:
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
                          "captureDocumentBytes": settings.capture.document_bytes,
-                         "captureMaxWidth": CAPTURE_MAX_WIDTH, "captureMaxHeight": CAPTURE_MAX_HEIGHT,
+                         "captureMaxWidth": settings.capture.max_width, "captureMaxHeight": settings.capture.max_height,
                          "totalImageBytes": settings.total_image_bytes, "pageDataBytes": settings.page_data.bytes,
                          "pageRows": settings.page_data.rows, "pageSections": settings.page_data.sections,
                          "sectionRows": settings.page_data.section_rows,

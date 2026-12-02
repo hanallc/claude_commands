@@ -394,7 +394,8 @@ class PageCaptures:
                             | new_item_dialog.FiledPageScreenshot | UnavailableBoundCapture)
                     match values.get("kind"):
                         case "pending":
-                            request = new_item_dialog.read_page_capture(values.get("request"))
+                            request = new_item_dialog.read_page_capture(
+                                values.get("request"), limits=new_item_dialog.read_saved_item_limits().capture)
                             limit = new_item_dialog.read_stored_capture_document_limit()
                             document = stream.read(limit + 1)
                             if len(document) > limit or not document.strip():
@@ -402,7 +403,8 @@ class PageCaptures:
                             capture = new_item_dialog.LivePageCapture(request, document.decode("utf-8"))
                             state = PageCaptureToResume(capture)
                         case "ready":
-                            viewport = new_item_dialog.read_capture_viewport(values.get("viewport"))
+                            viewport = new_item_dialog.read_capture_viewport(
+                                values.get("viewport"), limits=new_item_dialog.read_saved_item_limits().capture)
                             limit = new_item_dialog.read_stored_image_byte_limit()
                             png = stream.read(limit + 1)
                             if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) > limit:
@@ -5312,7 +5314,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Keep a pending document outside the native item before Send files it."""
         try:
             if isinstance(value, dict) and "document_gzip" not in value and "document" not in value:
-                legacy = new_item_dialog.read_page_capture(cast(dict[str, object], value))
+                legacy = new_item_dialog.read_page_capture(value, limits=limits.capture)
                 if capture_matches_page(self.root, legacy.place, page):
                     return legacy
             else:

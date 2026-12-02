@@ -2464,10 +2464,10 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 if "defer_capture" in fields:
                     key = new_item_dialog.read_capture_key(fields["capture_key"])
                     value = fields["defer_capture"]
-                    capture_limits = new_item_dialog.LivePageCaptureLimits(1_000_000, 4_000_000)
+                    capture_limits = new_item_dialog.LivePageCaptureLimits(1_000_000, 4_000_000, 4096, 2160)
                     capture = (new_item_dialog.read_live_page_capture(cast(object, value), limits=capture_limits).request
                                if isinstance(value, dict) and "document_gzip" in value
-                               else new_item_dialog.read_page_capture(cast(object, value)))
+                               else new_item_dialog.read_page_capture(value, limits=capture_limits))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
                 with (patch.dict(os.environ, fixture.environment()),
                       patch.object(Path, "home", return_value=fixture.root),
@@ -4103,12 +4103,18 @@ window.fetch = (path, options) => {
             (new_item_dialog.PageDataSection("Items", ("Item", "State"), (("Console", "Open"),)),)))
         self.assertEqual(new_item_dialog.evidence_fields(new_item_dialog.read_evidence(fields))["rows"],
                          (("Item", "State"), ("Console", "Open")))
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "new_item.max_capture_width=1137\nnew_item.max_capture_height=688\n")
+        limits = new_item_dialog.read_new_item_limits().capture
         capture = {"place": "/console/list.html#show=open", "width": 1137, "height": 688, "dark": True}
-        self.assertEqual(new_item_dialog.read_page_capture(capture),
+        self.assertEqual(new_item_dialog.read_page_capture(capture, limits=limits),
                          new_item_dialog.PageCaptureRequest("/console/list.html#show=open", 1137, 688, True))
-        for bad in ({"width": True}, {"height": 2161}, {"place": "//other.invalid/"}, {"dark": "true"}):
+        for bad in ({"width": True}, {"width": 1138}, {"height": 689}, {"place": "//other.invalid/"}, {"dark": "true"}):
             with self.subTest(bad=bad), self.assertRaises(record_store.SubmissionError):
-                _ = new_item_dialog.read_page_capture({**capture, **bad})
+                _ = new_item_dialog.read_page_capture({**capture, **bad}, limits=limits)
+        larger = {**capture, "width": 1440, "height": 900}
+        self.assertEqual(new_item_dialog.read_page_capture(larger, limits=new_item_dialog.read_saved_item_limits().capture),
+                         new_item_dialog.PageCaptureRequest("/console/list.html#show=open", 1440, 900, True))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_desktop_and_phone_dialogs(self) -> None:
