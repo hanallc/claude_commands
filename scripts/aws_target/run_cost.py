@@ -501,7 +501,7 @@ class GateRunPricing:
                     modes: tuple[str, ...]) -> GateRunPricing:
         return cls(evidence, home, modes,
                    Decimal(values.whole('lifetime_minutes') * 60),
-                   min((vcpus for name in values.words('instance_types') if (vcpus := gate_vcpus(name))), default=0),
+                   min((vcpus for name in config.default_gate_types(values) if (vcpus := gate_vcpus(name))), default=0),
                    conf.decimal(values.text('remote_region_transfer_usd')),
                    region_numbers(values, 'region_transfer_usd'),
                    conf.decimal(values.text('gate_wait_usd_per_minute')),
@@ -614,7 +614,7 @@ class GatePricingInputs:
 def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
                              policy: conf.ConfigRead) -> GatePricingInputs:
     home = policy.text('region')
-    deployed = read_deployed_gate_variants(directory, values.words('instance_types'), home)
+    deployed = read_deployed_gate_variants(directory, config.default_gate_types(values), home)
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
     journal = ledger.GateSpendingReader(directory).read_launch_history()
     placement = read_placement_run_history(journal, now, values, policy, home)

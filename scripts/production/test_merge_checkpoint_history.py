@@ -29,6 +29,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_recorded_checkpoints_keep_retired_units(self) -> None:
         checkpoint = self.checkpoint()
         _ = self.git("merge", "--no-ff", "-m", "Integrate completed work", "alpha-branch")
+        _ = self.git("update-ref", "-d", "refs/remotes/origin/production")
         runs = self.root / "history/runs"
         runs.mkdir(parents=True, exist_ok=True)
         _ = (runs / "checkpoints.jsonl").write_text(json.dumps({
@@ -47,22 +48,47 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_recorded_checkpoints_use_one_git_history_walk(self) -> None:
         first = self.checkpoint()
         _ = self.git("merge", "--no-ff", "-m", "Integrate completed work", "alpha-branch")
+        _ = self.git("push", "origin", "production")
         second = self.checkpoint(content="second change\n")
         _ = self.git("merge", "--no-ff", "-m", "Integrate more work", "alpha-branch")
+        _ = self.git("merge", "--ff-only", "origin/production", cwd=self.other)
+        self.write(self.other, "src/beta.txt", "Published beta change\n")
+        _ = self.git("commit", "-am", "Beta checkpoint", cwd=self.other)
+        published = self.git("rev-parse", "HEAD", cwd=self.other)
+        _ = self.git("push", "origin", "HEAD:production", cwd=self.other)
         absent = self.checkpoint(content="not yet merged\n")
+        checkpoints = ((self.unit, "1", first), (self.unit, "2", second),
+                       (self.other, "2", published), (self.unit, "3", absent))
         runs = self.root / "history/runs"
         runs.mkdir(parents=True, exist_ok=True)
         _ = (runs / "checkpoints.jsonl").write_text("".join(json.dumps({
-            "schema_version": 1, "event_type": "checkpoint", "working_dir": str(self.unit),
-            "phase_id": str(number), "checkpoint_commit": commit,
-        }) + "\n" for number, commit in enumerate((first, second, absent), 1)))
+            "schema_version": 1, "event_type": "checkpoint", "working_dir": str(worktree),
+            "phase_id": phase, "checkpoint_commit": commit,
+        }) + "\n" for worktree, phase, commit in checkpoints))
         with mock.patch.dict(os.environ, self.env):
             production = read_production("example")
             with mock.patch.object(merge_checkpoint, "git", wraps=merge_checkpoint.git) as calls:
                 found = merge_checkpoint.merged_checkpoints(production)
-        self.assertEqual(found, (merge_checkpoint.MergedCheckpoint("alpha", "1", first),
-                                 merge_checkpoint.MergedCheckpoint("alpha", "2", second)))
-        self.assertEqual([call.args[1] for call in calls.call_args_list], ["rev-list"])
+        self.assertEqual(found[:1], (merge_checkpoint.MergedCheckpoint("alpha", "1", first),))
+        self.assertCountEqual(found[1:], (merge_checkpoint.MergedCheckpoint("alpha", "2", second),
+                                          merge_checkpoint.MergedCheckpoint("beta", "2", published)))
+        self.assertEqual([call.args[1] for call in calls.call_args_list], ["show-ref", "rev-list"])
+
+    def test_recorded_checkpoints_include_publication_with_a_kept_showrunner_checkout(self) -> None:
+        checkpoint = self.checkpoint()
+        self.write(self.checkout, "operator.txt", "Keep local work\n")
+        showrunner = self.showrunner_state()
+
+        result = self.run_checkpoint(checkpoint).process
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("showrunner checkout: kept", result.stdout)
+        self.assertEqual(self.showrunner_state(), showrunner)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{tip}^2"), checkpoint)
+        with mock.patch.dict(os.environ, self.env):
+            found = merge_checkpoint.merged_checkpoints(read_production("example"))
+        self.assertEqual(found, (merge_checkpoint.MergedCheckpoint("alpha", "2", checkpoint),))
 
     def test_merge_evidence_finds_first_later_and_unmerged_checkpoints_with_few_git_calls(self) -> None:
         first = self.git("rev-list", "--max-parents=0", "HEAD").splitlines()[0]
@@ -270,17 +296,27 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
         self.assertIn("scope: ok — 1 changed paths", result.process.stdout)
 
-    def test_shrink_holds_with_unrelated_staged_path(self) -> None:
+    def test_shrink_publishes_without_the_staged_showrunner_file(self) -> None:
         code = self.checkpoint(content="actual code\n")
         self.assertEqual(self.run_checkpoint(code).process.returncode, 0)
         shrink = self.checkpoint("docs/plans/alpha.md", "short as built\n")
-        self.write(self.checkout, "unrelated.txt", "staged\n")
-        _ = self.git("add", "unrelated.txt")
-        before = self.git("rev-parse", "HEAD")
-        staged = self.run_checkpoint(shrink, "--shrink", review=False)
-        self.assertIn("scope: held", staged.process.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
-        self.assertEqual(self.git("diff", "--cached", "--name-only"), "unrelated.txt")
+        staged_path = "unrelated.txt"
+        self.write(self.checkout, staged_path, "staged\n")
+        _ = self.git("add", staged_path)
+        before = self.showrunner_state()
+
+        result = self.run_checkpoint(shrink, "--shrink", review=False).process
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("scope: ok — 1 changed paths", result.stdout)
+        self.assertIn("showrunner checkout: kept — the checkout has local changes", result.stdout)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), tip)
+        self.assertEqual(self.git("rev-parse", f"{tip}^2", cwd=self.origin), shrink)
+        self.assertEqual(self.git("ls-tree", "--name-only", tip, "--", staged_path, cwd=self.origin), "")
+        self.assertEqual(self.showrunner_state(), before)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), staged_path)
+        self.assertEqual((self.checkout / staged_path).read_text(), "staged\n")
 
 
 if __name__ == "__main__":
