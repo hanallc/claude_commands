@@ -435,7 +435,8 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         free = self.idle_copy(2)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_copy(path: Path, *, borrower_unit: Path | None = None) -> AbstractContextManager[None]:
+        def claim_copy(path: Path, *, borrower_unit: Path | None = None)
+                       ) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             if path == busy:
                 raise build_copies.BuildFolderInUse("copy started after listing")
             return claim(path, borrower_unit=borrower_unit)
@@ -456,7 +457,8 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_after_use(candidate: Path, *, borrower_unit: Path | None = None) -> AbstractContextManager[None]:
+        def claim_after_use(candidate: Path, *, borrower_unit: Path | None = None)
+                            ) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             os.utime(candidate / build_folders.COPY_USE_STAMP, (self.now, self.now))
             return claim(candidate, borrower_unit=borrower_unit)
 
@@ -469,26 +471,29 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertTrue(path.is_dir())
         self.assertNotIn('"copy release"', self.records())
 
-    def test_remove_mode_records_a_copy_when_git_prune_fails(self) -> None:
-        failures = (build_copies.CopyGitFailure("git worktree prune timed out"), FileNotFoundError("git is missing"))
-        for number, failure in enumerate(failures, 1):
-            with self.subTest(failure=type(failure).__name__):
-                path = self.idle_copy(number)
-                record = build_folders.numbered_copy_record(path)
-                assert isinstance(record, build_folders.NumberedCopySource)
+    def assert_registration_cleanup_failure_records_copy(self, failure: Exception) -> None:
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
 
-                with mock.patch.object(build_copies, "_git", side_effect=failure) as git:
-                    status, printed = self.run_sweep("remove")
-                git.assert_called_once_with(self.source, "worktree", "prune")
-                self.assertEqual(status, 1, printed)
-                self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
-                kept, = (line for line in printed.splitlines() if line.startswith(f"kept Git entry for {str(path)!r}: "))
-                self.assertIn(str(failure), kept)
-                self.assertFalse(path.exists())
-                self.assertTrue(record.git_directory.is_dir())
-                records = self.records()
-                self.assertIn('"copy release"', records)
-                self.assertIn(str(path), records)
+        with mock.patch.object(build_copies, "_remove_worktree_entry", side_effect=failure) as cleanup:
+            status, printed = self.run_sweep("remove")
+        cleanup.assert_called_once_with(record, frozenset(), borrower_unit=None)
+        self.assertEqual(status, 1, printed)
+        self.assertFalse(path.exists())
+        self.assertTrue(record.git_directory.is_dir())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+        records = self.records()
+        self.assertIn('"copy release"', records)
+        self.assertIn(str(path), records)
+        self.assertNotIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertIn(f"kept Git entry for {str(path)!r}: {failure}\n", printed)
+
+    def test_remove_mode_records_a_copy_when_git_registration_cleanup_fails(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(build_copies.CopyGitFailure("Git cleanup failed"))
+
+    def test_remove_mode_records_a_copy_when_git_registration_file_is_missing(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(FileNotFoundError("Git entry file is missing"))
 
     def test_remove_mode_keeps_a_copy_when_folder_removal_fails(self) -> None:
         path = self.idle_copy(1)
@@ -497,6 +502,21 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 1, printed)
         self.assertIn(f"kept {str(path)!r}: {failure}\n", printed)
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_notices_a_repeated_guard_refusal_after_the_claim(self) -> None:
+        path = self.idle_copy(1)
+        with (mock.patch.object(build_folders, "_remove_build_folder",
+                                return_value=build_folders.FolderRemovalResult.PROTECTED),
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 1, printed)
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], f"{path}: the guarded removal kept the copy")
         self.assertTrue(path.is_dir())
         self.assertNotIn('"copy release"', self.records())
 

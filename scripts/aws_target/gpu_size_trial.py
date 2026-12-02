@@ -1315,6 +1315,13 @@ def assigned_gpu_cleanup_pending(trial: str) -> bool:
                    for held in claim_state.read_claims(paths))
 
 
+def _read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
+    with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
+                     if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
+
+
 def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
     """Read the exact trial's cleanup evidence without waiting for the worker."""
     if not re.fullmatch(r'[0-9a-f]{32}', trial):
@@ -1327,13 +1334,27 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
 
     directory = target_config.ssh_target_state_directory('aws')
     try:
-        with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            rows = [row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                    if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial]
-            return bool(rows) and all(not ledger.gate_is_open(row) for row in rows)
+        rows = _read_assigned_gpu_bookings(directory, trial)
+        return bool(rows) and all(not ledger.gate_is_open(row) for row in rows)
     except (OSError, ValueError):
         return False
+
+
+def request_assigned_gpu_cleanup(trial: str) -> None:
+    """Request reconciliation for a retained GPU claim without waiting for cleanup."""
+    try:
+        directory = target_config.ssh_target_state_directory('aws')
+        rows = _read_assigned_gpu_bookings(directory, trial)
+        now = int(time.time())
+        if not any(cloud_gate.cleanup_due(row, now) for row in rows):
+            return
+    except (OSError, ValueError, RuntimeError):
+        return
+    try:
+        cloud_gate.start_reconcile_service(cloud_gate.reconcile_command(directory, start_only=True),
+            cloud_gate.settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
+        cloud_gate.warn_reconcile_start_once(trial, error)
 
 
 def stop_assigned_gpu_service(trial: str) -> int:
@@ -1744,8 +1765,9 @@ def next_hana_gpu_offer(offers: Sequence[EligibleHanaGpuOffer], *, excluded_regi
 
 
 def gpu_box_extra_cost(gate_settings: conf.ConfigRead, account: conf.ConfigRead, region: str, *,
-                       root_gib: int, booked_seconds: int, poll_seconds: int, keys_per_check: int) -> Decimal:
-    polls = (booked_seconds + poll_seconds - 1) // poll_seconds
+                       root_gib: int, booked_seconds: int, poll_window_seconds: int, poll_seconds: int,
+                       keys_per_check: int) -> Decimal:
+    polls = (poll_window_seconds + poll_seconds - 1) // poll_seconds
     # Include the final check.
     list_requests = (polls + 1) * keys_per_check
     list_cost = list_requests * conf.decimal(gate_settings.text('gpu_size_trial_s3_list_usd_per_1000')) / 1000
@@ -1895,7 +1917,8 @@ class GpuTrialWorker:
         gate_settings = cloud_gate.settings()
         account = conf.read(self.gates.settings_path)
         poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
-        booked_seconds = lifetime_minutes * 60 + HANA_EXPIRY_MARGIN_SECONDS
+        poll_window_seconds = lifetime_minutes * 60
+        booked_seconds = poll_window_seconds + HANA_EXPIRY_MARGIN_SECONDS
         booked_hours = Decimal(booked_seconds) / 3600
         smallest = min(largest_gate_vcpus((size,)) for size in prices)
         if isinstance(request.region, Pinned) and request.region.value not in regions:
@@ -1908,7 +1931,8 @@ class GpuTrialWorker:
             if quota < smallest:
                 continue
             extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib,
-                                           booked_seconds=booked_seconds, poll_seconds=poll_seconds, keys_per_check=2)
+                                           booked_seconds=booked_seconds, poll_window_seconds=poll_window_seconds,
+                                           poll_seconds=poll_seconds, keys_per_check=2)
             for size, cap in prices.items():
                 if largest_gate_vcpus((size,)) > quota:
                     continue
@@ -2449,7 +2473,8 @@ class GpuTrialWorker:
             extra_allowance = conf.decimal(str(online['box_extra_usd']))
             if isinstance(mode, GpuSizeComparison):
                 extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib,
-                                               booked_seconds=booked_seconds, poll_seconds=poll_seconds, keys_per_check=3)
+                                               booked_seconds=booked_seconds, poll_window_seconds=booked_seconds,
+                                               poll_seconds=poll_seconds, keys_per_check=3)
                 if extra_cost > extra_allowance:
                     raise ValueError(gpu_box_extra_refusal(extra_cost, extra_allowance))
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
@@ -2494,7 +2519,8 @@ class GpuTrialWorker:
                     gate_settings = cloud_gate.settings()
                     poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
                     extra_cost = gpu_box_extra_cost(gate_settings, conf.read(self.gates.settings_path), region,
-                        root_gib=root_gib, booked_seconds=booked_seconds, poll_seconds=poll_seconds, keys_per_check=2)
+                        root_gib=root_gib, booked_seconds=booked_seconds, poll_window_seconds=stop_at - now,
+                        poll_seconds=poll_seconds, keys_per_check=2)
                     if extra_cost > extra_allowance:
                         raise ValueError(gpu_box_extra_refusal(extra_cost, extra_allowance))
                 if self.gates.clock() >= stop_at:

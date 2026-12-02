@@ -1206,6 +1206,8 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
                 print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
                 on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, removal_guard.single_line(error)))
                 status = 1
+            else:
+                print(f"removed numbered copy {path!r}")
     except build_copies.CopyNoLongerExpired as error:
         print(f"kept {path!r}: {error}")
         return 0
@@ -1217,5 +1219,4 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
         elif not isinstance(error, build_copies.BuildFolderInUse):
             on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, detail))
         return 1
-    print(f"removed numbered copy {path!r}")
     return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1
