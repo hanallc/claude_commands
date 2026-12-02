@@ -2292,9 +2292,10 @@ process.stdout.write(JSON.stringify({
                     place = (str(row.get("stage") or progress.get("phase", "—")) if kind == "row" else
                              "cloud" if row.get("kind") == "cloud" else str(local_position))
                     self.assertIn(f'<td class="place">{place}</td>', cell)
-                    self.assertRegex(cell, r'<td class="row-action"><button type="button" class="row-add"[^>]*>.*</button></td>$')
+                    # List 1076: the Kill cell is at the row end and holds the pid.
                     pid_title = ' title="Kill is not available for this run yet"' if kind == "row" else ""
-                    self.assertIn(f'<td class="pid"{pid_title}>{row["pid"]}</td>', cell)
+                    self.assertRegex(cell, r'<td class="row-action"><button type="button" class="row-add"[^>]*>.*</button></td>'
+                                     + re.escape(f'<td class="kill"{pid_title} data-pid="{row["pid"]}"></td>') + '$')
                     machine = str(row.get("machine") or "")
                     if kind == "wait":
                         # A queued row shows a dim icon for each machine that can take it.
