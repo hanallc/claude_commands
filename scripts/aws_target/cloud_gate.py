@@ -916,18 +916,21 @@ class GateWorker:
                 if deadline - self.clock() < poll_seconds:
                     break
                 self.pause(poll_seconds)
-            if not confirmed and any(
-                row.attempt == attempt and row.region == targets.region
-                and isinstance(row.state, ledger.GateTerminated) and row.state.confirms(targets.instances)
-                for row in self.book.read_snapshot().gate_reservations
-            ):
-                confirmed = True
-                return
+            if not confirmed:
+                raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup')
+        except (AwsUnavailable, OSError, subprocess.SubprocessError):
+            with suppress(ledger.LedgerUnavailable):
+                confirmed = any(
+                    row.attempt == attempt and row.region == targets.region
+                    and isinstance(row.state, ledger.GateTerminated) and row.state.confirms(targets.instances)
+                    for row in self.book.read_snapshot().gate_reservations
+                )
+            if not confirmed:
+                raise
+            return
         finally:
             if not confirmed:
                 self.report_unconfirmed_termination(self.box_region, {state})
-        if not confirmed:
-            raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup')
         self.book.resolve_gate(attempt, ledger.GateTerminated(int(self.clock()), instance), cleanup=targets)
 
     def cleanup_timeout(self, operation: Literal['terminate-instances', 'describe-instances'],
