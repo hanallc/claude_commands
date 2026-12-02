@@ -22,7 +22,7 @@ import tempfile
 import time
 import tomllib
 from collections import Counter, defaultdict
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -2688,13 +2688,14 @@ class PhaseTextInputs:
     needs_by_finding: Mapping[str, tuple[str, ...]]
 
 
-def _pin_rule_files(plan: Path, texts: tuple[style_ledger.PinnedRuleText, ...]) -> dict[str, Path]:
-    """Write each pinned rule text beside the plan once, and return the rule file of each rule."""
+def _pin_rule_files(plan: Path, texts: tuple[style_ledger.PinnedRuleText, ...], *,
+                    write: Callable[[Path, bytes], None] = atomic_write) -> dict[str, Path]:
+    """Prepare each missing or changed rule file beside the plan."""
     rule_paths = {pinned.rule_id: plan.parent.parent / "rules" / (pinned.blob + ".md") for pinned in texts}
     for pinned in texts:
         path = rule_paths[pinned.rule_id]
         if not path.exists() or git_blob_id(path.read_bytes()) != pinned.blob:
-            atomic_write(path, pinned.text)
+            write(path, pinned.text)
     return rule_paths
 
 
@@ -2745,7 +2746,7 @@ def _phase_findings(ledger: style_ledger.Ledger, values: Iterable[object]) -> tu
 
 
 def write_rust_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, plan: Path, text: str,
-                     phase: Mapping[str, object]) -> None:
+                     phase: Mapping[str, object], *, write: Callable[[Path, bytes], None]) -> None:
     """Write the phase of a ticket that cargo style selected, from the phase data of its reply."""
     json_text, json_list, json_object = style_reader.json_text, style_reader.json_list, style_reader.json_object
     texts = ledger.pinned_rule_texts(ticket["id"])
@@ -2754,7 +2755,7 @@ def write_rust_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRec
                                                                for value in replied]:
         raise style_next_adapter.StaleSelection(f"stale selection: ticket {ticket['id']} pins other rule texts")
     ticket["base"] = ledger.ticket_base(ticket["id"])
-    _ = _pin_rule_files(plan, texts)
+    _ = _pin_rule_files(plan, texts, write=write)
     windows = {path: tuple(ReadWindow(style_reader.json_integer(json_object(window)["start"]),
                                       style_reader.json_integer(json_object(window)["end"]))
                            for window in json_list(values))
@@ -2767,10 +2768,11 @@ def write_rust_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRec
         texts, _phase_findings(ledger, json_list(phase["held_findings"])), windows,
         CrateTargets(json_text(phase["crate_targets"])), cells,
         _phase_findings(ledger, json_list(phase["waived_findings"])),
-        ReviewScope(json_text(phase["review_scope"])), needs))
+        ReviewScope(json_text(phase["review_scope"])), needs), write=write)
 
 
-def _write_phase_text(ticket: style_ledger.TicketRecord, plan: Path, text: str, inputs: PhaseTextInputs) -> None:
+def _write_phase_text(ticket: style_ledger.TicketRecord, plan: Path, text: str, inputs: PhaseTextInputs, *,
+                      write: Callable[[Path, bytes], None] = atomic_write) -> None:
     phase = phase_text(ticket, inputs.texts, plan, delegation_context(text), inputs.held, inputs.file_windows,
                        inputs.crate_targets, inputs.cells, inputs.waived, inputs.review,
                        needs_by_finding=inputs.needs_by_finding)
@@ -2785,14 +2787,14 @@ def _write_phase_text(ticket: style_ledger.TicketRecord, plan: Path, text: str, 
             return phase.rstrip() + (suffix if "\n" in suffix else "\n")
         updated = PHASE.sub(restored_phase, text)
         if updated != text:
-            atomic_write(plan, updated.encode())
+            write(plan, updated.encode())
         return
     heading = re.search(r"^## Phases\s*$", text, re.MULTILINE)
     if heading is None:
         raise style_ledger.LedgerError("plan lacks Phases heading")
     following = re.search(r"^## ", text[heading.end():], re.MULTILINE)
     end = heading.end() + following.start() if following else len(text)
-    atomic_write(plan, (text[:end].rstrip() + "\n\n" + phase + text[end:]).encode())
+    write(plan, (text[:end].rstrip() + "\n\n" + phase + text[end:]).encode())
 
 
 PHASE = re.compile(r"(?ms)^### Phase \d+ — (?P<id>[^\s]+)[^\n]*(?:\n|\Z).*?(?=^### Phase |^## |\Z)")
@@ -4138,13 +4140,18 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot) -> NextPha
                                  berth_board.read_board(refill.repo), record)
         reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit, state)
         observed = style_next_adapter.observation(reply["observed"])
-        style_next_adapter.check_current(
-            observed, style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch))
-        style_next_adapter.apply_effects(style_next_adapter.EffectContext(ledger, row.worktree),
-                                         style_next_adapter.reply_list(reply, "effects"))
-        for note in style_next_adapter.reply_list(reply, "notes"):
-            print(_note_line(note))
-        return _rust_outcome(reply, refill)
+        context = style_next_adapter.EffectContext(ledger, row.worktree)
+        phase_files: dict[Path, bytes] = {}
+        with ledger.selection_write():
+            style_next_adapter.check_current(
+                observed, style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch))
+            style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
+            for note in style_next_adapter.reply_list(reply, "notes"):
+                print(_note_line(note))
+            outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
+        for path, content in phase_files.items():
+            atomic_write(path, content)
+        return outcome
 
 
 def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: style_config.StyleRepositoryConfig,
@@ -4230,7 +4237,8 @@ def _family_reasons(outcome: Mapping[str, object]) -> tuple[FamilyIdleReason, ..
                  for item in style_next_adapter.reply_list(outcome, "families"))
 
 
-def _rust_outcome(reply: Mapping[str, object], refill: RustRefill) -> NextPhase:
+def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
+                  write: Callable[[Path, bytes], None] = atomic_write) -> NextPhase:
     """The Python refill result for one reply outcome; a selected ticket gets its phase written."""
     text, number = style_reader.json_text, style_reader.json_integer
     families = _family_reasons(reply)
@@ -4239,7 +4247,7 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill) -> NextPhase:
             ticket = style_reader.json_object(reply["ticket"])
             identity = text(ticket["id"])
             write_rust_phase(refill.ledger, refill.ledger.ticket_get(identity), refill.plan, refill.text,
-                             style_reader.json_object(ticket["phase"]))
+                             style_reader.json_object(ticket["phase"]), write=write)
             return PhaseWritten(identity)
         case "resume":
             return Resumed(text(reply["ticket"]))

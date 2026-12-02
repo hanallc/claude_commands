@@ -92,6 +92,19 @@ def _board_value(board: berth_board.Board | berth_board.BoardUnavailable) -> dic
 
 
 @dataclass(frozen=True)
+class NoLedgerRevision:
+    """The ledger schema does not store a revision."""
+
+
+@dataclass(frozen=True)
+class PresentLedgerRevision:
+    value: int
+
+
+LedgerRevision = NoLedgerRevision | PresentLedgerRevision
+
+
+@dataclass(frozen=True)
 class Observation:
     """The live state that one reply was computed from. `None` is a tip that did not resolve."""
 
@@ -99,17 +112,26 @@ class Observation:
     synced_tip: str | None
     unit_tip: str | None
     rule_pins: Mapping[str, str]
-    ledger_revision: str | int
+    ledger_revision: LedgerRevision
 
 
 def _tip(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _revision(value: object) -> str | int:
-    if isinstance(value, int):
-        return value
-    return json_text(value)
+def _revision_number(value: object) -> PresentLedgerRevision:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 2**64:
+        raise style_ledger.LedgerError("ledger_revision: expected an unsigned 64-bit integer")
+    return PresentLedgerRevision(value)
+
+
+def _revision(value: object) -> LedgerRevision:
+    if value == "absent":
+        return NoLedgerRevision()
+    fields = json_object(value)
+    if fields.keys() != {"revision"}:
+        raise style_ledger.LedgerError("ledger_revision: expected a revision field")
+    return _revision_number(fields["revision"])
 
 
 def observation(value: object) -> Observation:
@@ -132,7 +154,9 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
     unit = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{unit_branch}^{{commit}}"],
                           capture_output=True, text=True, check=False)
     pins = {rule.rule_id: rule.blob for rule in rules.load_rules(repo)}
-    return Observation(main, synced, unit.stdout.strip() if unit.returncode == 0 else None, pins, "absent")
+    revision = ledger.selection_revision()
+    return Observation(main, synced, unit.stdout.strip() if unit.returncode == 0 else None,
+                       pins, NoLedgerRevision() if revision is None else _revision_number(revision))
 
 
 def check_current(observed: Observation, live: Observation) -> None:
@@ -263,7 +287,8 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
             _ = ledger.decline_findings(_texts(effect["finding_ids"]), json_text(effect["reason"]),
                                         style_ledger.WaiveByLedger())
         case "close":
-            style_proposals.proposal_command("close", json_text(effect["issue"]), "--reason", json_text(effect["reason"]))
+            issue = Path(json_text(effect["issue"])).expanduser()
+            style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
         case "refresh":
             issue = Path(json_text(effect["issue"]))
             writer = style_proposals.decision_writer(ledger, issue.parent, json_text(effect["parent"]))
@@ -271,7 +296,8 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
             with redirect_stdout(sys.stderr):
                 writer.refresh(Issue(issue, frontmatter(issue)))
         case "start":
-            style_proposals.proposal_command("start", json_text(effect["issue"]))
+            issue = Path(json_text(effect["issue"])).expanduser()
+            style_proposals.proposal_command("start", str(issue))
         case "renumber":
             style_proposals.renumber()
         case kind:
@@ -280,4 +306,5 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
 
 def apply_effects(context: EffectContext, effects: Sequence[Mapping[str, object]]) -> None:
     for effect in effects:
-        apply_effect(context, effect)
+        with context.ledger.selection_effect():
+            apply_effect(context, effect)

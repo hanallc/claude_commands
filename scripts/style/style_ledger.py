@@ -15,6 +15,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -3158,6 +3159,7 @@ class Ledger:
         self._listed_site_observation: ListedSiteObservation | UnobservedListedSites = UnobservedListedSites()
         self._refill_available_blobs: set[str] = set()
         self._git_operation_depth: int = 0
+        self._publishing_selection: bool = False
         self.database: Path = database
         self.git_cache: GitReadCache | NoGitReadCache = git_cache
         self._rule_checkouts: list[Path] = []
@@ -3273,6 +3275,58 @@ class Ledger:
             # A locked or newer ledger fails here; close so the caller holds no connection.
             self.close()
             raise
+
+    @contextmanager
+    def selection_write(self) -> Generator[None]:
+        """Hold the write lock and commit completed effects even if a later effect fails."""
+        with self._write_transaction(immediate=True):
+            self._publishing_selection = True
+            try:
+                yield
+            except BaseException:
+                self._connection.commit()
+                raise
+            finally:
+                self._publishing_selection = False
+
+    @contextmanager
+    def selection_effect(self) -> Generator[None]:
+        """Roll back the ledger writes of a failed effect during a selection write."""
+        if self._publishing_selection:
+            with self._write_transaction():
+                yield
+        else:
+            yield
+
+    @contextmanager
+    def _write_transaction(self, *, immediate: bool = False) -> Generator[None]:
+        if not self._publishing_selection:
+            with self._connection:
+                if immediate:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                yield
+            return
+        # An effect can retry its own write without releasing the outer write lock.
+        _ = self._connection.execute("SAVEPOINT selection_effect")
+        try:
+            yield
+        except BaseException:
+            _ = self._connection.execute("ROLLBACK TO selection_effect")
+            raise
+        finally:
+            _ = self._connection.execute("RELEASE selection_effect")
+
+    def selection_revision(self) -> int | None:
+        """Read the revision on the connection that publishes the selection."""
+        if self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_revision'"
+        ).fetchone() is None:
+            return None
+        row = cast(tuple[int] | None, self._connection.execute(
+            "SELECT revision FROM ledger_revision WHERE id=1").fetchone())
+        if row is None:
+            raise LedgerError("ledger_revision: missing row 1")
+        return row[0]
 
     @contextmanager
     def git_operation(self, context: str) -> Generator[None]:
@@ -3901,8 +3955,7 @@ class Ledger:
                 if hashed != definition.blob:
                     raise ChangedBeforeLock(f"{rule_id}: rule changed while pinning; rerun")
                 texts.append(PinnedRuleText(rule_id, hashed, text))
-            with self._connection:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction(immediate=True):
                 if added():
                     return
                 _ = self._connection.executemany(
@@ -4181,8 +4234,7 @@ class Ledger:
 
     def next_ticket_id(self) -> str:
         """Reserve one number across every unit in this ledger."""
-        with self._connection:
-            _ = self._connection.execute("BEGIN IMMEDIATE")
+        with self._write_transaction(immediate=True):
             if self._connection.execute("SELECT 1 FROM tickets WHERE id GLOB '*[^0-9]*' LIMIT 1").fetchone():
                 raise LedgerError("legacy ticket ids remain; run migrate-staff-ids before creating tickets")
             row = cast(tuple[int], self._connection.execute(
@@ -5347,8 +5399,7 @@ class Ledger:
             checks = tuple((finding.finding_id, self._built_check(finding, checkpoint)) for finding in findings)
             carry = self.binding_carry_forward(ticket, checkpoint) if building else BindingCarryForward()
             not_built: list[FindingNotBuilt] = []
-            with self._connection:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction(immediate=True):
                 current = self._ticket(id)
                 if arrived(current):
                     return ()
@@ -5430,8 +5481,7 @@ class Ledger:
             raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
         # Resolve the branch before the write lock; an assigned ticket keeps its branch.
         base = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
-        with self._connection:
-            _ = self._connection.execute("BEGIN IMMEDIATE")
+        with self._write_transaction(immediate=True):
             ticket = self._ticket(id)
             if ticket["base"]:
                 return ticket["base"]
@@ -5786,14 +5836,14 @@ class Ledger:
 
     def wait_for_sync(self, unit: str) -> None:
         unit = str(self.unit_row(unit).id)
-        with self._connection:
+        with self._write_transaction():
             _ = self._connection.execute(
                 "INSERT INTO sync_waits VALUES (?,?,?) ON CONFLICT(unit) DO NOTHING", (unit, _now(), uuid.uuid4().hex),
             )
 
     def clear_sync_wait(self, unit: str) -> None:
         unit = str(self.unit_row(unit).id)
-        with self._connection:
+        with self._write_transaction():
             _ = self._connection.execute("DELETE FROM sync_waits WHERE unit=?", (unit,))
 
     def acknowledge_sync_wait(self, wait: SyncWait) -> None:
@@ -6495,8 +6545,7 @@ class Ledger:
             reads = {cell: self.newest_held_judgment(*cell) for cell in cells}
             decisions = {cell: self.decline_outcome(reads[cell], cell[1], definition, tip, members, cell in held_by_others)
                          for cell, (definition, members) in cells.items()}
-            with self._connection:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction(immediate=True):
                 if (tuple(self._held(finding_id) for finding_id in ids) != findings or self.synced_commit() != commit
                         or still_held() & cells.keys() != held_by_others
                         or any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())):
@@ -8822,8 +8871,7 @@ class Ledger:
             removals = [item for item in plan.outcomes if isinstance(item, DeclarationRemoved)]
             if not moves and not renames and not removals and not follows:
                 return plan
-            with self._connection:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
                 if self._declaration_reading(ids, tip, approved) != plan:
@@ -10239,6 +10287,43 @@ def refill_lock(repo: Path) -> Generator[None]:
         yield
 
 
+def _backup_input_stamp(path: Path) -> tuple[int, ...]:
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return ()
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+
+
+def backup_ledger(source: Path, destination: Path) -> None:
+    """Back up the ledger with SQLite on a private copy of its database and journals."""
+    source = source.resolve()
+    inputs = (source, Path(f"{source}-wal"), Path(f"{source}-journal"))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix="ledger-backup-") as directory:
+        staging = Path(directory)
+        copies = tuple(staging / path.name for path in inputs)
+        for _ in range(5):
+            before = tuple(map(_backup_input_stamp, inputs))
+            if not before[0]:
+                raise FileNotFoundError(source)
+            try:
+                for live, private, stamp in zip(inputs, copies, before, strict=True):
+                    if stamp:
+                        _ = shutil.copyfile(live, private)
+                    else:
+                        private.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
+            # SQLite recovers the copied journals. Changes during the copy require a new capture.
+            if tuple(map(_backup_input_stamp, inputs)) == before:
+                with (closing(sqlite3.connect(copies[0], timeout=BUSY_TIMEOUT_SECONDS)) as snapshot,
+                      closing(sqlite3.connect(destination, timeout=BUSY_TIMEOUT_SECONDS)) as backup):
+                    snapshot.backup(backup)
+                return
+    raise LedgerError(f"{source}: the ledger changed during backup; retry")
+
+
 @contextmanager
 def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO_GIT_READ_CACHE) -> Generator[Ledger]:
     """Read and migrate a temporary copy without changing the stored ledger."""
@@ -10246,10 +10331,7 @@ def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO
     with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-ledger-preview-")) as directory:
         database = directory / "ledger.sqlite"
         if location.database.exists():
-            with (closing(sqlite3.connect(location.database.resolve().as_uri() + "?mode=ro", uri=True,
-                                          timeout=BUSY_TIMEOUT_SECONDS)) as source,
-                  closing(sqlite3.connect(database, timeout=BUSY_TIMEOUT_SECONDS)) as destination):
-                source.backup(destination)
+            backup_ledger(location.database, database)
         with Ledger(location.repo, database, git_cache=git_cache, common_directory=location.common_directory) as ledger:
             yield ledger
 
