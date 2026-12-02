@@ -1166,7 +1166,8 @@ An unbilled day is idle only if every run exposure that starts before its end ha
 An expired permit or reservation still counts until the ledger confirms closure.
 The page, spending guard, and admission use the usual prices and bill carry on run days.
 After the latest bill, an unbilled idle day carries retained resource costs and unknown usage types.
-It skips usage linked to runs and uses the usual accounting for Cost Explorer fees.
+An idle day skips usage linked to runs.
+The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer reads.
 The page, spending guard, and admission use the same idle-day rule.
 The guard keeps any higher established charges.
 The ledger and hours table exclude a closed Hana exposure only when its START record has a valid `start_refusal_code`.
