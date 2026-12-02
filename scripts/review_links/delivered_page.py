@@ -84,7 +84,7 @@ def _row_html(row: Row, zone: tzinfo, *, new: bool) -> str:
     return (f'<li data-delivered-key="{html.escape(change.key, quote=True)}">'
             + '<span class="delivered-icons">' + mark + list_page.type_icon(row.kind) + '</span>'
             + link + f'<span class="delivered-title">{html.escape(row.title)}</span>' + shown
-            + f'<button type="submit" name="clear" value="{change.number}" aria-label="Clear #{change.number}">'
+            + f'<button class="button-outline" type="submit" name="clear" value="{change.number}" aria-label="Clear #{change.number}">'
             + 'Clear</button></li>')
 
 
@@ -92,7 +92,7 @@ def _type_counts(rows: list[Row]) -> str:
     counts = Counter(row.kind for row in rows)
     labels = [
         f'<span class="delivered-type-count" data-delivered-count="{list_page.type_value(kind)}"'
-        + f' role="img" aria-label="{kind.value}: {counts[kind]}">'
+        + f' role="img" aria-label="{kind.value}: {counts[kind]}" title="{kind.value}">'
         + list_page.type_icon(kind) + str(counts[kind]) + '</span>'
         for kind in the_list.ItemType if counts[kind]
     ]
@@ -123,7 +123,7 @@ def render(root: Path, token: str) -> bytes:
             + (f'<header><div><p aria-live="polite">{len(rows)} delivered items · '
                + f'<span data-delivered-new>{len(fresh)} new</span></p>'
                + _type_counts(rows) + '</div>'
-               + '<button type="submit" name="clear" value="all">Clear all</button></header>'
+               + '<button class="button-outline" type="submit" name="clear" value="all">Clear all</button></header>'
                + f'<ul>{lines}</ul>' if rows else '<p class="delivered-empty">No delivered items.</p>')
             + '</form><script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(body, TITLE), started, read_at)
@@ -151,7 +151,7 @@ margin-top:4px;color:var(--ink-3);font-size:13px;font-variant-numeric:tabular-nu
 [data-delivered] a,[data-delivered-new]{color:var(--accent);font-weight:650}
 .delivered-time{color:var(--ink-3);font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
 [data-delivered] button{margin:0;min-height:32px;padding:4px 12px;font-size:13px;white-space:nowrap;
-background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;cursor:pointer}
+background:var(--card);color:var(--ink);border-radius:8px;cursor:pointer}
 [data-delivered] button:hover{background:var(--hover)}
 [data-delivered] button:disabled{opacity:.55;cursor:default}
 @media(max-width:560px){

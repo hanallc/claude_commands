@@ -724,7 +724,8 @@ DOCUMENT = """<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);overflow:hidden}
 .shell{display:grid;grid-template-columns:244px minmax(0,1fr);height:100vh;height:100dvh}
 .shell.collapsed{grid-template-columns:72px minmax(0,1fr)}
-.sidebar{background:var(--nav);border-right:1px solid var(--border);display:flex;flex-direction:column;min-width:0;min-height:0;z-index:3}
+.sidebar{background:var(--nav);border-right:1px solid var(--border);display:flex;flex-direction:column;
+min-width:0;min-height:0;z-index:3;scrollbar-color:var(--muted) var(--nav)}
 .brand{height:80px;flex:none;display:flex;align-items:center;gap:12px;padding:0 20px;border-bottom:1px solid var(--border)}
 h1{font-size:16px;letter-spacing:-.3px;margin:0;font-weight:650;white-space:nowrap;flex:1}
 button,a{-webkit-tap-highlight-color:transparent}button{font:inherit}
